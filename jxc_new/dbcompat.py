@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """
 dbcompat.py — SQLite / PostgreSQL 双引擎兼容层
 用法: server.py 中 db() 改为 dbcompat.get_db()
 行为: 设置环境变量 JXC_DB_DSN 则用 PostgreSQL, 否则用 SQLite(原有行为不变)
 """
 import os, re, sqlite3, threading
+from functools import lru_cache
 
 SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'jxc_new.db')
 DSN = os.environ.get('JXC_DB_DSN', '').strip()
@@ -21,11 +23,10 @@ if DSN:
             _POOL = _pgpool.ThreadedConnectionPool(2, int(os.environ.get('JXC_PG_POOL_MAX', '20')), DSN)
             print('[dbcompat] PostgreSQL 连接池 2..%s' % os.environ.get('JXC_PG_POOL_MAX', '20'))
         except Exception as _pe:
-            print('[dbcompat] 连接池初始化失败, 用直连:', _pe)
+            print('[dbcompat] 连接池初始化失败, 用直连:', type(_pe).__name__)
             _POOL = None
-    except Exception as e:
-        print('[dbcompat] psycopg2 不可用, 回退 SQLite:', e)
-        _PG = False
+    except ImportError as e:
+        raise RuntimeError('配置了 PostgreSQL，但缺少 psycopg2，请安装项目依赖') from e
 
 SLOW_MS = int(os.environ.get('JXC_SLOW_MS', '1000'))
 
@@ -75,10 +76,12 @@ def _tr_ddl(sql):
     # SQLite 无布尔/日期类型, 保持 TEXT/INTEGER 即可
     return s
 
+# 缓存参数化 SQL 模板的转换结果，不缓存参数或业务查询结果。
+@lru_cache(maxsize=1024)
 def translate(sql):
     s = sql
     s = _tr_pragma(s)
-    if re.match(r'\s*CREATE\s+TABLE', s, re.I):
+    if re.match(r'\s*(?:CREATE|ALTER)\s+TABLE', s, re.I):
         s = _tr_ddl(s)
     s = _tr_strftime(s)
     s = re.sub(r"datetime\(\s*'now'\s*(?:,[^)]*)?\)", "to_char(now(), 'YYYY-MM-DD HH24:MI:SS')", s, flags=re.I)
@@ -112,7 +115,7 @@ class _Cur:
                 _s2.stderr.write('[SLOW-SQL] %.0fms %s\n' % (_cost, tsql[:300]))
         except Exception as e:
             import sys as _s
-            _s.stderr.write('[SQL-ERR] %s\n[SQL] %s\n[PARAMS] %r\n' % (str(e)[:200], tsql[:600], params))
+            _s.stderr.write('[SQL-ERR] %s %s\n' % (type(e).__name__, getattr(e, 'pgcode', '')))
             try:
                 self._cur.connection.rollback()
             except Exception:
@@ -159,11 +162,6 @@ class Conn:
             cur = self._raw.cursor()
             try:
                 cur.execute(translate(stmt))
-            except Exception as e:
-                # 建表脚本需幂等: 忽略 "已存在" 类错误, 其余透传
-                msg = str(e).lower()
-                if 'already exists' not in msg and 'duplicate' not in msg:
-                    raise
             finally:
                 cur.close()
         self._raw.commit()
@@ -225,11 +223,8 @@ def get_db():
     return Conn(conn, False)
 
 def engine_info():
-    dsn = DSN if _PG else SQLITE_PATH
-    # 脱敏: 不向未认证接口暴露数据库密码
-    if _PG and dsn:
-        dsn = re.sub(r'(password=)[^\s]+', r'\1********', dsn)
-    return {'engine': 'postgresql' if _PG else 'sqlite', 'dsn': dsn}
+    # 连接信息可能含口令、主机地址和文件路径，不向客户端返回。
+    return {'engine': 'postgresql' if _PG else 'sqlite'}
 
 
 def _split_sql(script):

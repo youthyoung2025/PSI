@@ -1,10 +1,11 @@
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 # 依赖与缓存
 **/__pycache__/
 **/*.pyc
 **/.pytest_cache
 **/node_modules
 
-# 本地数据库与临时文件(容器内用 PostgreSQL; 保留 jxc_new.db 作为首次初始化种子)
+# 本地数据库与临时文件
 jxc_new/_tmp.xlsx
 jxc_new/库存导出测试.xlsx
 jxc_new/backups/
@@ -18,3 +19,19 @@ e2e/
 .dockerignore
 DOCKER.md
 C_阶段说明.md
+
+# 业务数据、初始化锁、环境文件都不能随镜像分发
+**/*.db
+**/*.db-*
+**/*.db.init.lock
+**/*.sqlite
+**/*.sqlite3
+**/.env*
+**/backups/
+.git/
+
+**/.ruff_cache/
+**/*.dump
+**/*.sql.gz
+**/.venv/
+**/venv/

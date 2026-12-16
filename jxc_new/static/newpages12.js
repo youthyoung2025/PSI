@@ -1,4 +1,52 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 易特化 (采购入库单/销售出库单) ================= */
+
+// 每个表单仅索引一次库存，切换仓库直接取对应的商品余额。
+function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = null) {
+  const input = $('be_quick');
+  const warehouse = $(warehouseId);
+  const byId = new Map(products.map(p => [p.id, p]));
+  const byWarehouse = new Map();
+  const empty = new Map();
+  const list = document.createElement('datalist');
+  list.id = 'be_prod_dl';
+  document.getElementById(list.id)?.remove();
+  input.insertAdjacentElement('afterend', list);
+  input.setAttribute('list', list.id);
+  input.dataset.stockHints = '1';
+  let loaded = false;
+
+  function stock() { return byWarehouse.get(Number(warehouse.value)) || empty; }
+  function quantity(pid) { return loaded ? (stock().get(pid) ?? 0) : '—'; }
+  function refresh() {
+    if (!input.isConnected) return;
+    const quantities = stock();
+    list.innerHTML = products.map(p => {
+      const hint = loaded ? ' 库存 ' + esc(quantities.get(p.id) ?? 0) : '';
+      return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
+        esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
+    }).join('');
+  }
+  function index(rows) {
+    if (!input.isConnected || !Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!byWarehouse.has(row.wid)) byWarehouse.set(row.wid, new Map());
+      byWarehouse.get(row.wid).set(row.pid, row.qty);
+    }
+    loaded = true;
+    refresh();
+  }
+  warehouse.addEventListener('change', refresh);
+  if (initialRows) index(initialRows);
+  else {
+    refresh();
+    // 无库存权限或查询失败时仍可选品，不把未知库存显示成零。
+    if (ME && (ME.is_admin || ME.perms?.stock !== false)) {
+      apiGet('/api/stock').then(index).catch(() => {});
+    }
+  }
+  return {byId, stock, quantity, refresh};
+}
 
 const BE_CFG = {
   purchase: { title: '采购入库单', api: '/api/purchase', partner: '供应商', partnerSrc: 'suppliers',
@@ -52,14 +100,14 @@ async function billEntryPage(kind, bar, grid) {
     '<label style="text-align:right;color:#555">手机</label><input id="be_mobile">' +
     '<label style="text-align:right;color:#555">开票类型</label><select id="be_invtype"><option>未开票</option><option>已开票</option></select>' +
     '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
-    '<label style="text-align:right;color:#555">经手人</label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">付款账户</label><select id="be_account">' + acctOpts + '</select>' +
     '<label style="text-align:right;color:#555">交易类型</label><select id="be_dealtype"><option>现结</option><option>赊账</option></select>' +
     '</div>' +
     '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:8px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<span style="color:#555">可输入产品编号、条码、名称、规格或拼音码查询</span>' +
     '<input id="be_quick" placeholder="编号/条码/名称/拼音码" style="width:200px">' +
-    '<label style="color:#555">数量:</label><input id="be_qty" type="number" value="1" style="width:60px">' +
+    '<label style="color:#555">数量:</label><input id="be_qty" type="number" value="1" style="width:105px">' +
     '<button class="btn green" id="be_addq">回车添加</button>' +
     '<button class="btn green" id="be_addrow">添加空白行</button>' +
     '<button class="btn" id="be_pick">选择产品明细</button></div>' +
@@ -77,12 +125,14 @@ async function billEntryPage(kind, bar, grid) {
     '</div>';
 
   // 供应商选择 → 自动带联系人/手机
+  const partnerByName = new Map(partners.map(p => [p.name, p]));
   $('be_partner').onchange = function() {
-    const p = partners.find(function(x){ return x.name === $('be_partner').value; });
+    const p = partnerByName.get($('be_partner').value);
     if (p) { $('be_contact').value = p.person || ''; $('be_mobile').value = p.mobile || ''; }
   };
 
   // 快速录入: 回车搜索
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -143,6 +193,7 @@ async function billEntryPage(kind, bar, grid) {
     $('be_mobile').value = head.mobile || '';
     $('be_invtype').value = head.invoice_type || '未开票';
     $('be_wid').value = head.wid;
+    hints.refresh();
     $('be_keyman').value = head.keyman || '';
     $('be_account').value = head.pay_account || '';
     $('be_dealtype').value = head.deal_type || '现结';
@@ -181,7 +232,7 @@ async function billEntryPage(kind, bar, grid) {
     dlgOpen(d2.innerHTML);
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) { beAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1)); }
       };
@@ -201,7 +252,7 @@ async function billEntryPage(kind, bar, grid) {
         '<td><input value="' + esc(it.spec) + '" style="width:60px" onchange="BE.items[' + i + '].spec=this.value"></td>' +
         '<td><input value="' + esc(it.color) + '" style="width:50px" onchange="BE.items[' + i + '].color=this.value"></td>' +
         '<td><input value="' + esc(it.brand) + '" style="width:60px" onchange="BE.items[' + i + '].brand=this.value"></td>' +
-        '<td><input type="number" step="any" value="' + it.qty + '" style="width:70px" onchange="BE.items[' + i + '].qty=parseFloat(this.value||0);beRender()"></td>' +
+        '<td><input type="number" step="any" value="' + it.qty + '" style="width:105px" onchange="BE.items[' + i + '].qty=parseFloat(this.value||0);beRender()"></td>' +
         '<td><input type="number" step="any" value="' + it.price + '" style="width:70px" onchange="BE.items[' + i + '].price=parseFloat(this.value||0);beRender()"></td>' +
         '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
         '<td><input value="' + esc(it.memo) + '" style="width:80px" onchange="BE.items[' + i + '].memo=this.value"></td>' +

@@ -1,4 +1,35 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 Element Plus 组件化 (采购入库单/销售出库单) ================= */
+
+// 同一商品可能分多行开单。批次流水属于整张已保存的单据，不能回填到明细行。
+const SaleBatchList = {
+  props: { moves: Array },
+  computed: {
+    groups() {
+      const products = new Map();
+      for (const m of this.moves || []) {
+        if (!products.has(m.pid)) products.set(m.pid, { ...m, batches: [] });
+        products.get(m.pid).batches.push(m);
+      }
+      return [...products.values()];
+    }
+  },
+  template: `
+    <section class="sale-batches" aria-label="实际出库批次">
+      <strong>实际出库批次</strong> <small>按已保存单据显示 · 只读</small>
+      <div v-if="!moves">暂时无法读取批次记录</div>
+      <div v-else-if="!groups.length">该单没有批次流水</div>
+      <div v-for="p in groups" :key="p.pid" class="sale-batch-product">
+        <span>{{p.pname || '商品 '+p.pid}} <small>{{p.pcode}}</small></span>
+        <div>
+          <div v-for="m in p.batches" :key="m.batchno" class="sale-batch-qty">
+            <span>批号 {{m.batchno || '未记录'}}</span>
+            <b>{{Number(Number(m.qty).toFixed(6))}} {{p.unit}}</b>
+          </div>
+        </div>
+      </div>
+    </section>`
+};
 
 const __VUE_BILL_TPL = `
 <div class="vb-wrap" v-loading="loading">
@@ -59,11 +90,17 @@ const __VUE_BILL_TPL = `
       <el-table-column label="数量" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.qty" type="number" step="any" aria-label="数量" :readonly="locked"/></template></el-table-column>
       <el-table-column label="单价" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.price" type="number" min="0" step="any" aria-label="单价" :readonly="locked"/></template></el-table-column>
       <el-table-column label="金额" min-width="94" align="right"><template #default="s"><b>{{ money(lineAmount(s.row)) }}</b></template></el-table-column>
+      <el-table-column :label="kind==='sale'?'指定批号':'批号'" min-width="126"><template #default="s">
+        <input v-model.trim="s.row.batchno" aria-label="批号" :readonly="locked"
+          :placeholder="kind==='sale'?'留空自动分配':'留空自动生成'"
+          :title="kind==='sale'?'填写后仅扣指定批号，数量不足时请分行出库':'留空时系统自动生成批号'">
+      </template></el-table-column>
       <el-table-column label="备注" min-width="92"><template #default="s"><input v-model="s.row.memo" aria-label="备注" placeholder="选填" :readonly="locked"/></template></el-table-column>
       <el-table-column v-if="!locked" label="操作" width="56" align="center" fixed="right"><template #default="s"><button class="entry-delete" title="删除明细" :aria-label="'删除第'+(s.$index+1)+'行'" @click="items.splice(s.$index,1)"><el-icon><Delete/></el-icon></button></template></el-table-column>
     </el-table>
   </div>
 
+  <sale-batch-list v-if="kind==='sale' && num" :moves="batchMoves"/>
   <div class="vb-foot">
     <span>制单人　{{h.operator}}</span>
     <label v-for="(label,key) in {freight:'运费',misc_fee:'杂费',discount:'优惠',paid:'已'+direction}" :key="key">{{label}}
@@ -84,6 +121,7 @@ function mountBillVue(kind, bar, grid) {
   const cfg = __VB_CFG[kind];
   const app = Vue.createApp({
     template: __VUE_BILL_TPL,
+    components: { SaleBatchList },
     data() {
       return {
         cfg, kind, loading: true, initialHead: {}, num: '', audit: '待保存', partners: [], whs: [], accounts: [],
@@ -92,7 +130,7 @@ function mountBillVue(kind, bar, grid) {
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: []
+        items: [], batchMoves: null
       };
     },
     computed: {
@@ -128,7 +166,7 @@ function mountBillVue(kind, bar, grid) {
         this.items.push(data);
       },
       onPartner(v) { const p = this.partners.find(x => x.name === v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
-      reset() { this.num=''; this.audit='待保存'; this.items=[]; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
+      reset() { this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
       async save() {
         if (this.loading || this.locked) return;
         const invalid = this.items.findIndex(x=>!(x.qty>0) || x.price==='' || !(x.price>=0));
@@ -144,9 +182,19 @@ function mountBillVue(kind, bar, grid) {
           else { r = await api(cfg.api, 'POST', body); }
           this.num = r.num || this.num; this.audit='待审核';
           ElementPlus.ElMessage.success('保存成功: ' + this.num);
-          await this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败'));
+          await Promise.all([
+            this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
+            this.refreshBatchMoves()
+          ]);
         } catch(e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
         this.loading = false;
+      },
+      async refreshBatchMoves() {
+        if (kind !== 'sale') return;
+        const num = this.num;
+        this.batchMoves = null;
+        const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
+        if (this.num === num) this.batchMoves = d?.batch_moves || null;
       },
       async setAudit(st) {
         if (!this.num || this.loading) return;
@@ -175,6 +223,7 @@ function mountBillVue(kind, bar, grid) {
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
           this.num = num; this.audit = hd.audit || '待审核';
+          this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
             mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',
             partner: hd.supplier || hd.customer || '', contact: hd.contact||'', mobile: hd.mobile||'',

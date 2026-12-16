@@ -1,5 +1,7 @@
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """Production numbering regressions. Always use a fresh, isolated database."""
 from concurrent.futures import ThreadPoolExecutor
+from conftest import TEST_PASSWORD
 from contextlib import closing
 from datetime import date
 from threading import Barrier
@@ -12,7 +14,7 @@ def post(client, path, **body):
 
 def phone_auth(client):
     token = client.post('/api/login', headers={'X-JXC-Client':'mobile-web'},
-                        json={'username':'admin','password':'admin'}).json()['token']
+                        json={'username':'admin','password':TEST_PASSWORD}).json()['token']
     return {'Authorization':'Bearer '+token}
 
 

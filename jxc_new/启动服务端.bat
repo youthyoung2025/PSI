@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
-title 进销存服务端
-"C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe" "%~dp0server.py"
-pause
+rem Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
+call "%~dp0start_server.bat"
+exit /b %errorlevel%

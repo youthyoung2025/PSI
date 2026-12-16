@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 const {createApp,h} = Vue
 const app = createApp({
   data:()=>({
@@ -10,6 +11,14 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
+    saleBatchGroups(){
+      const products = new Map()
+      for(const m of this.detail?.batch_moves || []){
+        if(!products.has(m.pid)) products.set(m.pid,{...m,batches:[]})
+        products.get(m.pid).batches.push(m)
+      }
+      return [...products.values()]
+    },
     d(){return docs[this.route.key] || {}},
     title(){
       return ({home:'进销存',tasks:'我的待办',me:'我的',new:'新建单据',list:this.d.label,
@@ -96,12 +105,12 @@ const app = createApp({
           cache:'no-store',signal:controller.signal})
         data=await res.json()
       } catch {
-        if (method!=='GET' && !['login','logout'].includes(path)) this.uncertain=true
+        if (method!=='GET' && !['login','logout','changepassword'].includes(path)) this.uncertain=true
         throw new Error(this.uncertain?'未收到提交结果，请先查询原单或流水，避免重复提交。':'连接失败，请检查网络后重试')
       } finally {clearTimeout(timeout)}
       if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
       if (!res.ok) {
-        if(res.status>=500 && method!=='GET' && !['login','logout'].includes(path))this.uncertain=true
+        if(res.status>=500 && method!=='GET' && !['login','logout','changepassword'].includes(path))this.uncertain=true
         throw new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
       }
       return data
@@ -114,6 +123,16 @@ const app = createApp({
         this.password='';this.showPassword=false;this.token=token;sessionStorage.setItem('jxc.mobile',token)
         await this.load()
       }catch(e){this.error=e.message}finally{this.busy=false}
+    },
+    async changePassword(event){
+      if (this.busy) return
+      const form=event.currentTarget, values=new FormData(form)
+      if(values.get('next')!==values.get('confirm')) {this.flash('两次新密码不一致');return}
+      this.busy=true
+      try{
+        await this.api('changepassword','POST',{old:values.get('old'),new:values.get('next')})
+        form.reset();this.clear();this.flash('密码已修改，请重新登录')
+      }catch(e){this.flash(e.message)}finally{this.busy=false}
     },
     async logout(){
       this.busy=true

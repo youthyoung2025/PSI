@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次8: 查询分析器/锁定系统/帮助手册 + 银行查询BQ ================= */
 
 /* 银行收付款查询页(复用BQ引擎) */
@@ -51,7 +52,8 @@ function lockSystem() {
   document.body.appendChild(ov);
   $('lock_pass').focus();
   function tryUnlock() {
-    api('/api/login', 'POST', { username: ME.username, password: $('lock_pass').value }).then(function() {
+    api('/api/login', 'POST', { username: ME.username, password: $('lock_pass').value }).then(async function(session) {
+      await fetch('/api/logout', { method: 'POST', headers: {Authorization: 'Bearer ' + session.token} });
       ov.remove();
     }).catch(function() {
       $('lock_err').textContent = '密码错误';

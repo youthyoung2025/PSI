@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """redisx.py — Redis 可选适配层(无 Redis 时自动降级, 不影响业务)
 功能: 结果缓存 / 限流 / 分布式锁
 """
-import os, json, time
+import os, json, time, secrets
 from contextlib import contextmanager
 
 _r = None
@@ -14,7 +15,7 @@ if _url:
         _r.ping()
         print('[redis] connected:', _url.split('@')[-1])
     except Exception as e:
-        print('[redis] disabled (fallback):', str(e)[:120])
+        print('[redis] disabled (fallback):', type(e).__name__)
         _r = None
 
 CACHE_PREFIX = 'jxc:cache:'
@@ -34,7 +35,7 @@ def info():
 
 
 def cache_get(key):
-    if not _r:
+    if not _r or not key:
         return None
     try:
         v = _r.get(CACHE_PREFIX + key)
@@ -44,7 +45,7 @@ def cache_get(key):
 
 
 def cache_set(key, value, ttl=60):
-    if not _r:
+    if not _r or not key or ttl < 1:
         return
     try:
         _r.setex(CACHE_PREFIX + key, ttl, json.dumps(value, ensure_ascii=False, default=str))
@@ -52,14 +53,23 @@ def cache_set(key, value, ttl=60):
         pass
 
 
-def cache_clear():
+def cache_generation():
     if not _r:
-        return
+        return None
     try:
-        for k in _r.scan_iter(match=CACHE_PREFIX + '*', count=300):
-            _r.delete(k)
+        return _r.get(CACHE_PREFIX + 'generation') or 'initial'
     except Exception:
-        pass
+        return None
+
+
+def cache_clear():
+    # 变更代号使旧查询无法覆盖新库存看板，已生成的缓存由自身 TTL 回收。
+    # 每笔写入只需一次 SET，避免扫描队列和所有会话的键。
+    if _r:
+        try:
+            _r.set(CACHE_PREFIX + 'generation', secrets.token_hex(12))
+        except Exception:
+            pass
 
 
 def rate_hit(key, limit, window_sec):

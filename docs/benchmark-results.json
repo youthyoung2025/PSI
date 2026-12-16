@@ -1,0 +1,74 @@
+{
+  "PostgreSQL": {
+    "upstream-a60038d": {
+      "engine": "PostgreSQL",
+      "products": 1000,
+      "moves": 20000,
+      "business_queries": 4001,
+      "rounds": 7,
+      "median_ms": 1467.079,
+      "times_ms": [
+        1467.079,
+        1399.455,
+        1289.51,
+        1938.232,
+        1385.172,
+        1613.87,
+        1482.668
+      ]
+    },
+    "2.7.1-local": {
+      "engine": "PostgreSQL",
+      "products": 1000,
+      "moves": 20000,
+      "business_queries": 1,
+      "rounds": 7,
+      "median_ms": 86.686,
+      "times_ms": [
+        86.651,
+        85.37,
+        86.686,
+        85.791,
+        94.061,
+        124.494,
+        97.537
+      ]
+    }
+  },
+  "SQLite": {
+    "upstream-a60038d": {
+      "engine": "SQLite",
+      "products": 1000,
+      "moves": 20000,
+      "business_queries": 4001,
+      "rounds": 7,
+      "median_ms": 38.058,
+      "times_ms": [
+        29.722,
+        30.369,
+        24.981,
+        38.058,
+        41.626,
+        40.948,
+        42.206
+      ]
+    },
+    "2.7.1-local": {
+      "engine": "SQLite",
+      "products": 1000,
+      "moves": 20000,
+      "business_queries": 1,
+      "rounds": 7,
+      "median_ms": 11.073,
+      "times_ms": [
+        15.378,
+        10.961,
+        11.239,
+        10.316,
+        10.271,
+        11.624,
+        11.073
+      ]
+    }
+  }
+}

@@ -2,7 +2,9 @@
 
 > 一个面向中小制造与商贸企业的轻量级 JXC（进销存）系统，覆盖基础资料、采购、销售、库存、生产、BOM、MRP、材料领用计划与财务往来。
 
-当前版本：**2.7.0**
+当前版本为 **2.7.1 本地修订版**
+
+基于 [youthyoung2025/PSI](https://github.com/youthyoung2025/PSI/tree/a60038d62950030e0de24993f9f9bb07ef649c65) 的 v2.7.0 源码制作，包名为 `PSI-2.7.1-local`。上游未发布此修订版。请先阅读 [修复清单与测试记录](docs/修复与测试.md)。
 
 [![Python](https://img.shields.io/badge/Python-3.11-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-web%20framework-009688.svg)](https://fastapi.tiangolo.com/)
@@ -117,6 +119,10 @@ JXC 是一套经过实际生产业务打磨、现已开源的进销存管理系�
 jxc_new/
   server.py             FastAPI 服务入口与主要 API
   migrations.py         数据库迁移
+  transfer_cost.py      调拨入账、回冲与估值
+  inventory_reports.py  库存汇总及物料需求
+  profit_reports.py     利润和经营趋势
+  credential_store.py   密码与会话凭据
   dbcompat.py           SQLite/PostgreSQL 兼容层
   redisx.py             Redis 封装
   scheduler.py          定时任务
@@ -140,52 +146,31 @@ docs/
   screenshots/
 ```
 
-## 快速开始
+## 全新安装
 
-### Docker Compose 部署
+在解压目录中打开终端，使用 Docker Compose v2。需要能下载基础镜像和 Python 依赖。ZIP 提供源码和构建文件。
 
-```bash
-cp .env.example .env
-# 编辑 .env，至少修改 PG_PASSWORD、REDIS_PASSWORD
-docker compose build
-docker compose up -d
-```
-
-访问：
-
-```text
-http://YOUR_SERVER_IP:8899
-```
-
-手机 Web 工作台：
-
-```text
-http://YOUR_SERVER_IP:8899/m
-```
-
-### 默认账号
-
-首次启动由程序初始化一个系统管理员：
-
-```text
-admin / admin
-```
-
-部署后请立即修改默认密码。
-
-## 升级
-
-升级前请备份数据库和应用配置。
-
-```bash
+```sh
+sh init-env.sh
+docker compose config --quiet
 docker compose build app
-docker compose up -d --force-recreate app worker scheduler
+docker compose up -d
+docker compose ps
 ```
 
-数据库迁移由应用启动时自动执行。版本变更记录见 [CHANGELOG.md](CHANGELOG.md)，版本历史说明见 `docs/`。
+打开 `http://服务器IP:8899/` 或手机端 `http://服务器IP:8899/m`。管理员账号是 `admin`，首次密码保存在本机 `.env` 的 `JXC_ADMIN_PASSWORD`。请改密并重新登录。已有配置时脚本会保留原文件并退出。
+
+Windows 本机试用可安装 Python 3.11 或更高版本，双击 `jxc_new/启动服务端.bat`。首次会安装依赖，设置密码时不显示输入字符。本机浏览器访问 `http://127.0.0.1:8899/`。默认 SQLite 数据库位于 `jxc_new/jxc_new.db`。请先备份再更换目录。此模式默认仅本机可访问，没有独立任务调度器。
+
+## 从旧版升级
+
+请先读 [DOCKER.md](DOCKER.md)。保留原项目名、数据卷和数据库密码，先备份并在副本试升。补全三个独立的密码配置，停止写入后升级。应用自动迁移至数据库版本 30，用户须重新登录。历史金额偏差需根据原始单据独立核对。调拨回冲只适用于新记录且要求后续库存业务未改动。
 
 ## 文档
 
+- [群晖、Docker 部署与旧库升级](DOCKER.md)
+- [本版测试、性能和已知限制](docs/修复与测试.md)
+- [复测和重新构建](RELEASE.md)
 - [生产流程升级说明](docs/production-2.7.0.md)
 - [工作区说明](docs/workspace-2.6.3.md)
 - [表单说明](docs/forms-2.6.2.md)
@@ -195,7 +180,7 @@ docker compose up -d --force-recreate app worker scheduler
 
 ## 版本
 
-当前版本：**2.7.0**
+当前版本为 **2.7.1 本地修订版**
 
 主要版本线：
 
@@ -203,6 +188,7 @@ docker compose up -d --force-recreate app worker scheduler
 2.5.3  库存、审批、财务、移动领料业务修复
 2.6.x  工作台、表单、移动 Web 优化
 2.7.0  生产计划、领料计划、退料与供应链闭环
+2.7.1  本地修订，库存调拨、利润、批次、报表、备份及性能
 ```
 
 完整记录见 [CHANGELOG.md](CHANGELOG.md)。
@@ -217,7 +203,7 @@ docker compose up -d --force-recreate app worker scheduler
 
 - 仓库不包含真实数据库、备份文件、`.env` 或真实环境账号密码
 - 不提交 `.env`、`*.db`、`backups/`、`pg/`、导入导出表和运行日志
-- 生产环境请修改默认管理员密码、数据库密码和 Redis 密码
+- 数据库、Redis 和管理员使用独立密码，首次登录后修改管理员密码
 - 建议通过 HTTPS 反向代理访问，并做好数据库备份
 
 ## 贡献

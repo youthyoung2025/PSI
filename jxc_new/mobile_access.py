@@ -1,3 +1,4 @@
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """Menu and API scope of the mobile web session."""
 import re
 
@@ -96,7 +97,7 @@ def allowed(pages, method, path, query, body):
         if re.fullmatch('misc/(misc_in|misc_out|baoyi|baosun|scrt)', route):
             return can(route.split('/')[1])
     if method == 'POST':
-        if route == 'logout':
+        if route in ('logout', 'changepassword'):
             return True
         if route in ('products', 'customers', 'suppliers', 'check', 'transfer', 'quote',
                      'purchase', 'sale', 'purchase_return', 'sale_return'):

@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 操作员管理: Vue3 + Element Plus + 菜单级权限 ================= */
 (function () {
   if (!window.Vue || !window.ElementPlus) return;
@@ -39,7 +40,7 @@
   <el-dialog v-model="dlg" :title="form.id ? '修改操作员' : '新增操作员'" width="520px" destroy-on-close>
     <el-form ref="fref" :model="form" :rules="rules" label-width="90px">
       <el-form-item label="用户名" prop="username"><el-input v-model="form.username" :disabled="!!form.id"/></el-form-item>
-      <el-form-item label="密码"><el-input v-model="form.password" type="password" show-password :placeholder="form.id ? '留空不修改' : '默认 123456'"/></el-form-item>
+      <el-form-item label="密码"><el-input v-model="form.password" type="password" autocomplete="new-password" show-password :placeholder="form.id ? '留空不修改' : '必填，12 至 256 个字符'"/></el-form-item>
       <el-form-item label="姓名"><el-input v-model="form.realname"/></el-form-item>
       <el-form-item label="管理员"><el-switch v-model="form.is_admin" :active-value="1" :inactive-value="0"/></el-form-item>
       <el-form-item label="状态"><el-switch v-model="form.stop" :active-value="1" :inactive-value="0" active-text="停用" inactive-text="正常"/></el-form-item>
@@ -125,6 +126,7 @@
           var self = this;
           await this.$refs.fref.validate(async function (ok) {
             if (!ok) return;
+            if (!self.form.id && !self.form.password) { ElementPlus.ElMessage.warning('请为新操作员设置密码'); return; }
             self.saving = true;
             var body = { username: self.form.username.trim(), realname: self.form.realname || '', is_admin: self.form.is_admin ? 1 : 0, stop: self.form.stop ? 1 : 0 };
             if (self.form.password) body.password = self.form.password;
@@ -133,7 +135,9 @@
               else await api('/api/users', 'POST', body);
               ElementPlus.ElMessage.success('操作员已保存');
               self.dlg = false;
-              await self.load();
+              self.form.password = '';
+              if (body.password && body.username === ME.username) passwordChanged();
+              else await self.load();
             } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
             self.saving = false;
           });

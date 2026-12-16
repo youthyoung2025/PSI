@@ -1,52 +1,80 @@
-# jxc_new 进销存系统 —— Docker 部署说明
+# Docker 与群晖 Container Manager 部署
 
-## 组成
-```
-docker-compose.yml        应用(app) + PostgreSQL 16(db) 一键编排
-jxc_new/Dockerfile        应用镜像(多阶段轻量, 非root, 健康检查)
-jxc_new/docker/entrypoint.sh  入口: 等PG -> 首次自动建表迁移 -> 启动 uvicorn
-jxc_new/requirements.txt  Python 依赖
-.dockerignore             构建上下文裁剪
-migrate_to_pg.py          SQLite→PG 结构与数据迁移(容器首次启动自动执行)
-```
+在项目根目录使用支持 Compose v2 的 Docker 环境。默认方案有应用、PostgreSQL 16、Redis 7、队列工作进程和定时任务五个服务。分离方案额外使用 Nginx。
 
-## 快速开始
-```bash
-cd D:\deepseek
-# 可选: 自定义密码/端口
-#   复制 .env.example 为 .env 并修改
-docker compose up -d --build
-docker compose logs -f app      # 观察: 等待PG -> 迁移 -> uvicorn
-```
-访问 http://127.0.0.1:8899  （默认 admin/admin）
+## 首次部署
 
-## 常用运维
-| 操作 | 命令 |
-|---|---|
-| 查看状态 | `docker compose ps` |
-| 查看日志 | `docker compose logs -f app` |
-| 停止 | `docker compose down` |
-| 重建(保留数据) | `docker compose up -d --build` |
-| 彻底删除(含数据!!) | `docker compose down -v` |
-| 备份PG | `docker compose exec db pg_dump -U postgres -d jxc -F c > jxc_$(date +%F).dump` |
-| 恢复PG | `docker compose exec -T db pg_restore -U postgres -d jxc < jxc_xxx.dump` |
-| 进容器shell | `docker compose exec app sh` |
+在解压后的项目根目录运行 `sh init-env.sh` 即可创建权限为 600 的 `.env`。脚本依赖 OpenSSL，生成三个独立的 48 位十六进制随机密码，不覆盖已有配置。生成后跳过下面的手工复制步骤。
 
-## 环境变量(.env)
-```
-PG_PASSWORD=jxc_pg_pass     # 数据库密码(生产必改)
-APP_PORT=8899               # 对外端口
-WORKERS=2                   # uvicorn 进程数
+如果手动配置，先复制配置样例，分别填写三个随机密码。可连续运行三次 `openssl rand -hex 24`，每次取一个独立结果。管理员初始密码长度为 12 至 256 个字符。
+
+```sh
+cp .env.example .env
+chmod 600 .env
 ```
 
-## 说明
-- **首次启动**：`app` 会检测 PG 中是否已有 `products` 表；没有则自动用镜像内 `jxc_new.db` 做结构与数据迁移，之后一直用 PG。
-- **数据持久化**：PG 数据在卷 `jxc_pgdata`；备份输出在卷 `jxc_backups`（app 内 `/app/backups`）。
-- **本地开发不用 Docker**：`start_sqlite.bat`（SQLite）/`start_pg.bat`（本机PG）照旧可用。
-- 生产建议：改 `PG_PASSWORD`、加对外反向代理(HTTPS)、设置定时 `pg_dump` 计划任务、按需提高 `WORKERS` 与 PG 连接数。
+- `PG_PASSWORD` 用于 PostgreSQL。已有卷需保留原数据库密码，修改环境变量不会自动更新库内密码。
+- `REDIS_PASSWORD` 用于 Redis，入口脚本负责把密码编码到 Redis 连接地址中。
+- `JXC_ADMIN_PASSWORD` 用于首次创建管理员或升级原默认管理员。已修改过的管理员密码不因编辑环境文件而重置。
+- `APP_PORT` 默认为 8899，分离部署的 `WEB_PORT` 默认为 8080。先使用 `WORKERS=1`，根据数据库连接数及实际负载调整。
 
-## 本机无 Docker 时如何验证
-本机已验证与容器等价的链路：
-1. `python migrate_to_pg.py`（读环境变量 SRC_SQLITE / JXC_DB_DSN）→ 41表迁移成功
-2. `JXC_DB_DSN=... python server.py` → `/api/engine` 返回 postgresql，全站 121/121 页面通过
-即容器内 `entrypoint.sh` 执行的两步（迁移 + uvicorn）均已在本机等价环境验证通过。
+保存配置后执行以下命令。不要将含有明文密码的完整 Compose 配置或环境文件发给别人。
+
+```sh
+docker compose config --quiet
+docker compose build app
+docker compose up -d
+docker compose ps
+```
+
+管理员用户名为 `admin`，新库初始密码是本地 `.env` 中的 `JXC_ADMIN_PASSWORD`。登录后修改密码并重新登录。浏览器访问 `http://服务器IP:8899/`，移动端访问 `/m`。限制主机端口只允许可信网段访问，跨网访问使用 VPN 或 HTTPS 反向代理。首次启动直接创建基础表并升级结构，无需提供 SQLite 文件。应用就绪后才启动队列和调度器。检查 `/api/health` 返回 HTTP 200，登录后核对产品、仓库、库存及一笔测试单据。
+
+分离部署请将命令中的 `docker compose` 换成 `docker compose -f docker-compose.split.yml`，构建时执行 `build api web`。仅选择一种部署方式。标准版端口为 8899，分离版只向外提供 8080。需要本机构建镜像，准备好 Docker 镜像仓库、Debian 软件仓库和 PyPI 的网络访问。
+
+## 数据和升级
+
+群晖可将完整项目放入持久共享文件夹，在 Container Manager 项目中使用项目根目录与对应 Compose 文件。若界面无法读取环境文件，请在该目录通过 SSH 使用 Compose。保持项目名稳定，避免误用其他项目的空卷。数据库、Redis 和应用备份分别使用命名卷 `jxc_pgdata`、`jxc_redisdata` 和 `jxc_backups`。若改为目录挂载，需保证容器内应用用户 UID 10001 可写备份目录。
+
+### 从 2.7.0 升级
+
+1. 记录旧项目名、实际数据卷名和原始配置，保留旧代码。使用原项目的 `docker compose ps` 和 `docker volume ls` 进行核实。新版目录名发生变化时，使用 `docker compose -p 原项目名` 或保持目录名和项目名不变。默认方案设有固定容器名，在同一宿主机进行独立试升时需要调整这些名称和端口。
+2. 暂停开单并等队列完成。先在旧版界面导出数据及备份，停用应用、工作进程和定时器。保留数据库服务。额外保存一份 PostgreSQL 自定义归档到受保护的目录，并在隔离空库中验证可以恢复。旧备份可能含有旧版明文凭据，请加密保管。
+3. 在独立数据库副本先演练一次升级。升级时不要运行 `init-env.sh`。沿用原 `PG_PASSWORD`，补全 `REDIS_PASSWORD` 和 `JXC_ADMIN_PASSWORD`，三者须不同。若旧配置曾让 Redis 和数据库共用密码，请保留数据库原密码并更换 Redis 密码。检查旧 `APP_VERSION` 覆盖项，本地构建标签默认为 `2.7.1-local`。
+4. 在维护窗口更新代码并重建应用。以下示例按默认部署方式给出。第一组命令在旧项目目录执行，第二组在新代码所在的同一 Compose 项目下执行。停机前确认有足够空间保存备份和重写成本列。PostgreSQL 若需要转换旧的单精度字段，迁移会暂时锁表。
+
+```sh
+umask 077
+docker compose stop scheduler worker app
+mkdir -p backups
+dump="backups/before-upgrade-$(date +%Y%m%d_%H%M%S).dump"
+docker compose exec -T db pg_dump -U postgres -d jxc -Fc > "$dump" &&
+  docker compose exec -T db pg_restore --list < "$dump" >/dev/null
+```
+
+任何一步失败请停止升级，保留原数据。归档目录可读只说明文件格式可识别，仍需验证完整还原。
+
+```sh
+docker compose config --quiet
+docker compose build app
+docker compose up -d --force-recreate redis app worker scheduler
+docker compose ps
+```
+
+5. 确认 `/api/health` 为 200，`/api/version` 为 `2.7.1`。复核商品数、各仓数量、批次余额、库存金额、最近月结凭证、应收应付和一笔测试导出。升级后先生成一份新版本备份。正式恢复写入前，核对用户与权限。重新登录时，已自定义管理员密码保持有效，旧版默认管理员使用新初始密码。普通用户若沿用旧共享初始密码或空密码，需要管理员重置。
+6. 若无法通过核对，保持停写，保留失败现场。用旧代码、旧配置和升级前已验证的副本恢复。不要执行 `docker compose down -v`，它会删除卷。旧版程序不能验证升级后的 Argon2id 密码。
+
+## 备份与恢复
+
+- 在新版项目目录执行 `sh backup.sh` 可额外生成 `backups/*.dump`，脚本检查归档目录并保留旧文件。分离版使用 `COMPOSE_FILE=docker-compose.split.yml sh backup.sh`。请自行安排异机复制、定期恢复和空间管理。
+- 系统生成的 `jxc_full_*.sql.gz` 保存在 `/app/backups`。定期复制到另一台设备，核验完整性，并在同版本的独立数据库演练恢复。
+- 网页恢复仅接受与服务器受信备份目录同名、内容一致且数据库迁移记录完全匹配的 PostgreSQL 系统全库备份。原版 v26 备份需先在独立环境恢复并升级至 v30，再创建新版备份。跨机器时先由管理员核验来源与校验和，再将原文件复制到该目录。压缩文件上限 1 GiB，解压后上限 8 GiB。分离部署的 Nginx 限制整个请求为 64 MiB，其他代理也可能更低。大文件优先使用离线恢复。
+- 恢复前暂停业务并保留回退副本，恢复后重新登录，核对库存、单据和余额。自定义格式的 `.dump` 需用 PostgreSQL 工具在独立空库还原，不能作为网页恢复文件。
+
+## 可选的手动 SQLite 迁移
+
+仅对可信 JXC 数据库使用。停写后先取得 SQLite 一致性备份。预先创建独立的空 PostgreSQL 数据库，配置 `JXC_DB_DSN` 和 `PGPASSWORD`，并将 `SRC_SQLITE` 指向该备份。安装后端依赖后在项目根目录执行 `python migrate_to_pg.py`。脚本只读打开源文件，校验表和行数，复制显式索引、视图并校准序列，遇到目标库已有表或源库含自定义触发器时终止。完成后再将应用指向该数据库，启动并核对数据。
+
+
+## Windows 本机试用
+
+使用 Python 3.11 或更高版本，双击 `jxc_new/启动服务端.bat`，优先复用已有虚拟环境。首次运行需能安装依赖。新库请按提示输入两次密码。默认通过 `http://127.0.0.1:8899` 在本机使用，手工备份位于 `jxc_new/backups`。恢复 SQLite 前停止服务，保留原数据库和相应的 WAL、SHM，先将快照单独放入一个干净的试用目录进行核对，避免与旧日志文件混用。

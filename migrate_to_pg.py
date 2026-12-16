@@ -1,101 +1,76 @@
-# -*- coding: utf-8 -*-
-"""SQLite → PostgreSQL 迁移: 建表(翻译DDL)+拷贝数据+序列校正"""
-import os, re, sqlite3, sys
-sys.path.insert(0, ('/app/jxc_new' if __import__('os').path.isdir('/app/jxc_new') else r'D:\deepseek\jxc_new'))
-import dbcompat
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
+"""手工将可信的 JXC SQLite 文件导入空的 PostgreSQL 数据库。仅限停机迁移。"""
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
 import psycopg2
+from psycopg2 import sql
 from psycopg2.extras import execute_batch
 
-import os as _os
-SQLITE = _os.environ.get('SRC_SQLITE') or (r'D:\deepseek\jxc_new\jxc_new.db' if _os.path.exists(r'D:\deepseek\jxc_new\jxc_new.db') else '/app/jxc_new/jxc_new.db')
-DSN = _os.environ.get('JXC_DB_DSN') or 'host=127.0.0.1 port=5433 dbname=jxc user=postgres'
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'jxc_new'))
+import dbcompat
 
-def main():
-    # 1) 确保库存在
-    try:
-        import re as _re
-        adm_dsn = _re.sub(r'dbname=[^ ]+', 'dbname=postgres', DSN)
-        adm = psycopg2.connect(adm_dsn)
-        adm.autocommit = True
-        cur = adm.cursor()
-        cur.execute("SELECT 1 FROM pg_database WHERE datname='jxc'")
-        if not cur.fetchone():
-            cur.execute('CREATE DATABASE jxc ENCODING \'UTF8\'')
-            print('创建数据库 jxc')
-        cur.close(); adm.close()
-    except Exception as e:
-        print('建库失败:', e); return
 
-    src = sqlite3.connect(SQLITE); src.row_factory = sqlite3.Row
-    pg = psycopg2.connect(DSN); pg.autocommit = False
-    cur = pg.cursor()
+def _copy_table(src, cur, table):
+    name = sql.Identifier(table)
+    rows = src.execute('SELECT * FROM "' + table.replace('"', '""') + '"')
+    columns = [info[0] for info in rows.description]
+    statement = sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(
+        name, sql.SQL(',').join(map(sql.Identifier, columns)),
+        sql.SQL(',').join(sql.Placeholder() for _ in columns),
+    )
+    count = 0
+    while batch := rows.fetchmany(500):
+        execute_batch(cur, statement, batch, page_size=200)
+        count += len(batch)
+    cur.execute(sql.SQL('SELECT count(*) FROM {}').format(name))
+    if cur.fetchone()[0] != count:
+        raise RuntimeError(f'行数校验失败：{table}')
+    # SQLite AUTOINCREMENT 的已删除最大编号也不能被重新分配。
+    cur.execute("""SELECT column_name FROM information_schema.columns
+                   WHERE table_schema=current_schema() AND table_name=%s AND column_default LIKE 'nextval(%%'""", (table,))
+    for (column,) in cur.fetchall():
+        old = src.execute('SELECT seq FROM sqlite_sequence WHERE name=?', (table,)).fetchone()
+        cur.execute(sql.SQL('SELECT max({}) FROM {}').format(sql.Identifier(column), name))
+        high = max((old[0] if old else 0), cur.fetchone()[0] or 0)
+        cur.execute('SELECT setval(pg_get_serial_sequence(%s,%s), %s, %s)',
+                    (table, column, max(1, high), high > 0))
+    return count
 
-    tables = [r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
-    print('表数量:', len(tables))
 
-    # 2) 建表
-    for t in tables:
-        ddl = src.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()[0]
-        pddl = dbcompat.translate(ddl)
-        pddl = re.sub(r'^CREATE TABLE\s+', 'CREATE TABLE IF NOT EXISTS ', pddl, flags=re.I)
-        try:
-            cur.execute(pddl)
-        except Exception as e:
-            print('建表失败', t, ':', str(e)[:160]); pg.rollback(); return
-    print('建表完成')
+def migrate(source, dsn):
+    if not source or not dsn:
+        raise ValueError('请指定 SRC_SQLITE 和 JXC_DB_DSN，目标数据库须已创建且为空')
+    uri = Path(source).resolve(strict=True).as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True)) as src, closing(psycopg2.connect(dsn)) as pg:
+        src.execute('BEGIN')
+        schema = src.execute("""SELECT type,name,sql FROM sqlite_master
+                                WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+                                ORDER BY rowid""").fetchall()
+        tables = {name: ddl for kind, name, ddl in schema if kind == 'table'}
+        if not {'products', 'warehouses', 'users', 'stock'}.issubset(tables):
+            raise ValueError('源文件缺少 JXC 基础表')
+        if any(kind == 'trigger' for kind, _, _ in schema):
+            raise ValueError('源文件含自定义触发器，需人工转换')
+        with pg, pg.cursor() as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(72872,0)')
+            cur.execute('SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() LIMIT 1')
+            if cur.fetchone():
+                raise ValueError('目标数据库已有表，拒绝覆盖或合并')
+            for ddl in tables.values():
+                cur.execute(dbcompat.translate(ddl), ())
+            count = sum(_copy_table(src, cur, table) for table in tables)
+            # 包含 schema_migrations 的库不会重新执行历史迁移，必须一同导入视图与索引。
+            for obj_type in ('index', 'view'):
+                for kind, _, ddl in schema:
+                    if kind == obj_type:
+                        cur.execute(dbcompat.translate(ddl), ())
+        return len(tables), count
 
-    # 3) 拷贝数据
-    total = 0
-    for t in tables:
-        cols_info = src.execute('PRAGMA table_info(%s)' % t).fetchall()
-        cols = [c[1] for c in cols_info]
-        icol = set(t)
-        rows = src.execute('SELECT * FROM %s' % t).fetchall()
-        if not rows:
-            print('  %-22s 0 行' % t); continue
-        collist = ', '.join('"%s"' % c for c in cols)
-        ph = ', '.join(['%s'] * len(cols))
-        sql = 'INSERT INTO "%s" (%s) VALUES (%s) ON CONFLICT DO NOTHING' % (t, collist, ph)
-        data = []
-        for r in rows:
-            vals = []
-            for c in cols:
-                v = r[c]
-                vals.append(v)
-            data.append(tuple(vals))
-        try:
-            execute_batch(cur, sql, data, page_size=200)
-        except Exception as e:
-            print('  拷贝失败', t, ':', str(e)[:200]); pg.rollback(); return
-        total += len(rows)
-        print('  %-22s %d 行' % (t, len(rows)))
-    pg.commit()
-    print('数据拷贝完成, 总行数:', total)
-
-    # 4) 序列校正
-    for t in tables:
-        cols_info = src.execute('PRAGMA table_info(%s)' % t).fetchall()
-        # 找整数主键
-        pk = [c for c in cols_info if c[5] and (c[2] or '').upper().startswith('INT')]
-        for c in pk:
-            colname = c[1]
-            try:
-                cur.execute('SELECT setval(pg_get_serial_sequence(\'%s\',\'%s\'), COALESCE((SELECT MAX("%s") FROM "%s"),1))' % (t, colname, colname, t))
-            except Exception:
-                pg.rollback()
-    pg.commit()
-    cur.close(); pg.close(); src.close()
-    print('序列校正完成 ✓')
-    # 5) 统计
-    print('--- 校验 ---')
-    pg = psycopg2.connect(DSN); cur = pg.cursor()
-    for t in ['products', 'customers', 'suppliers', 'stock', 'purchase_orders', 'sale_orders']:
-        try:
-            cur.execute('SELECT COUNT(*) FROM "%s"' % t)
-            print('  %-18s %s' % (t, cur.fetchone()[0]))
-        except Exception as e:
-            print('  %-18s ERR' % t)
-    cur.close(); pg.close()
 
 if __name__ == '__main__':
-    main()
+    n, rows = migrate(os.getenv('SRC_SQLITE'), os.getenv('JXC_DB_DSN'))
+    print(f'迁移完成，共 {n} 张表、{rows} 行。请启动服务升级数据库并对账。')

@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 出入库明细 易特化(覆盖旧movesPage) ================= */
 
 async function movesPage(bar, grid) {
@@ -115,6 +116,7 @@ async function transferPage(bar, grid) {
     '</div>' +
     entryForms.detail('tr');
   const products = await apiGet('/api/products');
+  const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -137,7 +139,7 @@ async function transferPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -151,7 +153,7 @@ async function transferPage(bar, grid) {
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
           const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: Number($('be_qty').value), memo: '' };

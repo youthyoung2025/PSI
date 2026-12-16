@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 单据查询通用 Element Plus 组件 (覆盖 q2Page, 覆盖全部 q_* 查询页) ================= */
 const __VUE_Q_TPL = `
 <div class="vp-wrap query-page">
@@ -73,6 +74,7 @@ const __VUE_Q_TPL = `
     <el-table-column prop="total" label="金额" width="100" align="right"/>
     <el-table-column prop="memo" label="备注" min-width="100"/>
   </el-table>
+  <sale-batch-list v-if="cfgKey==='q_xs_out'" :moves="batchMoves"/>
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
     <el-table :data="curLogs" size="small" border max-height="220">
@@ -101,8 +103,9 @@ function mountQueryVue(key, bar, grid) {
   let request = 0;
   const app = Vue.createApp({
     template: __VUE_Q_TPL,
+    components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
-      dlg: false, curNum: '', curHead: null, curItems: [], curLogs: [] }; },
+      dlg: false, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
     computed: {
       actionWidth() {
         if (['q_prod_in','q_prod_out','q_qt_in'].includes(key)) return 186;
@@ -222,6 +225,7 @@ function mountQueryVue(key, bar, grid) {
       async showDetail(row) {
         const apiBase = __Q_DETAIL_API[this.cfgKey];
         this.curNum = row.num;
+        this.batchMoves = null;
         if (!apiBase || !row.num) {
           this.curHead = row;
           this.curItems = [];
@@ -233,6 +237,7 @@ function mountQueryVue(key, bar, grid) {
           const d = await api(apiBase + encodeURIComponent(row.num));
           this.curHead = d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
+          this.batchMoves = d.batch_moves || null;
           this.curLogs = d.logs || [];
         } catch(e) { this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = []; }
         this.dlg = true;

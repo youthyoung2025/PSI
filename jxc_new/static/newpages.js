@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 第四阶段: 订单/生产/MRP/改密码 ================= */
 
 let PO_ITEMS = [];
@@ -172,13 +173,13 @@ async function changepwPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">修改密码</b>';
   grid.innerHTML = '<div style="padding:20px;max-width:440px"><div class="frm">' +
     '<label>原密码</label><input id="pw_old" type="password">' +
-    '<label>新密码</label><input id="pw_new" type="password">' +
+    '<label>新密码</label><input id="pw_new" type="password" autocomplete="new-password" placeholder="12 至 256 个字符">' +
     '<label>确认新密码</label><input id="pw_new2" type="password"></div>' +
     '<div class="dlgbtns"><button class="btn green" id="pw_save">保存</button></div></div>';
   $('pw_save').onclick = function() {
     if (pw_new.value !== pw_new2.value) { alert('两次新密码不一致'); return; }
     api('/api/changepassword', 'POST', { old: pw_old.value, new: pw_new.value })
-      .then(function() { alert('密码已修改!'); nav('products'); })
+      .then(function() { passwordChanged(); })
       .catch(function(e) { alert(e.message); });
   };
 }

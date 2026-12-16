@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 公司信息 / 综合信息 / 个性化 / 快递设置: Vue3 + Element Plus ================= */
 (function () {
   if (!window.Vue || !window.ElementPlus) return;
@@ -231,9 +232,9 @@
   <div class="vset-head"><span class="vset-title">修改密码</span><span class="vset-sub">修改当前登录账号的密码</span></div>
   <el-card shadow="never" class="vset-card">
     <el-form :model="form" label-width="150px" class="vset-form">
-      <el-form-item label="原密码"><el-input v-model="form.old" type="password" show-password class="vset-input"/></el-form-item>
-      <el-form-item label="新密码"><el-input v-model="form.new1" type="password" show-password class="vset-input"/></el-form-item>
-      <el-form-item label="确认新密码"><el-input v-model="form.new2" type="password" show-password class="vset-input"/></el-form-item>
+      <el-form-item label="原密码"><el-input v-model="form.old" type="password" autocomplete="current-password" show-password class="vset-input"/></el-form-item>
+      <el-form-item label="新密码"><el-input v-model="form.new1" type="password" autocomplete="new-password" placeholder="12 至 256 个字符" show-password class="vset-input"/></el-form-item>
+      <el-form-item label="确认新密码"><el-input v-model="form.new2" type="password" autocomplete="new-password" show-password class="vset-input"/></el-form-item>
     </el-form>
     <div class="vset-actions"><el-button type="primary" :loading="saving" @click="save">保存</el-button></div>
   </el-card>
@@ -246,8 +247,8 @@
           this.saving = true;
           try {
             await api('/api/changepassword', 'POST', { old: this.form.old, new: this.form.new1 });
-            ElementPlus.ElMessage.success('密码已修改');
             this.form = { old: '', new1: '', new2: '' };
+            passwordChanged();
           } catch (e) { ElementPlus.ElMessage.error('修改失败: ' + e.message); }
           this.saving = false;
         }

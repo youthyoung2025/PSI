@@ -14,3 +14,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+
+PSI 2.7.1-local is a modified distribution based on youthyoung2025/PSI v2.7.0,
+commit a60038d62950030e0de24993f9f9bb07ef649c65. Local changes dated 2026-12-16
+cover inventory and finance, reports, authentication, backups, UI, deployment,
+tests and documentation. See CHANGELOG.md. This is an independent local build.

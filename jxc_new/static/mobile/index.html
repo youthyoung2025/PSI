@@ -1,4 +1,5 @@
 <!doctype html>
+<!-- Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. -->
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -9,10 +10,10 @@
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/mobile/app.css?v=263">
-  <script defer src="/static/vendor/vue.global.prod.js"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js"></script>
-  <script defer src="/static/mobile/business.js?v=270"></script>
-  <script defer src="/static/mobile/app.js?v=270"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=271"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=271"></script>
+  <script defer src="/static/mobile/business.js?v=271"></script>
+  <script defer src="/static/mobile/app.js?v=271"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -85,6 +86,15 @@
           <h2>{{user.realname || user.username}}</h2>
           <dl><dt>账号</dt><dd>{{user.username}}</dd><dt>系统版本</dt><dd>{{user.version}}</dd></dl>
           <a href="/" target="_blank" rel="noopener"><ico name="Monitor"></ico>电脑端</a>
+          <details>
+            <summary>修改密码</summary>
+            <form @submit.prevent="changePassword">
+              <label>原密码<input name="old" type="password" autocomplete="current-password" required></label>
+              <label>新密码<input name="next" type="password" autocomplete="new-password" required placeholder="12 至 256 个字符"></label>
+              <label>确认新密码<input name="confirm" type="password" autocomplete="new-password" required></label>
+              <button class="primary full" :disabled="busy">保存并重新登录</button>
+            </form>
+          </details>
           <button class="sub full danger" @click="logout" :disabled="busy">退出登录</button>
         </section>
         <template v-else-if="view==='list'">
@@ -169,6 +179,7 @@
             </section>
             <section class="panel doc-items" v-if="d.lines">
               <h2>商品明细 <small>{{f.items.length}} 项</small></h2>
+              <small v-if="d.key==='sale'">填写批号后仅扣该批库存，多个批号请分行填写。</small>
               <article v-for="(x,i) in f.items" :key="i" class="item">
                 <div class="line"><span class="item-no">{{i+1}}</span><div class="item-name"><b>{{x.pname}}</b><small>{{x.pcode}} {{x.spec}} {{x.unit}} <span v-if="x.available!=null"> · 库存 {{qty(x.available)}}</span></small></div>
                   <strong v-if="d.priced" class="item-amount">{{money(lineTotal(x))}}</strong>
@@ -177,7 +188,7 @@
                 <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="number" inputmode="decimal" step="any" min="0" v-model="x.qty" required></label>
                   <label v-if="d.priced">单价<input type="number" step="any" min="0" inputmode="decimal" v-model="x.price" :readonly="d.key==='prod_out'" required></label>
                   <label v-if="d.key==='sale'">折扣 %<input type="number" step="any" min="0" max="100" inputmode="decimal" v-model="x.discont" required></label></div>
-                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" placeholder="自动"></label>
+                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" :placeholder="d.key==='sale'?'留空自动分配':'留空自动生成'"></label>
                   <label v-if="!['order','production','check'].includes(d.type)">行备注<input v-model.trim="x.memo"></label></div>
               </article>
               <button ref="add" type="button" class="sub full" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
@@ -210,11 +221,22 @@
           <section class="panel" v-if="d.lines">
             <h2>{{d.key==='check'?'盘点差异':'商品明细'}} <small>{{detail.items.length}} 项</small></h2>
             <article class="item" v-for="x in detail.items"><div class="line"><b>{{x.pname}}</b><strong>{{qty(x.qty)}} {{x.unit}}</strong></div>
-              <small>{{x.pcode}} {{x.spec}} {{x.batchno?' · 批号 '+x.batchno:''}}</small>
+              <small>{{x.pcode}} {{x.spec}} {{x.batchno?(d.key==='sale'?' · 指定批号 ':' · 批号 ')+x.batchno:''}}</small>
               <div class="line" v-if="d.priced"><span>单价 {{qty(x.price)}} {{x.discont!=null && x.discont!==100?' · 折扣 '+x.discont+'%':''}}</span><b>{{money(x.total??x.price*x.qty)}}</b></div>
               <p v-if="x.memo">{{x.memo}}</p>
             </article>
             <p v-if="!detail.items.length">无差异明细</p>
+          </section>
+          <section class="panel" v-if="d.key==='sale'" aria-label="实际出库批次">
+            <h2>实际出库批次 <small>按已保存单据显示 · 只读</small></h2>
+            <article class="item" v-for="p in saleBatchGroups" :key="p.pid">
+              <b>{{p.pname || '商品 '+p.pid}}</b> <small>{{p.pcode}}</small>
+              <div class="line" v-for="m in p.batches" :key="m.batchno">
+                <span>批号 {{m.batchno || '未记录'}}</span><strong>{{qty(m.qty)}} {{p.unit}}</strong>
+              </div>
+            </article>
+            <p v-if="!detail.batch_moves">暂时无法读取批次记录</p>
+            <p v-else-if="!saleBatchGroups.length">该单没有批次流水</p>
           </section>
           <section class="panel" v-if="detail.steps?.length">
             <h2>审批进度</h2>
