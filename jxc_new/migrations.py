@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """migrations.py — 版本化数据库迁移 (替代散落的启动期 ALTER 补丁)
 
 用法:
@@ -8,10 +7,6 @@
 SQL 使用 SQLite 语法, 由 dbcompat.translate 自动适配 PostgreSQL.
 """
 import datetime
-import re
-import sqlite3
-from transfer_cost import TRANSFER_DDL
-from contextlib import closing, contextmanager
 
 TABLE_DDL = ('CREATE TABLE IF NOT EXISTS schema_migrations('
              'version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT)')
@@ -22,23 +17,11 @@ def _conn():
     return dbcompat.get_db()
 
 
-@contextmanager
-def startup_lock():
-    """跨进程保护所有旧版建表函数；独立连接让业务连接可照常提交。"""
-    import dbcompat
-    if dbcompat._PG:
-        with closing(_conn()) as lock:
-            lock.execute('SELECT pg_advisory_xact_lock(72872,0)')
-            yield
-    else:
-        # 独立的空锁文件使用 SQLite 本身的跨平台锁，进程退出自动释放。
-        with closing(sqlite3.connect(str(dbcompat.SQLITE_PATH) + '.init.lock', timeout=120)) as lock:
-            lock.execute('BEGIN EXCLUSIVE')
-            yield
-
-
 def applied_versions(c):
-    return {r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
+    try:
+        return {r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
+    except Exception:
+        return set()
 
 
 def _legacy_links(kind, party, prefix, done):
@@ -157,75 +140,54 @@ MIGRATIONS = [
       "CREATE INDEX idx_production_plan ON productions(plan_num,ptype)",
       "CREATE INDEX idx_return_plan ON misc_stock(plan_num,btype)",
       "CREATE INDEX IF NOT EXISTS idx_plan_items_num ON material_plan_items(num)"]),
-    (27, '补齐商品和仓库业务字段，兼容旧版容器已补列的数据库',
-     ["ALTER TABLE products ADD COLUMN sortcode TEXT DEFAULT '0'",
-      "ALTER TABLE products ADD COLUMN discont_yn INTEGER DEFAULT 0",
-      "ALTER TABLE warehouses ADD COLUMN code TEXT DEFAULT ''",
-      "ALTER TABLE warehouses ADD COLUMN person TEXT DEFAULT ''",
-      "ALTER TABLE warehouses ADD COLUMN phone TEXT DEFAULT ''"]),
-    (28, '调拨成本与批次快照，优化成本层检索', TRANSFER_DDL),
-    (29, '统一库存和销售成本字段精度，兼容 PostgreSQL 原 REAL 列', []),
-    (30, '补齐采购订单、销售订单和报价单报表字段',
-     ["ALTER TABLE purchase_porders ADD COLUMN custom_num TEXT DEFAULT ''",
-      "ALTER TABLE purchase_porders ADD COLUMN auditor TEXT DEFAULT ''",
-      "ALTER TABLE sale_porders ADD COLUMN custom_num TEXT DEFAULT ''",
-      "ALTER TABLE sale_porders ADD COLUMN auditor TEXT DEFAULT ''",
-      "ALTER TABLE quote_orders ADD COLUMN custom_num TEXT DEFAULT ''"]),
+    (27, '生产领料请求去重及近期单据查询',
+     ['CREATE TABLE IF NOT EXISTS issue_requests(username TEXT NOT NULL, request_id TEXT NOT NULL, '
+      'payload_hash TEXT NOT NULL, result TEXT, PRIMARY KEY(username,request_id))',
+      'CREATE INDEX IF NOT EXISTS idx_recent_issue ON productions(ptype,mdate,wid,makedate)']),
 ]
 
 
-def _upgrade_cost_precision(c):
-    if not c._is_pg:
-        return
-    for table in ('stock', 'sale_items'):
-        # SQLite REAL 已是双精度，PostgreSQL 旧版 ALTER ADD COLUMN REAL 则只有单精度。
-        row = c.execute("SELECT data_type FROM information_schema.columns "
-                        "WHERE table_schema=current_schema() AND table_name=? AND column_name='cost'", (table,)).fetchone()
-        if not row:
-            raise RuntimeError(f'{table} 缺少成本字段，请核对原库结构')
-        if row[0] == 'real':
-            c.execute(f'ALTER TABLE {table} ALTER COLUMN cost TYPE DOUBLE PRECISION')
-
-
-
-def _apply_statement(c, sql):
-    # 旧版容器、基线建表函数可能已添加部分列，先按名称核实，其他错误一律上抛。
-    match = re.match(r'ALTER TABLE (\w+) ADD COLUMN (\w+) ', sql, re.I)
-    if match:
-        table, column = match.groups()
-        if column in {r[1] for r in c.execute(f'PRAGMA table_info({table})')}:
-            return
-    c.execute(sql)
-
-
 def apply_all():
-    """DDL、业务更新与版本登记在同一事务中完成，任何错误均中止启动。"""
-    with closing(_conn()) as c:
-        try:
-            if c._is_pg:
-                c.execute('SELECT pg_advisory_xact_lock(72872,1)')
-            else:
-                c.execute('BEGIN IMMEDIATE')
-            c.execute(TABLE_DDL)
-            done = applied_versions(c)
-            applied = []
-            for ver, name, stmts in MIGRATIONS:
-                if ver in done:
-                    # 旧版可能把失败的补丁登记为成功。仅修复幂等的结构，不能重复变更业务数据。
-                    if ver <= 22 and 27 not in done:
-                        for sql in stmts:
-                            if sql.startswith(('ALTER TABLE ', 'CREATE TABLE IF NOT EXISTS ', 'CREATE INDEX IF NOT EXISTS ')):
-                                _apply_statement(c, sql)
+    c = _conn()
+    try:
+        c.execute(TABLE_DDL)
+        c.commit()
+        done = applied_versions(c)
+        applied = []
+        for ver, name, stmts in MIGRATIONS:
+            if ver in done:
+                continue
+            if ver >= 23:
+                if c._is_pg:
+                    c.execute('SELECT pg_advisory_xact_lock(72872,1)')
+                else:
+                    c.execute('BEGIN IMMEDIATE')
+                if c.execute('SELECT 1 FROM schema_migrations WHERE version=?', (ver,)).fetchone():
+                    c.commit()
                     continue
-                if ver == 29:
-                    _upgrade_cost_precision(c)
-                for sql in stmts:
-                    _apply_statement(c, sql)
-                c.execute('INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)',
-                          (ver, name, datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
-                applied.append(ver)
+            for sql in stmts:
+                if ver >= 23:
+                    c.execute(sql)
+                    continue
+                try:
+                    c.execute(sql)
+                    c.commit()
+                except Exception as e:
+                    # 已存在的列/表等视为幂等通过
+                    try:
+                        c.rollback()
+                    except Exception:
+                        pass
+                    msg = str(e).lower()
+                    if any(k in msg for k in ('already exists', 'duplicate', '重复')):
+                        pass
+                    else:
+                        print('[migrate] v%d 语句失败(跳过): %s' % (ver, str(e)[:100]))
+            c.execute('INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)',
+                      (ver, name, datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
             c.commit()
-            return applied
-        except Exception:
-            c.rollback()
-            raise
+            applied.append(ver)
+        print('[migrate] 已应用版本:', applied or '无(最新)')
+        return applied
+    finally:
+        c.close()

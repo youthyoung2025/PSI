@@ -18,16 +18,16 @@ def phone_auth(client):
     return {'Authorization':'Bearer '+token}
 
 
-def mobile(client, headers=None):
+def mobile(client, headers=None, receiver='A'):
     response = client.post('/api/production/out_batch',headers=headers or phone_auth(client),
-                           json=dict(dept='3',receiver='A',wid=1,mdate=date.today().isoformat(),
+                           json=dict(dept='3',receiver=receiver,wid=1,mdate=date.today().isoformat(),
                                      items=[{"pid": 1, "qty": 2}]))
     response.raise_for_status()
     return response.json()['num']
 
 
-def issue(client):
-    return post(client, "production/out_batch", dept="仓库部", receiver="PC", wid=1,
+def issue(client, receiver='PC'):
+    return post(client, "production/out_batch", dept="仓库部", receiver=receiver, wid=1,
                 mdate=date.today().isoformat(), items=[{"pid": 1, "qty": 3}])["num"]
 
 
@@ -85,7 +85,7 @@ def test_concurrent_mobile_and_pc(app):
 
     def submit(i):
         start.wait(timeout=15)
-        return mobile(client, phone) if i % 2 else issue(client)
+        return mobile(client, phone, f'A{i}') if i % 2 else issue(client, f'PC{i}')
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         numbers = list(pool.map(submit, range(8)))
@@ -129,5 +129,8 @@ def test_material_plan_and_single_issue(app):
     today = date.today().isoformat()
     one = post(client, "production/out", wid=1, mdate=today, pid=1, qty=1)["num"]
     plan = post(client, "matplan", wid=1, mdate=today, pid=2, qty=1)["num"]
-    two = post(client, "matplan/toling", num=plan, mdate=today)["num"]
+    duplicate = client.post('/api/matplan/toling', json=dict(num=plan, mdate=today))
+    assert duplicate.status_code == 409 and one in duplicate.json()['detail']
+    two = post(client, "matplan/toling", num=plan, mdate=today,
+               duplicate_confirmation=duplicate.headers['X-JXC-Duplicate'])["num"]
     assert one.endswith("001") and two.endswith("002")

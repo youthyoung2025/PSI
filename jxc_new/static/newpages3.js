@@ -180,13 +180,14 @@ async function matplanPage(bar, grid) {
 }
 async function loadMplList() {
   const rows = await api('/api/matplan');
+  const issue = (await apiGet('/api/production_permissions')).prod_out;
   const el = $('mpl_list');
   if (!el) return;
   let h = '<table><tr><th>操作</th><th>计划号</th><th>日期</th><th>成品</th><th>领料仓库</th><th>计划数量</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
       '<button class="btn" data-view="' + esc(r.num) + '">明细</button> ' +
-      (r.status === '待领料' ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' +
+      (r.status === '待领料' ? (issue.create ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' : '') +
         '<button class="btn red" data-del="' + esc(r.num) + '">删除</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pname || String(r.pid)) + '</td><td>' + esc(r.warehouse) + '</td>' +
       '<td style="text-align:right">' + r.plan_qty + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
@@ -226,26 +227,45 @@ async function showMaterialPlan(num, reload) {
         };
       } catch(e) { alert(e.message); }
 }
+async function submitIssue(path, body, button) {
+  const payload = JSON.stringify(body);
+  if (button.issuePayload !== payload) {
+    button.issuePayload = payload;
+    button.issueId = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
+  }
+  body.request_id = button.issueId;
+  try {
+    return await api(path, 'POST', body);
+  } catch (e) {
+    if (!e.duplicate) throw e;
+    if (!button.isConnected || !confirm(e.message + '\n\n确定另开一张领料单吗？')) return null;
+    return api(path, 'POST', {...body, duplicate_confirmation:e.duplicate});
+  }
+}
 function bindPlanActions(el) {
   el.querySelectorAll('button[data-to]').forEach(function(b) {
     b.onclick = async function() {
       try {
-        const depts = await apiGet('/api/departments');
+        const rule = (await apiGet('/api/production_permissions')).prod_out;
+        const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
         dlgOpen(`<h3>转生产领料 · ${esc(b.dataset.to)}</h3><div class="frm">
           <label>领料日期</label><input type="date" id="mp_day" value="${esc($('b_date').value)}">
           <label>领料部门</label><select id="mp_dept"><option value="">请选择部门</option>${depts.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
           <label>领料人</label><input id="mp_receiver"></div>
           <div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="mp_convert">生成待审核领料单</button></div>`);
         $('mp_convert').onclick = async function() {
+          if (this.disabled) return;
           const dept = $('mp_dept').value, receiver = $('mp_receiver').value.trim(), mdate = $('mp_day').value;
           if (!dept || !receiver || !mdate) return alert('请填写日期、领料部门和领料人');
           this.disabled = true;
           try {
-            const r = await api('/api/matplan/toling', 'POST', {num:b.dataset.to, mdate, dept, receiver});
+            const r = await submitIssue('/api/matplan/toling', {num:b.dataset.to, mdate, dept, receiver}, this);
+            if (!r) return;
             dlgClose();
             alert('领料单 ' + r.num + ' 待审核，审核后扣减原料库存');
             await loadMplList();
-          } catch(e) { alert(e.message); this.disabled = false; }
+          } catch(e) { alert(e.message); }
+          finally { this.disabled = false; }
         };
       } catch(e) { alert(e.message); }
     };

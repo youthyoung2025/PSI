@@ -1,5 +1,4 @@
 <!doctype html>
-<!-- Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. -->
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -9,11 +8,11 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=263">
-  <script defer src="/static/vendor/vue.global.prod.js?v=271"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=271"></script>
-  <script defer src="/static/mobile/business.js?v=271"></script>
-  <script defer src="/static/mobile/app.js?v=271"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=271">
+  <script defer src="/static/vendor/vue.global.prod.js"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js"></script>
+  <script defer src="/static/mobile/business.js?v=270"></script>
+  <script defer src="/static/mobile/app.js?v=290"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -47,7 +46,7 @@
         <template v-if="view==='home'||view==='new'">
           <section v-if="view==='home'" class="welcome line">
             <h2><ico name="User"></ico>{{user.realname || user.username}}</h2>
-            <button class="pending" @click="tab('tasks')"><ico name="Checked"></ico>我的待办 <strong>{{user.tasks.length}}</strong><ico name="ArrowRight"></ico></button>
+            <button class="pending" @click="tab('tasks')"><ico name="Checked"></ico>我的待办 <strong v-if="user.tasks.length">{{user.tasks.length}}</strong><ico name="ArrowRight"></ico></button>
           </section>
           <div class="menu-search">
             <span class="field"><ico name="Search"></ico>
@@ -73,10 +72,19 @@
               <span class="status">{{t.status}}</span><ico name="ArrowRight"></ico>
             </button>
           </section>
-          <div class="empty" v-if="!tasks.length"><ico name="CircleCheck"></ico>暂无个人待办</div>
-          <section v-if="queue.length && !taskFilter" class="panel">
+          <div class="empty" v-if="!tasks.length && (taskFilter || (!productionGroups.length && !sharedQueue.length))"><ico name="CircleCheck"></ico>暂无个人待办</div>
+          <template v-if="!taskFilter">
+            <section v-for="group in productionGroups" :key="group.label" class="panel">
+              <h2>{{group.label}} <small>不限日期</small></h2>
+              <button class="record" v-for="item in group.items" :key="item.key" @click="go({view:'list',key:item.key,mine:group.mine,pending:!group.mine})">
+                <div><b>{{docs[item.key].label}}</b></div>
+                <span class="status">{{item.count}} 笔</span><ico name="ArrowRight"></ico>
+              </button>
+            </section>
+          </template>
+          <section v-if="sharedQueue.length && !taskFilter" class="panel">
             <h2>待处理单据 <small>本账号可操作</small></h2>
-            <button class="record" v-for="item in queue" :key="item.key" @click="go({view:'list',key:item.key,filters:{status:item.status}})">
+            <button class="record" v-for="item in sharedQueue" :key="item.key" @click="go({view:'list',key:item.key,pending:true,filters:{status:item.status}})">
               <div><b>{{docs[item.key].label}}</b></div>
               <span class="status">{{item.status}} · {{item.count}}</span><ico name="ArrowRight"></ico>
             </button>
@@ -86,30 +94,22 @@
           <h2>{{user.realname || user.username}}</h2>
           <dl><dt>账号</dt><dd>{{user.username}}</dd><dt>系统版本</dt><dd>{{user.version}}</dd></dl>
           <a href="/" target="_blank" rel="noopener"><ico name="Monitor"></ico>电脑端</a>
-          <details>
-            <summary>修改密码</summary>
-            <form @submit.prevent="changePassword">
-              <label>原密码<input name="old" type="password" autocomplete="current-password" required></label>
-              <label>新密码<input name="next" type="password" autocomplete="new-password" required placeholder="12 至 256 个字符"></label>
-              <label>确认新密码<input name="confirm" type="password" autocomplete="new-password" required></label>
-              <button class="primary full" :disabled="busy">保存并重新登录</button>
-            </form>
-          </details>
           <button class="sub full danger" @click="logout" :disabled="busy">退出登录</button>
         </section>
         <template v-else-if="view==='list'">
           <section class="filters">
             <form class="line" @submit.prevent="applyFilters">
-              <span class="field"><ico name="Search"></ico><input type="search" aria-label="搜索" v-model.trim="filters.q" @input="limit=40" placeholder="搜索名称、单号或编码"></span>
+              <span class="field"><ico name="Search"></ico><input v-if="d.type==='production'" type="search" aria-label="搜索" :value="filters.q" @input="searchList($event.target.value)" placeholder="搜索单号、领料人或商品"><input v-else type="search" aria-label="搜索" v-model.trim="filters.q" @input="limit=40" placeholder="搜索名称、单号或编码"></span>
               <button v-if="d.type==='moves'" class="sub">查询</button>
-              <select v-if="statusList.length" aria-label="状态" v-model="filters.status">
-                <option value="">全部状态</option><option v-for="s in statusList">{{s}}</option>
+              <select v-if="!productionTask && (statusList.length || d.type==='production')" aria-label="状态" v-model="filters.status" @change="d.type==='production' && applyFilters()">
+                <option value="">全部状态</option><option v-for="s in (d.type==='production'?['待审核','已审核']:statusList)">{{s}}</option>
               </select>
               <select v-if="d.key==='stock'" aria-label="仓库" v-model="filters.wh">
                 <option value="">全部仓库</option><option v-for="w in warehouseList">{{w}}</option>
               </select>
             </form>
-            <details v-if="!['master','stock'].includes(d.type)" :open="!!(route.filters?.from || route.filters?.to)">
+            <small v-if="acrossDates">{{productionTask?(route.mine?'我制单的待审单据':'待我审核'):exactNum?'完整单号':'待审核'}} · 不限日期</small>
+            <details v-else-if="!['master','stock'].includes(d.type)" :open="!!(route.filters?.from || route.filters?.to)">
               <summary>日期范围<span>{{route.filters?.from || '不限'}} 至 {{route.filters?.to || '不限'}}</span></summary>
               <div class="dates"><input v-model="filters.from" aria-label="开始日期" type="date"><input v-model="filters.to" aria-label="结束日期" type="date">
                 <button class="sub" @click="applyFilters">筛选</button></div>
@@ -179,7 +179,6 @@
             </section>
             <section class="panel doc-items" v-if="d.lines">
               <h2>商品明细 <small>{{f.items.length}} 项</small></h2>
-              <small v-if="d.key==='sale'">填写批号后仅扣该批库存，多个批号请分行填写。</small>
               <article v-for="(x,i) in f.items" :key="i" class="item">
                 <div class="line"><span class="item-no">{{i+1}}</span><div class="item-name"><b>{{x.pname}}</b><small>{{x.pcode}} {{x.spec}} {{x.unit}} <span v-if="x.available!=null"> · 库存 {{qty(x.available)}}</span></small></div>
                   <strong v-if="d.priced" class="item-amount">{{money(lineTotal(x))}}</strong>
@@ -188,7 +187,7 @@
                 <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="number" inputmode="decimal" step="any" min="0" v-model="x.qty" required></label>
                   <label v-if="d.priced">单价<input type="number" step="any" min="0" inputmode="decimal" v-model="x.price" :readonly="d.key==='prod_out'" required></label>
                   <label v-if="d.key==='sale'">折扣 %<input type="number" step="any" min="0" max="100" inputmode="decimal" v-model="x.discont" required></label></div>
-                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" :placeholder="d.key==='sale'?'留空自动分配':'留空自动生成'"></label>
+                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" placeholder="自动"></label>
                   <label v-if="!['order','production','check'].includes(d.type)">行备注<input v-model.trim="x.memo"></label></div>
               </article>
               <button ref="add" type="button" class="sub full" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
@@ -221,22 +220,11 @@
           <section class="panel" v-if="d.lines">
             <h2>{{d.key==='check'?'盘点差异':'商品明细'}} <small>{{detail.items.length}} 项</small></h2>
             <article class="item" v-for="x in detail.items"><div class="line"><b>{{x.pname}}</b><strong>{{qty(x.qty)}} {{x.unit}}</strong></div>
-              <small>{{x.pcode}} {{x.spec}} {{x.batchno?(d.key==='sale'?' · 指定批号 ':' · 批号 ')+x.batchno:''}}</small>
+              <small>{{x.pcode}} {{x.spec}} {{x.batchno?' · 批号 '+x.batchno:''}}</small>
               <div class="line" v-if="d.priced"><span>单价 {{qty(x.price)}} {{x.discont!=null && x.discont!==100?' · 折扣 '+x.discont+'%':''}}</span><b>{{money(x.total??x.price*x.qty)}}</b></div>
               <p v-if="x.memo">{{x.memo}}</p>
             </article>
             <p v-if="!detail.items.length">无差异明细</p>
-          </section>
-          <section class="panel" v-if="d.key==='sale'" aria-label="实际出库批次">
-            <h2>实际出库批次 <small>按已保存单据显示 · 只读</small></h2>
-            <article class="item" v-for="p in saleBatchGroups" :key="p.pid">
-              <b>{{p.pname || '商品 '+p.pid}}</b> <small>{{p.pcode}}</small>
-              <div class="line" v-for="m in p.batches" :key="m.batchno">
-                <span>批号 {{m.batchno || '未记录'}}</span><strong>{{qty(m.qty)}} {{p.unit}}</strong>
-              </div>
-            </article>
-            <p v-if="!detail.batch_moves">暂时无法读取批次记录</p>
-            <p v-else-if="!saleBatchGroups.length">该单没有批次流水</p>
           </section>
           <section class="panel" v-if="detail.steps?.length">
             <h2>审批进度</h2>
@@ -250,7 +238,7 @@
             </article>
           </section>
           <div class="bar actionbar" v-if="actions.length">
-            <button v-for="([a,label],i) in actions" :class="i===0?'primary':'sub'" :disabled="busy || uncertain" @click="action([a,label])">{{label}}</button>
+            <button v-for="([a,label],i) in actions" :class="a==='delete'?'sub danger':i===0?'primary':'sub'" :disabled="busy || uncertain" @click="action([a,label])">{{label}}</button>
           </div>
         </template>
         <template v-else-if="view==='statement' && detail">
@@ -287,7 +275,7 @@
       </template>
       <template v-else>
         <b>{{modal.summary}}</b><p>{{modal.text}}</p>
-        <div class="pair"><button class="sub" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy" @click="submit">{{busy?'提交中…':'确认'}}</button></div>
+        <div class="pair"><button class="sub" :disabled="busy" @click="close">取消</button><button class="primary" :class="{destructive:modal.action==='delete'}" :disabled="busy" @click="submit">{{busy?'提交中…':modal.action==='delete'?'确认删除':modal.body?.duplicate_confirmation?'仍要新建':'确认'}}</button></div>
       </template>
     </section>
   </div>

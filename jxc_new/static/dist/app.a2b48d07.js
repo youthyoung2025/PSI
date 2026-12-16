@@ -268,8 +268,8 @@ async function tplTestPrint() {
   printBill(TPL.btype, rows[0].num);
 }
 
+
 /* ==== /static/newpages.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 第四阶段: 订单/生产/MRP/改密码 ================= */
 
 let PO_ITEMS = [];
@@ -444,16 +444,17 @@ async function changepwPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">修改密码</b>';
   grid.innerHTML = '<div style="padding:20px;max-width:440px"><div class="frm">' +
     '<label>原密码</label><input id="pw_old" type="password">' +
-    '<label>新密码</label><input id="pw_new" type="password" autocomplete="new-password" placeholder="12 至 256 个字符">' +
+    '<label>新密码</label><input id="pw_new" type="password">' +
     '<label>确认新密码</label><input id="pw_new2" type="password"></div>' +
     '<div class="dlgbtns"><button class="btn green" id="pw_save">保存</button></div></div>';
   $('pw_save').onclick = function() {
     if (pw_new.value !== pw_new2.value) { alert('两次新密码不一致'); return; }
     api('/api/changepassword', 'POST', { old: pw_old.value, new: pw_new.value })
-      .then(function() { passwordChanged(); })
+      .then(function() { alert('密码已修改!'); nav('products'); })
       .catch(function(e) { alert(e.message); });
   };
 }
+
 
 /* ==== /static/newpages2.js ==== */
 /* ================= 批次1: 其它出入库/报损溢/银行 ================= */
@@ -648,6 +649,7 @@ async function _legacy_bankFlowPage(bar, grid) {
   status('共 ' + bills.length + ' 笔流水');
 }
 
+
 /* ==== /static/newpages3.js ==== */
 /* ================= 批次2: 报价单/客户协议价/材料领用计划/委外加工 ================= */
 
@@ -831,13 +833,14 @@ async function matplanPage(bar, grid) {
 }
 async function loadMplList() {
   const rows = await api('/api/matplan');
+  const issue = (await apiGet('/api/production_permissions')).prod_out;
   const el = $('mpl_list');
   if (!el) return;
   let h = '<table><tr><th>操作</th><th>计划号</th><th>日期</th><th>成品</th><th>领料仓库</th><th>计划数量</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
       '<button class="btn" data-view="' + esc(r.num) + '">明细</button> ' +
-      (r.status === '待领料' ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' +
+      (r.status === '待领料' ? (issue.create ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' : '') +
         '<button class="btn red" data-del="' + esc(r.num) + '">删除</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pname || String(r.pid)) + '</td><td>' + esc(r.warehouse) + '</td>' +
       '<td style="text-align:right">' + r.plan_qty + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
@@ -877,26 +880,45 @@ async function showMaterialPlan(num, reload) {
         };
       } catch(e) { alert(e.message); }
 }
+async function submitIssue(path, body, button) {
+  const payload = JSON.stringify(body);
+  if (button.issuePayload !== payload) {
+    button.issuePayload = payload;
+    button.issueId = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
+  }
+  body.request_id = button.issueId;
+  try {
+    return await api(path, 'POST', body);
+  } catch (e) {
+    if (!e.duplicate) throw e;
+    if (!button.isConnected || !confirm(e.message + '\n\n确定另开一张领料单吗？')) return null;
+    return api(path, 'POST', {...body, duplicate_confirmation:e.duplicate});
+  }
+}
 function bindPlanActions(el) {
   el.querySelectorAll('button[data-to]').forEach(function(b) {
     b.onclick = async function() {
       try {
-        const depts = await apiGet('/api/departments');
+        const rule = (await apiGet('/api/production_permissions')).prod_out;
+        const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
         dlgOpen(`<h3>转生产领料 · ${esc(b.dataset.to)}</h3><div class="frm">
           <label>领料日期</label><input type="date" id="mp_day" value="${esc($('b_date').value)}">
           <label>领料部门</label><select id="mp_dept"><option value="">请选择部门</option>${depts.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
           <label>领料人</label><input id="mp_receiver"></div>
           <div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="mp_convert">生成待审核领料单</button></div>`);
         $('mp_convert').onclick = async function() {
+          if (this.disabled) return;
           const dept = $('mp_dept').value, receiver = $('mp_receiver').value.trim(), mdate = $('mp_day').value;
           if (!dept || !receiver || !mdate) return alert('请填写日期、领料部门和领料人');
           this.disabled = true;
           try {
-            const r = await api('/api/matplan/toling', 'POST', {num:b.dataset.to, mdate, dept, receiver});
+            const r = await submitIssue('/api/matplan/toling', {num:b.dataset.to, mdate, dept, receiver}, this);
+            if (!r) return;
             dlgClose();
             alert('领料单 ' + r.num + ' 待审核，审核后扣减原料库存');
             await loadMplList();
-          } catch(e) { alert(e.message); this.disabled = false; }
+          } catch(e) { alert(e.message); }
+          finally { this.disabled = false; }
         };
       } catch(e) { alert(e.message); }
     };
@@ -908,6 +930,7 @@ function bindPlanActions(el) {
     };
   });
 }
+
 
 /* ==== /static/newpages4.js ==== */
 /* ================= 批次3: 财务管理补全 ================= */
@@ -1080,6 +1103,7 @@ async function prepaidPage(kind, bar, grid) {
   status('预付/预收 ' + info[0] + '数: ' + pre.length);
 }
 
+
 /* ==== /static/newpages5.js ==== */
 /* ================= 批次4: 统计报表补全 + 老板看板 ================= */
 const REP2_LIST = {
@@ -1188,8 +1212,8 @@ async function dashboardPage(bar, grid) {
   status('数据更新于 ' + new Date().toLocaleString());
 }
 
+
 /* ==== /static/newpages6.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次5: 系统管理补全 ================= */
 
 /* ---- 部门人员设置 ---- */
@@ -1362,11 +1386,10 @@ async function backupPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">数据备份</b>' +
     ' <button class="btn green" id="bk_now">立即全库备份</button>' +
     ' <button class="btn" onclick="nav(\'backup\')">刷新</button>' +
-    ' <span style="font-size:12px;color:#888">请另存异机备份。网页恢复仅支持可信的 PostgreSQL 全库备份。</span>';
+    ' <span style="font-size:12px;color:#888">PostgreSQL 全库备份，可下载后在新建容器中恢复</span>';
   $('bk_now').onclick = function() {
     if (!confirm('确认立即生成全库备份?')) return;
     api('/api/backup', 'POST').then(function(r) {
-      if (r.warning) alert(r.warning);
       alert('全库备份完成!\n文件: ' + r.file + '\n大小: ' + (r.size / 1024).toFixed(0) + ' KB');
       nav('backup');
     }).catch(function(e) { alert(e.message); });
@@ -1381,8 +1404,8 @@ async function backupPage(bar, grid) {
     '<button class="btn green" id="bk_cfg">保存设置</button></div>' +
     '<div style="margin:8px 0;color:#666;font-size:12px">保留天数=3/7/X，0 表示不按天数清理；最大文件数=3/7/X，0 表示不按数量清理。</div>' +
     '<div style="margin:10px 0;padding:8px;background:#f5f8fc;border:1px solid #dbe6f3;border-radius:4px">' +
-    '<input type="file" id="bk_file" accept=".sql.gz"> <button class="btn" id="bk_restore">导入恢复</button>' +
-    ' <span style="font-size:12px;color:#888">恢复前暂停业务并备份现库。仅支持相同数据库结构版本。文件须与服务器备份目录中同名的 jxc_full_*.sql.gz 完全一致，异机恢复请先由管理员核验并放入。</span></div>' +
+    '<input type="file" id="bk_file" accept=".gz,.sql,.db"> <button class="btn" id="bk_restore">导入恢复</button>' +
+    ' <span style="font-size:12px;color:#888">恢复会覆盖当前数据库，确认文本：RESTORE</span></div>' +
     '<table><tr><th>备份文件</th><th>大小</th><th>时间</th><th>格式</th><th>操作</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' + esc(r.name) + '</td><td style="text-align:right">' + (r.size / 1024).toFixed(0) + ' KB</td>' +
@@ -1408,9 +1431,9 @@ async function backupPage(bar, grid) {
     if (!f) { alert('请选择备份文件'); return; }
     if (!confirm('将用备份文件覆盖当前数据库，确认继续?')) return;
     const fd = new FormData(); fd.append('file', f); fd.append('confirm', 'RESTORE');
-    fetch('/api/backup/restore', { method: 'POST', headers: {Authorization: 'Bearer ' + TOKEN}, body: fd })
+    fetch('/api/backup/restore?token=' + encodeURIComponent(TOKEN), { method: 'POST', body: fd })
       .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(d.detail || '恢复失败'); return d; }); })
-      .then(function(d) { alert('恢复完成，请重新登录。\n' + d.file); location.reload(); })
+      .then(function(d) { alert('恢复完成\n文件: ' + d.file); nav('backup'); })
       .catch(function(e) { alert('恢复失败: ' + e.message); });
   };
   grid.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -1584,8 +1607,8 @@ async function mrpLogPage(bar, grid) {
   });
 }
 
+
 /* ==== /static/newpages7.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次7: 单据查询页(易特 开单+查询 配对模式) ================= */
 
 const BQ_CFG = {
@@ -1614,10 +1637,10 @@ const BQ_CFG = {
   q_plan:      { title: '材料领用计划查询', api: '/api/matplan', detail: '/api/matplan/', del: true,
     cols: [['num','单号'],['mdate','日期'],['pname','成品'],['warehouse','领料仓库'],['plan_qty','计划数量'],['status','状态'],['operator','操作员']],
     delApi: '/api/matplan/' , mod: 'stock'},
-  q_prod_in:   { title: '生产入库查询', api: '/api/productions?ptype=生产入库', ptype: '生产入库',
+  q_prod_in:   { title: '生产入库查询', api: '/api/productions?type=生产入库', ptype: '生产入库',
     cols: [['num','单号'],['mdate','日期'],['pid','成品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
-  q_prod_out:  { title: '生产领料查询', api: '/api/productions?ptype=生产领料', ptype: '生产领料',
-    cols: [['num','单号'],['mdate','日期'],['dept','部门'],['pid','商品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
+  q_prod_out:  { title: '生产领料查询', api: '/api/productions?type=生产领料', ptype: '生产领料',
+    cols: [['num','单号'],['mdate','日期'],['pid','商品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
   q_sc_ret:    { title: '生产退料查询', api: '/api/misc/scrt', detail: '/api/misc/scrt/', del: true,
     cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/scrt/' , mod: 'stock'},
@@ -1701,8 +1724,8 @@ async function bqPage(key, bar, grid) {
   }
 }
 
+
 /* ==== /static/newpages8.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次8: 查询分析器/锁定系统/帮助手册 + 银行查询BQ ================= */
 
 /* 银行收付款查询页(复用BQ引擎) */
@@ -1756,8 +1779,7 @@ function lockSystem() {
   document.body.appendChild(ov);
   $('lock_pass').focus();
   function tryUnlock() {
-    api('/api/login', 'POST', { username: ME.username, password: $('lock_pass').value }).then(async function(session) {
-      await fetch('/api/logout', { method: 'POST', headers: {Authorization: 'Bearer ' + session.token} });
+    api('/api/login', 'POST', { username: (ME && ME.username) || localStorage.getItem('jxc_username') || 'admin', password: $('lock_pass').value }).then(function() {
       ov.remove();
     }).catch(function() {
       $('lock_err').textContent = '密码错误';
@@ -1873,6 +1895,7 @@ async function smsPage(bar, grid) {
       }).catch(function(e) { alert(e.message); });
   };
 }
+
 
 /* ==== /static/newpages9.js ==== */
 /* ================= 产品资料 易特化界面 v2(排序设置+表格设置) ================= */
@@ -2220,10 +2243,6 @@ function prodDialog(pid) {
     }
     function validate(d) {
       if (!d.code) { alert('产品编号必填'); return false; }
-    if (!d.name) { alert('产品名称必填'); return false; }
-    if (!d.pym) { alert('拼音码必填'); return false; }
-    if (!d.unit) { alert('计量单位必填'); return false; }
-    if (!d.sort) { alert('产品类别必填'); return false; }
       if (!d.name) { alert('产品名称必填'); return false; }
       return true;
     }
@@ -2294,6 +2313,7 @@ function printBarcode() {
     'setTimeout(function(){window.print();},600);}</scr' + 'ipt></body></html>');
   w.document.close();
 }
+
 
 /* ==== /static/newpages10.js ==== */
 /* ================= 批次9: BOM查询/客户资料授权/客户料号维护 ================= */
@@ -2400,6 +2420,7 @@ async function partnoPage(bar, grid) {
     });
   }
 }
+
 
 /* ==== /static/newpages11.js ==== */
 /* ================= 老板看板 图表化(覆盖旧版) ================= */
@@ -2559,56 +2580,9 @@ async function dashboardPage(bar, grid) {
   status('数据更新于 ' + new Date().toLocaleString());
 }
 
+
 /* ==== /static/newpages12.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 易特化 (采购入库单/销售出库单) ================= */
-
-// 每个表单仅索引一次库存，切换仓库直接取对应的商品余额。
-function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = null) {
-  const input = $('be_quick');
-  const warehouse = $(warehouseId);
-  const byId = new Map(products.map(p => [p.id, p]));
-  const byWarehouse = new Map();
-  const empty = new Map();
-  const list = document.createElement('datalist');
-  list.id = 'be_prod_dl';
-  document.getElementById(list.id)?.remove();
-  input.insertAdjacentElement('afterend', list);
-  input.setAttribute('list', list.id);
-  input.dataset.stockHints = '1';
-  let loaded = false;
-
-  function stock() { return byWarehouse.get(Number(warehouse.value)) || empty; }
-  function quantity(pid) { return loaded ? (stock().get(pid) ?? 0) : '—'; }
-  function refresh() {
-    if (!input.isConnected) return;
-    const quantities = stock();
-    list.innerHTML = products.map(p => {
-      const hint = loaded ? ' 库存 ' + esc(quantities.get(p.id) ?? 0) : '';
-      return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
-        esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
-    }).join('');
-  }
-  function index(rows) {
-    if (!input.isConnected || !Array.isArray(rows)) return;
-    for (const row of rows) {
-      if (!byWarehouse.has(row.wid)) byWarehouse.set(row.wid, new Map());
-      byWarehouse.get(row.wid).set(row.pid, row.qty);
-    }
-    loaded = true;
-    refresh();
-  }
-  warehouse.addEventListener('change', refresh);
-  if (initialRows) index(initialRows);
-  else {
-    refresh();
-    // 无库存权限或查询失败时仍可选品，不把未知库存显示成零。
-    if (ME && (ME.is_admin || ME.perms?.stock !== false)) {
-      apiGet('/api/stock').then(index).catch(() => {});
-    }
-  }
-  return {byId, stock, quantity, refresh};
-}
 
 const BE_CFG = {
   purchase: { title: '采购入库单', api: '/api/purchase', partner: '供应商', partnerSrc: 'suppliers',
@@ -2687,14 +2661,27 @@ async function billEntryPage(kind, bar, grid) {
     '</div>';
 
   // 供应商选择 → 自动带联系人/手机
-  const partnerByName = new Map(partners.map(p => [p.name, p]));
   $('be_partner').onchange = function() {
-    const p = partnerByName.get($('be_partner').value);
+    const p = partners.find(function(x){ return x.name === $('be_partner').value; });
     if (p) { $('be_contact').value = p.person || ''; $('be_mobile').value = p.mobile || ''; }
   };
 
   // 快速录入: 回车搜索
-  const hints = bindBillProductHints(products);
+  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
+  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
+  function refreshProdDl() {
+    var dwid = parseInt($('be_wid').value || 0);
+    prodDl.innerHTML = products.map(function(p){
+      var v = p.pym || p.code;
+      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
+      var stock = sr ? sr.qty : 0;
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+    }).join('');
+  }
+  document.body.appendChild(prodDl);
+  $('be_quick').setAttribute('list', 'be_prod_dl');
+  refreshProdDl();
+  $('be_wid').addEventListener('change', refreshProdDl);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -2755,7 +2742,6 @@ async function billEntryPage(kind, bar, grid) {
     $('be_mobile').value = head.mobile || '';
     $('be_invtype').value = head.invoice_type || '未开票';
     $('be_wid').value = head.wid;
-    hints.refresh();
     $('be_keyman').value = head.keyman || '';
     $('be_account').value = head.pay_account || '';
     $('be_dealtype').value = head.deal_type || '现结';
@@ -2794,7 +2780,7 @@ async function billEntryPage(kind, bar, grid) {
     dlgOpen(d2.innerHTML);
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = hints.byId.get(Number(b.dataset.pid));
+        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
         if (p) { beAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1)); }
       };
@@ -2886,6 +2872,7 @@ async function billEntryPage(kind, bar, grid) {
 async function purchasePage(bar, grid) { return billEntryPage('purchase', bar, grid); }
 async function salePage(bar, grid) { return billEntryPage('sale', bar, grid); }
 
+
 /* ==== /static/newpages15.js ==== */
 /* ================= BOM查询 易特化(覆盖旧bomQueryPage) ================= */
 
@@ -2976,6 +2963,7 @@ async function bomQueryPage(bar, grid) {
     $('bq_detail').innerHTML = h;
   }
 }
+
 
 /* ==== /static/newpages14.js ==== */
 /* ================= 字典管理 + 类别树形化(覆盖旧 generalPage/catPage) ================= */
@@ -3074,8 +3062,8 @@ async function catPage(bar, grid) {
   });
 }
 
+
 /* ==== /static/newpages16.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次2: 杂项单据 易特式开单引擎(覆盖旧miscPage) + 订单开单页 ================= */
 
 const BE_MISC_CFG = {
@@ -3127,8 +3115,21 @@ async function miscPage(btype, bar, grid) {
 
   const products = await apiGet('/api/products');
   const st = await apiGet('/api/stock');
-  const hints = bindBillProductHints(products, 'be_wid', st);
-
+  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
+  var prodDl = document.createElement('datalist'); prodDl.id = 'ms_prod_dl';
+  function refreshProdDl() {
+    var dwid = parseInt($('be_wid').value || 0);
+    prodDl.innerHTML = products.map(function(p){
+      var v = p.pym || p.code;
+      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
+      var stock = sr ? sr.qty : 0;
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+    }).join('');
+  }
+  document.body.appendChild(prodDl);
+  $('be_quick').setAttribute('list', 'ms_prod_dl');
+  refreshProdDl();
+  $('be_wid').addEventListener('change', refreshProdDl);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -3163,7 +3164,6 @@ async function miscPage(btype, bar, grid) {
       $('be_num').value = editInfo.num;
       if (h.mdate) $('be_mdate').value = String(h.mdate).slice(0, 10);
       if (h.wid) $('be_wid').value = h.wid;
-      hints.refresh();
       if (btype === 'scrt') $('ms_plan').value = h.plan_num || '';
       if (h.reason) $('be_reason').value = h.reason;
       if (h.keyman) $('be_keyman').value = h.keyman;
@@ -3180,12 +3180,13 @@ async function miscPage(btype, bar, grid) {
   function msPick(list, qty) {
     dlgOpen('<h3>选择产品 (' + list.length + ' 个匹配)</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选择</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th><th>进价</th></tr>' +
       list.map(function(p) {
+        var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === parseInt($('be_wid').value); });
         return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
-          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td><td>' + p.price_in + '</td></tr>';
+          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr ? sr.qty : 0) + '</td><td>' + p.price_in + '</td></tr>';
       }).join('') + '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = hints.byId.get(Number(b.dataset.pid));
+        const p = products.find ? products.find(function(x){ return x.id === parseInt(b.dataset.pid); }) : null;
         if (!p) return;
         dlgClose();
         msAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1));
@@ -3195,7 +3196,7 @@ async function miscPage(btype, bar, grid) {
   window.msRender = msRender;
   function msRender() {
     window.MS_ITEMS = MISC_STATE.items;
-    entryForms.lines('ms', MISC_STATE.items, msRender, {memo:true, stock:hints.stock(), outgoing:info[2]<0});
+    entryForms.lines('ms', MISC_STATE.items, msRender, {memo:true, stock:new Map((window.__JXC_STOCK_CACHE || st).filter(x=>x.wid===Number($('be_wid').value)).map(x=>[x.pid,x.qty])), outgoing:info[2]<0});
   }
   function msSave() {
     const items = MISC_STATE.items.filter(function(x){ return x.pid && x.qty > 0; });
@@ -3230,6 +3231,7 @@ async function miscPage(btype, bar, grid) {
   }
   status(info[0] + ' — 录入完成后点【保存】');
 }
+
 
 /* ==== /static/newpages17.js ==== */
 /* ================= 批次2续: 采购订单/生产入库单 易特式开单页 ================= */
@@ -3353,17 +3355,33 @@ async function porderPage(kind, a, b, c) {
   status((isSale ? '销售订单' : '采购订单') + ' — 保存后到订单查询里【转单】生成出入库单');
 }
 
+function productionButtons(prefix, actions) {
+  for (const [button, action] of [['save','edit'], ['audit','audit'], ['unaudit','reverse']]) {
+    const el = $(prefix + '_' + button);
+    if (el) el.style.setProperty('display', actions?.includes(action) ? '' : 'none', 'important');
+  }
+}
+async function refreshProductionButtons(prefix, num, rule) {
+  productionButtons(prefix, []);
+  if (!rule.read) return;
+  try {
+    const doc = await apiGet('/api/production/' + encodeURIComponent(num));
+    if ($(prefix + '_num')?.value === num) productionButtons(prefix, doc.head.actions);
+  } catch (e) { status(e.message); }
+}
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };
 /* ---- 生产入库单 易特式多行明细开单页 ---- */
 let PIN = null;
 async function prodInPage(bar, grid) {
+  const rule = (await apiGet('/api/production_permissions')).prod_in;
+  if (!window.__PROD_IN_EDIT__ && !rule.create) return status('没有生产入库新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   PIN = { items: [], num: '', editMode: false };
   window.PIN_ITEMS = PIN.items;
   const products = await apiGet('/api/products');
-  const piDepts = await apiGet('/api/departments');
+  const piDepts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
   const piStaff = await apiGet('/api/staff');
   const planField = await materialPlanField('pi_plan', true);
   const piDeptOpts = piDepts.map(function(d){ return '<option value="' + esc(d.name) + '">' + esc(d.name) + '</option>'; }).join('');
@@ -3457,10 +3475,12 @@ async function prodInPage(bar, grid) {
 
   const editNum = window.__PROD_IN_EDIT__ || '';
   window.__PROD_IN_EDIT__ = '';
+  productionButtons('pi', editNum ? [] : ['edit']);
   if (editNum) {
     PIN.editMode = true; PIN.num = editNum;
     apiGet('/api/production/' + encodeURIComponent(editNum)).then(function(d) {
       const h = d.head || d;
+      productionButtons('pi', h.actions);
       $('pi_num').value = editNum;
       $('pi_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
@@ -3506,6 +3526,7 @@ async function prodInPage(bar, grid) {
       $('pi_badge').textContent = '待审核';
       PIN.num = r.num || PIN.num;
       PIN.editMode = true;
+      refreshProductionButtons('pi', PIN.num, rule);
       alert(wasEdit ? ('生产入库单已修改!\n单号: ' + PIN.num) : ('生产入库单已保存!\n单号: ' + r.num + '\n审核后只增加成品库存\n金额: ' + r.total));
     })
     .catch(function(e) { alert(e.message); })
@@ -3515,6 +3536,7 @@ async function prodInPage(bar, grid) {
     if (!PIN.num) { alert('请先保存单据'); return; }
     api('/api/production/' + PIN.num + '/audit', 'POST', { status: '已审核' }).then(function() {
       $('pi_badge').textContent = '已审核';
+      refreshProductionButtons('pi', PIN.num, rule);
       status('生产入库单 ' + PIN.num + ' 已审核');
     }).catch(function(e) { alert(e.message); });
   };
@@ -3522,6 +3544,7 @@ async function prodInPage(bar, grid) {
     if (!PIN.num) { alert('请先保存单据'); return; }
     api('/api/production/' + PIN.num + '/audit', 'POST', { status: '待审核' }).then(function() {
       $('pi_badge').textContent = '待审核';
+      refreshProductionButtons('pi', PIN.num, rule);
       status('生产入库单 ' + PIN.num + ' 已反审');
     }).catch(function(e) { alert(e.message); });
   };
@@ -3544,21 +3567,22 @@ async function showProductionDetail(num) {
     h2 += '<tr><td>' + esc(it.pcode || '') + '</td><td>' + esc(it.pname || '') + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td>' + esc(it.memo || '') + '</td></tr>';
   });
   h2 += '</table><div class="dlgbtns">';
-  if ((h.audit || '待审核') !== '已审核') h2 += '<button class="btn green" onclick="dlgClose();editProdIssue(' + JSON.stringify(num) + ')">修改</button>';
+  if (h.actions?.includes('edit')) h2 += '<button class="btn green" onclick="dlgClose();editProdIssue(' + esc(JSON.stringify(num)) + ')">修改</button>';
   h2 += '<button class="btn gray" onclick="dlgClose()">关闭</button></div>';
   dlgOpen(h2);
 }
 /* 生产领料单 易特式多行明细开单页 */
-let POUT = null;
 async function prodOutPage(bar, grid) {
+  const rule = (await apiGet('/api/production_permissions')).prod_out;
+  if (!window.__PROD_OUT_EDIT__ && !rule.create) return status('没有生产领料新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  POUT = { items: [], num: '', editMode: false };
+  const POUT = { items: [], num: '', editMode: false };
   window.POUT_ITEMS = POUT.items;
   const products = await apiGet('/api/products');
   const st = await apiGet('/api/stock');
-  const depts = await apiGet('/api/departments');
+  const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
   const staffRows = await apiGet('/api/staff');
   const planField = await materialPlanField('po2_plan');
   const deptOpts = depts.map(function(d){ return '<option value="' + d.id + '">' + esc(d.name) + '</option>'; }).join('');
@@ -3657,10 +3681,12 @@ async function prodOutPage(bar, grid) {
 
   const editNum = window.__PROD_OUT_EDIT__ || '';
   window.__PROD_OUT_EDIT__ = '';
+  productionButtons('po2', editNum ? [] : ['edit']);
   if (editNum) {
     POUT.editMode = true; POUT.num = editNum;
     apiGet('/api/production/' + encodeURIComponent(editNum)).then(function(d) {
       const h = d.head || d;
+      productionButtons('po2', h.actions);
       $('po2_num').value = editNum;
       $('po2_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
@@ -3695,7 +3721,8 @@ async function prodOutPage(bar, grid) {
   $('po2_dept').onchange = fillReceivers;
   fillReceivers();
 
-  $('po2_save').onclick = function() {
+  $('po2_save').onclick = async function() {
+    if (this.disabled) return;
     const items = POUT.items.filter(function(x){ return x.pid && x.qty > 0; });
     if (!items.length) { alert('没有有效明细行'); return; }
     const dept = $('po2_dept').value.trim();
@@ -3704,27 +3731,30 @@ async function prodOutPage(bar, grid) {
     if (!receiver) { alert('领料人必填'); $('po2_receiver').focus(); return; }
     const wasEdit = POUT.editMode;
     const saveApi = wasEdit ? ('/api/production/' + encodeURIComponent(POUT.num)) : '/api/production/out_batch';
-    const saveMethod = wasEdit ? 'PUT' : 'POST';
-    const saveButton = $('po2_save');
-    saveButton.disabled = true;
-    api(saveApi, saveMethod, { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
+    const body = { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
       plan_num: $('po2_plan').value, dept: dept, receiver: receiver, keyman: $('be_keyman').value, memo: $('be_memo').value,
-      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price || 0, memo: x.memo }; }) })
-    .then(function(r) {
+      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price || 0, memo: x.memo }; }) };
+    const buttons = [this, $('po2_audit'), $('po2_unaudit')];
+    buttons.forEach(b => b.disabled = true);
+    try {
+      const r = wasEdit ? await api(saveApi, 'PUT', body) : await submitIssue(saveApi, body, this);
+      if (!r || !this.isConnected) return;
       $('po2_num').value = r.num || POUT.num;
-      $('po2_badge').textContent = '待审核';
+      $('po2_badge').textContent = r.audit || '待审核';
       POUT.num = r.num || POUT.num;
       POUT.editMode = true;
-      apiGet('/api/stock').then(function(s2) { st.length = 0; s2.forEach(function(x){ st.push(x); }); po2Render(); });
+      refreshProductionButtons('po2', POUT.num, rule);
+      apiGet('/api/stock').then(s2 => { if (this.isConnected) { st.splice(0, st.length, ...s2); po2Render(); } });
+      if (r.replayed) return alert('已保存过本次领料，沿用原单 ' + r.num);
       alert(wasEdit ? ('生产领料单已修改!\n单号: ' + POUT.num) : ('生产领料单已保存!\n单号: ' + r.num + '\n金额: ' + r.total));
-    })
-    .catch(function(e) { alert(e.message); })
-    .finally(function() { saveButton.disabled = false; });
+    } catch (e) { alert(e.message); }
+    finally { buttons.forEach(b => b.disabled = false); }
   };
   $('po2_audit').onclick = function() {
     if (!POUT.num) { alert('请先保存单据'); return; }
     api('/api/production/' + POUT.num + '/audit', 'POST', { status: '已审核' }).then(function() {
       $('po2_badge').textContent = '已审核';
+      refreshProductionButtons('po2', POUT.num, rule);
       status('生产领料单 ' + POUT.num + ' 已审核');
       apiGet('/api/stock').then(function(s2) { st.length = 0; s2.forEach(function(x){ st.push(x); }); po2Render(); });
     }).catch(function(e) { alert(e.message); });
@@ -3733,6 +3763,7 @@ async function prodOutPage(bar, grid) {
     if (!POUT.num) { alert('请先保存单据'); return; }
     api('/api/production/' + POUT.num + '/audit', 'POST', { status: '待审核' }).then(function() {
       $('po2_badge').textContent = '待审核';
+      refreshProductionButtons('po2', POUT.num, rule);
       status('生产领料单 ' + POUT.num + ' 已反审');
       apiGet('/api/stock').then(function(s2) { st.length = 0; s2.forEach(function(x){ st.push(x); }); po2Render(); });
     }).catch(function(e) { alert(e.message); });
@@ -3741,7 +3772,6 @@ async function prodOutPage(bar, grid) {
 }
 
 /* ==== /static/newpages18.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次3: 销售报价单/销售退货单 易特式开单页 ================= */
 
 async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
@@ -3775,7 +3805,21 @@ async function beQuotePage(bar, grid) {
     '</div>' +
     entryForms.detail('qo');
 
-  const hints = bindBillProductHints(products);
+  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
+  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
+  function refreshProdDl() {
+    var dwid = parseInt($('be_wid').value || 0);
+    prodDl.innerHTML = products.map(function(p){
+      var v = p.pym || p.code;
+      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
+      var stock = sr ? sr.qty : 0;
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+    }).join('');
+  }
+  document.body.appendChild(prodDl);
+  $('be_quick').setAttribute('list', 'be_prod_dl');
+  refreshProdDl();
+  $('be_wid').addEventListener('change', refreshProdDl);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -3805,11 +3849,11 @@ async function beQuotePage(bar, grid) {
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
-        hits.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td></tr>'; }).join('') +
+        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr?sr.qty:0) + '</td></tr>'; }).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hints.byId.get(Number(b.dataset.pid));
+          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
           dlgClose();
           if (p) add(p);
         };
@@ -3817,6 +3861,7 @@ async function beQuotePage(bar, grid) {
     } else alert('未找到产品: ' + kw);
   });
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
+  $('be_pick').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: false })); $('be_quick').value = 'force_all'; $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   // 简化: be_pick 直接展示全部
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>售价</th></tr>' +
@@ -3824,7 +3869,7 @@ async function beQuotePage(bar, grid) {
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = hints.byId.get(Number(b.dataset.pid));
+        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
         if (p) {
           const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_sale };
@@ -3885,7 +3930,21 @@ async function saleReturnPage(bar, grid) {
     '</div>' +
     entryForms.detail('xt');
 
-  const hints = bindBillProductHints(products);
+  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
+  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
+  function refreshProdDl() {
+    var dwid = parseInt($('be_wid').value || 0);
+    prodDl.innerHTML = products.map(function(p){
+      var v = p.pym || p.code;
+      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
+      var stock = sr ? sr.qty : 0;
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+    }).join('');
+  }
+  document.body.appendChild(prodDl);
+  $('be_quick').setAttribute('list', 'be_prod_dl');
+  refreshProdDl();
+  $('be_wid').addEventListener('change', refreshProdDl);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -3908,7 +3967,7 @@ async function saleReturnPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hints.byId.get(Number(b.dataset.pid));
+          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
           dlgClose();
           if (p) add(p);
         };
@@ -3922,7 +3981,7 @@ async function saleReturnPage(bar, grid) {
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = hints.byId.get(Number(b.dataset.pid));
+        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
         if (p) {
           const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_sale, memo: '' };
@@ -3952,8 +4011,8 @@ async function saleReturnPage(bar, grid) {
   status('销售退货单 — 库存自动增加, 客户应收自动减少');
 }
 
+
 /* ==== /static/newpages19.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 出入库明细 易特化(覆盖旧movesPage) ================= */
 
 async function movesPage(bar, grid) {
@@ -4071,7 +4130,21 @@ async function transferPage(bar, grid) {
     '</div>' +
     entryForms.detail('tr');
   const products = await apiGet('/api/products');
-  const hints = bindBillProductHints(products, 'tr_from');
+  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
+  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
+  function refreshProdDl() {
+    var dwid = parseInt($('tr_from').value || 0);
+    prodDl.innerHTML = products.map(function(p){
+      var v = p.pym || p.code;
+      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
+      var stock = sr ? sr.qty : 0;
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+    }).join('');
+  }
+  document.body.appendChild(prodDl);
+  $('be_quick').setAttribute('list', 'be_prod_dl');
+  refreshProdDl();
+  $('tr_from').addEventListener('change', refreshProdDl);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -4094,7 +4167,7 @@ async function transferPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hints.byId.get(Number(b.dataset.pid));
+          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
           dlgClose();
           if (p) add(p);
         };
@@ -4108,7 +4181,7 @@ async function transferPage(bar, grid) {
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = hints.byId.get(Number(b.dataset.pid));
+        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
         if (p) {
           const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: Number($('be_qty').value), memo: '' };
@@ -4138,6 +4211,7 @@ async function transferPage(bar, grid) {
   };
   status('库存调拨 — 保存后可在 库存调拨查询 里查看');
 }
+
 
 /* ==== /static/newpages20.js ==== */
 /* ================= 批次5: 财务页易特化(日期筛选/期间参数) 覆盖旧版 ================= */
@@ -4199,6 +4273,7 @@ async function _legacy_financeSummaryPage_unused(kind, title, bar, grid) {
     status('共 ' + rows.length + ' 个' + info[0]);
   }
 }
+
 
 /* ==== /static/newpages21.js ==== */
 /* ================= 产品库存 易特化(覆盖旧stockPage) ================= */
@@ -4356,28 +4431,6 @@ async function stockPage(bar, grid) {
 }
 
 
-async function stockHistoryPage(bar, grid) {
-  if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
-  const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  bar.innerHTML = '<b style="color:#2b528c">历史库存</b>' +
-    ' <label style="font-size:13px">日期</label><input id="sh_date" type="date" value="' + today + '" style="width:130px">' +
-    ' <select id="sh_wid" style="width:150px">' + whOpts + '</select>' +
-    ' <button class="btn" id="sh_go">查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'moves\')">返回出入库明细</button>' +
-    ' <span style="font-size:12px;color:#888">按库存流水汇总指定日期库存</span>';
-  $('sh_go').onclick = load;
-  $('sh_wid').onchange = load;
-  await load();
-  async function load() {
-    const rows = await api('/api/stock_history?date=' + encodeURIComponent($('sh_date').value || today) + '&wid=' + parseInt($('sh_wid').value || 0));
-    let h = '<table><tr><th>仓库</th><th>商品编号</th><th>商品名称</th><th>单位</th><th>规格</th><th>历史库存</th></tr>';
-    rows.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td style="text-align:right">' + r.qty + '</td></tr>'; });
-    grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">该日期没有库存流水</div>');
-    status('历史库存: ' + rows.length + ' 条');
-  }
-}
-
 /* ==== /static/newpages22.js ==== */
 /* ================= 库存单据主从查询(调拨/报损/报溢/盘点) 易特化 ================= */
 
@@ -4491,6 +4544,7 @@ async function miscqPage(bname, bar, grid) {
     $('mq_detail').innerHTML = h;
   }
 }
+
 
 /* ==== /static/newpages23.js ==== */
 /* ================= 财务往来账务 易特化(单据流水主从, 覆盖financeFlowPage) ================= */
@@ -4899,6 +4953,7 @@ async function fundBillPage(kind, bar, grid) {
   }
 }
 
+
 /* ==== /static/newpages13.js ==== */
 /* ================= 批次10: 查询页易特化(筛选区+完整列+合计行) 覆盖旧bqPage ================= */
 
@@ -5080,6 +5135,7 @@ async function q2Page(key, bar, grid) {
   }
 }
 
+
 /* ==== /static/printx.js ==== */
 /* printx.js — 统一表格打印(独立打印窗口)
  * 表头 = 公司名称(来自 公司信息设置), 副标题 = 报表名 + 日期区间 + 行数
@@ -5163,8 +5219,7 @@ async function q2Page(key, bar, grid) {
       'body{font-family:"Microsoft YaHei",SimSun,Arial;color:#000;margin:0}' +
       'h1{font-size:19px;text-align:center;margin:0 0 3px;font-weight:700;letter-spacing:1px}' +
       '.sub{text-align:center;font-size:12.5px;color:#333;margin-bottom:8px}' +
-      'table{border-collapse:collapse;width:100%;font-size:' + fontPx + 'px}' +
-      'table{margin-left:auto;margin-right:auto}' +
+      'table{border-collapse:collapse;width:100%;font-size:' + fontPx + 'px;margin-left:auto;margin-right:auto}' +
       'th,td{border:1px solid #444;padding:4px 6px;word-break:break-all;text-align:center!important}' +
       'th{background:#eaeaea;font-weight:700}' +
       'tfoot td{background:#f5f5f5}' +
@@ -5184,6 +5239,7 @@ async function q2Page(key, bar, grid) {
     w.document.open(); w.document.write(html); w.document.close();
   };
 })();
+
 
 /* ==== /static/reporttpl.js ==== */
 /* reporttpl.js — 报表/查询 打印模板设计(表单式: 标题/字号/列/合计/页眉页脚 + 预览) */
@@ -5339,6 +5395,7 @@ async function q2Page(key, bar, grid) {
   }
   window.reportTplPage = reportTplPage;
 })();
+
 
 /* ==== /static/vue_prod.js ==== */
 /* ================= 产品资料 Element Plus 组件化页面 ================= */
@@ -5592,39 +5649,9 @@ function mountProductsVue(bar, grid) {
 /* 覆盖原产品资料页 */
 async function productsPage(bar, grid) { return mountProductsVue(bar, grid); }
 
-/* ==== /static/vue_bill.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
-/* ================= 开单页 Element Plus 组件化 (采购入库单/销售出库单) ================= */
 
-// 同一商品可能分多行开单。批次流水属于整张已保存的单据，不能回填到明细行。
-const SaleBatchList = {
-  props: { moves: Array },
-  computed: {
-    groups() {
-      const products = new Map();
-      for (const m of this.moves || []) {
-        if (!products.has(m.pid)) products.set(m.pid, { ...m, batches: [] });
-        products.get(m.pid).batches.push(m);
-      }
-      return [...products.values()];
-    }
-  },
-  template: `
-    <section class="sale-batches" aria-label="实际出库批次">
-      <strong>实际出库批次</strong> <small>按已保存单据显示 · 只读</small>
-      <div v-if="!moves">暂时无法读取批次记录</div>
-      <div v-else-if="!groups.length">该单没有批次流水</div>
-      <div v-for="p in groups" :key="p.pid" class="sale-batch-product">
-        <span>{{p.pname || '商品 '+p.pid}} <small>{{p.pcode}}</small></span>
-        <div>
-          <div v-for="m in p.batches" :key="m.batchno" class="sale-batch-qty">
-            <span>批号 {{m.batchno || '未记录'}}</span>
-            <b>{{Number(Number(m.qty).toFixed(6))}} {{p.unit}}</b>
-          </div>
-        </div>
-      </div>
-    </section>`
-};
+/* ==== /static/vue_bill.js ==== */
+/* ================= 开单页 Element Plus 组件化 (采购入库单/销售出库单) ================= */
 
 const __VUE_BILL_TPL = `
 <div class="vb-wrap" v-loading="loading">
@@ -5685,17 +5712,11 @@ const __VUE_BILL_TPL = `
       <el-table-column label="数量" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.qty" type="number" step="any" aria-label="数量" :readonly="locked"/></template></el-table-column>
       <el-table-column label="单价" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.price" type="number" min="0" step="any" aria-label="单价" :readonly="locked"/></template></el-table-column>
       <el-table-column label="金额" min-width="94" align="right"><template #default="s"><b>{{ money(lineAmount(s.row)) }}</b></template></el-table-column>
-      <el-table-column :label="kind==='sale'?'指定批号':'批号'" min-width="126"><template #default="s">
-        <input v-model.trim="s.row.batchno" aria-label="批号" :readonly="locked"
-          :placeholder="kind==='sale'?'留空自动分配':'留空自动生成'"
-          :title="kind==='sale'?'填写后仅扣指定批号，数量不足时请分行出库':'留空时系统自动生成批号'">
-      </template></el-table-column>
       <el-table-column label="备注" min-width="92"><template #default="s"><input v-model="s.row.memo" aria-label="备注" placeholder="选填" :readonly="locked"/></template></el-table-column>
       <el-table-column v-if="!locked" label="操作" width="56" align="center" fixed="right"><template #default="s"><button class="entry-delete" title="删除明细" :aria-label="'删除第'+(s.$index+1)+'行'" @click="items.splice(s.$index,1)"><el-icon><Delete/></el-icon></button></template></el-table-column>
     </el-table>
   </div>
 
-  <sale-batch-list v-if="kind==='sale' && num" :moves="batchMoves"/>
   <div class="vb-foot">
     <span>制单人　{{h.operator}}</span>
     <label v-for="(label,key) in {freight:'运费',misc_fee:'杂费',discount:'优惠',paid:'已'+direction}" :key="key">{{label}}
@@ -5716,7 +5737,6 @@ function mountBillVue(kind, bar, grid) {
   const cfg = __VB_CFG[kind];
   const app = Vue.createApp({
     template: __VUE_BILL_TPL,
-    components: { SaleBatchList },
     data() {
       return {
         cfg, kind, loading: true, initialHead: {}, num: '', audit: '待保存', partners: [], whs: [], accounts: [],
@@ -5725,7 +5745,7 @@ function mountBillVue(kind, bar, grid) {
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: [], batchMoves: null
+        items: []
       };
     },
     computed: {
@@ -5761,7 +5781,7 @@ function mountBillVue(kind, bar, grid) {
         this.items.push(data);
       },
       onPartner(v) { const p = this.partners.find(x => x.name === v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
-      reset() { this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
+      reset() { this.num=''; this.audit='待保存'; this.items=[]; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
       async save() {
         if (this.loading || this.locked) return;
         const invalid = this.items.findIndex(x=>!(x.qty>0) || x.price==='' || !(x.price>=0));
@@ -5777,19 +5797,9 @@ function mountBillVue(kind, bar, grid) {
           else { r = await api(cfg.api, 'POST', body); }
           this.num = r.num || this.num; this.audit='待审核';
           ElementPlus.ElMessage.success('保存成功: ' + this.num);
-          await Promise.all([
-            this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
-            this.refreshBatchMoves()
-          ]);
+          await this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败'));
         } catch(e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
         this.loading = false;
-      },
-      async refreshBatchMoves() {
-        if (kind !== 'sale') return;
-        const num = this.num;
-        this.batchMoves = null;
-        const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
-        if (this.num === num) this.batchMoves = d?.batch_moves || null;
       },
       async setAudit(st) {
         if (!this.num || this.loading) return;
@@ -5818,7 +5828,6 @@ function mountBillVue(kind, bar, grid) {
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
           this.num = num; this.audit = hd.audit || '待审核';
-          this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
             mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',
             partner: hd.supplier || hd.customer || '', contact: hd.contact||'', mobile: hd.mobile||'',
@@ -5852,6 +5861,7 @@ function mountBillVue(kind, bar, grid) {
 
 async function purchasePage(bar, grid) { return mountBillVue('purchase', bar, grid); }
 async function salePage(bar, grid) { return mountBillVue('sale', bar, grid); }
+
 
 /* ==== /static/vue_stock.js ==== */
 /* ================= 产品库存 Element Plus 组件化 (覆盖 stockPage) ================= */
@@ -6000,6 +6010,7 @@ function mountStockVue(bar, grid) {
 }
 async function stockPage(bar, grid) { return mountStockVue(bar, grid); }
 
+
 /* ==== /static/vue_report.js ==== */
 /* ================= 统计报表 Element Plus 组件化 (覆盖 rep2Page, 覆盖全部 r2_* 报表) ================= */
 const __VUE_REP_TPL = `
@@ -6080,13 +6091,18 @@ function mountReportVue(kind, bar, grid) {
 }
 async function rep2Page(kind, bar, grid) { return mountReportVue(kind, bar, grid); }
 
+
 /* ==== /static/vue_query.js ==== */
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 单据查询通用 Element Plus 组件 (覆盖 q2Page, 覆盖全部 q_* 查询页) ================= */
 const __VUE_Q_TPL = `
 <div class="vp-wrap query-page">
   <div class="vp-toolbar list-head">
     <h2>{{cfg.title}}</h2><span class="list-count">共 {{filtered.length}} 条</span>
+    <el-radio-group v-if="production" v-model="view" size="small" aria-label="生产单据范围" @change="changeView">
+      <el-radio-button label="list">单据查询</el-radio-button>
+      <el-radio-button label="mine">我制单的待审单据{{counts.mine==null?'':' · '+counts.mine}}</el-radio-button>
+      <el-radio-button v-if="counts.review!=null" label="review">待我审核 · {{counts.review}}</el-radio-button>
+    </el-radio-group>
     <div class="list-tools">
       <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
       <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
@@ -6099,11 +6115,12 @@ const __VUE_Q_TPL = `
       :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load">
         <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/>
     </el-select>
-    <div class="date-pair">
+    <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号 · 不限日期':'待审核 · 不限日期'}}</span>
+    <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
       <span>至</span><el-date-picker v-model="d2" type="date" placeholder="结束日期" value-format="YYYY-MM-DD"/>
     </div>
-    <el-select v-if="cfg.audit" v-model="audit" clearable placeholder="审核状态" class="filter-status">
+    <el-select v-if="cfg.audit && view==='list'" v-model="audit" clearable placeholder="审核状态" class="filter-status" @change="production && load()">
       <el-option label="待审核" value="待审核"/><el-option v-if="cfgKey==='q_cg_in' || cfgKey==='q_xs_out'" label="审批中" value="审批中"/><el-option label="已审核" value="已审核"/>
     </el-select>
     <div class="filter-actions">
@@ -6126,10 +6143,10 @@ const __VUE_Q_TPL = `
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
           <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
-            <el-button v-else size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
+            <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
+            <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
+            <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
+            <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
           </template>
           <template v-if="cfgKey==='q_qt_in' || cfgKey==='q_qt_out'">
             <el-button v-if="cfgKey!=='q_qt_in' || (s.row.audit||'待审核')!=='已审核'" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
@@ -6157,7 +6174,6 @@ const __VUE_Q_TPL = `
     <el-table-column prop="total" label="金额" width="100" align="right"/>
     <el-table-column prop="memo" label="备注" min-width="100"/>
   </el-table>
-  <sale-batch-list v-if="cfgKey==='q_xs_out'" :moves="batchMoves"/>
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
     <el-table :data="curLogs" size="small" border max-height="220">
@@ -6186,10 +6202,18 @@ function mountQueryVue(key, bar, grid) {
   let request = 0;
   const app = Vue.createApp({
     template: __VUE_Q_TPL,
-    components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
-      dlg: false, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
+      production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{},
+      dlg: false, curNum: '', curHead: null, curItems: [], curLogs: [] }; },
+    watch: { exactNum() { this.load(); } },
     computed: {
+      exactNum() {
+        const num = this.keyword.trim().toUpperCase();
+        return this.production && /^SC[QLR][0-9]{11,}$/.test(num) ? num : '';
+      },
+      acrossDates() {
+        return this.production && (this.view!=='list' || this.audit==='待审核' || !!this.exactNum);
+      },
       actionWidth() {
         if (['q_prod_in','q_prod_out','q_qt_in'].includes(key)) return 186;
         return key === 'q_qt_out' ? 142 : 74;
@@ -6203,8 +6227,8 @@ function mountQueryVue(key, bar, grid) {
           r = r.filter(x => fields.some(k => String(x[k] ?? '').toLowerCase().includes(kw)));
         }
         if (this.cfg.partnerField && this.partner) r = r.filter(x => (x[this.cfg.partnerField]||'') === this.partner);
-        if (this.d1) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) >= this.d1);
-        if (this.d2) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) <= this.d2);
+        if (!this.acrossDates && this.d1) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) >= this.d1);
+        if (!this.acrossDates && this.d2) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) <= this.d2);
         if (this.cfg.audit && this.audit) r = r.filter(x => (x.audit||'待审核') === this.audit);
         return r;
       }
@@ -6217,6 +6241,11 @@ function mountQueryVue(key, bar, grid) {
         }
         if (c[0] === 'num') return 165;
         return c[2] === 'r' ? 100 : 115;
+      },
+      changeView() {
+        this.keyword = this.audit = '';
+        this.rows = [];
+        this.load();
       },
       reset() {
         this.keyword = this.audit = this.partner = '';
@@ -6232,19 +6261,27 @@ function mountQueryVue(key, bar, grid) {
         return row[k];
       },
       async load() {
-        if (this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+        if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
         const id = ++request;
         this.loading = true;
         try {
           const params = [];
           if (this.cfg.ptype) params.push('ptype=' + encodeURIComponent(this.cfg.ptype));
-          if (this.d1) params.push('d1=' + encodeURIComponent(this.d1));
-          if (this.d2) params.push('d2=' + encodeURIComponent(this.d2));
+          if (!this.acrossDates && this.d1) params.push('d1=' + encodeURIComponent(this.d1));
+          if (!this.acrossDates && this.d2) params.push('d2=' + encodeURIComponent(this.d2));
+          if (this.view==='mine') params.push('mine=1');
+          if (this.view==='review') params.push('pending=1');
+          if (this.production && this.audit==='待审核') params.push('awaiting=1');
+          if (this.exactNum) params.push('num=' + encodeURIComponent(this.exactNum));
           let url = this.cfg.api;
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
-          const rows = await api(url);
-          if (id === request) this.rows = rows;
-        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: '+e.message); }
+          const [rows, counts] = await Promise.all([api(url), this.production ? api('/api/production_pending') : null]);
+          if (id === request) {
+            this.rows = rows;
+            this.counts = counts?.[key.slice(2)] || {};
+            if (this.view==='review' && this.counts.review==null) this.view='list';
+          }
+        } catch(e) { if (id === request) { this.rows=[]; this.counts={}; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
         finally { if (id === request) this.loading = false; }
       },
       summary({columns}) {
@@ -6262,7 +6299,7 @@ function mountQueryVue(key, bar, grid) {
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        printGrid({ title: this.cfg.title, subtitle: '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows, tpl: tpl });
+        printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows, tpl: tpl });
       },
       exportCsv() {
         if (!this.filtered.length) { ElementPlus.ElMessage.warning('无数据'); return; }
@@ -6282,7 +6319,7 @@ function mountQueryVue(key, bar, grid) {
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions'].indexOf(k) < 0; });
       },
       editRow(row) {
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
@@ -6308,7 +6345,6 @@ function mountQueryVue(key, bar, grid) {
       async showDetail(row) {
         const apiBase = __Q_DETAIL_API[this.cfgKey];
         this.curNum = row.num;
-        this.batchMoves = null;
         if (!apiBase || !row.num) {
           this.curHead = row;
           this.curItems = [];
@@ -6320,9 +6356,15 @@ function mountQueryVue(key, bar, grid) {
           const d = await api(apiBase + encodeURIComponent(row.num));
           this.curHead = d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
-          this.batchMoves = d.batch_moves || null;
           this.curLogs = d.logs || [];
-        } catch(e) { this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = []; }
+        } catch(e) {
+          if (['q_prod_in','q_prod_out'].includes(this.cfgKey)) {
+            this.dlg=false; this.curHead=null; this.curItems=[]; this.curLogs=[];
+            this.load();
+            return ElementPlus.ElMessage.error(e.message);
+          }
+          this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = [];
+        }
         this.dlg = true;
       }
     },
@@ -6341,6 +6383,7 @@ function perNum(r, k, cfg) {
   return Number(r[k] || 0);
 }
 async function q2Page(key, bar, grid) { return mountQueryVue(key, bar, grid); }
+
 
 /* ==== /static/vue_biz.js ==== */
 /* ================= 业务增强中心 (审批/成本/信用 一体化管理页) ================= */
@@ -6660,3 +6703,29 @@ function mountBizCenter(bar, grid) {
   status('业务增强中心 (审批/成本/信用)');
 }
 async function bizCenterPage(bar, grid) { return mountBizCenter(bar, grid); }
+
+
+
+async function stockHistoryPage(bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  bar.innerHTML = '<b style="color:#2b528c">历史库存</b>' +
+    ' <label style="font-size:13px">日期</label><input id="sh_date" type="date" value="' + today + '" style="width:130px">' +
+    ' <select id="sh_wid" style="width:150px">' + whOpts + '</select>' +
+    ' <button class="btn" id="sh_go">查询</button>' +
+    ' <button class="btn gray" onclick="nav(\'moves\')">返回出入库明细</button>' +
+    ' <span style="font-size:12px;color:#888">按库存流水汇总指定日期库存</span>';
+  $('sh_go').onclick = load;
+  $('sh_wid').onchange = load;
+  await load();
+  async function load() {
+    const rows = await api('/api/stock_history?date=' + encodeURIComponent($('sh_date').value || today) + '&wid=' + parseInt($('sh_wid').value || 0));
+    let h = '<table><tr><th>仓库</th><th>商品编号</th><th>商品名称</th><th>单位</th><th>规格</th><th>历史库存</th></tr>';
+    rows.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td style="text-align:right">' + r.qty + '</td></tr>'; });
+    grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">该日期没有库存流水</div>');
+    status('历史库存: ' + rows.length + ' 条');
+  }
+}
+
+

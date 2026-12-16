@@ -1,5 +1,4 @@
 <!DOCTYPE html>
-<!-- Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -79,9 +78,9 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=20261212d">
+<link rel="stylesheet" href="/static/theme.css?v=280">
 <link rel="stylesheet" href="/static/vendor/element-plus.css">
-<link rel="stylesheet" href="/static/forms.css?v=271">
+<link rel="stylesheet" href="/static/forms.css?v=262">
 <link rel="stylesheet" href="/static/workspace.css?v=263">
 </head>
 <body>
@@ -458,7 +457,9 @@ function api(path, method, body) {
     if (r.status === 401) { showLogin(); throw new Error('未登录'); }
     if (!r.ok) {
       return r.json().catch(function() { return {}; }).then(function(d) {
-        throw new Error(d.detail || ('请求失败 ' + r.status));
+        const error = new Error(d.detail || ('请求失败 ' + r.status));
+        if (r.status === 409) error.duplicate = r.headers.get('X-JXC-Duplicate');
+        throw error;
       });
     }
     return r.json();
@@ -473,7 +474,7 @@ $('login-form').onsubmit = function(event) {
   $('lg_btn').disabled = true;
   $('lg_err').textContent = '';
   fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ username: $('lg_user').value.trim(), password: $('lg_pass').value }) })
+    body: JSON.stringify({ username: $('lg_user').value.trim(), password: $('lg_pass').value.trim() }) })
   .then(function(r) {
     if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || '登录失败'); });
     return r.json();
@@ -491,13 +492,6 @@ $('login-form').onsubmit = function(event) {
 };
 
 function showLogin() { $('login').style.display = 'flex'; $('topbar').style.display = 'none'; $('main').style.display = 'none'; }
-function passwordChanged() {
-  localStorage.removeItem('jxc_token'); localStorage.removeItem('jxc_me');
-  window.alert('密码已修改，请重新登录');
-  if (window.parent !== window && typeof window.parent.logoutSystem === 'function') {
-    window.parent.logoutSystem();
-  } else { logoutSystem(); }
-}
 async function logoutSystem() {
   try { await api('/api/logout', 'POST', null); } catch (e) {}
   TOKEN = ''; ME = null;
@@ -575,7 +569,10 @@ function applyPerms() {
 }
 function navGuard(pg, silent) {
   if (pg === 'q_mobile_req' || pg === 'mobile_roles') return false;
+  if (['users','backup','custauth'].includes(pg) && !ME?.is_admin) return false;
+  if (pg === 'prod_out' && window.__PROD_OUT_EDIT__ || pg === 'prod_in' && window.__PROD_IN_EDIT__) return true;
   if (ME && !ME.is_admin && ME.perms) {
+    if (['prod_out','prod_in'].includes(pg) && (ME.perms.production?.[pg]?.create === false || ME.perms.products === false)) return false;
     if (pg && ME.perms['menu:' + pg] === false) { if (!silent) status('没有该菜单权限'); return false; }
     let mod = (typeof REP2_LIST !== 'undefined' && REP2_LIST[pg]) ? 'reports' : (typeof Q2_CFG !== 'undefined' && Q2_CFG[pg]) ? Q2_CFG[pg].mod : PAGE_MODULE[pg];
     if (!mod && typeof BQ_CFG !== 'undefined' && BQ_CFG[pg]) mod = BQ_CFG[pg].mod;
@@ -1402,7 +1399,7 @@ function editUser(r) {
   r = r || {};
   dlgOpen('<h3>' + (r.id ? '修改' : '新增') + '操作员</h3><div class="frm">' +
     '<label>用户名</label><input id="u_username" value="' + esc(r.username || '') + '">' +
-    '<label>密码</label><input id="u_password" type="password" autocomplete="new-password" placeholder="' + (r.id ? '留空不改' : '必填，12 至 256 个字符') + '">' +
+    '<label>密码</label><input id="u_password" type="password" value="" placeholder="' + (r.id ? '留空不改' : '默认123456') + '">' +
     '<label>姓名</label><input id="u_realname" value="' + esc(r.realname || '') + '">' +
     '<label>管理员</label><select id="u_is_admin"><option value="0"' + (r.is_admin ? '' : ' selected') + '>否</option><option value="1"' + (r.is_admin ? ' selected' : '') + '>是</option></select>' +
     '<label>状态</label><select id="u_stop"><option value="0"' + (r.stop ? '' : ' selected') + '>正常</option><option value="1"' + (r.stop ? ' selected' : '') + '>停用</option></select>' +
@@ -1533,7 +1530,7 @@ async function migratePage(bar, grid) {
     '<label>服务器</label><input id="m_server" value="127.0.0.1,8888">' +
     '<label>数据库</label><input id="m_db" value="jxc">' +
     '<label>用户</label><input id="m_user" value="sa">' +
-    '<label>密码</label><input id="m_pass" type="password" autocomplete="off"></div>' +
+    '<label>密码</label><input id="m_pass" type="password" value="Yitesoft@#88$&Diy"></div>' +
     '<div style="margin-top:10px;font-size:13px">' +
     '<label><input type="checkbox" id="m_products" checked> 商品资料</label>' +
     '<label style="margin-left:16px"><input type="checkbox" id="m_customers" checked> 客户</label>' +
@@ -1576,25 +1573,26 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/vendor/vue.global.prod.js?v=271"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=271"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=271"></script>
-<script src="/static/forms.js?v=271"></script>
-<script src="/static/dist/app.a2b48d07.js?v=271"></script>
-<script src="/static/vue_menu.js?v=271"></script>
-<script src="/static/vue_warehouse.js?v=271"></script>
-<script src="/static/vue_crud.js?v=271"></script>
-<script src="/static/vue_bom_pages.js?v=271"></script>
-<script src="/static/vue_settings.js?v=271"></script>
-<script src="/static/vue_users.js?v=271"></script>
-<script src="/static/vue_invoice.js?v=271"></script>
-<script src="/static/vue_page_shell.js?v=271"></script>
-<script src="/static/workspace.js?v=271"></script>
+<script src="/static/vendor/vue.global.prod.js"></script>
+<script src="/static/vendor/element-plus.full.min.js"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js"></script>
+<script src="/static/forms.js?v=263"></script>
+<script src="/static/dist/app.a8ef3ef6.js?v=290"></script>
+<script src="/static/vue_menu.js?v=262"></script>
+<script src="/static/vue_warehouse.js?v=20261119e"></script>
+<script src="/static/vue_crud.js?v=263"></script>
+<script src="/static/vue_bom_pages.js?v=20261119f"></script>
+<script src="/static/vue_settings.js?v=263"></script>
+<script src="/static/vue_users.js?v=280"></script>
+<script src="/static/vue_invoice.js?v=262"></script>
+<script src="/static/vue_page_shell.js?v=262"></script>
+<script src="/static/workspace.js?v=263"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {
-  fetch('/api/userprefs', { headers: { 'Authorization': 'Bearer ' + TOKEN } }).then(function(r) {
-    if (r.ok) showMain(); else showLogin();
+  apiGet('/api/current_user').then(function(user) {
+    ME = user;
+    showMain();
   }).catch(showLogin);
 } else showLogin();
 </script>
@@ -1606,7 +1604,7 @@ if (TOKEN) {
 (function(){
   var products = null, stocks = null, loading = false, timer = null;
   async function loadData() {
-    if (loading || !TOKEN || !$('be_quick') || $('be_quick').dataset.stockHints) return;
+    if (loading || !TOKEN || !$('be_quick')) return;
     loading = true;
     try {
       products = ME && !ME.is_admin && ME.perms?.products === false ? [] : await apiGet('/api/products');
@@ -1618,7 +1616,7 @@ if (TOKEN) {
   function fill() {
     var q = document.getElementById('be_quick');
     var w = document.getElementById('be_wid');
-    if (!q || !w || q.dataset.stockHints) return;
+    if (!q || !w) return;
     var dl = document.getElementById('global_stock_dl');
     if (!dl) { dl = document.createElement('datalist'); dl.id = 'global_stock_dl'; document.body.appendChild(dl); }
     q.setAttribute('list', 'global_stock_dl');
@@ -1627,10 +1625,8 @@ if (TOKEN) {
       return;
     }
     var wid = parseInt(w.value || 0);
-    var byProduct = new Map();
-    for (const entry of stocks) if (entry.wid === wid) byProduct.set(entry.pid, entry);
     dl.innerHTML = products.map(function(p){
-      var sr = byProduct.get(p.id);
+      var sr = stocks.find(function(x){ return x.pid === p.id && x.wid === wid; });
       return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + (sr ? sr.qty : 0) + '</option>';
     }).join('');
     if (!w._stockDlBound) { w._stockDlBound = 1; w.addEventListener('change', schedule); }

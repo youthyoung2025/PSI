@@ -23,6 +23,12 @@ PAGES = {
     'products': ('products', 'products'),
 }
 READ_ONLY = {'stock', 'moves', 'c_sum', 's_sum'}
+DELETE_IMPACT = {
+    **dict.fromkeys(('prod_out', 'prod_in', 'misc_in', 'misc_out'), '此单尚未执行库存，删除不会改变库存。'),
+    **dict.fromkeys(('purchase', 'sale'), '删除将撤销本单的库存变动和往来账款，并解除关联订单的转单状态。'),
+    **dict.fromkeys(('check', 'transfer'), '删除将撤销本单已经执行的库存变动。'),
+    **dict.fromkeys(('income', 'expense', 'c_prepaid', 's_prepaid'), '删除将撤销本单的资金记录及账户余额变动。'),
+}
 CUSTOMER = {'sale', 'sale_order', 'sale_return', 'quote', 'shoukuan', 'c_inv', 'c_prepaid'}
 SUPPLIER = {'purchase', 'purchase_order', 'purchase_return', 'fukuan', 's_inv', 's_prepaid'}
 LINES = {k for k, (mod, _) in PAGES.items() if mod in ('purchase', 'sale', 'stock') and k not in READ_ONLY}
@@ -60,18 +66,29 @@ def rights(admin, perms):
     return out
 
 
-def allowed(pages, method, path, query, body):
+def allowed(pages, method, path, query, body, production=None):
     def can(key, verb='read'):
         return pages.get(key, {}).get(verb, False)
 
     if not path.startswith('/api/') or 'token' in query:
         return False
     route = path[5:]
+    def editable(key):
+        return bool(production and key in production and can(key)
+                    and production[key]['edit'] in ('self', 'scope'))
+    if method == 'PUT' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
+        return editable(route.split('/')[2])
+    if method == 'DELETE' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
+        key = route.split('/')[2]
+        if production and key in production:
+            return can(key) and production[key]['delete'] in ('self', 'scope')
+        return key in DELETE_IMPACT and can(key) and can(key, 'write')
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True
         if route.startswith('mobile/options/'):
-            return can(route[15:].split('/')[0], 'write')
+            key = route[15:].split('/')[0]
+            return can(key, 'write') or editable(key)
         if route in ('products', 'suppliers', 'customers', 'stock', 'moves', 'sale', 'quote'):
             return can(route)
         if route == 'purchase':
@@ -123,6 +140,8 @@ def allowed(pages, method, path, query, body):
     # Shared detail and audit routes have to be checked against the stored type.
     if method in ('GET', 'POST') and re.fullmatch('mobile/document/[a-z_]+/[^/]+(/audit)?', route):
         key = route.split('/')[2]
+        if production and key in production and method == 'POST':
+            return can(key) and (production[key]['audit'] or production[key]['reverse'])
         if key == 'prod_out' and method == 'POST' and not can(key):
             return False
         return can(key, 'write' if method == 'POST' else 'read')

@@ -1,4 +1,3 @@
-/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 const {createApp,h} = Vue
 const app = createApp({
   data:()=>({
@@ -11,18 +10,10 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
-    saleBatchGroups(){
-      const products = new Map()
-      for(const m of this.detail?.batch_moves || []){
-        if(!products.has(m.pid)) products.set(m.pid,{...m,batches:[]})
-        products.get(m.pid).batches.push(m)
-      }
-      return [...products.values()]
-    },
     d(){return docs[this.route.key] || {}},
     title(){
       return ({home:'进销存',tasks:'我的待办',me:'我的',new:'新建单据',list:this.d.label,
-        detail:this.d.label,statement:'往来对账单',form:'新建'+this.d.label})[this.view]
+        detail:this.d.label,statement:'往来对账单',form:(this.route.edit?'修改':'新建')+this.d.label})[this.view]
     },
     rights(){return this.user?.rights || {}},
     sections(){
@@ -32,6 +23,21 @@ const app = createApp({
         .filter(d=>words.every(w=>(name+d.label).toLowerCase().includes(w)))})).filter(g=>g.items.length)
     },
     tasks(){return (this.user?.tasks || []).filter(t=>!this.taskFilter || t.key===this.taskFilter)},
+    productionGroups(){
+      const keys=['prod_out','prod_in'].filter(k=>this.can(k))
+      return [false,true].map(mine=>({
+        mine, label:mine?'我制单的待审单据':'待我审核',
+        items:keys.filter(k=>mine || this.user.production?.[k]?.audit)
+          .map(key=>({key,count:this.queue.find(r=>r.key===key && !!r.mine===mine)?.count || 0}))
+      })).filter(group=>group.items.length)
+    },
+    sharedQueue(){return this.queue.filter(r=>docs[r.key]?.type!=='production')},
+    productionTask(){return this.d.type==='production' && (this.route.pending || this.route.mine)},
+    exactNum(){
+      const num=(this.filters.q || '').trim().toUpperCase()
+      return this.d.type==='production' && /^SC[QLR][0-9]{11,}$/.test(num)?num:''
+    },
+    acrossDates(){return this.d.type==='production' && (this.productionTask || this.exactNum || this.filters.status==='待审核')},
     shortList(){return ['prod_out','stock','purchase','sale','prod_in','check','shoukuan','fukuan'].filter(k=>this.rights[k]).slice(0,4)},
     receivers(){return (this.opts.staff || []).filter(s=>s.dept_id===this.f.dept)},
     statusList(){return [...new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))]},
@@ -40,7 +46,7 @@ const app = createApp({
       const {q,from,to,status,wh} = this.filters
       return this.rows.filter(r=>{
         if (status && stateOf(this.d,r)!==status || wh && wh!==r.warehouse) return false
-        if (this.d.type!=='summary' && (from && dateOf(r)<from || to && dateOf(r)>to)) return false
+        if (!this.acrossDates && this.d.type!=='summary' && (from && dateOf(r)<from || to && dateOf(r)>to)) return false
         return !q || Object.values(r).some(x=>String(x ?? '').toLowerCase().includes(q.toLowerCase()))
       })
     },
@@ -52,11 +58,24 @@ const app = createApp({
       const {key,type,review} = this.d, r=this.head
       if (!this.detail || this.view!=='detail') return []
       const out=[]
+      if (type==='production') {
+        if (!this.can(key) || r.mobile_posted) return out
+        const permitted = action => Array.isArray(r.actions) && r.actions.includes(action)
+        if (this.state==='待审核' && r.unposted===true && permitted('edit')) out.push(['edit','修改'])
+        if (this.state==='待审核' && permitted('audit')) out.push(['audit','确认审核'])
+        if (this.state==='待审核' && r.unposted===true && this.user.delete_impact?.[key] && permitted('delete'))
+          out.push(['delete','删除单据'])
+        if (this.state==='已审核' && permitted('reverse')) out.push(['reverse','反审核'])
+        return out
+      }
       if (this.detail.step) out.push(['approve',`第 ${this.detail.step.level} 级审批通过`])
       if (this.can(key,'write')) {
         if (type==='order' && ['待下单','待出库','待入库'].includes(this.state) && this.can(this.target,'write'))
           out.push(['convert',this.target==='sale'?'转销售出库':'转采购入库'])
         if (review && this.state==='待审核' && !r.mobile_posted) out.push(['audit',type==='bill'?'提交审核':'确认审核'])
+        if (this.user.delete_impact?.[key] && this.can(key) && r.audit==='待审核' && this.state==='待审核' &&
+            !r.mobile_posted && (type!=='production' || r.unposted===true) &&
+            (!['misc_in','misc_out'].includes(key) || r.stock_applied===0)) out.push(['delete','删除单据'])
         if (type==='bill' && this.state==='审批中' && r.operator===this.user.username) out.push(['recall','撤回审批'])
       }
       if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
@@ -105,13 +124,15 @@ const app = createApp({
           cache:'no-store',signal:controller.signal})
         data=await res.json()
       } catch {
-        if (method!=='GET' && !['login','logout','changepassword'].includes(path)) this.uncertain=true
+        if (method!=='GET' && !['login','logout'].includes(path)) this.uncertain=true
         throw new Error(this.uncertain?'未收到提交结果，请先查询原单或流水，避免重复提交。':'连接失败，请检查网络后重试')
       } finally {clearTimeout(timeout)}
       if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
       if (!res.ok) {
-        if(res.status>=500 && method!=='GET' && !['login','logout','changepassword'].includes(path))this.uncertain=true
-        throw new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
+        if(res.status>=500 && method!=='GET' && !['login','logout'].includes(path))this.uncertain=true
+        const error=new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
+        if(res.status===409)error.duplicate=res.headers.get('X-JXC-Duplicate')
+        throw error
       }
       return data
     },
@@ -123,16 +144,6 @@ const app = createApp({
         this.password='';this.showPassword=false;this.token=token;sessionStorage.setItem('jxc.mobile',token)
         await this.load()
       }catch(e){this.error=e.message}finally{this.busy=false}
-    },
-    async changePassword(event){
-      if (this.busy) return
-      const form=event.currentTarget, values=new FormData(form)
-      if(values.get('next')!==values.get('confirm')) {this.flash('两次新密码不一致');return}
-      this.busy=true
-      try{
-        await this.api('changepassword','POST',{old:values.get('old'),new:values.get('next')})
-        form.reset();this.clear();this.flash('密码已修改，请重新登录')
-      }catch(e){this.flash(e.message)}finally{this.busy=false}
     },
     async logout(){
       this.busy=true
@@ -180,14 +191,14 @@ const app = createApp({
         if(seq!==this.tick)return
         this.user=user
         if(view==='tasks'){
-          const queue=await this.api('mobile/queue')
+          const queue=await this.api('mobile/queue?include_created=1')
           if(seq===this.tick)this.queue=queue
         }
         if(!key)return
-        if(!this.can(key,view==='form'?'write':'read')) throw new Error('当前账号没有该操作权限')
+        if(!this.can(key,view==='form' && !route.edit?'write':'read')) throw new Error('当前账号没有该操作权限')
         if(view==='list'){
-          let query=d.query
-          if(['summary','moves','production','misc','transfer','check'].includes(d.type)){
+          let query=d.type==='production'?this.productionQuery():d.query
+          if(['summary','moves','misc','transfer','check'].includes(d.type)){
             const f=this.filters
             query+=(query.includes('?')?'&':'?')+new URLSearchParams({d1:f.from,d2:f.to,...(d.type==='moves'?{kw:f.q}:{})})
           }
@@ -204,6 +215,18 @@ const app = createApp({
             mdate:user.today,partner:'',wid:opts.warehouses?.length===1?opts.warehouses[0].id:'',wid_to:'',
             plan_num:'',dept:'',keyman:user.realname||user.username,receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
             way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
+          }
+          if(user.production?.[key]?.scope==='department' && opts.departments?.length===1)
+            this.f.dept=key==='prod_out'?opts.departments[0].id:opts.departments[0].name
+          if(route.edit){
+            const doc=await this.api(`mobile/document/${key}/${encodeURIComponent(route.edit)}`)
+            if(seq!==this.tick)return
+            const h=doc.head
+            if(!h.unposted || !h.actions?.includes('edit'))throw new Error('该单据已不可修改，请返回详情核对')
+            const dept=opts.departments.find(x=>x.name===h.dept)
+            Object.assign(this.f,{mdate:h.mdate,wid:h.wid,keyman:h.keyman||'',memo:h.memo||'',receiver:h.receiver||'',
+              plan_num:h.plan_num,dept:(key==='prod_out'?dept?.id:dept?.name)??'',revision:h.revision,
+              items:doc.items.map(x=>({...x,discont:100}))})
           }
         }else if(view==='detail'){
           const id=encodeURIComponent(row.num)
@@ -232,8 +255,33 @@ const app = createApp({
         }
       }
     },
+    productionQuery(){
+      const params=new URLSearchParams()
+      if(this.route.pending)params.set('pending','1')
+      if(this.route.mine)params.set('mine','1')
+      if(!this.productionTask && this.filters.status==='待审核')params.set('awaiting','1')
+      if(this.exactNum)params.set('num',this.exactNum)
+      if(!this.acrossDates){
+        params.set('d1',this.filters.from)
+        params.set('d2',this.filters.to)
+      }
+      return this.d.query+'&'+params
+    },
+    async searchList(value){
+      this.limit=40
+      const previous=this.exactNum
+      this.filters.q=value.trim()
+      if(previous===this.exactNum)return
+      const seq=++this.tick
+      this.route.filters={...this.filters}
+      this.rows=[]
+      try {
+        const rows=await this.api(this.productionQuery())
+        if(seq===this.tick)this.rows=consolidate(rows)
+      } catch(e){if(seq===this.tick)this.error=e.message}
+    },
     applyFilters(){
-      if(this.filters.to && this.filters.from>this.filters.to)return this.flash('开始日期不能晚于结束日期')
+      if(!this.acrossDates && this.filters.to && this.filters.from>this.filters.to)return this.flash('开始日期不能晚于结束日期')
       this.route.filters={...this.filters};this.route.scroll=0;this.route.limit=40;this.load()
     },
     choose(pick){
@@ -266,20 +314,27 @@ const app = createApp({
       this.$nextTick(()=>this.$refs.add?.scrollIntoView({block:'nearest'}))
     },
     save(){
-      if(this.busy || this.uncertain)return
+      if(this.busy || this.modal || this.uncertain)return
       try{
         const d=this.d, f=this.f, body=buildBody(d,f,this.opts)
+        if(this.route.edit){
+          body.revision=f.revision
+          for(const item of body.items)if(item.memo===f.items[0].memo || !item.memo)item.memo=f.memo
+        }
+        else if(d.key==='prod_out')body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
         const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
           this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
           f.items?.length && `${f.items.length} 项`,d.priced?money(this.total):d.funds?money(f.amount):''].filter(Boolean)
         let text=messages[d.key] || messages[d.type]
         if(['misc_in','misc_out'].includes(d.key))text='保存为待审核，审核时变更库存。'
-        this.modal={title:'保存'+d.label,summary:summary.join(' · '),text,action:'save',body}
+        this.modal={title:'保存'+d.label,summary:[this.route.edit,...summary].filter(Boolean).join(' · '),text,action:'save',body}
       }catch(e){this.flash(e.message)}
     },
     action([action,label]){
+      if(this.busy || this.modal || this.uncertain)return
       const r=this.head, d=this.d
+      if(action==='edit')return this.go({view:'form',key:d.key,edit:r.num})
       if(action==='balance'){
         if(this.can(this.summaryKey,'statement') && partner(r))return this.go({view:'statement',key:this.summaryKey,row:{partner:partner(r)}})
         return this.go({view:'list',key:this.summaryKey,filters:{q:partner(r)}})
@@ -287,11 +342,13 @@ const app = createApp({
       const text={
         convert:`按 ${this.user.today} 整单转换，立即更新库存和往来余额。`,
         recall:'当前审批步骤将失效，单据恢复待审核。',
+        reverse:d.key==='prod_out'?'反审核将退回本单领用的原料，单据恢复待审核。':'反审核将撤销本单的库存变动，单据恢复待审核。',
+        delete:this.user.delete_impact?.[d.key]+' 删除后不可恢复。',
         audit:d.key==='prod_in'?'审核只增加成品库存，原料由生产领料单扣减。':
           d.key==='prod_out'?'审核后将从领料仓库扣减本单材料。':
           ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
       }[action]
-      this.modal={title:label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
+      this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
     },
     async submit(){
       if(this.busy || !this.modal || this.uncertain)return
@@ -300,8 +357,22 @@ const app = createApp({
       try{
         let result, dest=d.key, message='操作成功'
         if(a==='save'){
+          if(this.route.edit){
+            await this.api(`mobile/document/${d.key}/${encodeURIComponent(this.route.edit)}`,'PUT',m.body)
+            this.flash('已修改 '+this.route.edit)
+            this.route=this.trail.pop() || {view:'list',key:d.key}
+            this.load()
+            return
+          }
           result=await this.api(d.path,'POST',m.body)
-          message='已保存'
+          message=result.replayed?'沿用已保存的领料单':'已保存'
+        }else if(a==='delete'){
+          result=await this.api(`mobile/document/${d.key}/${id}`,'DELETE')
+          if(result?.ok!==1)throw new Error('删除结果未确认，请刷新单据')
+          this.flash('已删除 '+this.head.num)
+          this.route=this.trail.pop() || {view:'list',key:d.key}
+          this.load()
+          return
         }else if(a==='convert'){
           dest=this.target
           result=await this.api(d.path+(d.key==='quote'?'/tosale':'/tobill'),'POST',{num:this.head.num,mdate:this.user.today})
@@ -310,10 +381,10 @@ const app = createApp({
           const {id:stepId,btype,level}=this.detail.step
           result=await this.api('approve/'+id,'POST',{id:stepId,btype,level})
           message=result.remain?'已通过，等待下一步审批':'已审核'
-        }else if(['audit','recall'].includes(a)){
+        }else if(['audit','recall','reverse'].includes(a)){
           const base=d.type==='bill'?d.path:'mobile/document/'+d.key
-          result=await this.api(`${base}/${id}/audit`,'POST',{status:a==='recall'?'待审核':'已审核'})
-          message=result.status || '已审核'
+          result=await this.api(`${base}/${id}/audit`,'POST',{status:a==='audit'?'已审核':'待审核'})
+          message=result.status || (a==='audit'?'已审核':'已恢复待审核')
         }else throw new Error('无效操作')
         const num=result.billnum || result.num
         this.flash(message+(num?' · '+num:''))
@@ -323,6 +394,10 @@ const app = createApp({
           else {this.route=this.trail.pop() || {view:'home'};this.load()}
         }else this.load()
       }catch(e){
+        if(a==='save' && d.key==='prod_out' && e.duplicate){
+          this.modal={...m,title:'可能重复领料',text:e.message,body:{...m.body,duplicate_confirmation:e.duplicate}}
+          return
+        }
         this.close();this.flash(e.message)
         if(a!=='save' && this.token && !this.uncertain)this.load()
       }finally{this.busy=false}
