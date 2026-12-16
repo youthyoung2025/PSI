@@ -1,0 +1,142 @@
+"""采购、销售、退货和独立收付款共用的往来计算。"""
+from collections import defaultdict
+from fastapi import HTTPException
+
+
+def entries(c, kind, partner=''):
+    if kind == 'supplier':
+        view, account, payment, normal, returned = 'trade_purchases', 'suppliers', '付款单', '采购入库', '采购退货'
+    elif kind == 'customer':
+        view, account, payment, normal, returned = 'trade_sales', 'customers', '收款单', '销售出库', '销售退货'
+    else:
+        raise HTTPException(400, '未知的往来类型')
+    # 在同一个查询快照中读取余额和全部变动，避免并发收款被重复计入期初。
+    sql = f"""WITH events AS (
+        SELECT t.num,t.mdate,t.{kind} AS partner,t.total,t.freight,t.misc_fee,t.discount,t.paid,
+               t.custom_num,t.pay_account AS bank,t.keyman,t.auditor,t.operator,t.memo,w.name AS warehouse,
+               CASE WHEN substr(t.num,1,2) IN ('CT','XT') THEN ? ELSE ? END AS btype,t.paytype
+          FROM {view} t LEFT JOIN warehouses w ON w.id=t.wid
+        UNION ALL
+        SELECT num,mdate,partner,0,0,0,0,amount,'',account,keyman,auditor,operator,memo,'',btype,way
+          FROM bank_bills WHERE btype=? AND COALESCE(partner,'')<>''
+    ), combined AS (
+        SELECT e.*,a.money FROM events e LEFT JOIN {account} a ON a.name=e.partner
+        UNION ALL
+        SELECT '', '', a.name,0,0,0,0,0,'','','','','','','','','',a.money FROM {account} a
+         WHERE NOT EXISTS(SELECT 1 FROM events e WHERE e.partner=a.name)
+    ) SELECT * FROM combined"""
+    args = [returned, normal, payment]
+    if partner:
+        sql += ' WHERE partner=?'
+        args.append(partner)
+    opening = {}
+    movements = defaultdict(int)
+    rows = []
+    for row in c.execute(sql + ' ORDER BY mdate,num', args):
+        r = dict(row)
+        name = r['partner']
+        balance = r.pop('money')
+        if balance is not None:
+            opening[name] = round(balance * 100)
+        if not r['num']:
+            continue
+        r['mdate'] = (r['mdate'] or '')[:10]
+        for col in ('total', 'freight', 'misc_fee', 'discount', 'paid'):
+            r[col] = round(r[col] or 0, 2)
+        r['total'] = round(r['total'] + r['freight'] + r['misc_fee'] - r['discount'], 2)
+        r['owe'] = round(r['total'] - r['paid'], 2)
+        movements[name] += round(r['owe'] * 100)
+        rows.append(r)
+    # 老账套没有独立期初表。保留导入余额与可追溯流水之间的差额。
+    return rows, {name: (value - movements[name])/100 for name, value in opening.items()}
+
+
+def window(c, kind, partner='', d1='', d2=''):
+    rows, opening = entries(c, kind, partner)
+    selected = []
+    for row in rows:
+        name = row['partner']
+        if d1 and row['mdate'] < d1:
+            opening[name] = round(opening.get(name, 0) + row['owe'], 2)
+        elif not d2 or row['mdate'] <= d2:
+            selected.append(row)
+    return selected, opening
+
+
+def flow(c, kind, partner, d1, d2):
+    rows, opening = window(c, kind, partner, d1, d2)
+    balance = round(sum(opening.values()), 2)
+    for r in rows:
+        balance = round(balance + r['owe'], 2)
+        r.update(billtype=r['btype'], debit=max(r['total'], 0),
+                 credit=round(r['paid'] + max(-r['total'], 0), 2), balance=balance)
+    return {'rows': rows, 'final_balance': balance}
+
+
+def totals(rows, opening):
+    payable = round(sum(r['total'] for r in rows), 2)
+    paid = round(sum(r['paid'] for r in rows), 2)
+    discount = round(sum(r['discount'] for r in rows), 2)
+    return dict(payable=payable, paid=paid, discount=discount, prev_owed=opening,
+                cur_owed=round(payable-paid, 2), total_owed=round(opening+payable-paid, 2))
+
+
+def summary(c, kind, d1, d2, *, include_empty=False):
+    rows, opening = window(c, kind, d1=d1, d2=d2)
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r['partner']].append(r)
+    for name, value in opening.items():
+        if value or include_empty:
+            groups.setdefault(name, [])
+    sql = 'SELECT partner,SUM(amount) AS amount FROM invoices WHERE itype=?'
+    args = ['供应商发票' if kind == 'supplier' else '客户发票']
+    if d1:
+        sql += ' AND mdate>=?'
+        args.append(d1)
+    if d2:
+        sql += ' AND substr(mdate,1,10)<=?'
+        args.append(d2)
+    invoices = {r['partner']: round(r['amount'] or 0, 2) for r in c.execute(sql + ' GROUP BY partner', args)}
+    result = []
+    for name in sorted(groups, key=lambda n: n or ''):
+        s = totals(groups[name], opening.get(name, 0))
+        invoiced = invoices.get(name, 0)
+        s.update(partner=name, owed=s['total_owed'], invoiced=invoiced, uninvoiced=round(s['payable']-invoiced, 2))
+        result.append(s)
+    return result
+
+
+def details(c, num):
+    purchase = c.execute('SELECT 1 FROM purchase_orders WHERE num=?', (num,)).fetchone()
+    table = 'purchase_items' if purchase else 'sale_items'
+    items = [dict(r) for r in c.execute(
+        'SELECT i.*,p.unit,p.spec FROM ' + table + ' i LEFT JOIN products p ON p.id=i.pid WHERE i.num=? ORDER BY i.id', (num,))]
+    if num.startswith(('XT', 'CT')):
+        for it in items:
+            it['total'] *= -1
+            it['qty'] *= -1
+    return items
+
+
+def statement(c, kind, partner, d1, d2):
+    if not partner:
+        raise HTTPException(400, '请选择往来单位')
+    bills, opening = window(c, kind, partner, d1, d2)
+    rows = []
+    for bill in bills:
+        num = bill['num']
+        items = details(c, num)
+        adjustments = [('运费', bill['freight']), ('杂费', bill['misc_fee']), ('优惠', -bill['discount']),
+                       (bill['btype'] if bill['btype'] in ('收款单', '付款单') else '随单收付', -bill['paid'])]
+        if not items and bill['total']:
+            adjustments.insert(0, (bill['btype'], bill['total'] - bill['freight'] - bill['misc_fee'] + bill['discount']))
+        for name, amount in adjustments:
+            if amount:
+                items.append(dict(pcode='', pname=name, unit='', spec='', qty=0, price=0, total=round(amount, 2)))
+        for item in items:
+            item.update(num=num, mdate=bill['mdate'], btype=bill['btype'])
+            rows.append(item)
+    comp = c.execute("SELECT value FROM settings WHERE key='company_name'").fetchone()
+    return dict(company=comp[0] if comp else '', partner=partner, d1=d1, d2=d2, rows=rows,
+                summary=totals(bills, opening.get(partner, 0)))

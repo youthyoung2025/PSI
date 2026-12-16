@@ -1,0 +1,184 @@
+/* ================= 第四阶段: 订单/生产/MRP/改密码 ================= */
+
+let PO_ITEMS = [];
+async function porderPage(kind, title, bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  const partnerLbl = kind === 'sale' ? '客户' : '供应商';
+  const listId = kind + '_plist';
+  bar.innerHTML = '<b style="color:#2b528c">' + title + '开单</b> <button class="btn gray" onclick="nav(\'' + kind + '_order\')">重置</button>';
+  grid.innerHTML = '<div class="billhead"><label>日期</label><input id="b_date" type="date" value="' + today + '">' +
+    '<label>' + partnerLbl + '</label><input id="b_partner" list="' + listId + '"><datalist id="' + listId + '"></datalist>' +
+    '<label>仓库</label><select id="b_wid">' + whOpts + '</select>' +
+    '<label>经手人</label><input id="b_keyman" value="' + esc(ME ? ME.realname : '') + '" style="width:90px"></div>' +
+    '<div style="margin-top:8px"><button class="btn green" id="add_row">添加商品行</button><button class="btn" id="pick_row">从商品列表选择</button>' +
+    '<div id="bill_items"></div>' +
+    '<div class="totline"><span>金额合计: <b id="b_total">0.00</b></span><label style="font-size:13px">备注</label><input id="b_memo" style="width:180px"></div>' +
+    '<div style="margin-top:10px;text-align:right"><button class="btn green" style="padding:9px 26px" id="save_bill">保存订单</button></div>' +
+    '<div style="margin-top:16px"><b style="color:#2b528c">' + title + '列表</b></div><div id="polist"></div>';
+  apiGet('/api/' + (kind === 'sale' ? 'customers' : 'suppliers')).then(function(rows){ const el = $(listId); if (el) el.innerHTML = rows.map(function(s){ return '<option value="' + esc(s.name) + '">'; }).join(''); });
+  PO_ITEMS = []; addPoRow();
+  $('add_row').onclick = function(){ addPoRow(); };
+  $('pick_row').onclick = function(){ pickProduct(function(p) {
+    const row = PO_ITEMS.find(function(x){ return !x.pid; });
+    if (row) { row.pid = p.id; row.pcode = p.code; row.pname = p.name; row.price = p.price_sale; }
+    else PO_ITEMS.push({ pid: p.id, pcode: p.code, pname: p.name, qty: 1, price: p.price_sale });
+    renderPo();
+  }); };
+  $('save_bill').onclick = function() {
+    const items = PO_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    if (!items.length) { alert('无有效明细'); return; }
+    api('/api/porder/' + kind, 'POST', { mdate: $('b_date').value, partner: $('b_partner').value.trim() || '未指定',
+      wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, memo: $('b_memo').value, items: items })
+    .then(function(r) { alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav(kind + '_order'); })
+    .catch(function(e) { alert(e.message); });
+  };
+  loadPoList(kind);
+}
+function addPoRow() { PO_ITEMS.push({ pid: 0, pcode: '', pname: '', qty: 1, price: 0 }); renderPo(); }
+function renderPo() {
+  const box = $('bill_items');
+  let h = '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th><th>删除</th></tr>';
+  PO_ITEMS.forEach(function(it, i) {
+    h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="PO_ITEMS[' + i + '].pcode=this.value"></td>' +
+      '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="PO_ITEMS[' + i + '].pname=this.value"></td>' +
+      '<td><input type="number" step="any" value="' + it.qty + '" onchange="PO_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcPo()"></td>' +
+      '<td><input type="number" step="any" value="' + it.price + '" onchange="PO_ITEMS[' + i + '].price=parseFloat(this.value||0);calcPo()"></td>' +
+      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><button class="btn red" style="padding:2px 8px" onclick="PO_ITEMS.splice(' + i + ',1);renderPo()">删</button></td></tr>';
+  });
+  box.innerHTML = h + '</table>'; calcPo();
+}
+function calcPo() {
+  let t = 0;
+  PO_ITEMS.forEach(function(it){ t += it.qty * it.price; });
+  $('b_total').textContent = t.toFixed(2);
+}
+async function loadPoList(kind) {
+  const rows = await api('/api/porder/' + kind);
+  const el = $('polist');
+  if (!el) return;
+  const pl = kind === 'sale' ? '客户' : '供应商';
+  const waitStatus = kind === 'sale' ? '待出库' : '待入库';
+  let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>' + pl + '</th><th>金额</th><th>状态</th><th>操作员</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' +
+      (r.status === waitStatus ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转单</button> ' : '') +
+      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
+      '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td>' +
+      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+  });
+  el.innerHTML = h + '</table>';
+  el.querySelectorAll('button[data-to]').forEach(function(b) {
+    b.onclick = function() {
+      const today = new Date().toISOString().slice(0, 10);
+      api('/api/porder/' + kind + '/tobill', 'POST', { num: b.dataset.to, mdate: today })
+      .then(function(r) { alert('已生成' + (kind === 'sale' ? '出库单' : '入库单') + '!\n单号: ' + r.billnum); loadPoList(kind); })
+      .catch(function(e) { alert(e.message); });
+    };
+  });
+  el.querySelectorAll('button[data-del]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除订单 ' + b.dataset.del + ' ?')) return;
+      api('/api/porder/' + kind + '/' + b.dataset.del, 'DELETE').then(function(){ loadPoList(kind); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+
+/* ================= BOM ================= */
+async function bomPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">产品BOM管理</b> <span style="font-size:12px;color:#888">设置成品的材料组成，用于领用计划、用量分析和 MRP</span>';
+  const products = await apiGet('/api/products');
+  const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
+  grid.innerHTML = '<div style="padding:10px">' +
+    '<div class="frm" style="max-width:600px;grid-template-columns:90px 1fr 90px 1fr 60px auto">' +
+    '<label>成品</label><select id="bom_pid">' + prodOpts + '</select>' +
+    '<label>材料</label><select id="bom_mid">' + prodOpts + '</select>' +
+    '<label>用量</label><input id="bom_qty" type="number" step="any" value="1">' +
+    '<label></label><button class="btn green" id="bom_add">添加材料</button></div>' +
+    '<div id="bom_list" style="margin-top:14px"></div></div>';
+  $('bom_add').onclick = function() {
+    api('/api/bom', 'POST', { pid: parseInt($('bom_pid').value), mid: parseInt($('bom_mid').value), qty: parseFloat($('bom_qty').value || 1) })
+      .then(function(){ loadBomList(); }).catch(function(e){ alert(e.message); });
+  };
+  $('bom_pid').onchange = loadBomList;
+  if (products.length) loadBomList();
+}
+async function loadBomList() {
+  const pid = parseInt($('bom_pid').value);
+  const rows = await api('/api/bom/' + pid);
+  const el = $('bom_list');
+  if (!el) return;
+  let h = '<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th><th>当前库存</th><th>删除</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td>' + r.qty + '</td><td>' + r.stock_qty + '</td>' +
+      '<td><button class="btn red" style="padding:2px 8px" data-bid="' + r.id + '">删</button></td></tr>';
+  });
+  el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">该成品暂无BOM</div>');
+  el.querySelectorAll('button[data-bid]').forEach(function(b) {
+    b.onclick = function() {
+      api('/api/bom/' + b.dataset.bid, 'DELETE').then(function(){ loadBomList(); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+
+/* ================= 生产入库/领料 ================= */
+async function _legacy_prodPage_unused(kind, title, bar, grid) {
+  return kind === 'prod_in' ? prodInPage(bar, grid) : prodOutPage(bar, grid);
+}
+async function loadProdList() {
+  const rows = await api('/api/productions');
+  const el = $('prod_list');
+  if (!el) return;
+  let h = '<table><tr><th>单号</th><th>日期</th><th>类型</th><th>商品ID</th><th>仓库</th><th>数量</th><th>操作员</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.ptype) + '</td><td>' + r.pid + '</td><td>' + r.wid + '</td><td>' + r.qty + '</td><td>' + esc(r.operator) + '</td></tr>';
+  });
+  el.innerHTML = h + '</table>';
+}
+
+/* ================= MRP ================= */
+async function mrpPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b>' +
+    ' <span style="font-size:12px;color:#888">汇总待出库销售订单 → 按BOM展开材料需求 → 对比库存 → 缺料预警</span>' +
+    ' <button class="btn" id="mrp_run">运算</button>' +
+    ' <button class="btn green" id="mrp_save">保存运算结果</button>' +
+    ' <button class="btn gray" onclick="nav(\'mrp_log\')">MRP运算查询</button>';
+  grid.innerHTML = '<div style="padding:10px;color:#888">点【运算】开始分析</div>';
+  $('mrp_save').onclick = function() {
+    api('/api/mrp/run', 'POST', { pid: 0, qty: 0, note: '汇总待出库订单' }).then(function(r) {
+      alert('运算结果已保存!\n单号: ' + r.num + '\n共 ' + r.rows.length + ' 项需求');
+    }).catch(function(e) { alert(e.message); });
+  };
+  $('mrp_run').onclick = function() {
+    api('/api/mrp').then(function(rows) {
+      let h = '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
+      rows.forEach(function(r) {
+        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + r.need + '</td>' +
+          '<td style="text-align:right">' + r.stock + '</td>' +
+          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + r.short + '</td>' +
+          '<td style="font-size:12px">' + esc(r.src) + '</td></tr>';
+      });
+      grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:20px;color:#888">当前无待出库订单, 也无手动计划</div>');
+      const shortage = rows.filter(function(r){ return r.short > 0; }).length;
+      status('运算完成: ' + rows.length + ' 项需求, 其中 ' + shortage + ' 项缺料');
+    }).catch(function(e) { alert(e.message); });
+  };
+}
+
+/* ================= 修改密码 ================= */
+async function changepwPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">修改密码</b>';
+  grid.innerHTML = '<div style="padding:20px;max-width:440px"><div class="frm">' +
+    '<label>原密码</label><input id="pw_old" type="password">' +
+    '<label>新密码</label><input id="pw_new" type="password">' +
+    '<label>确认新密码</label><input id="pw_new2" type="password"></div>' +
+    '<div class="dlgbtns"><button class="btn green" id="pw_save">保存</button></div></div>';
+  $('pw_save').onclick = function() {
+    if (pw_new.value !== pw_new2.value) { alert('两次新密码不一致'); return; }
+    api('/api/changepassword', 'POST', { old: pw_old.value, new: pw_new.value })
+      .then(function() { alert('密码已修改!'); nav('products'); })
+      .catch(function(e) { alert(e.message); });
+  };
+}

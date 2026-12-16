@@ -1,0 +1,385 @@
+"""Isolated API regressions for stock, trading and approval workflows."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date
+from io import BytesIO
+from threading import Barrier
+
+import openpyxl
+import pytest
+
+DAY = date.today().isoformat()
+MONTH = DAY[:7]
+
+
+def post(client, path, **body):
+    response = client.post("/api/" + path, json=body)
+    assert response.is_success, response.text
+    return response.json()
+
+
+def scalar(server, sql, *args):
+    with closing(server.db()) as c:
+        return c.execute(sql, args).fetchone()[0]
+
+
+def line(qty, price=10, pid=1, **extra):
+    return dict(pid=pid, qty=qty, price=price, **extra)
+
+
+def order(kind, *items, **extra):
+    partner = {"customer": "C"} if kind == "sale" else {"supplier": "S"}
+    return dict(wid=1, mdate=DAY, items=list(items) or [line(1)], **partner) | extra
+
+
+def parallel(call):
+    start = Barrier(2)
+
+    def submit(_):
+        start.wait(timeout=15)
+        return call().status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return sorted(pool.map(submit, range(2)))
+
+
+@pytest.fixture
+def trade(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO customers(name) VALUES ('C')")
+        c.execute("INSERT INTO suppliers(name) VALUES ('S')")
+        c.execute("INSERT INTO warehouses(name) VALUES ('Second')")
+        c.execute("INSERT INTO users(username,realname,password) VALUES ('A','Alice','test'),('B','Bob','test')")
+        c.commit()
+    return client, server
+
+
+def identity(client, name):
+    token = post(client, "login", username=name, password="test")["token"]
+    return {"Authorization": "Bearer " + token}
+
+
+@pytest.mark.parametrize(("kind", "label"), [("sale", "销售单"), ("purchase", "采购单")])
+def test_approval_sequence_and_recall(trade, kind, label):
+    client, server = trade
+    a, b = identity(client, "A"), identity(client, "B")
+    flow = f"approval_flow/{label}"
+    assert client.post("/api/" + flow, headers=b, json={"levels": []}).status_code == 403
+    post(client, flow, levels=[dict(level=1, approver="A"), dict(level=2, approver="B")])
+    num = post(client, kind, **order(kind))["num"]
+    path = f"{kind}/{num}"
+    url = f"/api/approve/{num}"
+    pending = "/api/approvals/pending"
+    assert post(client, path + "/audit", status="已审核")["status"] == "审批中"
+    assert not client.get(pending, headers=b).json()
+    step = client.get(pending, headers=a).json()[0]
+    assert step["level"] == 1 and step["id"]
+    assert client.post(url, headers=b, json=step).status_code == 403
+    assert client.post(url, json=step).status_code == 403
+    assert client.post(url, headers=a, json={}).status_code in (409, 422)
+    assert client.post(url, headers=a, json=step | {"level": 2}).status_code == 409
+    assert client.post(url, headers=a, json=step).json()["remain"] == 1
+    second = client.get(pending, headers=b).json()[0]
+    assert second["level"] == 2
+    assert client.post(url, headers=a, json=step).status_code == 409
+    assert client.put("/api/" + path, json=order(kind, line(5))).status_code == 409
+    post(client, path + "/audit", status="待审核")
+    assert not client.get(pending, headers=b).json()
+    assert client.post(url, headers=b, json=second).status_code == 409
+    assert client.put("/api/" + path, json=order(kind, line(2))).is_success
+    post(client, path + "/audit", status="已审核")
+    fresh = client.get(pending, headers=a).json()[0]
+    assert fresh["id"] != step["id"]
+    assert client.post(url, headers=a, json=step).status_code == 409
+    assert client.post(url, headers=a, json=fresh).is_success
+    assert client.post(url, headers=b, json=second).status_code == 409
+    last = client.get(pending, headers=b).json()[0]
+    assert client.post(url, headers=b, json=last).json()["audit"] == "已审核"
+    assert client.put("/api/" + path, json=order(kind, line(5))).status_code == 409
+    assert client.delete("/api/" + path).status_code == 409
+    head = client.get("/api/" + path).json()["head"]
+    assert (head["audit"], head["auditor"], head["total"]) == ("已审核", "Bob", 20)
+    assert scalar(server, "SELECT level FROM approval_logs WHERE username='B'") == 2
+
+
+def test_blank_approver_admin_only_and_double_click(trade):
+    client, _ = trade
+    a = identity(client, "A")
+    post(client, "approval_flow/销售单", levels=[dict(level=1), dict(level=2)])
+    num = post(client, "sale", **order("sale"))["num"]
+    post(client, f"sale/{num}/audit", status="已审核")
+    pending = "/api/approvals/pending"
+    assert not client.get(pending, headers=a).json()
+    step, = client.get(pending).json()
+    assert client.post(f"/api/approve/{num}", headers=a, json=step).status_code == 403
+    assert parallel(lambda: client.post(f"/api/approve/{num}", json=step)) == [200, 409]
+    assert client.get(pending).json()[0]["level"] == 2
+    assert client.get(f"/api/sale/{num}").json()["head"]["audit"] == "审批中"
+
+
+def test_return_classification_and_vouchers(trade):
+    client, server = trade
+    ct = post(client, "purchase_return", partner="S", mdate=DAY, wid=1, items=[line(1)])["num"]
+    assert client.get("/api/sale").json() == []
+    assert client.get("/api/report/sales_summary").json() == []
+    assert client.get("/api/report2/sale_out").json()["rows"] == []
+    assert client.get("/api/dashboard").json()["today_sale"] == 0
+    assert client.get("/api/dashboard2").json()["purchase_total"] == -10
+    assert client.get(f"/api/purchase/{ct}").json()["items"][0]["qty"] == 1
+    xt = post(client, "sale_return", partner="C", mdate=DAY, wid=1, items=[line(2)])["num"]
+    inv = client.get("/api/report/inventory_summary").json()[0]
+    assert (inv["bought"], inv["sold"]) == (-1, -2)
+    for prefix, partner, num, amount in (("CT", "S", ct, 10), ("XT", "C", xt, 20)):
+        result, = client.get("/api/purchase?numfilter=" + prefix).json()
+        assert (result["supplier"], result["num"], result["total"]) == (partner, num, amount)
+    assert not client.get("/api/purchase?numfilter=main").json()
+    post(client, "month_close/" + MONTH)
+    with closing(server.db()) as c:
+        rows = {r[0]: (r[1], r[2], r[3]) for r in c.execute("SELECT srcnum,debit_acct,credit_acct,amount FROM vouchers")}
+        assert rows == {ct: ("应付账款", "库存商品", 10), xt: ("主营业务收入", "应收账款", 20)}
+    post(client, "period_reopen/" + MONTH)
+    for num in (ct, xt):
+        assert client.delete("/api/purchase/" + num).is_success
+    assert scalar(server, "SELECT money FROM suppliers") == scalar(server, "SELECT money FROM customers") == 0
+    assert scalar(server, "SELECT qty FROM stock") == 10
+
+
+@pytest.mark.parametrize(("kind", "party", "name", "payment"), [
+    ("sale", "customer", "C", "收款单"), ("purchase", "supplier", "S", "付款单")])
+def test_ledger_matches_partner_and_statement(trade, kind, party, name, payment):
+    client, server = trade
+    table = "customers" if kind == "sale" else "suppliers"
+    with closing(server.db()) as c:
+        c.execute("UPDATE bank_accounts SET balance=100")
+        c.commit()
+    post(client, kind, **order(kind, line(10), freight=10, discount=5))
+    post(client, "bank/bill", btype=payment, partner=name, mdate=DAY, account="现金账户", amount=40)
+    base = f"/api/finance/statement?kind={party}&partner={name}"
+    summary = "/api/finance/summary2?kind=" + party
+    assert scalar(server, "SELECT money FROM " + table) == 65
+    assert client.get(summary).json()[0]["owed"] == 65
+    assert client.get(base).json()["summary"]["total_owed"] == 65
+    assert client.get("/api/finance/flow?kind=" + party).json()["final_balance"] == 65
+    post(client, kind + "_return", partner=name, mdate=DAY, wid=1, items=[line(1)])
+    post(client, kind, **order(kind, line(1), mdate="2020-01-01", misc_fee=2, paid=3))
+    period = f"&d1={DAY}&d2={DAY}"
+    s = client.get(base + period).json()
+    assert sum(r["total"] for r in s["rows"]) == 55
+    assert (s["summary"]["prev_owed"], s["summary"]["total_owed"]) == (9, 64)
+    assert client.get(summary + period).json()[0]["owed"] == scalar(server, "SELECT money FROM " + table) == 64
+    for report, column, expected in [("summary", "期末欠款", 64), ("flow", "欠款变动", 55)]:
+        r = client.get(f"/api/export/{party}_{report}?partner={name}" + period)
+        assert r.is_success, r.text
+        book = openpyxl.load_workbook(BytesIO(r.content))
+        header, *rows = book.active.values
+        assert sum(x[header.index(column)] for x in rows) == expected
+        book.close()
+
+
+def test_period_locks_both_dates_and_reopen(trade):
+    client, server = trade
+    num = post(client, "sale", **order("sale"))["num"]
+    outside = order("purchase", mdate="2020-01-01")
+    other = post(client, "purchase", **outside)["num"]
+    post(client, "month_close/" + MONTH)
+    for path, body in [("sale", order("sale")), ("purchase", order("purchase")),
+                       ("sale_return", dict(partner="C", mdate=DAY, wid=1, items=[line(1)])),
+                       ("bank/bill", dict(mdate=DAY, account="现金账户", partner="C", btype="收款单", amount=1))]:
+        result = client.post("/api/" + path, json=body)
+        assert result.status_code == 409 and "已结账" in result.text
+    assert client.delete(f"/api/sale/{num}").status_code == 409
+    assert client.put(f"/api/sale/{num}", json=order("sale", mdate="2020-01-01")).status_code == 409
+    assert client.put(f"/api/purchase/{other}", json=order("purchase")).status_code == 409
+    assert scalar(server, "SELECT COUNT(*) FROM sale_orders") == 1
+    assert scalar(server, "SELECT COUNT(*) FROM vouchers WHERE srcnum=?", num) == 1
+    post(client, "period_reopen/" + MONTH)
+    assert scalar(server, "SELECT COUNT(*) FROM vouchers") == 0
+    assert client.delete(f"/api/sale/{num}").is_success
+
+
+def test_outgoing_quantities_and_issue_edit(trade):
+    client, server = trade
+    issue = dict(wid=1, mdate=DAY, dept="3", receiver="A")
+    num = post(client, "production/out_batch", **issue, items=[line(3)])["num"]
+    path = "/api/production/" + num
+    for items in ([line(6), line(6)], [line(11)], [line(-3)], [line(0)]):
+        assert client.post("/api/sale", json=order("sale", *items)).status_code == 400
+        assert client.post("/api/production/out_batch", json=dict(**issue, items=items)).status_code == 400
+        assert client.put(path, json=dict(**issue, items=items)).status_code == 400
+    assert client.get(path).json()["items"][0]["qty"] == 3
+    assert scalar(server, "SELECT qty FROM stock") == 10
+    with closing(server.db()) as c:
+        c.execute("UPDATE productions SET qty=-3")
+        c.commit()
+    assert client.post(path + "/audit", json={"status":"已审核"}).status_code == 400
+
+
+def test_issue_edit_then_audit(trade):
+    client, server = trade
+    data = dict(wid=1,mdate=DAY,dept="3",receiver="A",items=[line(3)],memo="head")
+    path = "production/" + post(client, "production/out_batch", **data)["num"]
+    res = client.put("/api/" + path, json={**data, "items": [line(2, 9, memo="line")]})
+    assert res.is_success, res.text
+    edited = client.get("/api/" + path).json()
+    assert edited["head"]["audit"] == "待审核"
+    item, = edited["items"]
+    assert (item["qty"], item["price"], item["memo"]) == (2, 9, "line")
+    assert scalar(server, "SELECT qty FROM stock") == 10
+    post(client, path + "/audit",status="已审核")
+    assert scalar(server, "SELECT qty FROM stock") == 8
+
+
+def test_period_close_race_and_income(trade):
+    client, server = trade
+    income = dict(ietype="收入", account="现金账户", amount=20, mdate=DAY)
+    num = post(client, "income_expense", **income)["num"]
+    calls = [("sale", order("sale")), ("month_close/" + MONTH, {})]
+
+    def send():
+        path, body = calls.pop()
+        return client.post("/api/" + path, json=body)
+
+    result = parallel(send)
+    assert result in ([200, 200], [200, 409])
+    assert scalar(server, "SELECT COUNT(*) FROM vouchers WHERE srcnum=?", num) == 1
+    assert scalar(server, "SELECT COUNT(*) FROM sale_orders") == scalar(
+        server, "SELECT COUNT(*) FROM vouchers WHERE source='销售'") == int(result == [200, 200])
+    assert client.post("/api/income_expense", json=income).status_code == 409
+    assert client.delete("/api/income_expense/" + num).status_code == 409
+
+
+def test_competing_issue_audits(trade):
+    client, server = trade
+    paths = []
+    for _ in range(2):
+        num = post(client, "production/out_batch", wid=1, mdate=DAY, dept="3", receiver="A", items=[line(6)])["num"]
+        paths.append("/api/production/" + num + "/audit")
+    assert parallel(lambda: client.post(paths.pop(), json={"status":"已审核"})) == [200, 400]
+    assert scalar(server, "SELECT qty FROM stock") == 4
+    assert scalar(server, "SELECT COUNT(*) FROM productions WHERE audit='已审核'") == 1
+    assert scalar(server, "SELECT COUNT(*) FROM productions WHERE audit='待审核'") == 1
+
+
+@pytest.mark.parametrize("method", ["fifo", "moving"])
+def test_edit_restore_cost_and_batches(trade, method):
+    client, server = trade
+    with closing(server.db()) as c:
+        c.execute("DELETE FROM stock")
+        c.commit()
+    post(client, "cost_method", method=method)
+    purchase = post(client, "purchase", **order("purchase", line(10, 5, batchno="A")))["num"]
+    sale = post(client, "sale", **order("sale", line(3)))["num"]
+    assert client.delete("/api/purchase/" + purchase).status_code == 409
+    assert client.put("/api/sale/" + sale, json=order("sale", line(4))).is_success
+    assert scalar(server, "SELECT cost FROM sale_items") == 5
+    for expected in (6, 10):
+        if expected == 10:
+            assert client.delete("/api/sale/" + sale).is_success
+        assert scalar(server, "SELECT qty FROM stock") == expected
+        assert scalar(server, "SELECT qty_remain FROM inv_batches") == expected
+        if method == "fifo":
+            assert scalar(server, "SELECT qty_remain FROM cost_layers") == expected
+    assert client.put("/api/purchase/" + purchase, json=order("purchase", line(5, 7))).is_success
+    assert scalar(server, "SELECT qty_remain FROM inv_batches") == 5
+    assert scalar(server, "SELECT cost FROM stock") == 7
+    assert client.delete("/api/purchase/" + purchase).is_success
+    for table in ("inv_batches", "cost_layers", "batch_moves", "cost_moves"):
+        assert not scalar(server, "SELECT COUNT(*) FROM " + table)
+    assert scalar(server, "SELECT qty FROM stock") == 0
+
+
+def test_daily_numbers_and_concurrency(trade):
+    client, server = trade
+    for path, body in [
+        ("sale_return", dict(partner="C", mdate=DAY, wid=1, items=[line(1)])),
+        ("purchase_return", dict(partner="S", mdate=DAY, wid=1, items=[line(1)])),
+        ("transfer", dict(wid_from=1, wid_to=2, mdate=DAY, items=[line(1)])),
+        ("bank/bill", dict(btype="收款单", account="现金账户", amount=1, partner="C", mdate=DAY)),
+    ]:
+        assert post(client, path, **body)["num"].endswith("001")
+        assert post(client, path, **body)["num"].endswith("002")
+    assert parallel(lambda: client.post("/api/bank/bill", json=body)) == [200, 200]
+    highest = scalar(server, "SELECT MAX(num) FROM bank_bills")
+    assert highest.endswith("004")
+    assert client.delete("/api/bank/bill/" + highest).is_success
+    assert post(client, "bank/bill", **body)["num"].endswith("005")
+
+
+def test_mobile_posted_link_is_protected(trade):
+    client, server = trade
+    body = dict(wid=1, mdate=DAY, dept="3", receiver="A", items=[line(2)])
+    num = post(client, "production/out_batch", **body)["num"]
+    post(client, "production/" + num + "/audit", status="已审核")
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO material_requisitions(num,status,production_num) VALUES ('OLD','已过账',?)", (num,))
+        c.commit()
+    url = "/api/production/" + num
+    assert client.get(url).json()["head"]["mobile_posted"]
+    assert client.get("/api/productions").json()[0]["mobile_posted"]
+    assert client.post(url + "/audit", json={"status": "待审核"}).status_code == 409
+    assert client.put(url, json=body).status_code == 409
+    assert client.delete(url).status_code == 409
+    assert scalar(server, "SELECT production_num FROM material_requisitions WHERE num='OLD'") == num
+    assert scalar(server, "SELECT qty FROM stock") == 8
+    assert scalar(server, "SELECT qty FROM stock_moves") == 2
+
+
+@pytest.mark.parametrize(("kind", "name", "pending", "done"), [
+    ("purchase", "S", "待入库", "已入库"), ("sale", "C", "待出库", "已出库")])
+def test_order_conversion_and_restore(trade, kind, name, pending, done):
+    client, server = trade
+    path = "porder/" + kind
+    num = post(client, path, partner=name, mdate=DAY, wid=1, items=[line(2)])["num"]
+    body = dict(num=num, mdate=DAY)
+    url = "/api/" + path + "/tobill"
+    status = f"SELECT status FROM {kind}_porders"
+    post(client, "month_close/" + MONTH)
+    assert client.post(url, json=body).status_code == 409
+    assert scalar(server, status) == pending
+    assert scalar(server, "SELECT COUNT(*) FROM order_links") == 0
+    post(client, "period_reopen/" + MONTH)
+    assert parallel(lambda: client.post(url, json=body)) == [200, 409]
+    assert scalar(server, status) == done
+    assert scalar(server, f"SELECT COUNT(*) FROM {kind}_orders") == 1
+    assert client.delete("/api/" + path + "/" + num).status_code == 409
+    bill = scalar(server, "SELECT bill_num FROM order_links WHERE order_num=?", num)
+    target = "/api/" + kind + "/" + bill
+    assert client.put(target, json=order(kind, line(3), memo="edited")).is_success
+    assert client.delete(target).is_success
+    assert scalar(server, status) == pending
+    assert scalar(server, "SELECT qty FROM stock") == 10
+    assert scalar(server, "SELECT COUNT(*) FROM order_links") == 0
+    assert post(client, path + "/tobill", **body)["billnum"] != bill
+
+
+@pytest.mark.parametrize("qty", [8, 10, 12])
+def test_check_reversal_and_cleanup(trade, qty):
+    client, server = trade
+    num = post(client, "check", **order("purchase", line(qty)))["num"]
+    assert scalar(server, "SELECT qty FROM stock") == qty
+    assert client.delete("/api/misc/baoyi/" + num).status_code == 404
+    assert client.delete("/api/purchase/" + num).status_code == 400
+    post(client, "month_close/" + MONTH)
+    url = "/api/miscq/" + num
+    assert client.delete(url).status_code == 409
+    post(client, "period_reopen/" + MONTH)
+    assert parallel(lambda: client.delete(url)) == [200, 404]
+    assert scalar(server, "SELECT qty FROM stock") == 10
+    for table in ("purchase_orders", "purchase_items", "misc_stock", "misc_stock_items", "stock_moves"):
+        assert scalar(server, "SELECT COUNT(*) FROM " + table) == 0
+
+
+def test_check_blocks_incomplete_or_spent_stock(trade):
+    client, server = trade
+    num = post(client, "check", **order("purchase", line(12)))["num"]
+    bill = post(client, "sale", **order("sale", line(11)))["num"]
+    assert client.delete("/api/miscq/" + num).status_code == 409
+    assert scalar(server, "SELECT qty FROM stock") == 1
+    assert client.delete("/api/sale/" + bill).is_success
+    with closing(server.db()) as c:
+        c.execute("DELETE FROM stock_moves WHERE billnum=?", (num,))
+        c.commit()
+    assert client.delete("/api/miscq/" + num).status_code == 409
+    assert scalar(server, "SELECT qty FROM stock") == 12
+    assert scalar(server, "SELECT COUNT(*) FROM purchase_orders") == 1

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="进销存">
+  <title>进销存 · 移动工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/mobile/app.css?v=263">
+  <script defer src="/static/vendor/vue.global.prod.js"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js"></script>
+  <script defer src="/static/mobile/business.js?v=270"></script>
+  <script defer src="/static/mobile/app.js?v=270"></script>
+</head>
+<body>
+<div id="app" v-cloak>
+  <main v-if="!token" class="login">
+    <div class="logo"><ico name="Box"></ico></div>
+    <h1>进销存</h1><p>移动工作台</p>
+    <form @submit.prevent="login">
+      <label>操作员账号<input v-model.trim="username" autocomplete="username" required placeholder="请输入账号" autocapitalize="none"></label>
+      <label>登录密码<span class="field"><input :type="showPassword?'text':'password'" v-model="password" required autocomplete="current-password" placeholder="请输入密码">
+        <button type="button" @click="showPassword=!showPassword" :aria-label="showPassword?'隐藏密码':'显示密码'"><ico :name="showPassword?'Hide':'View'"></ico></button></span>
+      </label>
+      <p v-if="error" role="alert" class="warning">{{error}}</p>
+      <button class="primary full" :disabled="busy">{{busy?'登录中…':'登录'}}</button>
+    </form>
+  </main>
+  <template v-else>
+    <header :class="{home:view==='home'}">
+      <button v-if="route.key" class="tool" aria-label="返回" @click="back"><ico name="ArrowLeft"></ico></button>
+      <div v-else class="logo small"><ico name="Box"></ico></div>
+      <h1>{{title}}<span v-if="view==='home'">工作台</span></h1>
+      <time v-if="view==='home' && user">{{user.today}}</time>
+      <button v-if="view!=='form'" class="tool" aria-label="刷新" @click="load" :disabled="loading || busy"><ico name="Refresh"></ico></button>
+      <button v-if="view==='list' && can(d.key,'write')" class="primary compact" @click="form(d.key)"><ico name="Plus"></ico>新建</button>
+    </header>
+    <main :class="{padded:view==='form'||actions.length>0}">
+      <div v-if="error" class="empty"><ico name="Warning"></ico><p role="alert">{{error}}</p>
+        <button class="sub" @click="load">重试</button><button v-if="!user" @click="logout">重新登录</button>
+      </div>
+      <div v-else-if="loading || !user" class="empty"><ico class="spin" name="Loading"></ico>正在加载</div>
+      <template v-else>
+        <template v-if="view==='home'||view==='new'">
+          <section v-if="view==='home'" class="welcome line">
+            <h2><ico name="User"></ico>{{user.realname || user.username}}</h2>
+            <button class="pending" @click="tab('tasks')"><ico name="Checked"></ico>我的待办 <strong>{{user.tasks.length}}</strong><ico name="ArrowRight"></ico></button>
+          </section>
+          <div class="menu-search">
+            <span class="field"><ico name="Search"></ico>
+              <input type="search" v-model.trim="route.menuQuery" :placeholder="view==='new'?'搜索可开单据':'搜索功能或单据'" aria-label="搜索功能" autocomplete="off">
+              <button v-if="route.menuQuery" class="tool" aria-label="清空搜索" @click="route.menuQuery=''"><ico name="CircleClose"></ico></button>
+            </span>
+          </div>
+          <section v-if="view==='home' && shortList.length && !route.menuQuery" class="quick" aria-label="常用功能">
+            <button v-for="k in shortList" :key="k" @click="open(k)"><span :class="docs[k].color"><ico :name="docs[k].icon"></ico></span>{{docs[k].label}}</button>
+          </section>
+          <section v-for="g in sections" :key="g.name" class="group">
+            <h2>{{g.name}}<small>{{g.items.length}}</small></h2>
+            <div class="grid"><button v-for="m in g.items" :key="m.key" @click="open(m.key)">
+              <ico :name="m.icon" :class="m.color"></ico>{{m.label}}</button></div>
+          </section>
+          <div class="empty" v-if="!sections.length"><ico name="FolderOpened"></ico>{{route.menuQuery?'没有匹配的功能':view==='new'?'当前账号无开单权限':'当前账号无可用菜单'}}</div>
+        </template>
+        <template v-else-if="view==='tasks'">
+          <div class="seg"><button v-for="(name,k) in {'':'全部',purchase:'采购',sale:'销售'}" :class="{active:taskFilter===k}" @click="taskFilter=k">{{name}}</button></div>
+          <section class="rows">
+            <button class="record" v-for="t in tasks" :key="t.key+t.num" @click="show(t.key,t)">
+              <div><b>{{docs[t.key].label}} {{t.level?'· 第 '+t.level+' 级':''}}</b><small>{{t.num}}</small></div>
+              <span class="status">{{t.status}}</span><ico name="ArrowRight"></ico>
+            </button>
+          </section>
+          <div class="empty" v-if="!tasks.length"><ico name="CircleCheck"></ico>暂无个人待办</div>
+          <section v-if="queue.length && !taskFilter" class="panel">
+            <h2>待处理单据 <small>本账号可操作</small></h2>
+            <button class="record" v-for="item in queue" :key="item.key" @click="go({view:'list',key:item.key,filters:{status:item.status}})">
+              <div><b>{{docs[item.key].label}}</b></div>
+              <span class="status">{{item.status}} · {{item.count}}</span><ico name="ArrowRight"></ico>
+            </button>
+          </section>
+        </template>
+        <section v-else-if="view==='me'" class="panel">
+          <h2>{{user.realname || user.username}}</h2>
+          <dl><dt>账号</dt><dd>{{user.username}}</dd><dt>系统版本</dt><dd>{{user.version}}</dd></dl>
+          <a href="/" target="_blank" rel="noopener"><ico name="Monitor"></ico>电脑端</a>
+          <button class="sub full danger" @click="logout" :disabled="busy">退出登录</button>
+        </section>
+        <template v-else-if="view==='list'">
+          <section class="filters">
+            <form class="line" @submit.prevent="applyFilters">
+              <span class="field"><ico name="Search"></ico><input type="search" aria-label="搜索" v-model.trim="filters.q" @input="limit=40" placeholder="搜索名称、单号或编码"></span>
+              <button v-if="d.type==='moves'" class="sub">查询</button>
+              <select v-if="statusList.length" aria-label="状态" v-model="filters.status">
+                <option value="">全部状态</option><option v-for="s in statusList">{{s}}</option>
+              </select>
+              <select v-if="d.key==='stock'" aria-label="仓库" v-model="filters.wh">
+                <option value="">全部仓库</option><option v-for="w in warehouseList">{{w}}</option>
+              </select>
+            </form>
+            <details v-if="!['master','stock'].includes(d.type)" :open="!!(route.filters?.from || route.filters?.to)">
+              <summary>日期范围<span>{{route.filters?.from || '不限'}} 至 {{route.filters?.to || '不限'}}</span></summary>
+              <div class="dates"><input v-model="filters.from" aria-label="开始日期" type="date"><input v-model="filters.to" aria-label="结束日期" type="date">
+                <button class="sub" @click="applyFilters">筛选</button></div>
+            </details>
+          </section>
+          <div class="count">共 {{results.length}} 条 <span v-if="d.key==='moves' && rows.length===1000"> · 最近 1000 条流水，请缩小日期范围</span>
+            <span v-if="d.type==='summary'"> · 余额合计 {{money(results.reduce((n,r)=>n+r.owed,0))}}</span></div>
+          <section class="rows">
+            <button class="record" v-for="({r,text,status},i) in visibleRows" :key="i" @click="show(d.key,r)">
+              <div v-if="d.key==='prod_out'">
+                <b>{{[r.dept,r.receiver].filter(Boolean).join(' · ') || d.label}}</b>
+                <small>{{[r.num, dateOf(r), r.plan_num].filter(Boolean).join(' · ')}}</small>
+                <small class="materials">{{[r.warehouse, r.names?.filter(Boolean).join('、')].filter(Boolean).join(' · ')}}</small>
+              </div>
+              <div v-else><b>{{text[0]}}</b><small>{{text[1]}}</small></div>
+              <div class="end"><strong>{{text[2]}}</strong><span v-if="status" class="status" :class="{done:status.startsWith('已')||status==='入库'}">{{status}}</span></div><ico name="ArrowRight"></ico>
+            </button>
+          </section>
+          <button class="full" v-if="limit<results.length" @click="limit+=40">加载更多</button>
+          <div class="empty" v-if="!results.length"><ico name="FolderOpened"></ico>暂无记录</div>
+        </template>
+        <template v-else-if="view==='form'">
+          <form class="document" @submit.prevent="save">
+            <section class="panel form" v-if="d.type==='master'">
+              <label>名称<input v-model.trim="f.name" required></label>
+              <template v-if="d.key==='products'">
+                <div class="pair"><label>产品编号<input v-model.trim="f.code" required></label><label>拼音码<input v-model.trim="f.pym" required></label></div>
+                <div class="pair"><label>类别<input v-model.trim="f.sort" required></label><label>单位<input v-model.trim="f.unit" required></label></div>
+                <label>规格<input v-model.trim="f.spec"></label><label>条码<input v-model.trim="f.barcode"></label>
+                <div class="pair"><label>进价<input type="number" step="any" min="0" inputmode="decimal" v-model="f.price_in"></label>
+                  <label>售价<input type="number" step="any" min="0" inputmode="decimal" v-model="f.price_sale"></label></div>
+              </template>
+              <template v-else><label>联系人<input v-model.trim="f.person"></label><label>手机<input v-model.trim="f.mobile" type="tel"></label><label>地址<input v-model.trim="f.address"></label></template>
+            </section>
+            <section class="panel form doc-fields" v-else>
+              <label>业务日期<input type="date" v-model="f.mdate" required></label>
+              <label v-if="d.party" class="party">{{d.partnerLabel}}<button type="button" class="choice" :aria-label="f.partner || '请选择'+d.partnerLabel" @click="choose('partners')"><span>{{f.partner || '请选择'+d.partnerLabel}}</span><ico name="ArrowRight"></ico></button></label>
+              <template v-if="d.lines">
+                <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
+                  <option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id">{{w.name}}</option>
+                </select></label>
+                <label v-if="d.key==='transfer'">调入仓库<select v-model="f.wid_to" required><option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id" :disabled="w.id===f.wid">{{w.name}}</option></select></label>
+                <label v-if="opts.plans" style="grid-column:1/-1;min-width:0">材料领用计划
+                  <select v-model="f.plan_num" style="width:100%;max-width:100%">
+                    <option value="">{{d.key==='prod_in'?'有 BOM 的成品必选':'未关联计划'}}</option>
+                    <option v-for="p in opts.plans" :key="p.num" :value="p.num">{{p.num}} · {{p.pname}} · {{p.warehouse}} · {{p.status}}</option>
+                  </select>
+                </label>
+                <label v-if="opts.departments">部门<select v-model="f.dept" :required="d.key==='prod_out'" @change="f.receiver=''">
+                  <option value="">请选择部门</option><option v-for="x in opts.departments" :value="d.key==='prod_out'?x.id:x.name">{{x.name}}</option></select></label>
+                <label v-if="d.key==='prod_out'">领料人
+                  <select v-if="receivers.length" v-model="f.receiver" required>
+                    <option value="">请选择领料人</option><option v-for="s in receivers">{{s.name}}</option></select>
+                  <input v-else v-model.trim="f.receiver" :disabled="!f.dept" required :placeholder="f.dept?'请输入姓名':'请先选择部门'">
+                </label>
+                <label v-if="['order','bill','production','misc'].includes(d.type)">经办人<input v-model.trim="f.keyman"></label>
+              </template>
+              <template v-if="d.funds">
+                <label v-if="opts.accounts">{{d.key==='zhuanzhang'?'转出账户':'资金账户'}}<select required v-model="f.account">
+                  <option value="">请选择账户</option><option v-for="x in opts.accounts">{{x.name}}</option></select></label>
+                <label v-if="d.key==='zhuanzhang'">转入账户<select required v-model="f.account_to"><option value="">请选择账户</option><option v-for="x in opts.accounts" :disabled="f.account===x.name">{{x.name}}</option></select></label>
+                <label v-if="d.type==='expense'">收支类别<input v-model.trim="f.category" required></label>
+                <template v-if="d.type==='invoice'"><label>发票号码<input v-model.trim="f.invoicenum" required></label><label>关联单号<input v-model.trim="f.billnum"></label></template>
+                <label v-else>收付方式<select v-model="f.way"><option>转账</option><option>现金</option><option>微信</option><option>支付宝</option><option>其他</option></select></label>
+                <label>金额（元）<input type="number" step="0.01" min="0.01" inputmode="decimal" required v-model="f.amount" placeholder="0.00"></label>
+              </template>
+            </section>
+            <section class="panel doc-items" v-if="d.lines">
+              <h2>商品明细 <small>{{f.items.length}} 项</small></h2>
+              <article v-for="(x,i) in f.items" :key="i" class="item">
+                <div class="line"><span class="item-no">{{i+1}}</span><div class="item-name"><b>{{x.pname}}</b><small>{{x.pcode}} {{x.spec}} {{x.unit}} <span v-if="x.available!=null"> · 库存 {{qty(x.available)}}</span></small></div>
+                  <strong v-if="d.priced" class="item-amount">{{money(lineTotal(x))}}</strong>
+                  <button class="tool danger" type="button" aria-label="删除明细" @click="f.items.splice(i,1)"><ico name="Delete"></ico></button>
+                </div>
+                <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="number" inputmode="decimal" step="any" min="0" v-model="x.qty" required></label>
+                  <label v-if="d.priced">单价<input type="number" step="any" min="0" inputmode="decimal" v-model="x.price" :readonly="d.key==='prod_out'" required></label>
+                  <label v-if="d.key==='sale'">折扣 %<input type="number" step="any" min="0" max="100" inputmode="decimal" v-model="x.discont" required></label></div>
+                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" placeholder="自动"></label>
+                  <label v-if="!['order','production','check'].includes(d.type)">行备注<input v-model.trim="x.memo"></label></div>
+              </article>
+              <button ref="add" type="button" class="sub full" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
+            </section>
+            <section class="panel form" v-if="d.key!=='transfer'">
+              <details v-if="d.type==='bill'"><summary>运费、杂费和优惠</summary>
+                <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="number" inputmode="decimal" step="0.01" min="0"></label></div>
+              </details>
+              <label>{{d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" rows="2" placeholder="选填"></textarea></label>
+            </section>
+            <div class="bar">
+              <div v-if="d.lines" class="doc-total" aria-live="polite">
+                <small>共 {{f.items.length}} 项{{d.priced?' · 合计':''}}</small>
+                <strong v-if="d.priced">{{money(total)}}</strong>
+                <strong v-else>数量 {{qty(f.items.reduce((sum,x)=>sum+Number(x.qty),0))}}</strong>
+              </div>
+              <button class="primary" :disabled="busy || uncertain">确认保存</button>
+            </div>
+          </form>
+        </template>
+        <template v-else-if="view==='detail' && detail">
+          <section class="panel">
+            <div class="line"><b>{{head.num || head.name}}</b><span v-if="state" class="status" :class="{done:state.startsWith('已')}">{{state}}</span></div>
+            <h2 class="balance" v-if="d.priced || d.funds">{{money(d.funds?head.amount:head.total!=null?amount(head):detail.items.reduce((n,x)=>n+x.price*x.qty,0))}}</h2>
+            <h2 v-if="['stock','moves'].includes(d.type)" class="balance">{{qty(head.qty)}} {{head.unit}}</h2>
+            <dl><template v-for="[name,val] in info"><dt>{{name}}</dt><dd>{{val}}</dd></template></dl>
+            <button class="sub" v-if="d.type==='bill' && can(invoiceKey,'write')" @click="form(invoiceKey,{partner:partner(head),billnum:head.num})">登记发票</button>
+            <button class="sub" v-if="d.key==='stock' && can('moves')" @click="go({view:'list',key:'moves',filters:{q:head.code,wh:head.warehouse}})">查看出入库</button>
+          </section>
+          <section class="panel" v-if="d.lines">
+            <h2>{{d.key==='check'?'盘点差异':'商品明细'}} <small>{{detail.items.length}} 项</small></h2>
+            <article class="item" v-for="x in detail.items"><div class="line"><b>{{x.pname}}</b><strong>{{qty(x.qty)}} {{x.unit}}</strong></div>
+              <small>{{x.pcode}} {{x.spec}} {{x.batchno?' · 批号 '+x.batchno:''}}</small>
+              <div class="line" v-if="d.priced"><span>单价 {{qty(x.price)}} {{x.discont!=null && x.discont!==100?' · 折扣 '+x.discont+'%':''}}</span><b>{{money(x.total??x.price*x.qty)}}</b></div>
+              <p v-if="x.memo">{{x.memo}}</p>
+            </article>
+            <p v-if="!detail.items.length">无差异明细</p>
+          </section>
+          <section class="panel" v-if="detail.steps?.length">
+            <h2>审批进度</h2>
+            <article class="item line" v-for="s in detail.steps"><b>第 {{s.level}} 级 · {{s.approver || '管理员'}}</b><span>{{s.status}}</span></article>
+          </section>
+          <section class="panel" v-if="detail.logs?.length">
+            <h2>流转记录</h2>
+            <article class="item" v-for="log in detail.logs.slice().reverse()">
+              <b>{{actionLabels[log.action] || log.action}} {{log.to_status?' · '+log.to_status:''}}</b>
+              <small>{{log.realname || log.username}} · {{log.created_at || log.ts}}</small><p v-if="log.memo || log.remark">{{log.memo || log.remark}}</p>
+            </article>
+          </section>
+          <div class="bar actionbar" v-if="actions.length">
+            <button v-for="([a,label],i) in actions" :class="i===0?'primary':'sub'" :disabled="busy || uncertain" @click="action([a,label])">{{label}}</button>
+          </div>
+        </template>
+        <template v-else-if="view==='statement' && detail">
+          <section class="panel">
+            <h2>{{detail.partner}}</h2><small>{{detail.d1 || '期初'}} 至 {{detail.d2 || '当前'}}</small>
+            <h2 class="balance">{{d.key==='c_sum'?'应收':'应付'}} {{money(detail.summary.total_owed)}}</h2>
+            <dl><dt>期初余额</dt><dd>{{money(detail.summary.prev_owed)}}</dd><dt>本期发生</dt><dd>{{money(detail.summary.payable)}}</dd>
+              <dt>本期{{d.key==='c_sum'?'已收':'已付'}}</dt><dd>{{money(detail.summary.paid)}}</dd></dl>
+            <button v-if="can(settleKey,'write')" class="primary full" @click="form(settleKey,{partner:detail.partner})">{{docs[settleKey].label}}</button>
+          </section>
+          <section class="panel"><h2>对账明细</h2><article class="item" v-for="x in detail.rows.slice(0,limit)">
+            <div class="line"><b>{{x.pname}}</b><strong>{{money(x.total)}}</strong></div>
+            <small>{{x.mdate}} · {{x.btype}} · {{x.num}}</small><small v-if="x.qty">{{qty(x.qty)}} {{x.unit}} × {{qty(x.price)}}</small></article>
+            <button class="full" v-if="limit<detail.rows.length" @click="limit+=40">加载更多</button>
+          </section>
+        </template>
+        <p v-if="uncertain" class="warning">提交结果未知，请先查询单据再操作。</p>
+      </template>
+    </main>
+    <nav v-if="!route.key && user"><button v-for="[k,label,icon] in tabs" :aria-label="label" :aria-current="k===view?'page':null" :class="{active:k===view}" @click="tab(k)">
+      <ico :name="icon"></ico>{{label}}<sup v-if="k==='tasks' && user.tasks.length">{{user.tasks.length}}</sup></button></nav>
+  </template>
+  <div class="overlay" v-if="modal" @click.self="!busy && close()" @keydown.esc="!busy && close()">
+    <section role="dialog" aria-modal="true" :aria-label="modal.title" class="sheet" :class="{picker:modal.pick}">
+      <div class="line"><h2>{{modal.title}}</h2><button class="tool" aria-label="关闭" :disabled="busy" @click="close"><ico name="Close"></ico></button></div>
+      <template v-if="modal.pick">
+        <input type="search" aria-label="检索" ref="search" v-model="modal.q" @input="findProducts"
+          :placeholder="modal.pick==='products'?'名称、编码、拼音码或条码':'搜索名称'">
+        <div class="choices"><button class="record" v-for="p in choices" @click="select(p)">
+          <div><b>{{p.name}}</b><small v-if="p.id">{{p.code}} {{p.spec}} {{p.unit}}</small></div>
+          <span v-if="p.available!=null">库存 {{qty(p.available)}}</span><ico name="Plus"></ico>
+        </button><p v-if="!choices.length" class="empty">{{searching?'搜索中…':'没有匹配的记录'}}</p>
+        <p v-if="choices.length===(modal.pick==='products'?80:100)">仅显示前 {{choices.length}} 项，请缩小搜索范围</p></div>
+      </template>
+      <template v-else>
+        <b>{{modal.summary}}</b><p>{{modal.text}}</p>
+        <div class="pair"><button class="sub" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy" @click="submit">{{busy?'提交中…':'确认'}}</button></div>
+      </template>
+    </section>
+  </div>
+  <div class="toast" role="status" v-if="note">{{note}}</div>
+</div>
+</body>
+</html>

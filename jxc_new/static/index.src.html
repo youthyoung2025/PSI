@@ -1,0 +1,1482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22><rect width=%2232%22 height=%2232%22 rx=%226%22 fill=%22%232f6fb3%22/><text x=%2216%22 y=%2222%22 font-size=%2218%22 fill=%22white%22 text-anchor=%22middle%22>J</text></svg>">
+<title>进销存管理系统</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: "Microsoft YaHei", sans-serif; }
+body { height: 100vh; display: flex; flex-direction: column; background: #e8ecf1; }
+#topbar { height: 42px; background: linear-gradient(#3a6ea5, #2b528c); color: #fff; display: flex; align-items: center; padding: 0 14px; gap: 14px; }
+#topbar b { font-size: 15px; }
+#topbar .spacer { flex: 1; }
+#topbar span { font-size: 12px; color: #cfe0f5; }
+#topbar button { background: rgba(255,255,255,.15); border: 1px solid rgba(255,255,255,.3); color: #fff; padding: 4px 12px; cursor: pointer; border-radius: 3px; }
+#main { flex: 1; display: flex; overflow: hidden; }
+/* ---- 产品资料树 ---- */
+.pp-treeitem:hover { background: #eef4fb; }
+/* ---- 双主题 ---- */
+#menubar, #toolbar { display: none; }
+body.et #menu { display: none !important; }
+body.et #main { flex-direction: column; }
+body.et #menubar { display: flex; background: linear-gradient(#5a7fae, #46689a); align-items: stretch; height: 34px; overflow: visible; }
+body.et #toolbar { display: flex; background: #dce6f2; border-bottom: 2px solid #b8c8dc; padding: 4px 8px; gap: 2px; flex-wrap: wrap; }
+.topmenu { color: #fff; padding: 0 18px; cursor: pointer; position: relative; font-size: 14px; display: flex; align-items: center; user-select: none; }
+.topmenu:hover { background: #2b528c; }
+.dropdown { display: none; position: absolute; top: 100%; left: 0; background: #fff; min-width: 190px; box-shadow: 0 4px 14px rgba(0,0,0,.25); z-index: 60; border: 1px solid #c0c8d4; }
+.topmenu:hover .dropdown { display: block; }
+.dropdown .item { color: #333; padding: 8px 20px; font-size: 13px; border-left: none; background: #fff; }
+.dropdown .item:hover { background: #eef4fb; color: #2b528c; }
+.dropdown .item.act { background: #dceafa; }
+.dropdown .sep { height: 1px; background: #dde3ea; margin: 3px 6px; }
+.tb { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 4px 10px; cursor: pointer; font-size: 12px; color: #2b528c; display: flex; flex-direction: column; align-items: center; min-width: 62px; }
+.tb:hover { background: #c8d8ec; border-color: #9ab2d0; }
+.tb .ico { font-size: 20px; line-height: 1.2; }
+#menu { width: 170px; background: #26456b; color: #cfe0f5; overflow-y: auto; padding: 8px 0; }
+#menu .grp { padding: 7px 12px; color: #9db8d9; font-size: 12px; }
+#menu .item { padding: 8px 20px; cursor: pointer; font-size: 13px; border-left: 3px solid transparent; }
+#menu .item:hover { background: rgba(255,255,255,.08); }
+#menu .item.act { background: #1a3350; border-left-color: #5ea0e0; color: #fff; }
+#content { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #fff; }
+#bar { padding: 8px 12px; background: #f4f6f9; border-bottom: 1px solid #d5dbe3; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#bar input, #bar select { padding: 5px 8px; border: 1px solid #c0c8d4; border-radius: 3px; font-size: 13px; }
+.btn { background: #3a6ea5; color: #fff; border: none; padding: 6px 14px; cursor: pointer; border-radius: 3px; font-size: 13px; }
+.btn:hover { background: #2b528c; }
+.btn.red { background: #c0392b; } .btn.green { background: #27863f; } .btn.gray { background: #7f8c9b; }
+#grid { flex: 1; overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th { background: #3a6ea5; color: #fff; padding: 7px 10px; text-align: left; position: sticky; top: 0; white-space: nowrap; }
+td { border-bottom: 1px solid #e3e8ee; padding: 6px 10px; white-space: nowrap; }
+tr:hover td { background: #eef4fb; }
+#status { padding: 5px 12px; background: #f4f6f9; border-top: 1px solid #d5dbe3; font-size: 12px; color: #666; }
+#dlg_bg { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; align-items: center; justify-content: center; z-index: 99; }
+#dlg { background: #fff; border-radius: 6px; min-width: 420px; max-width: 92vw; max-height: 90vh; overflow: auto; padding: 16px 20px; box-shadow: 0 6px 30px rgba(0,0,0,.35); }
+#dlg h3 { margin-bottom: 12px; color: #2b528c; font-size: 15px; }
+.frm { display: grid; grid-template-columns: 90px 1fr; gap: 8px 10px; align-items: center; }
+.frm label { font-size: 13px; color: #555; text-align: right; }
+.frm input, .frm select, .frm textarea { padding: 6px 8px; border: 1px solid #c0c8d4; border-radius: 3px; font-size: 13px; width: 100%; }
+.dlgbtns { margin-top: 14px; text-align: right; display: flex; gap: 8px; justify-content: flex-end; }
+#login { position: fixed; inset: 0; background: linear-gradient(135deg, #2b528c, #3a6ea5); display: flex; align-items: center; justify-content: center; z-index: 200; }
+#login .box { background: #fff; padding: 34px 40px; border-radius: 8px; width: 340px; }
+#login h2 { text-align: center; color: #2b528c; margin-bottom: 20px; }
+#login .frm { grid-template-columns: 70px 1fr; }
+#login button { width: 100%; margin-top: 16px; padding: 9px; }
+.billhead { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; background: #f4f6f9; padding: 8px 10px; border-radius: 4px; }
+.billhead label { font-size: 13px; color: #555; }
+.billhead input, .billhead select { padding: 5px 8px; border: 1px solid #c0c8d4; border-radius: 3px; }
+.totline { display: flex; justify-content: flex-end; gap: 24px; padding: 10px; font-size: 14px; background: #fdf6e3; border: 1px solid #f0e0b0; margin-top: 8px; border-radius: 4px; align-items: center; }
+.totline input { padding: 5px 8px; border: 1px solid #c0c8d4; border-radius: 3px; width: 100px; }
+#bill_items { margin-top: 8px; }
+#bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
+</style>
+<link rel="stylesheet" href="/static/theme.css?v=20261212d">
+<link rel="stylesheet" href="/static/vendor/element-plus.css">
+<link rel="stylesheet" href="/static/forms.css?v=262">
+<link rel="stylesheet" href="/static/workspace.css?v=263">
+</head>
+<body>
+
+<div id="login">
+  <form class="box" id="login-form">
+    <h2><span id="login-logo" aria-hidden="true"></span>进销存管理系统</h2>
+    <div class="frm">
+      <label for="lg_user">用户名</label><input id="lg_user" autocomplete="username" required placeholder="请输入用户名">
+      <label for="lg_pass">密码</label><input id="lg_pass" type="password" autocomplete="current-password" required placeholder="请输入密码">
+    </div>
+    <button class="btn" id="lg_btn" type="submit">登录</button>
+    <div id="lg_err" role="alert"></div>
+  </form>
+</div>
+
+<div id="topbar" style="display:none">
+  <b><span id="app-logo" aria-hidden="true"></span>进销存管理系统</b><span id="verTag"></span>
+  <div id="workspace-tools"></div>
+  <span id="who"></span>
+  <button id="sign-out" onclick="logoutSystem()">注销</button>
+</div>
+
+<div id="main" style="display:none">
+  <div id="menubar">
+    <div class="topmenu">基本信息<div class="dropdown">
+      <div class="item" data-pg="company">公司信息</div>
+      <div class="item" data-pg="warehouses">仓库设置</div>
+      <div class="item" data-pg="general">综合信息设置</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="categories">产品类别设置</div>
+      <div class="item" data-pg="products">产品资料</div>
+      <div class="item" data-pg="bom_query">产品BOM查询</div>
+      <div class="item" data-pg="bom">产品BOM</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="customers_sort">客户类别设置</div>
+      <div class="item" data-pg="customers">客户资料</div>
+      <div class="item" data-pg="custauth">客户资料授权</div>
+      <div class="item" data-pg="custprice">客户协议价</div>
+      <div class="item" data-pg="partno">客户料号维护</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="suppliers_sort">供应商类别设置</div>
+      <div class="item" data-pg="suppliers">供应商资料</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="bank_accounts">银行账户设置</div>
+      <div class="item" data-pg="dept">部门人员信息</div>
+      <div class="item" data-pg="express">快递设置</div>
+      <div class="item" data-pg="dataimport">数据导入</div>
+    </div></div>
+    <div class="topmenu">入库管理<div class="dropdown">
+      <div class="item" data-pg="q_cg_order">采购订单查询</div>
+      <div class="item" data-pg="purchase_order">采购订单</div>
+      <div class="item" data-pg="q_cg_in">采购入库查询</div>
+      <div class="item" data-pg="purchase">采购入库单</div>
+      <div class="item" data-pg="q_cg_ret">采购退货查询</div>
+      <div class="item" data-pg="purchase_return">采购退货单</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="q_misc_in">其它入库查询</div>
+      <div class="item" data-pg="misc_in">其它入库单</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="q_prod_in">生产入库查询</div>
+      <div class="item" data-pg="prod_in">生产入库单</div>
+      <div class="item" data-pg="q_sc_ret">生产退料查询</div>
+      <div class="item" data-pg="scrt">生产退料单</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="q_ww_in">委外加工入库查询</div>
+      <div class="item" data-pg="wairu">委外加工入库单</div>
+      <div class="item" data-pg="q_ww_tui">委外加工退料查询</div>
+      <div class="item" data-pg="watui">委外加工退料单</div>
+    </div></div>
+    <div class="topmenu">出库管理<div class="dropdown">
+      <div class="item" data-pg="q_xs_quote">销售报价查询</div>
+      <div class="item" data-pg="quote">销售报价单</div>
+      <div class="item" data-pg="q_xs_order">销售订单查询</div>
+      <div class="item" data-pg="sale_order">销售订单</div>
+      <div class="item" data-pg="mrp_log">MRP运算查询</div>
+    <div class="item" data-pg="mrp">MRP运算</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="q_xs_out">销售出库查询</div>
+      <div class="item" data-pg="sale">销售出库单</div>
+      <div class="item" data-pg="q_xs_ret">销售退货查询</div>
+      <div class="item" data-pg="sale_return">销售退货单</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="q_plan">材料领用计划查询</div>
+      <div class="item" data-pg="matplan">材料领用计划单</div>
+      <div class="item" data-pg="q_prod_out">生产领料查询</div>
+      <div class="item" data-pg="prod_out">生产领料单</div>
+      <div class="item" data-pg="q_ww_ling">委外加工领料查询</div>
+      <div class="item" data-pg="wailiao">委外加工领料单</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="q_qt_out">其它出库查询</div>
+      <div class="item" data-pg="misc_out">其它出库单</div>
+    </div></div>
+    <div class="topmenu">库存管理<div class="dropdown">
+      <div class="item" data-pg="stock">产品库存</div>
+      <div class="item" data-pg="moves">出入库明细</div>
+      <div class="item" data-pg="r2_diaobo">库存调拨查询</div>
+      <div class="item" data-pg="transfer">库存调拨单</div>
+      <div class="item" data-pg="r2_baosun">库存报损查询</div>
+      <div class="item" data-pg="baosun">库存报损单</div>
+      <div class="item" data-pg="r2_baoyi">库存报溢查询</div>
+      <div class="item" data-pg="baoyi">库存报溢单</div>
+      <div class="item" data-pg="r2_pandian">库存盘点查询</div>
+      <div class="item" data-pg="check">库存盘点单</div>
+    </div></div>
+    <div class="topmenu">财务管理<div class="dropdown">
+      <div class="item" data-pg="s_prepaid">供应商预付款查询</div>
+      <div class="item" data-pg="q_s_pay">供应商付款查询</div>
+      <div class="item" data-pg="fukuan">供应商付款单</div>
+      <div class="item" data-pg="s_flow">供应商往来账务</div>
+      <div class="item" data-pg="s_sum">供应商汇总结</div>
+      <div class="item" data-pg="s_flow">供应商应付账单</div>
+      <div class="item" data-pg="s_bal">供应商应付余额表</div>
+      <div class="item" data-pg="q_s_inv">供应商发票查询</div>
+      <div class="item" data-pg="s_inv">供应商发票</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="c_prepaid">客户预收款查询</div>
+      <div class="item" data-pg="q_c_rec">客户收款查询</div>
+      <div class="item" data-pg="shoukuan">客户收款单</div>
+      <div class="item" data-pg="c_flow">客户往来账务</div>
+      <div class="item" data-pg="c_sum">应收账款汇总</div>
+      <div class="item" data-pg="s_doc">供应商对账单</div>
+      <div class="item" data-pg="q_c_inv">客户发票查询</div>
+      <div class="item" data-pg="c_inv">客户发票</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="income">收入管理</div>
+      <div class="item" data-pg="expense">支出管理</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="bankaccess">银行存取款</div>
+      <div class="item" data-pg="zhuanzhang">银行转账</div>
+      <div class="item" data-pg="bank_flow">银行流水账</div>
+      <div class="item" data-pg="bank_accounts">银行账户设置</div>
+    </div></div>
+    <div class="topmenu">统计报表<div class="dropdown">
+      <div class="item" data-pg="r2_purchase_order">采购订单报表</div>
+      <div class="item" data-pg="r2_purchase_in">采购入库报表</div>
+      <div class="item" data-pg="r2_sale_quote">销售报价报表</div>
+      <div class="item" data-pg="r2_sale_order">销售订单报表</div>
+      <div class="item" data-pg="r2_sale_out">销售出库分析</div>
+      <div class="item" data-pg="r2_jingying">经营分析</div>
+      <div class="item" data-pg="r2_matplan">材料领用计划报表</div>
+      <div class="item" data-pg="r2_production_in">生产入库报表</div>
+      <div class="item" data-pg="r2_production_out">生产领料报表</div>
+      <div class="item" data-pg="r2_wairu">委外加工入库报表</div>
+      <div class="item" data-pg="r2_watui">委外加工退料报表</div>
+      <div class="item" data-pg="r2_misc_in">其它入库报表</div>
+      <div class="item" data-pg="r2_misc_out">其它出库报表</div>
+      <div class="item" data-pg="r2_diaobo">调拨报表</div>
+      <div class="item" data-pg="r2_baoyi">报溢报表</div>
+      <div class="item" data-pg="r2_baosun">报损报表</div>
+      <div class="item" data-pg="r2_pandian">盘点报表</div>
+      <div class="item" data-pg="r2_inout_summary">出入库汇总</div>
+      <div class="item" data-pg="r2_shoufacun">收发存报表</div>
+      <div class="item" data-pg="dashboard">老板看板</div>
+    </div></div>
+    <div class="topmenu">系统管理<div class="dropdown">
+      <div class="item" data-pg="personal">个性化设置</div>
+      <div class="item" data-pg="sysinit">系统初始化</div>
+      <div class="item" data-pg="bizcenter">业务增强中心</div>
+      <div class="item" data-pg="users">操作员设置</div>
+      <div class="item" data-pg="templates">打印模板设计</div>
+      <div class="item" data-pg="reporttpl">报表模板设计</div>
+      <div class="item" data-pg="sqltool">查询分析器</div>
+      <div class="item" data-pg="sms">短信发送</div>
+    <div class="item" data-pg="syslog">系统日志</div>
+      <div class="item" data-pg="changepw">修改密码</div>
+      <div class="item" data-pg="help">帮助手册</div>
+      <div class="sep"></div>
+      <div class="item" onclick="lockSystem()">锁定系统</div>
+      <div class="item" onclick="logoutSystem()">退出系统</div>
+      <div class="sep"></div>
+      <div class="item" data-pg="backup">数据备份</div>
+      <div class="item" data-pg="migrate">从易特迁移数据</div>
+      <div class="item" data-pg="dataimport">数据导入</div>
+      <div class="item" data-pg="dept">部门人员设置</div>
+    </div></div>
+    <div class="topmenu">窗口<div class="dropdown">
+      <div class="item" data-pg="export_all">一键导出Excel</div>
+      <div class="sep"></div>
+      <div class="item" onclick="logoutSystem()">注销 / 退出系统</div>
+    </div></div>
+  </div>
+  <div id="toolbar">
+    <button class="tb" data-pg="products"><span class="ico">📦</span>产品资料</button>
+    <button class="tb" data-pg="purchase"><span class="ico">📥</span>采购入库</button>
+    <button class="tb" data-pg="sale"><span class="ico">📤</span>销售出库</button>
+    <button class="tb" data-pg="stock"><span class="ico">📋</span>产品库存</button>
+    <button class="tb" data-pg="shoukuan"><span class="ico">💰</span>收款单</button>
+    <button class="tb" data-pg="fukuan"><span class="ico">💳</span>付款单</button>
+    <button class="tb" data-pg="dashboard"><span class="ico">📊</span>老板看板</button>
+    <button class="tb" data-pg="users"><span class="ico">👥</span>操作员</button>
+  </div>
+  <div id="menu">
+    <div class="grp">基本信息</div>
+    <div class="item" data-pg="company">公司信息</div>
+    <div class="item" data-pg="warehouses">仓库设置</div>
+    <div class="item" data-pg="general">综合信息设置</div>
+    <div class="item" data-pg="categories">产品类别设置</div>
+    <div class="item" data-pg="products">产品资料</div>
+    <div class="item" data-pg="bom_query">产品BOM查询</div>
+    <div class="item" data-pg="bom">产品BOM</div>
+    <div class="item" data-pg="customers_sort">客户类别设置</div>
+    <div class="item" data-pg="customers">客户资料</div>
+    <div class="item" data-pg="custauth">客户资料授权</div>
+    <div class="item" data-pg="custprice">客户协议价</div>
+    <div class="item" data-pg="partno">客户料号维护</div>
+    <div class="item" data-pg="suppliers_sort">供应商类别设置</div>
+    <div class="item" data-pg="suppliers">供应商资料</div>
+    <div class="item" data-pg="bank_accounts">银行账户设置</div>
+    <div class="item" data-pg="dept">部门人员信息</div>
+    <div class="item" data-pg="express">快递设置</div>
+    <div class="item" data-pg="dataimport">数据导入</div>
+    <div class="grp">入库管理</div>
+    <div class="item" data-pg="q_cg_order">采购订单查询</div>
+    <div class="item" data-pg="purchase_order">采购订单</div>
+    <div class="item" data-pg="q_cg_in">采购入库查询</div>
+    <div class="item" data-pg="purchase">采购入库单</div>
+    <div class="item" data-pg="q_cg_ret">采购退货查询</div>
+    <div class="item" data-pg="purchase_return">采购退货单</div>
+    <div class="item" data-pg="q_misc_in">其它入库查询</div>
+    <div class="item" data-pg="misc_in">其它入库单</div>
+    <div class="item" data-pg="receipt">付款给供应商</div>
+    <div class="grp">出库管理</div>
+    <div class="item" data-pg="q_xs_quote">销售报价查询</div>
+    <div class="item" data-pg="quote">销售报价单</div>
+    <div class="item" data-pg="q_xs_order">销售订单查询</div>
+    <div class="item" data-pg="sale_order">销售订单</div>
+    <div class="item" data-pg="q_xs_out">销售出库查询</div>
+    <div class="item" data-pg="sale">销售出库单</div>
+    <div class="item" data-pg="q_xs_ret">销售退货查询</div>
+    <div class="item" data-pg="sale_return">销售退货单</div>
+    <div class="item" data-pg="payment">客户收款</div>
+    <div class="item" data-pg="q_misc_out">其它出库查询</div>
+    <div class="item" data-pg="misc_out">其它出库单</div>
+    <div class="grp">生产管理</div>
+    <div class="item" data-pg="bom">产品BOM管理</div>
+    <div class="item" data-pg="q_prod_in">生产入库查询</div>
+    <div class="item" data-pg="prod_in">生产入库单</div>
+    <div class="item" data-pg="q_sc_ret">生产退料查询</div>
+    <div class="item" data-pg="scrt">生产退料单</div>
+    <div class="item" data-pg="q_plan">材料领用计划查询</div>
+    <div class="item" data-pg="matplan">材料领用计划单</div>
+    <div class="item" data-pg="q_prod_out">生产领料查询</div>
+    <div class="item" data-pg="prod_out">生产领料单</div>
+    <div class="item" data-pg="q_ww_in">委外加工入库查询</div>
+    <div class="item" data-pg="wairu">委外加工入库单</div>
+    <div class="item" data-pg="q_ww_tui">委外加工退料查询</div>
+    <div class="item" data-pg="watui">委外加工退料单</div>
+    <div class="item" data-pg="q_ww_ling">委外加工领料查询</div>
+    <div class="item" data-pg="wailiao">委外加工领料单</div>
+    <div class="item" data-pg="mrp_log">MRP运算查询</div>
+    <div class="item" data-pg="mrp">MRP运算</div>
+    <div class="grp">库存管理</div>
+    <div class="item" data-pg="stock">产品库存</div>
+    <div class="item" data-pg="moves">出入库明细</div>
+    <div class="item" data-pg="r2_diaobo">库存调拨查询</div>
+    <div class="item" data-pg="transfer">库存调拨单</div>
+    <div class="item" data-pg="r2_baosun">库存报损查询</div>
+    <div class="item" data-pg="baosun">库存报损单</div>
+    <div class="item" data-pg="r2_baoyi">库存报溢查询</div>
+    <div class="item" data-pg="baoyi">库存报溢单</div>
+    <div class="item" data-pg="r2_pandian">库存盘点查询</div>
+    <div class="item" data-pg="check">库存盘点单</div>
+    <div class="grp">报表中心</div>
+    <div class="item" data-pg="r_sales">销售日报表</div>
+    <div class="item" data-pg="r_rank">商品销售排行</div>
+    <div class="item" data-pg="r_profit">销售利润表</div>
+    <div class="item" data-pg="r_customer">客户对账单</div>
+    <div class="item" data-pg="r_inventory">进销存汇总</div>
+    <div class="item" data-pg="r2_purchase_order">采购订单报表</div>
+    <div class="item" data-pg="r2_purchase_in">采购入库报表</div>
+    <div class="item" data-pg="r2_sale_quote">销售报价报表</div>
+    <div class="item" data-pg="r2_sale_order">销售订单报表</div>
+    <div class="item" data-pg="r2_sale_out">销售出库分析</div>
+    <div class="item" data-pg="r2_production_in">生产入库报表</div>
+    <div class="item" data-pg="r2_production_out">生产领料报表</div>
+    <div class="item" data-pg="r2_wailiao">委外加工领料报表</div>
+    <div class="item" data-pg="r2_watui">委外加工退料报表</div>
+    <div class="item" data-pg="r2_wairu">委外加工入库报表</div>
+    <div class="item" data-pg="r2_misc_in">其它入库报表</div>
+    <div class="item" data-pg="r2_misc_out">其它出库报表</div>
+    <div class="item" data-pg="r2_baoyi">报溢报表</div>
+    <div class="item" data-pg="r2_baosun">报损报表</div>
+    <div class="item" data-pg="r2_diaobo">调拨报表</div>
+    <div class="item" data-pg="r2_pandian">盘点报表</div>
+    <div class="item" data-pg="r2_inout_summary">出入库汇总</div>
+    <div class="item" data-pg="r2_shoufacun">收发存报表</div>
+    <div class="item" data-pg="r2_matplan">材料领用计划报表</div>
+    <div class="item" data-pg="r2_jingying">经营分析</div>
+    <div class="item" data-pg="dashboard">老板看板</div>
+    <div class="grp">财务管理</div>
+    <div class="item" data-pg="bank_accounts">银行账户设置</div>
+    <div class="item" data-pg="q_c_rec">客户收款查询</div>
+    <div class="item" data-pg="shoukuan">收款单</div>
+    <div class="item" data-pg="q_s_pay">供应商付款查询</div>
+    <div class="item" data-pg="fukuan">付款单</div>
+    <div class="item" data-pg="bankaccess">银行存取款</div>
+    <div class="item" data-pg="zhuanzhang">银行转账</div>
+    <div class="item" data-pg="bank_flow">银行流水账</div>
+    <div class="item" data-pg="s_flow">供应商往来账务</div>
+    <div class="item" data-pg="s_sum">供应商汇总结</div>
+    <div class="item" data-pg="s_flow">供应商应付账单</div>
+    <div class="item" data-pg="s_bal">供应商应付余额表</div>
+    <div class="item" data-pg="s_prepaid">供应商预付款查询</div>
+    <div class="item" data-pg="q_s_inv">供应商发票查询</div>
+    <div class="item" data-pg="s_inv">供应商发票</div>
+    <div class="item" data-pg="c_flow">客户往来账务</div>
+    <div class="item" data-pg="c_sum">应收账款汇总</div>
+    <div class="item" data-pg="c_prepaid">客户预收款查询</div>
+    <div class="item" data-pg="q_c_inv">客户发票查询</div>
+    <div class="item" data-pg="c_inv">客户发票</div>
+    <div class="item" data-pg="income">收入管理</div>
+    <div class="item" data-pg="expense">支出管理</div>
+    <div class="grp">系统管理</div>
+    <div class="item" data-pg="users">操作员管理</div>
+    <div class="item" data-pg="templates">打印模板设计</div>
+    <div class="item" data-pg="company">公司信息设置</div>
+    <div class="item" data-pg="dept">部门人员设置</div>
+    <div class="item" data-pg="general">综合信息设置</div>
+    <div class="item" data-pg="personal">个性化设置</div>
+    <div class="item" data-pg="express">快递设置</div>
+    <div class="item" data-pg="dataimport">数据导入</div>
+    <div class="item" data-pg="sqltool">查询分析器</div>
+    <div class="item" data-pg="help">帮助手册</div>
+    <div class="item" onclick="lockSystem()">锁定系统</div>
+    <div class="item" data-pg="backup">数据备份</div>
+    <div class="item" data-pg="sms">短信发送</div>
+    <div class="item" data-pg="syslog">系统日志</div>
+    <div class="item" data-pg="sysinit">系统初始化</div>
+    <div class="item" data-pg="changepw">修改密码</div>
+    <div class="item" data-pg="migrate">从易特迁移数据</div>
+    <div class="grp">全部导出</div>
+    <div class="item" data-pg="export_all">一键导出Excel</div>
+  </div>
+  <div id="content">
+    <div id="bar"></div>
+    <div id="grid"></div>
+    <div id="status"></div>
+  </div>
+</div>
+
+<div id="dlg_bg"><div id="dlg"></div></div>
+
+<script src="/static/designer.js?v=20261115"></script>
+<script src="/static/newpages.js?v=270"></script>
+<script src="/static/newpages2.js?v=20261115"></script>
+<script src="/static/newpages3.js?v=270"></script>
+<script src="/static/newpages4.js?v=20261115"></script>
+<script src="/static/newpages5.js?v=20261115"></script>
+<script src="/static/newpages6.js?v=20261115"></script>
+<script src="/static/newpages7.js?v=270"></script>
+<script src="/static/newpages8.js?v=270"></script>
+<script src="/static/newpages9.js?v=263"></script>
+<script src="/static/newpages10.js?v=20261115"></script>
+<script src="/static/newpages11.js?v=20261115"></script>
+<script src="/static/newpages12.js?v=20261115"></script>
+<script src="/static/newpages15.js?v=20261115"></script>
+<script src="/static/newpages14.js?v=20261115"></script>
+<script src="/static/newpages16.js?v=270"></script>
+<script src="/static/newpages17.js?v=270"></script>
+<script src="/static/newpages18.js?v=262"></script>
+<script src="/static/newpages19.js?v=262"></script>
+<script src="/static/newpages20.js?v=20261115"></script>
+<script src="/static/newpages21.js?v=20261212d"></script>
+<script src="/static/newpages22.js?v=20261115"></script>
+<script src="/static/newpages23.js?v=20261115"></script>
+<script src="/static/newpages13.js?v=270"></script>
+<script>
+/* ================= 工具 ================= */
+var TOKEN = localStorage.getItem('jxc_token') || '';
+var ME = JSON.parse(localStorage.getItem('jxc_me') || 'null');
+var WAREHOUSES = [];
+var $ = function(id) { return document.getElementById(id); };
+function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function status(s) { $('status').textContent = s; }
+function dlgOpen(html) { $('dlg').innerHTML = html; $('dlg_bg').style.display = 'flex'; }
+function dlgClose() { $('dlg_bg').style.display = 'none'; }
+
+function api(path, method, body) {
+  method = method || 'GET';
+  const opt = { method: method, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN } };
+  if (body) opt.body = JSON.stringify(body);
+  return fetch(path, opt).then(function(r) {
+    if (r.status === 401) { showLogin(); throw new Error('未登录'); }
+    if (!r.ok) {
+      return r.json().catch(function() { return {}; }).then(function(d) {
+        throw new Error(d.detail || ('请求失败 ' + r.status));
+      });
+    }
+    return r.json();
+  });
+}
+function apiGet(path) { return api(path, 'GET', null); }
+
+/* ================= 登录 ================= */
+$('login-form').onsubmit = function(event) {
+  event.preventDefault();
+  if ($('lg_btn').disabled) return;
+  $('lg_btn').disabled = true;
+  $('lg_err').textContent = '';
+  fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ username: $('lg_user').value.trim(), password: $('lg_pass').value.trim() }) })
+  .then(function(r) {
+    if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail || '登录失败'); });
+    return r.json();
+  }).then(function(d) {
+    if (!d.username) d.username = $('lg_user').value.trim();
+    TOKEN = d.token; ME = d;
+    localStorage.setItem('jxc_token', TOKEN);
+    localStorage.setItem('jxc_username', d.username);
+    localStorage.setItem('jxc_me', JSON.stringify(d));
+    $('lg_pass').value = '';
+    showMain();
+  }).catch(function(e) {
+    $('lg_err').textContent = (e.message === 'Failed to fetch') ? '无法连接服务器, 请先运行 启动服务端.bat' : e.message;
+  }).finally(function(){ $('lg_btn').disabled = false; });
+};
+
+function showLogin() { $('login').style.display = 'flex'; $('topbar').style.display = 'none'; $('main').style.display = 'none'; }
+async function logoutSystem() {
+  try { await api('/api/logout', 'POST', null); } catch (e) {}
+  TOKEN = ''; ME = null;
+  localStorage.removeItem('jxc_token'); localStorage.removeItem('jxc_me'); localStorage.removeItem('jxc_username');
+  showLogin();
+}
+function showMain() {
+  $('login').style.display = 'none'; $('topbar').style.display = 'flex'; $('main').style.display = 'flex';
+  $('who').textContent = ME && (ME.realname || ME.username) || '操作员';
+  applyPerms();
+  window.dispatchEvent(new Event('jxc-workspace'));
+  loadWarehouses().then(function() {
+    if (navGuard('products',true)) { nav('products'); return; }
+    var first = Array.prototype.slice.call(document.querySelectorAll('#menu .el-menu-item[data-pg]')).filter(function (el) { return el.style.display !== 'none'; })[0];
+    if (first && first.dataset.pg) nav(first.dataset.pg); else status('没有可访问菜单');
+  });
+}
+var PAGE_MODULE = {
+  products: 'products', categories: 'products', warehouses: 'products', company: 'products',
+  customers: 'customers', suppliers: 'suppliers',
+  purchase: 'purchase', purchase_list: 'purchase', purchase_return: 'purchase', receipt: 'purchase',
+  sale: 'sale', sale_list: 'sale', sale_return: 'sale', payment: 'sale',
+  stock: 'stock', check: 'stock', transfer: 'stock', moves: 'stock',
+  purchase_order: 'purchase', sale_order: 'sale',
+  payment: 'bank', receipt: 'bank',
+  quote: 'sale', custprice: 'customers',
+  customers_sort: 'customers', suppliers_sort: 'suppliers', matplan: 'stock', wailiao: 'stock', watui: 'stock', wairu: 'stock',
+  s_flow: 'bank', c_flow: 'bank', s_sum: 'bank', c_sum: 'bank', s_bal: 'bank', s_prepaid: 'bank', c_prepaid: 'bank', s_inv: 'bank', c_inv: 'bank', income: 'bank', expense: 'bank',
+  misc_in: 'stock', misc_out: 'stock', baoyi: 'stock', baosun: 'stock',
+  bank_accounts: 'bank', shoukuan: 'bank', fukuan: 'bank', cunru: 'bank', qukuan: 'bank', zhuanzhang: 'bank', bank_flow: 'bank',
+  bom: 'stock', prod_in: 'stock', prod_out: 'stock', mrp: 'stock',
+  mrp_log: 'stock',
+  bankaccess: 'bank', sms: 'admin', q_s_inv: 'bank', q_c_inv: 'bank',
+  r_sales: 'reports', r_rank: 'reports', r_profit: 'reports', r_customer: 'reports', r_inventory: 'reports',
+  dashboard: 'reports',
+  templates: 'templates', export_all: 'export', users: 'admin', migrate: 'admin'
+};
+function applyPerms() {
+  document.querySelectorAll('#menu .item, #menubar .item, #toolbar .tb').forEach(function(el) {
+    el.style.display = navGuard(el.dataset.pg, true) ? '' : 'none';
+  });
+}
+function navGuard(pg, silent) {
+  if (pg === 'q_mobile_req' || pg === 'mobile_roles') return false;
+  if (ME && !ME.is_admin && ME.perms) {
+    if (pg && ME.perms['menu:' + pg] === false) { if (!silent) status('没有该菜单权限'); return false; }
+    let mod = (typeof REP2_LIST !== 'undefined' && REP2_LIST[pg]) ? 'reports' : (typeof Q2_CFG !== 'undefined' && Q2_CFG[pg]) ? Q2_CFG[pg].mod : PAGE_MODULE[pg];
+    if (!mod && typeof BQ_CFG !== 'undefined' && BQ_CFG[pg]) mod = BQ_CFG[pg].mod;
+    if (mod && ME.perms[mod] === false) { if (!silent) status('没有该模块权限'); return false; }
+  }
+  return true;
+}
+
+/* ================= 菜单 ================= */
+document.querySelectorAll('#menu .item[data-pg], #menubar .item[data-pg]').forEach(function(el) {
+  el.onclick = function() {
+    document.querySelectorAll('#menu .item, #menubar .item').forEach(function(x) { x.classList.remove('act'); });
+    el.classList.add('act');
+    nav(el.dataset.pg);
+  };
+});
+document.querySelectorAll('#toolbar .tb').forEach(function(el) {
+  el.onclick = function() { nav(el.dataset.pg); };
+});
+function toggleStyle() {
+  const et = document.body.classList.toggle('et');
+  localStorage.setItem('jxc_style', et ? 'et' : 'modern');
+}
+function nav(pg) {
+  if (!navGuard(pg)) return;
+  window.__JXC_CUR_PG = pg;
+  document.querySelectorAll('#menu .item, #menubar .item').forEach(function(x) { x.classList.toggle('act', x.dataset.pg === pg); });
+  window.dispatchEvent(new CustomEvent('jxc-nav', { detail: { pg: pg } }));
+  const bar = $('bar'), grid = $('grid');
+  bar.innerHTML = ''; grid.innerHTML = ''; status('');
+  if (pg === 'products') return productsPage(bar, grid);
+  if (pg === 'bom_query') return bomQueryPage(bar, grid);
+  if (pg === 'custauth') return custAuthPage(bar, grid);
+  if (pg === 'partno') return (typeof mountPartnoVue === 'function' && mountPartnoVue(bar, grid)) || partnoPage(bar, grid);
+
+  if (false) return crudPage('products', '产品资料',
+      [['code','产品编号'],['name','产品名称'],['pym','拼音码'],['barcode','条形码'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],['supplier','默认供应商'],['sort','类别'],['price_in','预设进价'],['price_maxin','最高进价'],['price_min','最低售价'],['price_sale','预设售价1'],['price_sale2','预设售价2'],['price_sale3','预设售价3'],['price_sale4','预设售价4'],['lowqty','库存下限'],['maxqty','库存上限'],['stop','停用'],['memo','备注1'],['memo2','备注2'],['memo3','备注3'],['memo4','备注4'],['memo5','备注5'],['memo6','备注6']]);
+  if (pg === 'customers') return (typeof mountCrudVue === 'function' && mountCrudVue('customers', bar, grid)) || crudPage('customers', '客户资料',
+      [['name','客户名称'],['pym','拼音码'],['allname','全称'],['sort','类别'],['area','区域'],['rank','客户等级'],['person','联系人'],['phone','电话'],['fax','传真'],['mobile','手机'],['email','邮箱'],['web','网址'],['address','地址'],['bankname','开户银行'],['banknum','银行账号'],['taxnum','税号'],['paytype','付款方式'],['credit','授信额度'],['payday','结算日'],['money','应收款'],['stop','停用'],['memo','备注1']]);
+  if (pg === 'suppliers') return (typeof mountCrudVue === 'function' && mountCrudVue('suppliers', bar, grid)) || crudPage('suppliers', '供应商资料',
+      [['name','供应商名称'],['pym','拼音码'],['allname','全称'],['sort','类别'],['area','区域'],['person','联系人'],['phone','电话'],['fax','传真'],['mobile','手机'],['email','邮箱'],['web','网址'],['address','地址'],['bankname','开户银行'],['banknum','银行账号'],['taxnum','税号'],['paytype','付款方式'],['money','应付款'],['stop','停用'],['memo','备注1']]);
+  if (pg === 'warehouses') return (typeof mountWarehouseVue === 'function' ? mountWarehouseVue(bar, grid) : whPage(bar, grid));
+  if (pg === 'categories') return (typeof mountCrudVue === 'function' && mountCrudVue('categories', bar, grid)) || catPage(bar, grid);
+  if (pg === 'company') return (typeof mountCompanyVue === 'function' && mountCompanyVue(bar, grid)) || companyPage(bar, grid);
+  if (pg === 'stock') return stockPage(bar, grid);
+  if (pg === 'stock_query') return stockHistoryPage(bar, grid);
+  if (pg === 'moves') return movesPage(bar, grid);
+  if (pg === 'sale') return salePage(bar, grid);
+  if (pg === 'purchase') return purchasePage(bar, grid);
+  if (pg === 'sale_list') return billListPage('sale', '销售单据查询', bar, grid);
+  if (pg === 'purchase_list') return billListPage('purchase', '采购单据查询', bar, grid);
+  if (pg === 'sale_return') return saleReturnPage(bar, grid);
+  if (pg === 'purchase_return') return returnPage('purchase_return', '采购退货', bar, grid);
+  if (pg === 'payment') return bankBillPage('shoukuan', bar, grid);
+  if (pg === 'receipt') return bankBillPage('fukuan', bar, grid);
+  if (pg === 'check') return checkPage(bar, grid);
+  if (pg === 'transfer') return transferPage(bar, grid);
+  if (pg === 'users') return (typeof mountUsersVue === 'function' && mountUsersVue(bar, grid)) || usersPage(bar, grid);
+  if (pg === 'templates') return tplPage(bar, grid);
+  if (pg === 'migrate') return migratePage(bar, grid);
+  if (pg === 'export_all') return exportAllPage(bar, grid);
+  if (pg === 'purchase_order') return porderPage('purchase', '采购订单', bar, grid);
+  if (pg === 'sale_order') return porderPage('sale', '销售订单', bar, grid);
+  if (pg === 'bom') return (typeof mountBomVue === 'function' && mountBomVue(bar, grid)) || bomPage(bar, grid);
+  if (pg === 'reporttpl') return reportTplPage(bar, grid);
+  if (pg === 'bizcenter') return bizCenterPage(bar, grid);
+  if (pg === 'prod_in') return prodInPage(bar, grid);
+  if (pg === 'prod_out') return prodOutPage(bar, grid);
+  if (pg === 'mrp_log') return mrpLogPage(bar, grid);
+  if (pg === 'mrp') return mrpPage(bar, grid);
+  if (pg === 'changepw') return (typeof mountChangepwVue === 'function' && mountChangepwVue(bar, grid)) || changepwPage(bar, grid);
+  if (pg === 'misc_in') return miscPage('misc_in', bar, grid);
+  if (pg === 'misc_out') return miscPage('misc_out', bar, grid);
+  if (pg === 'baoyi') return miscPage('baoyi', bar, grid);
+  if (pg === 'baosun') return miscPage('baosun', bar, grid);
+  if (pg === 'bank_accounts') return (typeof mountCrudVue === 'function' && mountCrudVue('bank_accounts', bar, grid)) || bankAccountsPage(bar, grid);
+  if (pg === 'bank_flow') return bankFlowPage(bar, grid);
+  if (pg === 'shoukuan') return bankBillPage('shoukuan', bar, grid);
+  if (pg === 'fukuan') return bankBillPage('fukuan', bar, grid);
+  if (pg === 'cunru') return bankBillPage('cunru', bar, grid);
+  if (pg === 'qukuan') return bankBillPage('qukuan', bar, grid);
+  if (pg === 'zhuanzhang') return bankBillPage('zhuanzhang', bar, grid);
+  if (pg === 'quote') return quotePage(bar, grid);
+  if (pg === 'custprice') return (typeof mountCustPriceVue === 'function' && mountCustPriceVue(bar, grid)) || custPricePage(bar, grid);
+  if (pg === 'matplan') return matplanPage(bar, grid);
+  if (pg === 'wailiao') return miscPage('wailiao', bar, grid);
+  if (pg === 'watui') return miscPage('watui', bar, grid);
+  if (pg === 'scrt') return miscPage('scrt', bar, grid);
+  if (pg === 'wairu') return miscPage('wairu', bar, grid);
+  if (pg === 's_flow') return financeFlowPage('supplier', bar, grid);
+  if (pg === 'c_flow') return financeFlowPage('customer', bar, grid);
+  if (pg === 's_sum') return financeSummaryPage('supplier', '供应商汇总结', bar, grid);
+  if (pg === 'c_sum') return financeSummaryPage('customer', '应收账款汇总', bar, grid);
+  if (pg === 's_bal') return financeSummaryPage('supplier', '供应商应付余额表', bar, grid);
+  if (pg === 's_prepaid') return fundBillPage('预付', bar, grid);
+  if (pg === 'c_prepaid') return fundBillPage('预收', bar, grid);
+  if (pg === 's_inv') return (typeof mountInvoiceVue === 'function' && mountInvoiceVue('供应商发票', '供应商发票', bar, grid)) || invoicePage('供应商发票', '供应商发票', bar, grid);
+  if (pg === 'c_inv') return (typeof mountInvoiceVue === 'function' && mountInvoiceVue('客户发票', '客户发票', bar, grid)) || invoicePage('客户发票', '客户发票', bar, grid);
+  if (pg === 'income') return iePage('income', bar, grid);
+  if (pg === 'expense') return iePage('expense', bar, grid);
+  if (pg === 'dashboard') return dashboardPage(bar, grid);
+  if (pg === 'r2_diaobo') return miscqPage('调拨', bar, grid);
+  if (pg === 'r2_baosun') return miscqPage('报损', bar, grid);
+  if (pg === 'r2_baoyi') return miscqPage('报溢', bar, grid);
+  if (pg === 'r2_pandian') return miscqPage('盘点', bar, grid);
+  if (REP2_LIST && REP2_LIST[pg]) return rep2Page(pg, bar, grid);
+  if (pg === 'dept') return deptPage(bar, grid);
+  if (pg === 'general') return (typeof mountSysConfigVue === 'function' && mountSysConfigVue('general', bar, grid)) || syscfgPage('general', bar, grid);
+  if (pg === 'personal') return (typeof mountPersonalVue === 'function' && mountPersonalVue(bar, grid)) || syscfgPage('personal', bar, grid);
+  if (pg === 'express') return (typeof mountSysConfigVue === 'function' && mountSysConfigVue('express', bar, grid)) || syscfgPage('express', bar, grid);
+  if (pg === 'backup') return backupPage(bar, grid);
+  if (pg === 'syslog') return syslogPage(bar, grid);
+  if (pg === 'sysinit') return initPage(bar, grid);
+  if (pg === 'dataimport') return importPage(bar, grid);
+  if (pg === 'customers_sort') return (typeof mountCrudVue === 'function' && mountCrudVue('customers_sort', bar, grid)) || csPage('customers', bar, grid);
+  if (pg === 'suppliers_sort') return (typeof mountCrudVue === 'function' && mountCrudVue('suppliers_sort', bar, grid)) || csPage('suppliers', bar, grid);
+  if (typeof Q2_CFG !== 'undefined' && Q2_CFG[pg]) return q2Page(pg, bar, grid);
+  if (BQ_CFG && BQ_CFG[pg]) return bqPage(pg, bar, grid);
+  if (pg === 'sqltool') return sqlPage(bar, grid);
+  if (pg === 'help') return helpPage(bar, grid);
+  if (pg === 'bankaccess') return bankAccessPage(bar, grid);
+  if (pg === 'sms') return smsPage(bar, grid);
+  if (pg === 'r_sales') return reportPage('r_sales', '销售日报表', bar, grid);
+  if (pg === 'r_rank') return reportPage('r_rank', '商品销售排行', bar, grid);
+  if (pg === 'r_profit') return reportPage('r_profit', '销售利润表', bar, grid);
+  if (pg === 's_doc') return statementPage('supplier', bar, grid);
+  if (pg === 'r_customer') return statementPage('customer', bar, grid);
+  if (pg === 'r_inventory') return reportPage('r_inventory', '进销存汇总', bar, grid);
+}
+
+/* ================= 通用CRUD ================= */
+const FIELDS = {
+  products: [['code','产品编号'],['name','产品名称'],['pym','拼音码'],['barcode','条形码'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],['position','仓位'],['sort','类别'],['supplier','默认供应商'],['price_in','预设进价'],['price_maxin','最高进价'],['price_min','最低售价'],['price_sale','预设售价1'],['price_sale2','预设售价2'],['price_sale3','预设售价3'],['price_sale4','预设售价4'],['price_member','会员价'],['lowqty','库存下限'],['maxqty','库存上限'],['safeqty','安全库存'],['stop','停用(1/0)'],['memo','备注1'],['memo2','备注2'],['memo3','备注3'],['memo4','备注4'],['memo5','备注5'],['memo6','备注6']],
+  customers: [['name','客户名称'],['pym','拼音码'],['allname','全称'],['sort','类别'],['area','区域'],['rank','客户等级'],['pricerank','价格等级'],['person','联系人'],['phone','电话'],['fax','传真'],['mobile','手机'],['email','邮箱'],['web','网址'],['address','地址'],['bankname','开户银行'],['banknum','银行账号'],['taxnum','税号'],['paytype','付款方式'],['credit','授信额度'],['payday','结算日'],['stmtmonth','对账月'],['stop','停用(1/0)'],['money','应收款'],['memo','备注1'],['memo2','备注2'],['memo3','备注3'],['memo4','备注4'],['memo5','备注5'],['memo6','备注6']],
+  suppliers: [['name','供应商名称'],['pym','拼音码'],['allname','全称'],['sort','类别'],['area','区域'],['person','联系人'],['phone','电话'],['fax','传真'],['mobile','手机'],['email','邮箱'],['web','网址'],['address','地址'],['bankname','开户银行'],['banknum','银行账号'],['taxnum','税号'],['paytype','付款方式'],['payday','结算日'],['stop','停用(1/0)'],['money','应付款'],['memo','备注1'],['memo2','备注2'],['memo3','备注3'],['memo4','备注4'],['memo5','备注5'],['memo6','备注6']]
+};
+const NUMF = ['stop','price_in','price_maxin','price_sale','price_sale2','price_sale3','price_sale4','price_min','price_member','lowqty','maxqty','safeqty','money','credit','ticheng'];
+let EDIT_ID = null;
+let CUR_API = '';
+let CUR_COLS = [];
+
+function crudPage(apiName, title, cols) {
+  CUR_API = apiName; CUR_COLS = cols;
+  $('bar').innerHTML = '<b style="color:#2b528c">' + title + '</b>' +
+    ' <input id="kw" placeholder="搜索..." style="width:200px">' +
+    ' <button class="btn green" data-act="new">新增</button>' +
+    ' <button class="btn" data-act="refresh">刷新</button>' +
+    ' <button class="btn gray" data-act="export">导出Excel</button>';
+  $('kw').oninput = function() { renderCrud(this.value); };
+  renderCrud('');
+}
+async function renderCrud(kw) {
+  let rows = await api('/api/' + CUR_API);
+  if (kw) rows = rows.filter(function(r) { return JSON.stringify(r).indexOf(kw) !== -1; });
+  let h = '<table><tr><th>操作</th>' + CUR_COLS.map(function(c){ return '<th>' + c[1] + '</th>'; }).join('') + '</tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' +
+      '<button class="btn" style="padding:2px 8px;font-size:12px" data-act="edit" data-id="' + r.id + '">改</button> ' +
+      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-act="del" data-id="' + r.id + '">删</button></td>';
+    CUR_COLS.forEach(function(c) { const v = r[c[0]]; const isNum = typeof v === 'number'; h += '<td' + (isNum ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>'; });
+    h += '</tr>';
+  });
+  $('grid').innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 条');
+}
+$('grid').addEventListener('click', function(e) {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const act = b.dataset.act;
+  if (CUR_API === '' ) return;
+  if (act === 'new') return editDlg(CUR_API, 0);
+  if (act === 'refresh') return nav(CUR_API);
+  if (act === 'export') return doExport(CUR_API, CUR_API + '.xlsx');
+  if (act === 'edit') return editDlg(CUR_API, parseInt(b.dataset.id));
+  if (act === 'del') {
+    if (!confirm('确定删除?')) return;
+    api('/api/' + CUR_API + '/' + b.dataset.id, 'DELETE').then(function(){ nav(CUR_API); }).catch(function(e){ alert(e.message); });
+  }
+});
+
+function editDlg(apiName, id) {
+  EDIT_ID = id;
+  const fields = FIELDS[apiName];
+  if (id) {
+    apiGet('/api/' + apiName).then(function(rows) {
+      const r = rows.find(function(x){ return x.id === id; }) || {};
+      dlgOpen(dlgHtml(apiName, fields, r));
+    });
+  } else dlgOpen(dlgHtml(apiName, fields, {}));
+}
+function dlgHtml(apiName, fields, r) {
+  let h = '<h3>' + (EDIT_ID ? '修改' : '新增') + {products:'商品',customers:'客户',suppliers:'供应商'}[apiName] + '</h3><div class="frm" id="dlgfrm">';
+  fields.forEach(function(f) {
+    const v = r[f[0]] != null ? r[f[0]] : '';
+    const num = NUMF.indexOf(f[0]) !== -1;
+    h += '<label>' + f[1] + '</label><input id="f_' + f[0] + '" type="' + (num ? 'number' : 'text') + '" step="any" value="' + esc(v) + '">';
+  });
+  h += '</div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button>' +
+    '<button class="btn green" id="dlg_save">保存</button></div>';
+  return h;
+}
+$('dlg').addEventListener('click', function(e) {
+  if (e.target.id !== 'dlg_save') return;
+  if (!CUR_API) return;
+  const body = {};
+  document.querySelectorAll('#dlgfrm input').forEach(function(inp) {
+    const key = inp.id.slice(2);
+    body[key] = NUMF.indexOf(key) !== -1 ? parseFloat(inp.value || 0) : inp.value.trim();
+  });
+  const req = EDIT_ID ? api('/api/' + CUR_API + '/' + EDIT_ID, 'PUT', body) : api('/api/' + CUR_API, 'POST', body);
+  req.then(function() { dlgClose(); nav(CUR_API); }).catch(function(e) { alert(e.message); });
+});
+
+/* ================= 仓库 ================= */
+async function whPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">仓库设置</b> <input id="whcode" placeholder="仓库编号" style="width:80px"><input id="whname" placeholder="仓库名称"><input id="whaddr" placeholder="地址"><input id="whphone" placeholder="电话" style="width:100px"><input id="whperson" placeholder="联系人" style="width:90px">' +
+    ' <button class="btn green" id="wh_add">新增仓库</button>';
+  // 修改/删除事件在渲染后绑定(whRenderRows 内) */
+  window._whBind = function() {
+    document.querySelectorAll('button[data-wedit]').forEach(function(b) {
+      b.onclick = function() {
+        const id = parseInt(b.dataset.wedit);
+        apiGet('/api/warehouses').then(function(rows2) {
+          const r = rows2.find(function(x){ return x.id === id; });
+          if (!r) return;
+          dlgOpen('<h3>修改仓库</h3><div class="frm">' +
+            '<label>仓库编号</label><input id="we_code" value="' + esc(r.code || '') + '">' +
+            '<label>仓库名称</label><input id="we_name" value="' + esc(r.name) + '">' +
+            '<label>地址</label><input id="we_addr" value="' + esc(r.address || '') + '">' +
+            '<label>电话</label><input id="we_phone" value="' + esc(r.phone || '') + '">' +
+            '<label>联系人</label><input id="we_person" value="' + esc(r.person || '') + '">' +
+            '<label>停用</label><select id="we_stop"><option value="0">正常</option><option value="1"' + (r.stop ? ' selected' : '') + '>停用</option></select></div>' +
+            '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button>' +
+            '<button class="btn green" id="we_save">保存</button></div>');
+          $('we_save').onclick = function() {
+            api('/api/warehouses/' + id, 'PUT', { name: $('we_name').value.trim(), address: $('we_addr').value,
+              code: $('we_code').value, phone: $('we_phone').value, person: $('we_person').value, stop: parseInt($('we_stop').value) })
+            .then(function() { dlgClose(); nav('warehouses'); }).catch(function(e) { alert(e.message); });
+          };
+        });
+      };
+    });
+    document.querySelectorAll('button[data-wdel]').forEach(function(b) {
+      b.onclick = function() {
+        if (!confirm('确定删除该仓库? (有库存的仓库会被拒绝)')) return;
+        api('/api/warehouses/' + b.dataset.wdel, 'DELETE').then(function() { nav('warehouses'); }).catch(function(e) { alert(e.message); });
+      };
+    });
+  };
+  $('wh_add').onclick = function() {
+    if (!$('whname').value.trim()) { alert('请输入仓库名称'); return; }
+    api('/api/warehouses', 'POST', { name: $('whname').value.trim(), address: $('whaddr').value.trim(),
+      code: $('whcode').value.trim(), phone: $('whphone').value, person: $('whperson').value })
+      .then(function(){ nav('warehouses'); }).catch(function(e){ alert(e.message); });
+  };
+  const rows = await apiGet('/api/warehouses');
+  let h = '<table><tr><th>仓库编号</th><th>仓库名称</th><th>地址</th><th>电话</th><th>联系人</th><th>状态</th><th>操作</th></tr>';
+  rows.forEach(function(r){ h += '<tr><td>' + esc(r.code || '') + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.address || '') + '</td><td>' + esc(r.phone || '') + '</td><td>' + esc(r.person || '') + '</td><td>' + (r.stop ? '停用' : '正常') + '</td>' +
+    '<td><button class="btn" style="padding:2px 8px;font-size:12px" data-wedit="' + r.id + '">修改</button> ' +
+    '<button class="btn red" style="padding:2px 8px;font-size:12px" data-wdel="' + r.id + '">删除</button></td></tr>'; });
+  grid.innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 个仓库');
+  _whBind();
+}
+
+/* ================= 分类 ================= */
+async function _legacy_catPage_unused(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">商品分类</b> <input id="catname" placeholder="新分类名称">' +
+    ' <button class="btn green" id="cat_add">新增分类</button>';
+  $('cat_add').onclick = function() {
+    if (!$('catname').value.trim()) { alert('请输入分类名称'); return; }
+    api('/api/categories', 'POST', { name: $('catname').value.trim() })
+      .then(function(){ nav('categories'); }).catch(function(e){ alert(e.message); });
+  };
+  const rows = await apiGet('/api/categories');
+  let h = '<table><tr><th>ID</th><th>分类名称</th><th>操作</th></tr>';
+  rows.forEach(function(r){ h += '<tr><td>' + r.id + '</td><td>' + esc(r.name) + '</td><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-cid="' + r.id + '">删</button></td></tr>'; });
+  grid.innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 个分类');
+  grid.querySelectorAll('button[data-cid]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('确定删除该分类?')) return;
+      api('/api/categories/' + b.dataset.cid, 'DELETE').then(function(){ nav('categories'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+
+/* ================= 公司信息 ================= */
+async function companyPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">公司信息设置</b> <span style="font-size:12px;color:#888">用于打印单据抬头</span>';
+  const info = await apiGet('/api/company');
+  grid.innerHTML = '<div style="padding:20px;max-width:540px"><div class="frm">' +
+    '<label>公司名称</label><input id="ci_name" value="' + esc(info.company_name || '') + '">' +
+    '<label>地址</label><input id="ci_addr" value="' + esc(info.company_addr || '') + '">' +
+    '<label>电话</label><input id="ci_phone" value="' + esc(info.company_phone || '') + '">' +
+    '<label>开户银行</label><input id="ci_bank" value="' + esc(info.company_bank || '') + '">' +
+    '<label>银行账号</label><input id="ci_banknum" value="' + esc(info.company_banknum || '') + '">' +
+    '<label>税号</label><input id="ci_taxnum" value="' + esc(info.company_taxnum || '') + '">' +
+    '<label>打印脚注</label><input id="ci_footer" value="' + esc(info.company_footer || '') + '" placeholder="如: 谢谢惠顾"></div>' +
+    '<div class="dlgbtns"><button class="btn green" id="ci_save">保存</button></div></div>';
+  $('ci_save').onclick = function() {
+    api('/api/company', 'POST', { name: $('ci_name').value, address: $('ci_addr').value, phone: $('ci_phone').value,
+      bank: $('ci_bank').value, banknum: $('ci_banknum').value, taxnum: $('ci_taxnum').value, footer: $('ci_footer').value })
+      .then(function(){ alert('公司信息已保存'); }).catch(function(e){ alert(e.message); });
+  };
+}
+
+/* ================= 库存 ================= */
+async function _legacy_stockPage_unused(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">库存查询</b>' +
+    ' <input id="kw" placeholder="商品/编码/拼音码" style="width:200px">' +
+    ' <select id="wsel"><option value="0">全部仓库</option></select>' +
+    ' <button class="btn" id="stock_q">查询</button>' +
+    ' <button class="btn gray" data-export="stock">导出Excel</button>';
+  const sel = $('wsel');
+  (await apiGet('/api/warehouses')).forEach(function(w){ sel.innerHTML += '<option value="' + w.id + '">' + esc(w.name) + '</option>'; });
+  $('kw').oninput = renderStock; sel.onchange = renderStock; $('stock_q').onclick = renderStock;
+  grid.querySelectorAll('button[data-export]').forEach(function(b) { b.onclick = function(){ doExport('stock', '库存查询.xlsx'); }; });
+  renderStock();
+}
+async function renderStock() {
+  const kw = $('kw').value, wid = $('wsel').value;
+  const rows = await api('/api/stock?kw=' + encodeURIComponent(kw) + '&wid=' + wid);
+  let h = '<table><tr><th>编码</th><th>名称</th><th>规格</th><th>单位</th><th>仓库</th><th>库存数量</th><th>加权单价</th><th>库存金额</th><th>进价</th><th>售价</th></tr>';
+  let tq = 0, tt = 0;
+  rows.forEach(function(r) {
+    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.spec) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.warehouse) + '</td>' +
+      '<td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.price + '</td><td style="text-align:right">' + r.total + '</td>' +
+      '<td style="text-align:right">' + r.price_in + '</td><td style="text-align:right">' + r.price_sale + '</td></tr>';
+    tq += r.qty; tt += r.total;
+  });
+  $('grid').innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 条 | 库存合计: ' + tq.toFixed(2) + ' | 金额合计: ' + tt.toFixed(2));
+}
+async function _legacy_movesPage_unused(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">库存流水</b> <button class="btn" onclick="nav(\'moves\')">刷新</button>' +
+    ' <button class="btn gray" data-export="moves">导出Excel</button>';
+  grid.querySelector('button[data-export]').onclick = function(){ doExport('moves', '库存流水.xlsx'); };
+  const rows = await api('/api/export/moves').catch(function(){ return []; });
+  let h = '<table><tr><th>日期</th><th>单号</th><th>类型</th><th>编码</th><th>名称</th><th>仓库</th><th>数量</th><th>单价</th><th>方向</th><th>操作员</th></tr>';
+  rows.forEach(function(m){
+    h += '<tr><td>' + esc(m.mdate) + '</td><td>' + esc(m.billnum) + '</td><td>' + esc(m.btype) + '</td><td>' + esc(m.code) + '</td><td>' + esc(m.name) + '</td><td>' + esc(m.warehouse) + '</td><td>' + m.qty + '</td><td>' + m.price + '</td><td>' + (m.direction > 0 ? '入库' : '出库') + '</td><td>' + esc(m.operator) + '</td></tr>';
+  });
+  grid.innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 条流水');
+}
+
+/* ================= 开单公共 ================= */
+function billHeadHtml(kind) {
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  const headHtml = {
+    sale: '<label>客户</label><input id="b_customer" list="custlist" placeholder="散客"><datalist id="custlist"></datalist>',
+    purchase: '<label>供应商</label><input id="b_supplier" list="suplist"><datalist id="suplist"></datalist>',
+    sale_return: '<label>退货客户</label><input id="b_partner" list="retlist"><datalist id="retlist"></datalist>',
+    purchase_return: '<label>退货供应商</label><input id="b_partner" list="retlist"><datalist id="retlist"></datalist>'
+  }[kind];
+  return '<div class="billhead"><label>单号</label><input id="b_num" readonly placeholder="保存时生成">' +
+    '<label>日期</label><input id="b_date" type="date" value="' + today + '">' + headHtml +
+    '<label>仓库</label><select id="b_wid">' + whOpts + '</select>' +
+    '<label>经手人</label><input id="b_keyman" value="' + esc(ME ? ME.realname : '') + '" style="width:90px">' +
+    '<label>付款方式</label><select id="b_paytype"><option>现金</option><option>银行转账</option><option>微信</option><option>支付宝</option><option>挂账</option></select></div>';
+}
+async function billPartners(kind) {
+  if (kind === 'sale') apiGet('/api/customers').then(function(rows){ const el = $('custlist'); if (el) el.innerHTML = rows.map(function(c2){ return '<option value="' + esc(c2.name) + '">'; }).join(''); });
+  else if (kind === 'purchase') apiGet('/api/suppliers').then(function(rows){ const el = $('suplist'); if (el) el.innerHTML = rows.map(function(c2){ return '<option value="' + esc(c2.name) + '">'; }).join(''); });
+  else apiGet('/api/' + (kind === 'sale_return' ? 'customers' : 'suppliers')).then(function(rows){ const el = $('retlist'); if (el) el.innerHTML = rows.map(function(c2){ return '<option value="' + esc(c2.name) + '">'; }).join(''); });
+}
+function pickProduct(cb, products) {
+  (products ? Promise.resolve(products) : apiGet('/api/products')).then(function(rows) {
+    let h = '<h3>选择商品</h3><div style="max-height:60vh;overflow:auto"><table><tr><th>选择</th><th>编码</th><th>名称</th><th>规格</th><th>进价</th><th>售价</th></tr>';
+    rows.forEach(function(r) {
+      h += '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + r.id + '">选</button></td>' +
+        '<td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.spec) + '</td><td>' + r.price_in + '</td><td>' + r.price_sale + '</td></tr>';
+    });
+    h += '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>';
+    dlgOpen(h);
+    $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
+      b.onclick = function() {
+        const p = rows.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        dlgClose();
+        if (p) cb(p);
+      };
+    });
+  });
+}
+
+/* ================= 销售出库 ================= */
+let SALE_ITEMS = [];
+async function _legacy_salePage_unused(bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  await billToolbar('销售出库开单', 'sale');
+  grid.innerHTML = billHeadHtml('sale') +
+    '<div style="margin-top:8px"><button class="btn green" id="add_row">添加商品行</button>' +
+    '<button class="btn" id="pick_row">从商品列表选择</button><div id="bill_items"></div>' +
+    '<div class="totline"><span>金额合计: <b id="b_total">0.00</b></span><label style="font-size:13px">已收金额</label>' +
+    '<input id="b_paid" type="number" value="0"><label style="font-size:13px">备注</label><input id="b_memo" style="width:180px"></div>' +
+    '<div style="margin-top:10px;text-align:right"><button class="btn green" style="padding:9px 26px" id="save_bill">保存出库单</button></div></div>';
+  billPartners('sale');
+  SALE_ITEMS = []; addSRow();
+  $('add_row').onclick = function(){ addSRow(); };
+  $('pick_row').onclick = function(){ pickProduct(function(p) {
+    const row = SALE_ITEMS.find(function(x){ return !x.pid; });
+    if (row) { row.pid = p.id; row.pcode = p.code; row.pname = p.name; row.price = p.price_sale; }
+    else SALE_ITEMS.push({ pid: p.id, pcode: p.code, pname: p.name, qty: 1, price: p.price_sale, discont: 100, memo: '' });
+    renderS();
+  }); };
+  $('save_bill').onclick = saveSale;
+}
+function billToolbar(title, backPg) {
+  $('bar').innerHTML = '<b style="color:#2b528c">' + title + '</b> <button class="btn gray" onclick="nav(\'' + backPg + '\')">重置</button>';
+}
+function addSRow() { SALE_ITEMS.push({ pid: 0, pcode: '', pname: '', qty: 1, price: 0, discont: 100, memo: '' }); renderS(); }
+function renderS() {
+  const box = $('bill_items');
+  let h = '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>折扣%</th><th>金额</th><th>备注</th><th>删除</th></tr>';
+  SALE_ITEMS.forEach(function(it, i) {
+    h += '<tr>' +
+      '<td><input value="' + esc(it.pcode) + '" onchange="SALE_ITEMS[' + i + '].pcode=this.value"></td>' +
+      '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="SALE_ITEMS[' + i + '].pname=this.value"></td>' +
+      '<td><input type="number" step="any" value="' + it.qty + '" onchange="SALE_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcTotal()"></td>' +
+      '<td><input type="number" step="any" value="' + it.price + '" onchange="SALE_ITEMS[' + i + '].price=parseFloat(this.value||0);calcTotal()"></td>' +
+      '<td><input type="number" step="any" value="' + it.discont + '" onchange="SALE_ITEMS[' + i + '].discont=parseFloat(this.value||100);calcTotal()"></td>' +
+      '<td style="text-align:right">' + (it.qty * it.price * it.discont / 100).toFixed(2) + '</td>' +
+      '<td><input value="' + esc(it.memo || '') + '" onchange="SALE_ITEMS[' + i + '].memo=this.value"></td>' +
+      '<td><button class="btn red" style="padding:2px 8px" onclick="SALE_ITEMS.splice(' + i + ',1);renderS()">删</button></td></tr>';
+  });
+  box.innerHTML = h + '</table>'; calcTotal();
+}
+function calcTotal() {
+  let t = 0;
+  SALE_ITEMS.forEach(function(it){ t += it.qty * it.price * it.discont / 100; });
+  $('b_total').textContent = t.toFixed(2);
+}
+async function saveSale() {
+  const items = SALE_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+  if (!items.length) { alert('没有有效明细行'); return; }
+  api('/api/sale', 'POST', { mdate: $('b_date').value, customer: $('b_customer').value.trim() || '散客',
+    wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, paytype: $('b_paytype').value,
+    paid: parseFloat($('b_paid').value || 0), memo: $('b_memo').value, items: items })
+  .then(function(r) { alert('销售出库单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav('sale_list'); })
+  .catch(function(e) { alert(e.message); });
+}
+
+/* ================= 采购入库 ================= */
+let PUR_ITEMS = [];
+async function _legacy_purchasePage_unused(bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  await billToolbar('采购入库开单', 'purchase');
+  grid.innerHTML = billHeadHtml('purchase') +
+    '<div style="margin-top:8px"><button class="btn green" id="add_row">添加商品行</button>' +
+    '<button class="btn" id="pick_row">从商品列表选择</button><div id="bill_items"></div>' +
+    '<div class="totline"><span>金额合计: <b id="b_total">0.00</b></span><label style="font-size:13px">已付金额</label>' +
+    '<input id="b_paid" type="number" value="0"><label style="font-size:13px">备注</label><input id="b_memo" style="width:180px"></div>' +
+    '<div style="margin-top:10px;text-align:right"><button class="btn green" style="padding:9px 26px" id="save_bill">保存入库单</button></div></div>';
+  billPartners('purchase');
+  PUR_ITEMS = []; addPRow();
+  $('add_row').onclick = function(){ addPRow(); };
+  $('pick_row').onclick = function(){ pickProduct(function(p) {
+    const row = PUR_ITEMS.find(function(x){ return !x.pid; });
+    if (row) { row.pid = p.id; row.pcode = p.code; row.pname = p.name; row.price = p.price_in; }
+    else PUR_ITEMS.push({ pid: p.id, pcode: p.code, pname: p.name, qty: 1, price: p.price_in, memo: '' });
+    renderP();
+  }); };
+  $('save_bill').onclick = savePur;
+}
+function addPRow() { PUR_ITEMS.push({ pid: 0, pcode: '', pname: '', qty: 1, price: 0, memo: '' }); renderP(); }
+function renderP() {
+  const box = $('bill_items');
+  let h = '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>进价</th><th>金额</th><th>备注</th><th>删除</th></tr>';
+  PUR_ITEMS.forEach(function(it, i) {
+    h += '<tr>' +
+      '<td><input value="' + esc(it.pcode) + '" onchange="PUR_ITEMS[' + i + '].pcode=this.value"></td>' +
+      '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="PUR_ITEMS[' + i + '].pname=this.value"></td>' +
+      '<td><input type="number" step="any" value="' + it.qty + '" onchange="PUR_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcP()"></td>' +
+      '<td><input type="number" step="any" value="' + it.price + '" onchange="PUR_ITEMS[' + i + '].price=parseFloat(this.value||0);calcP()"></td>' +
+      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input value="' + esc(it.memo || '') + '" onchange="PUR_ITEMS[' + i + '].memo=this.value"></td>' +
+      '<td><button class="btn red" style="padding:2px 8px" onclick="PUR_ITEMS.splice(' + i + ',1);renderP()">删</button></td></tr>';
+  });
+  box.innerHTML = h + '</table>'; calcP();
+}
+function calcP() {
+  let t = 0;
+  PUR_ITEMS.forEach(function(it){ t += it.qty * it.price; });
+  $('b_total').textContent = t.toFixed(2);
+}
+async function savePur() {
+  const items = PUR_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+  if (!items.length) { alert('没有有效明细行'); return; }
+  api('/api/purchase', 'POST', { mdate: $('b_date').value, supplier: $('b_supplier').value.trim() || '未指定',
+    wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, paytype: $('b_paytype').value,
+    paid: parseFloat($('b_paid').value || 0), memo: $('b_memo').value, items: items })
+  .then(function(r) { alert('采购入库单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav('purchase_list'); })
+  .catch(function(e) { alert(e.message); });
+}
+
+/* ================= 单据查询 ================= */
+async function billListPage(kind, title, bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">' + title + '</b>' +
+    ' <button class="btn" onclick="nav(\'' + kind + '_list\')">刷新</button>' +
+    ' <button class="btn gray" data-export="' + kind + '">导出Excel</button>';
+  grid.querySelector('button[data-export]').onclick = function(){ doExport(kind, title + '.xlsx'); };
+  const rows = await api('/api/' + kind);
+  const pl = kind === 'sale' ? '客户' : '供应商';
+  let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>' + pl + '</th><th>经手人</th><th>金额</th><th>已收/付</th><th>方式</th><th>操作员</th><th>录单时间</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' +
+      '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button> ' +
+      '<button class="btn green" style="padding:2px 8px;font-size:12px" data-print="' + esc(r.num) + '">打印</button> ' +
+      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删除</button></td>' +
+      '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td><td>' + esc(r.keyman) + '</td>' +
+      '<td style="text-align:right">' + r.total + '</td><td style="text-align:right">' + r.paid + '</td><td>' + esc(r.paytype) + '</td><td>' + esc(r.operator) + '</td><td>' + esc(r.makedate) + '</td></tr>';
+  });
+  grid.innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 张单据');
+  grid.querySelectorAll('button[data-view]').forEach(function(b) {
+    b.onclick = function(){ viewBill(kind, b.dataset.view); };
+  });
+  grid.querySelectorAll('button[data-print]').forEach(function(b) {
+    b.onclick = function(){ printBill(kind, b.dataset.print); };
+  });
+  grid.querySelectorAll('button[data-del]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除单据 ' + b.dataset.del + ' ?\n库存将自动回冲!')) return;
+      api('/api/' + kind + '/' + b.dataset.del, 'DELETE').then(function(){ nav(kind + '_list'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+async function viewBill(kind, num) {
+  const d = await api('/api/' + kind + '/' + num);
+  const head = d.head;
+  let h = '<h3>单据 ' + num + '</h3><div class="billhead"><label>日期</label><span>' + esc(head.mdate) + '</span>' +
+    '<label>' + (kind === 'sale' ? '客户' : '供应商') + '</label><span>' + esc(kind === 'sale' ? head.customer : head.supplier) + '</span>' +
+    '<label>金额</label><span>' + head.total + '</span><label>已收/付</label><span>' + head.paid + '</span></div>' +
+    '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th><th>单位</th></tr>';
+  d.items.forEach(function(it) {
+    h += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td style="text-align:right">' + it.total + '</td><td>' + esc(it.unit || '') + '</td></tr>';
+  });
+  h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
+  dlgOpen(h);
+}
+
+/* ================= 退货/收付款 ================= */
+async function returnPage(kind, title, bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const [partners,products] = await Promise.all([apiGet('/api/suppliers'),apiGet('/api/products')]);
+  const items = [];
+  bar.innerHTML = '<b>采购退货单</b><button class="btn green" id="ret_save">保存</button><button class="btn" id="ret_reset">重置</button>';
+  grid.innerHTML = `<div><b>采购退货单</b><label>退货日期</label><input id="b_date" type="date" value="${new Date().toISOString().slice(0,10)}"></div>
+    <div><label>供应商</label><input id="b_partner" list="retlist" placeholder="选择供应商">
+    <label>退货仓库</label><select id="be_wid">${WAREHOUSES.map(w=>`<option value="${w.id}">${esc(w.name)}</option>`).join('')}</select>
+    <label>备注</label><input id="b_memo" placeholder="选填"></div>` + entryForms.detail('ret') +
+    `<datalist id="retlist">${partners.map(p=>`<option value="${esc(p.name)}"></option>`).join('')}</datalist>`;
+  function render() { entryForms.lines('ret',items,render); }
+  function add(p) {
+    items.push({pid:p.id,pcode:p.code,pname:p.name,unit:p.unit,spec:p.spec,qty:Number($('be_qty').value),price:p.price_in||0});
+    render();
+    $('be_quick').value='';
+    $('be_quick').focus();
+  }
+  function search() {
+    const kw=$('be_quick').value.trim().toLowerCase();
+    const hits=products.filter(p=>[p.code,p.pym,p.barcode,p.name].some(v=>String(v||'').toLowerCase().includes(kw)));
+    if (!hits.length) return alert('未找到商品');
+    if (hits.length===1) return add(hits[0]);
+    pickProduct(add,hits);
+  }
+  render();
+  $('ret_reset').onclick=()=>nav(kind);
+  $('be_quick').onkeydown=e=>{ if(e.key==='Enter' && !e.isComposing) search(); };
+  $('be_addq').onclick=()=>$('be_quick').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+  $('be_pick').onclick=()=>pickProduct(add,products);
+  $('ret_save').onclick=async function() {
+    if (!items.length) return alert('请先选择商品');
+    this.disabled=true;
+    try {
+      const r=await api('/api/'+kind,'POST',{mdate:$('b_date').value,partner:$('b_partner').value.trim()||'未指定',
+        wid:Number($('be_wid').value),memo:$('b_memo').value,items:items.map(({pid,qty,price})=>({pid,qty,price}))});
+      alert('已保存! 单号: '+r.num);
+      nav('moves');
+    } catch(e) { alert(e.message); }
+    finally { this.disabled=false; }
+  };
+}
+async function payPage(kind, title, bar, grid) {
+  const today = new Date().toISOString().slice(0, 10);
+  const isPay = kind === 'payment';
+  bar.innerHTML = '<b style="color:#2b528c">' + title + '</b>';
+  grid.innerHTML = '<div style="padding:20px;max-width:500px"><div class="frm">' +
+    '<label>' + (isPay ? '客户名称' : '供应商名称') + '</label><input id="p_partner" list="plist"><datalist id="plist"></datalist>' +
+    '<label>' + (isPay ? '收款金额' : '付款金额') + '</label><input id="p_amount" type="number" step="any" value="0">' +
+    '<label>日期</label><input id="p_date" type="date" value="' + today + '">' +
+    '<label>方式</label><select id="p_way"><option>现金</option><option>银行转账</option><option>微信</option><option>支付宝</option></select>' +
+    '<label>备注</label><input id="p_memo"></div>' +
+    '<div class="dlgbtns"><button class="btn green" id="p_save">保存</button></div></div>';
+  apiGet('/api/' + (isPay ? 'customers' : 'suppliers')).then(function(rows){ const el = $('plist'); if (el) el.innerHTML = rows.map(function(s){ return '<option value="' + esc(s.name) + '">'; }).join(''); });
+  $('p_save').onclick = function() {
+    api('/api/' + kind, 'POST', { mdate: $('p_date').value, partner: $('p_partner').value.trim(),
+      amount: parseFloat($('p_amount').value || 0), way: $('p_way').value, memo: $('p_memo').value })
+    .then(function() { alert('保存成功!'); nav(isPay ? 'customers' : 'suppliers'); })
+    .catch(function(e) { alert(e.message); });
+  };
+}
+
+/* ================= 盘点/调拨 ================= */
+let CHECK_ROWS = [];
+async function checkPage(bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  bar.innerHTML = '<b style="color:#2b528c">库存盘点</b> <button class="btn gray" onclick="nav(\'check\')">重置</button>';
+  grid.innerHTML = '<div class="billhead"><label>日期</label><input id="b_date" type="date" value="' + today + '">' +
+    '<label>仓库</label><select id="b_wid">' + whOpts + '</select>' +
+    '<label>备注</label><input id="b_memo" style="width:200px">' +
+    '<button class="btn" id="load_check">载入该仓库库存</button></div>' +
+    '<div id="bill_items"></div>' +
+    '<div style="margin-top:10px;text-align:right"><button class="btn green" style="padding:9px 26px" id="save_check">提交盘点单</button></div>';
+  $('b_wid').onchange = loadCheck;
+  $('load_check').onclick = loadCheck;
+  $('save_check').onclick = function() {
+    const inputs = grid.querySelectorAll('input[data-pid]');
+    const items = [];
+    inputs.forEach(function(inp){ items.push({ pid: parseInt(inp.dataset.pid), qty: parseFloat(inp.value || 0) }); });
+    if (!items.length) { alert('无盘点数据'); return; }
+    api('/api/check', 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value), memo: $('b_memo').value, items: items })
+    .then(function(r) { alert('盘点单已提交! 单号: ' + r.num); nav('moves'); })
+    .catch(function(e) { alert(e.message); });
+  };
+  document.getElementById('bill_items').innerHTML = '<div style="padding:20px;color:#888">选好仓库后点【载入该仓库库存】</div>';
+}
+async function loadCheck() {
+  const wid = parseInt($('b_wid').value);
+  const rows = await api('/api/stock?wid=' + wid);
+  CHECK_ROWS = rows;
+  let h = '<table><tr><th>编码</th><th>名称</th><th>仓库</th><th>账面数量</th><th>实盘数量</th><th>差异</th></tr>';
+  rows.forEach(function(r, i) {
+    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.warehouse) + '</td>' +
+      '<td style="text-align:right">' + r.qty + '</td>' +
+      '<td><input type="number" step="any" value="' + r.qty + '" data-idx="' + i + '" style="width:90px" onchange="CHECK_ROWS[' + i + '].newqty=parseFloat(this.value||0);this.closest(\'tr\').querySelector(\'.diff\').textContent=(CHECK_ROWS[' + i + '].newqty-' + r.qty + ').toFixed(2)"></td>' +
+      '<td class="diff" style="text-align:right">0.00</td></tr>';
+  });
+  $('bill_items').innerHTML = h + '</table>';
+}
+let TR_ITEMS = [];
+async function _legacy_transferPage_unused(bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  bar.innerHTML = '<b style="color:#2b528c">库存调拨</b> <button class="btn gray" onclick="nav(\'transfer\')">重置</button>';
+  grid.innerHTML = '<div class="billhead"><label>日期</label><input id="b_date" type="date" value="' + today + '">' +
+    '<label>调出仓库</label><select id="b_wfrom">' + whOpts + '</select>' +
+    '<label>调入仓库</label><select id="b_wto">' + whOpts + '</select></div>' +
+    '<div style="margin-top:8px"><button class="btn green" id="add_row">添加商品行</button><button class="btn" id="pick_row">从商品列表选择</button>' +
+    '<div id="bill_items"></div>' +
+    '<div style="margin-top:10px;text-align:right"><button class="btn green" style="padding:9px 26px" id="save_bill">提交调拨单</button></div></div>';
+  TR_ITEMS = []; addTrRow();
+  $('add_row').onclick = addTrRow;
+  $('pick_row').onclick = function(){ pickProduct(function(p) {
+    const row = TR_ITEMS.find(function(x){ return !x.pid; });
+    if (row) { row.pid = p.id; row.pcode = p.code; row.pname = p.name; }
+    else TR_ITEMS.push({ pid: p.id, pcode: p.code, pname: p.name, qty: 1 });
+    renderTr();
+  }); };
+  $('save_bill').onclick = function() {
+    const items = TR_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    if (!items.length) { alert('无有效明细'); return; }
+    api('/api/transfer', 'POST', { mdate: $('b_date').value, wid_from: parseInt($('b_wfrom').value), wid_to: parseInt($('b_wto').value), items: items })
+    .then(function(r) { alert('调拨完成! 单号: ' + r.num); nav('stock'); })
+    .catch(function(e) { alert(e.message); });
+  };
+}
+function addTrRow() { TR_ITEMS.push({ pid: 0, pcode: '', pname: '', qty: 1 }); renderTr(); }
+function renderTr() {
+  const box = $('bill_items');
+  let h = '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>删除</th></tr>';
+  TR_ITEMS.forEach(function(it, i) {
+    h += '<tr>' +
+      '<td><input value="' + esc(it.pcode) + '" onchange="TR_ITEMS[' + i + '].pcode=this.value"></td>' +
+      '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="TR_ITEMS[' + i + '].pname=this.value"></td>' +
+      '<td><input type="number" step="any" value="' + it.qty + '" onchange="TR_ITEMS[' + i + '].qty=parseFloat(this.value||0)"></td>' +
+      '<td><button class="btn red" style="padding:2px 8px" onclick="TR_ITEMS.splice(' + i + ',1);renderTr()">删</button></td></tr>';
+  });
+  box.innerHTML = h + '</table>';
+}
+
+/* ================= 操作员 ================= */
+async function usersPage(bar, grid) {
+  const rows = await apiGet('/api/users');
+  bar.innerHTML = '<b style="color:#2b528c">操作员管理</b> <button class="btn green" id="add_user">增加用户</button>' +
+    ' <button class="btn" id="admin_alias">管理员别名</button>' +
+    ' <button class="btn" id="perm_all">修改权限</button>' +
+    ' <button class="btn" onclick="nav(\'users\')">刷新</button>';
+  $('add_user').onclick = function(){ editUser(0); };
+  $('admin_alias').onclick = function(){
+    const admin = rows.find(function(x){ return x.is_admin; });
+    const cur = admin ? (admin.realname || admin.username) : '管理员';
+    const nv = prompt('管理员显示别名(用于单据制单人/审核人显示)', cur);
+    if (nv === null || !nv.trim()) return;
+    if (!admin) { alert('未找到管理员账号'); return; }
+    api('/api/users/' + admin.id, 'PUT', { username: admin.username, realname: nv.trim(), is_admin: admin.is_admin, stop: admin.stop ? 1 : 0, password: '' })
+      .then(function(){ nav('users'); }).catch(function(e){ alert(e.message); });
+  };
+  $('perm_all').onclick = function(){
+    const u = rows.find(function(x){ return !x.is_admin; });
+    if (!u) { alert('没有可配置权限的普通操作员'); return; }
+    permUser(u);
+  };
+  let h = '<table><tr><th>操作</th><th>用户名</th><th>姓名</th><th>管理员</th><th>状态</th></tr>';
+  rows.forEach(function(r) {
+    const rj = JSON.stringify({ id: r.id, username: r.username, realname: r.realname, is_admin: r.is_admin, stop: r.stop, perms: r.perms });
+    h += '<tr><td>' +
+      '<button class="btn" style="padding:2px 8px;font-size:12px" data-edit="' + esc(rj) + '">改</button> ' +
+      '<button class="btn" style="padding:2px 8px;font-size:12px" data-perm="' + esc(rj) + '">权限</button> ' +
+      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + r.id + '">删</button></td>' +
+      '<td>' + esc(r.username) + '</td><td>' + esc(r.realname) + '</td><td>' + (r.is_admin ? '是' : '否') + '</td><td>' + (r.stop ? '停用' : '正常') + '</td></tr>';
+  });
+  grid.innerHTML = h + '</table>';
+  status('共 ' + rows.length + ' 个操作员');
+  grid.querySelectorAll('button[data-edit]').forEach(function(b) {
+    b.onclick = function(){ editUser(JSON.parse(b.dataset.edit)); };
+  });
+  grid.querySelectorAll('button[data-perm]').forEach(function(b) {
+    b.onclick = function(){ permUser(JSON.parse(b.dataset.perm)); };
+  });
+  grid.querySelectorAll('button[data-del]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('确定删除该操作员?')) return;
+      api('/api/users/' + b.dataset.del, 'DELETE').then(function(){ nav('users'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+function editUser(r) {
+  r = r || {};
+  dlgOpen('<h3>' + (r.id ? '修改' : '新增') + '操作员</h3><div class="frm">' +
+    '<label>用户名</label><input id="u_username" value="' + esc(r.username || '') + '">' +
+    '<label>密码</label><input id="u_password" type="password" value="" placeholder="' + (r.id ? '留空不改' : '默认123456') + '">' +
+    '<label>姓名</label><input id="u_realname" value="' + esc(r.realname || '') + '">' +
+    '<label>管理员</label><select id="u_is_admin"><option value="0"' + (r.is_admin ? '' : ' selected') + '>否</option><option value="1"' + (r.is_admin ? ' selected' : '') + '>是</option></select>' +
+    '<label>状态</label><select id="u_stop"><option value="0"' + (r.stop ? '' : ' selected') + '>正常</option><option value="1"' + (r.stop ? ' selected' : '') + '>停用</option></select>' +
+    '</div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button>' +
+    '<button class="btn green" id="u_save">保存</button></div>');
+  $('u_save').onclick = function() {
+    const body = { username: $('u_username').value.trim(), realname: $('u_realname').value.trim(),
+      is_admin: parseInt($('u_is_admin').value), stop: parseInt($('u_stop').value) };
+    if ($('u_password').value) body.password = $('u_password').value;
+    const req = r.id ? api('/api/users/' + r.id, 'PUT', body) : api('/api/users', 'POST', body);
+    req.then(function() { dlgClose(); nav('users'); }).catch(function(e) { alert(e.message); });
+  };
+}
+function permUser(r) {
+  const MODULES = [['products','商品资料/仓库'],['customers','客户资料'],['suppliers','供应商资料'],['purchase','采购管理'],['sale','销售管理'],['stock','库存管理'],['reports','报表中心'],['export','Excel导出'],['templates','打印模板设计']];
+  let perms = {};
+  try { perms = r.perms ? JSON.parse(r.perms) : {}; } catch(e) {}
+  let h = '<h3>操作员权限: ' + esc(r.realname || r.username) + '</h3>' +
+    '<div style="margin-bottom:6px"><label><input type="checkbox" id="perm_allchk"> 全选权限</label></div>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:13px">';
+  MODULES.forEach(function(m) {
+    const on = perms[m[0]] !== false;
+    h += '<label><input type="checkbox" class="permchk" data-k="' + m[0] + '"' + (on ? ' checked' : '') + '> ' + m[1] + '</label>';
+  });
+  h += '</div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button>' +
+    '<button class="btn green" id="perm_save">保存</button></div>';
+  dlgOpen(h);
+  $('perm_allchk').onchange = function() {
+    const on = $('perm_allchk').checked;
+    document.querySelectorAll('.permchk').forEach(function(chk){ chk.checked = on; });
+  };
+  $('perm_save').onclick = function() {
+    const perms = {};
+    document.querySelectorAll('.permchk').forEach(function(chk){ perms[chk.dataset.k] = chk.checked; });
+    api('/api/users/' + r.id + '/perms', 'PUT', { perms: perms })
+      .then(function() { dlgClose(); nav('users'); })
+      .catch(function(e) { alert(e.message); });
+  };
+}
+
+/* ================= 报表 ================= */
+async function reportPage(kind, title, bar, grid) {
+  const today = new Date().toISOString().slice(0, 10);
+  const monthStart = today.slice(0, 8) + '01';
+  const REPORT_API = { r_sales: 'sales_summary', r_rank: 'product_rank', r_profit: 'profit', r_inventory: 'inventory_summary' };
+  const apiKind = REPORT_API[kind];
+  bar.innerHTML = '<b style="color:#2b528c">' + title + '</b>' +
+    ' <label style="font-size:13px">从</label><input id="r_d1" type="date" value="' + monthStart + '">' +
+    ' <label style="font-size:13px">至</label><input id="r_d2" type="date" value="' + today + '">' +
+    ' <button class="btn" id="r_q">查询</button>' +
+    ' <button class="btn gray" id="r_e">导出Excel</button>';
+  $('r_q').onclick = function(){ loadReport(apiKind, title); };
+  $('r_e').onclick = function(){ reportExportCSV(title); };
+  await loadReport(apiKind, title);
+}
+function reportExportCSV(title) {
+  const tbl = document.querySelector('#grid table');
+  if (!tbl) { alert('当前无数据可导出'); return; }
+  const rows = Array.from(tbl.querySelectorAll('tr')).map(function(tr){
+    return Array.from(tr.querySelectorAll('th,td')).map(function(td){ return '"' + (td.innerText||'').replace(/"/g,'""') + '"'; }).join(',');
+  });
+  const csv = '\ufeff' + rows.join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = title + '.csv';
+  a.click();
+  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
+}
+async function loadReport(kind, title) {
+  const d1 = $('r_d1').value, d2 = $('r_d2').value;
+  const rows = await api('/api/report/' + kind + '?d1=' + d1 + '&d2=' + d2);
+  const grid = $('grid');
+  if (kind === 'sales_summary') {
+    let h = '<table><tr><th>日期</th><th>单据数</th><th>销售额</th><th>已收</th><th>欠款</th></tr>';
+    let ta = 0;
+    rows.forEach(function(r){ h += '<tr><td>' + r.mdate + '</td><td>' + r.bills + '</td><td style="text-align:right">' + r.amount + '</td><td style="text-align:right">' + r.paid + '</td><td style="text-align:right">' + r.owe + '</td></tr>'; ta += r.amount; });
+    grid.innerHTML = h + '</table>'; status('合计销售额: ' + ta.toFixed(2));
+  } else if (kind === 'rank' || kind === 'product_rank') {
+    let h = '<table><tr><th>排名</th><th>编码</th><th>商品</th><th>销量</th><th>销售额</th></tr>';
+    rows.forEach(function(r, i){ h += '<tr><td>' + (i + 1) + '</td><td>' + esc(r.pcode) + '</td><td>' + esc(r.pname) + '</td><td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.amount + '</td></tr>'; });
+    grid.innerHTML = h + '</table>'; status('共 ' + rows.length + ' 个商品');
+  } else if (kind === 'profit') {
+    let h = '<table><tr><th>日期</th><th>商品</th><th>数量</th><th>售价</th><th>销售额</th><th>成本单价</th><th>成本</th><th>利润</th></tr>';
+    let tp = 0, ts = 0;
+    rows.forEach(function(r){ h += '<tr><td>' + r.mdate + '</td><td>' + esc(r.pname) + '</td><td>' + r.qty + '</td><td>' + r.price + '</td><td style="text-align:right">' + r.total + '</td><td style="text-align:right">' + r.price_in + '</td><td style="text-align:right">' + r.cost + '</td><td style="text-align:right;color:' + (r.profit >= 0 ? '#27863f' : '#c0392b') + '">' + r.profit + '</td></tr>'; tp += r.profit; ts += r.total; });
+    grid.innerHTML = h + '</table>'; status('销售额: ' + ts.toFixed(2) + ' | 利润合计: ' + tp.toFixed(2));
+  } else if (kind === 'inventory_summary') {
+    let h = '<table><tr><th>编码</th><th>商品</th><th>分类</th><th>单位</th><th>采购数</th><th>销售数</th><th>库存数</th><th>库存金额</th></tr>';
+    let ta = 0;
+    rows.forEach(function(r){ h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.sort) + '</td><td>' + esc(r.unit) + '</td><td style="text-align:right">' + r.bought + '</td><td style="text-align:right">' + r.sold + '</td><td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.amount + '</td></tr>'; ta += r.amount; });
+    grid.innerHTML = h + '</table>'; status('库存金额合计: ' + ta.toFixed(2));
+  }
+}
+async function custAccPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">客户对账单</b>' +
+    ' <input id="acc_customer" list="acc_custlist" placeholder="输入或选择客户" style="width:200px"><datalist id="acc_custlist"></datalist>' +
+    ' <button class="btn" id="acc_q">查询</button>' +
+    ' <button class="btn gray" id="acc_e">导出Excel</button>';
+  apiGet('/api/customers').then(function(rows){
+    const el = $('acc_custlist'); if (el) el.innerHTML = rows.map(function(c2){ return '<option value="' + esc(c2.name) + '">'; }).join('');
+  });
+  $('acc_q').onclick = loadAcc;
+  $('acc_e').onclick = function() {
+    window.open('/api/export/customer_account?token=' + encodeURIComponent(TOKEN) + '&customer=' + encodeURIComponent($('acc_customer').value.trim()), '_blank');
+  };
+  grid.innerHTML = '<div style="padding:20px;color:#888">输入客户名称后查询</div>';
+}
+async function loadAcc() {
+  const customer = $('acc_customer').value.trim();
+  if (!customer) return;
+  const r = await api('/api/report/customer_account?customer=' + encodeURIComponent(customer));
+  let h = '<table><tr><th>日期</th><th>单号</th><th>客户</th><th>金额</th><th>已收</th><th>欠款</th><th>方式</th><th>经手人</th></tr>';
+  r.rows.forEach(function(x) {
+    h += '<tr><td>' + x.mdate + '</td><td>' + esc(x.num) + '</td><td>' + esc(x.customer) + '</td><td style="text-align:right">' + x.total + '</td><td style="text-align:right">' + x.paid + '</td><td style="text-align:right">' + x.owe + '</td><td>' + esc(x.paytype) + '</td><td>' + esc(x.keyman) + '</td></tr>';
+  });
+  $('grid').innerHTML = h + '</table>';
+  status('客户 ' + customer + ' | 销售额: ' + r.total.toFixed(2) + ' | 已收: ' + r.paid.toFixed(2) + ' | 欠款: ' + r.owe.toFixed(2));
+}
+
+/* ================= 迁移 ================= */
+async function migratePage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">从易特 jxc 数据库迁移</b>';
+  grid.innerHTML = '<div style="padding:20px;max-width:540px">' +
+    '<div style="padding:10px;background:#eef4fb;border-radius:4px;margin-bottom:12px;font-size:13px;color:#2b528c">' +
+    '自动连接易特的 SQL Server 库(127.0.0.1,8888), 把商品/客户/供应商资料导入本系统。<br>已存在的自动跳过, 可重复执行。易特服务端需处于运行状态。</div>' +
+    '<div class="frm">' +
+    '<label>服务器</label><input id="m_server" value="127.0.0.1,8888">' +
+    '<label>数据库</label><input id="m_db" value="jxc">' +
+    '<label>用户</label><input id="m_user" value="sa">' +
+    '<label>密码</label><input id="m_pass" type="password" value="Yitesoft@#88$&Diy"></div>' +
+    '<div style="margin-top:10px;font-size:13px">' +
+    '<label><input type="checkbox" id="m_products" checked> 商品资料</label>' +
+    '<label style="margin-left:16px"><input type="checkbox" id="m_customers" checked> 客户</label>' +
+    '<label style="margin-left:16px"><input type="checkbox" id="m_suppliers" checked> 供应商</label></div>' +
+    '<div class="dlgbtns"><button class="btn green" id="m_go">开始迁移</button></div>' +
+    '<div id="m_result" style="margin-top:14px;font-size:14px;color:#27863f"></div></div>';
+  $('m_go').onclick = function() {
+    api('/api/migrate', 'POST', {
+      server: $('m_server').value, database: $('m_db').value, user: $('m_user').value, password: $('m_pass').value,
+      what: [$('m_products').checked ? 'products' : null, $('m_customers').checked ? 'customers' : null, $('m_suppliers').checked ? 'suppliers' : null].filter(Boolean)
+    }).then(function(r) {
+      $('m_result').textContent = '迁移完成: ' + Object.keys(r.stats).map(function(k2){ return k2 + ' ' + r.stats[k2] + ' 条'; }).join(', ');
+    }).catch(function(e) { $('m_result').textContent = '失败: ' + e.message; });
+  };
+}
+
+/* ================= 导出 ================= */
+function exportAllPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">一键导出Excel</b> <span style="font-size:12px;color:#888">全部模块数据导出, 无任何限制</span>';
+  const mods = [['products','商品资料'],['stock','库存查询'],['customers','客户资料'],['suppliers','供应商资料'],['sale','销售出库单'],['purchase','采购入库单'],['moves','库存流水'],['inventory_summary','进销存汇总'],['sales_summary','销售日报表']];
+  let h = '<div style="padding:30px">';
+  mods.forEach(function(m) {
+    h += '<div style="display:flex;justify-content:space-between;align-items:center;padding:14px;border-bottom:1px solid #eee"><b>' + m[1] + '</b>' +
+      '<button class="btn" data-export="' + m[0] + '" data-fn="' + m[1] + '.xlsx">导出 Excel</button></div>';
+  });
+  grid.innerHTML = h + '</div>';
+  grid.querySelectorAll('button[data-export]').forEach(function(b) {
+    b.onclick = function(){ doExport(b.dataset.export, b.dataset.fn); };
+  });
+}
+function doExport(table, filename) {
+  window.open('/api/export/' + table + '?token=' + encodeURIComponent(TOKEN), '_blank');
+}
+
+/* ================= 启动 ================= */
+if (localStorage.getItem('jxc_style') === 'et') document.body.classList.add('et');
+async function loadWarehouses() {
+  if (ME && !ME.is_admin && ME.perms?.products === false) return [];
+  try { WAREHOUSES = await apiGet('/api/warehouses'); } catch(e) {}
+  return WAREHOUSES;
+}
+</script>
+<script src="/static/vendor/vue.global.prod.js"></script>
+<script src="/static/vendor/element-plus.full.min.js"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js"></script>
+<script src="/static/printx.js?v=2.4.1"></script>
+<script src="/static/reporttpl.js?v=2.4.3"></script>
+<script src="/static/forms.js?v=263"></script>
+<script src="/static/vue_prod.js?v=263"></script>
+<script src="/static/vue_bill.js?v=262"></script>
+<script src="/static/vue_stock.js?v=263"></script>
+<script src="/static/vue_report.js?v=263"></script>
+<script src="/static/vue_query.js?v=270"></script>
+<script src="/static/vue_biz.js?v=20261117"></script>
+<script src="/static/vue_menu.js?v=262"></script>
+<script src="/static/vue_warehouse.js?v=20261119e"></script>
+<script src="/static/vue_crud.js?v=263"></script>
+<script src="/static/vue_bom_pages.js?v=20261119f"></script>
+<script src="/static/vue_settings.js?v=263"></script>
+<script src="/static/vue_users.js?v=20261119k"></script>
+<script src="/static/vue_invoice.js?v=262"></script>
+<script src="/static/vue_page_shell.js?v=262"></script>
+<script src="/static/workspace.js?v=263"></script>
+<script>
+/* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
+if (TOKEN) {
+  fetch('/api/userprefs', { headers: { 'Authorization': 'Bearer ' + TOKEN } }).then(function(r) {
+    if (r.ok) showMain(); else showLogin();
+  }).catch(showLogin);
+} else showLogin();
+</script>
+<script>
+(function(){try{fetch('/api/version').then(r=>r.json()).then(d=>{var e=document.getElementById('verTag');if(e)e.textContent='v'+d.version;document.title='进销存管理系统 v'+d.version;});}catch(e){}})();
+</script>
+</body>
+</html>

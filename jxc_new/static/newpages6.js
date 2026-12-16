@@ -1,0 +1,392 @@
+/* ================= 批次5: 系统管理补全 ================= */
+
+/* ---- 部门人员设置 ---- */
+async function deptPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">部门人员设置</b> <button class="btn" onclick="nav(\'dept\')">刷新</button>';
+  const depts = await api('/api/departments');
+  const staff = await api('/api/staff');
+  const deptOpts = depts.map(function(d){ return '<option value="' + d.id + '">' + esc(d.name) + '</option>'; }).join('');
+  grid.innerHTML = '<div style="display:flex;gap:16px;padding:12px;align-items:flex-start">' +
+    '<div style="width:220px"><b style="color:#2b528c">部门</b>' +
+    '<div style="display:flex;gap:6px;margin:8px 0"><input id="dept_name" placeholder="部门名" style="flex:1"><button class="btn green" id="dept_add">加</button></div>' +
+    '<table><tr><th>部门</th><th>操作</th></tr>' +
+    depts.map(function(d){ return '<tr><td>' + esc(d.name) + '</td><td><button class="btn" style="padding:1px 6px;font-size:11px" data-dedit="' + d.id + '" data-dname="' + esc(d.name) + '">改</button> <button class="btn red" style="padding:1px 6px;font-size:11px" data-did="' + d.id + '">删</button></td></tr>'; }).join('') +
+    '</table></div>' +
+    '<div style="flex:1"><b style="color:#2b528c">人员</b>' +
+    '<div class="frm" style="grid-template-columns:auto 1fr auto 1fr auto 1fr auto;max-width:760px;margin:8px 0">' +
+    '<input id="st_name" placeholder="姓名">' +
+    '<select id="st_dept"><option value="0">未分配</option>' + deptOpts + '</select>' +
+    '<input id="st_pos" placeholder="职务">' +
+    '<input id="st_phone" placeholder="电话">' +
+    '<input id="st_sex" placeholder="性别" style="width:60px">' +
+    '<input id="st_qq" placeholder="QQ" style="width:80px">' +
+    '<input id="st_idcard" placeholder="身份证" style="width:130px">' +
+    '<button class="btn green" id="st_add">添加</button></div>' +
+    '<table><tr><th>姓名</th><th>部门</th><th>职务</th><th>电话</th><th>性别</th><th>QQ</th><th>身份证</th><th>操作</th></tr>' +
+    staff.map(function(s){ return '<tr><td>' + esc(s.name) + '</td><td>' + esc(s.dept || '') + '</td><td>' + esc(s.position) + '</td><td>' + esc(s.phone) + '</td><td>' + esc(s.sex || '') + '</td><td>' + esc(s.qq || '') + '</td><td>' + esc(s.idcard || '') + '</td>' +
+      '<td><button class="btn" style="padding:1px 6px;font-size:11px" data-sedit="' + s.id + '">改</button> <button class="btn red" style="padding:1px 6px;font-size:11px" data-sid="' + s.id + '">删</button></td></tr>'; }).join('') +
+    '</table></div></div>';
+  $('dept_add').onclick = function() {
+    if (!$('dept_name').value.trim()) { alert('请输入部门名称'); return; }
+    api('/api/departments', 'POST', { name: $('dept_name').value.trim() }).then(function(){ nav('dept'); }).catch(function(e){ alert(e.message); });
+  };
+  $('st_add').onclick = function() {
+    if (!$('st_name').value.trim()) { alert('请输入人员姓名'); return; }
+    api('/api/staff', 'POST', { name: $('st_name').value.trim(), dept_id: parseInt($('st_dept').value || 0),
+      position: $('st_pos').value, phone: $('st_phone').value, sex: $('st_sex').value,
+      qq: $('st_qq').value, idcard: $('st_idcard').value, inservice: 1 }).then(function(){ nav('dept'); }).catch(function(e){ alert(e.message); });
+  };
+  grid.querySelectorAll('button[data-dedit]').forEach(function(b) {
+    b.onclick = function() {
+      const did = parseInt(b.dataset.dedit);
+      const d = depts.find(function(x){ return x.id === did; });
+      if (!d) return;
+      dlgOpen('<h3>修改部门</h3><div class="frm">' +
+        '<label>部门名称</label><input id="de_name" value="' + esc(d.name) + '"></div>' +
+        '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="de_save">保存</button></div>');
+      $('de_save').onclick = function() {
+        const name = $('de_name').value.trim();
+        if (!name) { alert('请输入部门名称'); return; }
+        api('/api/departments/' + did, 'PUT', { name: name }).then(function(){ dlgClose(); nav('dept'); }).catch(function(e){ alert(e.message); });
+      };
+    };
+  });
+  grid.querySelectorAll('button[data-sedit]').forEach(function(b) {
+    b.onclick = function() {
+      const sid = parseInt(b.dataset.sedit);
+      const s = staff.find(function(x){ return x.id === sid; });
+      if (!s) return;
+      const opts = '<option value="0">未分配</option>' + depts.map(function(d){ return '<option value="' + d.id + '"' + (d.id === s.dept_id ? ' selected' : '') + '>' + esc(d.name) + '</option>'; }).join('');
+      dlgOpen('<h3>修改人员</h3><div class="frm">' +
+        '<label>姓名</label><input id="se_name" value="' + esc(s.name) + '">' +
+        '<label>部门</label><select id="se_dept">' + opts + '</select>' +
+        '<label>职务</label><input id="se_pos" value="' + esc(s.position || '') + '">' +
+        '<label>电话</label><input id="se_phone" value="' + esc(s.phone || '') + '">' +
+        '<label>性别</label><input id="se_sex" value="' + esc(s.sex || '') + '">' +
+        '<label>QQ</label><input id="se_qq" value="' + esc(s.qq || '') + '">' +
+        '<label>身份证</label><input id="se_idcard" value="' + esc(s.idcard || '') + '">' +
+        '<label>状态</label><select id="se_stop"><option value="0"' + (s.stop ? '' : ' selected') + '>正常</option><option value="1"' + (s.stop ? ' selected' : '') + '>停用</option></select></div>' +
+        '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="se_save">保存</button></div>');
+      $('se_save').onclick = function() {
+        const name = $('se_name').value.trim();
+        if (!name) { alert('请输入人员姓名'); return; }
+        const body = { name: name, dept_id: parseInt($('se_dept').value || 0), position: $('se_pos').value, phone: $('se_phone').value,
+          sex: $('se_sex').value, qq: $('se_qq').value, idcard: $('se_idcard').value, stop: parseInt($('se_stop').value),
+          born: s.born || '', email: s.email || '', addr: s.addr || '', ticheng: s.ticheng || 0, inservice: s.inservice ? 1 : 0 };
+        api('/api/staff/' + sid, 'PUT', body).then(function(){ dlgClose(); nav('dept'); }).catch(function(e){ alert(e.message); });
+      };
+    };
+  });
+  grid.querySelectorAll('button[data-did]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除该部门?')) return;
+      api('/api/departments/' + b.dataset.did, 'DELETE').then(function(){ nav('dept'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+  grid.querySelectorAll('button[data-sid]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除该人员?')) return;
+      api('/api/staff/' + b.dataset.sid, 'DELETE').then(function(){ nav('dept'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+
+/* ---- 综合信息设置 / 个性化设置 / 快递设置 (键值设置) ---- */
+const SYS_CFG_PAGES = {
+  general: ['综合信息设置', [
+    ['sys_bill_prefix_sale', '销售单号前缀'], ['sys_bill_prefix_purchase', '采购单号前缀'],
+    ['sys_print_copies', '打印份数'], ['sys_bill_rows', '单据默认行数'],
+    ['sys_auto_pym', '自动拼音码(1开/0关)'], ['sys_warn_days', '库存预警天数']
+  ]],
+  personal: ['个性化设置', [
+    ['ui_theme', '主题色(蓝/绿/紫)'], ['ui_default_wid', '默认仓库ID']
+  ]],
+  express: ['快递设置', [
+    ['express_list', '快递公司(逗号分隔)']
+  ]]
+};
+
+async function personalCfgPage(bar, grid) {
+  const cur = await api('/api/sysconfig');
+  var tabs = [];
+  try { tabs = JSON.parse(cur.ui_home_tabs || '[]'); } catch (e) { tabs = []; }
+  if (!Array.isArray(tabs)) tabs = [];
+  const seen = {};
+  const pages = [];
+  document.querySelectorAll('#menu .item[data-pg], #menubar .item[data-pg]').forEach(function(el) {
+    const pg = el.dataset.pg;
+    if (pg && !seen[pg]) { seen[pg] = 1; pages.push([pg, el.textContent.trim()]); }
+  });
+  bar.innerHTML = '<b style="color:#2b528c">个性化设置</b>';
+  var h = '<div style="padding:16px;max-width:850px">' +
+    '<div class="frm" style="grid-template-columns:130px 220px;gap:8px 12px;margin-bottom:14px">' +
+    '<label>主题色(蓝/绿/紫)</label><input id="pc_theme" value="' + esc(cur.ui_theme || '') + '">' +
+    '<label>默认仓库ID</label><input id="pc_wid" value="' + esc(cur.ui_default_wid || '') + '">' +
+    '</div>' +
+    '<div style="font-size:14px;font-weight:bold;margin-bottom:6px">登录后默认打开的标签页</div>' +
+    '<div style="font-size:12px;color:#888;margin-bottom:10px">勾选多个页面，登录后自动打开这些标签；不勾选则默认打开产品资料。</div>' +
+    '<div id="pc_tabs" style="max-height:360px;overflow:auto;border:1px solid #dce3ec;border-radius:6px;padding:8px;display:grid;grid-template-columns:repeat(3,1fr);gap:6px 12px">';
+  pages.forEach(function(p) {
+    h += '<label style="font-size:13px;white-space:nowrap"><input type="checkbox" class="pc-tab" value="' + esc(p[0]) + '"' + (tabs.indexOf(p[0]) >= 0 ? ' checked' : '') + '> ' + esc(p[1]) + '</label>';
+  });
+  h += '</div><div class="dlgbtns" style="margin-top:14px"><button class="btn" id="pc_all">全选</button><button class="btn gray" id="pc_none">清空</button><button class="btn green" id="pc_save">保存设置</button></div></div>';
+  grid.innerHTML = h;
+  $('pc_all').onclick = function(){ document.querySelectorAll('.pc-tab').forEach(function(x){ x.checked = true; }); };
+  $('pc_none').onclick = function(){ document.querySelectorAll('.pc-tab').forEach(function(x){ x.checked = false; }); };
+  $('pc_save').onclick = function() {
+    const selected = [];
+    document.querySelectorAll('.pc-tab:checked').forEach(function(x){ selected.push(x.value); });
+    api('/api/sysconfig', 'POST', { kv: { ui_theme: $('pc_theme').value, ui_default_wid: $('pc_wid').value, ui_home_tabs: JSON.stringify(selected) } })
+      .then(function(){ alert('已保存，下次登录将按设置打开标签页'); })
+      .catch(function(e){ alert(e.message); });
+  };
+  status('个性化设置 — 可配置登录默认标签页');
+}
+
+async function syscfgPage(kind, bar, grid) {
+  if (kind === 'personal') return personalCfgPage(bar, grid);
+  const info = SYS_CFG_PAGES[kind];
+  bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '</b>';
+  const cur = await api('/api/sysconfig');
+  let h = '<div style="padding:16px;max-width:520px"><div class="frm">';
+  info[1].forEach(function(f) {
+    h += '<label>' + f[1] + '</label><input id="cfg_' + f[0] + '" value="' + esc(cur[f[0]] || '') + '" placeholder="未设置">';
+  });
+  h += '</div><div class="dlgbtns"><button class="btn green" id="cfg_save">保存</button></div>';
+  if (kind === 'express') {
+    h += '<div style="margin-top:14px;font-size:13px;color:#888">示例: 顺丰,中通,圆通,申通,韵达,京东</div>';
+  }
+  h += '</div>';
+  grid.innerHTML = h;
+  $('cfg_save').onclick = function() {
+    const kv = {};
+    info[1].forEach(function(f) { kv[f[0]] = $('cfg_' + f[0]).value; });
+    api('/api/sysconfig', 'POST', { kv: kv }).then(function(){ alert('已保存'); }).catch(function(e){ alert(e.message); });
+  };
+}
+
+/* ---- 数据备份 ---- */
+async function backupPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">数据备份</b>' +
+    ' <button class="btn green" id="bk_now">立即全库备份</button>' +
+    ' <button class="btn" onclick="nav(\'backup\')">刷新</button>' +
+    ' <span style="font-size:12px;color:#888">PostgreSQL 全库备份，可下载后在新建容器中恢复</span>';
+  $('bk_now').onclick = function() {
+    if (!confirm('确认立即生成全库备份?')) return;
+    api('/api/backup', 'POST').then(function(r) {
+      alert('全库备份完成!\n文件: ' + r.file + '\n大小: ' + (r.size / 1024).toFixed(0) + ' KB');
+      nav('backup');
+    }).catch(function(e) { alert(e.message); });
+  };
+  const cfg = await api('/api/backup/config');
+  const rows = await api('/api/backups');
+  let h = '<div style="padding:12px;max-width:1100px">' +
+    '<div class="frm" style="grid-template-columns:auto 90px auto 90px auto 90px auto;align-items:center;margin-bottom:12px">' +
+    '<label>每日备份时间(小时)</label><input id="bk_hour" type="number" min="0" max="23" value="' + cfg.hour + '">' +
+    '<label>保留天数</label><input id="bk_days" type="number" min="0" value="' + cfg.keep_days + '">' +
+    '<label>最大文件数</label><input id="bk_max" type="number" min="0" value="' + cfg.max_files + '">' +
+    '<button class="btn green" id="bk_cfg">保存设置</button></div>' +
+    '<div style="margin:8px 0;color:#666;font-size:12px">保留天数=3/7/X，0 表示不按天数清理；最大文件数=3/7/X，0 表示不按数量清理。</div>' +
+    '<div style="margin:10px 0;padding:8px;background:#f5f8fc;border:1px solid #dbe6f3;border-radius:4px">' +
+    '<input type="file" id="bk_file" accept=".gz,.sql,.db"> <button class="btn" id="bk_restore">导入恢复</button>' +
+    ' <span style="font-size:12px;color:#888">恢复会覆盖当前数据库，确认文本：RESTORE</span></div>' +
+    '<table><tr><th>备份文件</th><th>大小</th><th>时间</th><th>格式</th><th>操作</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' + esc(r.name) + '</td><td style="text-align:right">' + (r.size / 1024).toFixed(0) + ' KB</td>' +
+      '<td>' + (r.mtime ? new Date(r.mtime * 1000).toLocaleString() : '-') + '</td><td>' + esc(r.format || '') + '</td>' +
+      '<td><a class="btn" style="padding:2px 8px;font-size:12px;text-decoration:none" href="/api/backup/' + encodeURIComponent(r.name) + '/download?token=' + encodeURIComponent(TOKEN) + '">下载</a> ' +
+      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.name) + '">删</button></td></tr>';
+  });
+  h += '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无备份</div>') + '</div>';
+  grid.innerHTML = h;
+  status('共 ' + rows.length + ' 个备份');
+  $('bk_cfg').onclick = function() {
+    const hour = parseInt($('bk_hour').value || 0);
+    const days = parseInt($('bk_days').value || 0);
+    const max = parseInt($('bk_max').value || 0);
+    if (hour < 0 || hour > 23) { alert('备份小时必须在 0-23'); return; }
+    if (days < 0 || max < 0) { alert('保留天数/文件数不能为负数'); return; }
+    api('/api/backup/config', 'POST', { hour: hour, keep_days: days, max_files: max }).then(function() {
+      alert('备份设置已保存'); nav('backup');
+    }).catch(function(e) { alert(e.message); });
+  };
+  $('bk_restore').onclick = function() {
+    const f = $('bk_file').files[0];
+    if (!f) { alert('请选择备份文件'); return; }
+    if (!confirm('将用备份文件覆盖当前数据库，确认继续?')) return;
+    const fd = new FormData(); fd.append('file', f); fd.append('confirm', 'RESTORE');
+    fetch('/api/backup/restore?token=' + encodeURIComponent(TOKEN), { method: 'POST', body: fd })
+      .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(d.detail || '恢复失败'); return d; }); })
+      .then(function(d) { alert('恢复完成\n文件: ' + d.file); nav('backup'); })
+      .catch(function(e) { alert('恢复失败: ' + e.message); });
+  };
+  grid.querySelectorAll('button[data-del]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除备份 ' + b.dataset.del + ' ?')) return;
+      api('/api/backup/' + encodeURIComponent(b.dataset.del), 'DELETE').then(function(){ nav('backup'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+
+/* ---- 系统日志 ---- */
+async function syslogPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">系统日志</b>' +
+    ' <input id="sl_user" placeholder="操作员(可空)" style="width:140px">' +
+    ' <input id="sl_action" placeholder="操作类型(可空)" style="width:140px">' +
+    ' <button class="btn" id="sl_q">查询</button>' +
+    ' <button class="btn" onclick="nav(\'syslog\')">刷新</button>';
+  $('sl_q').onclick = loadSL;
+  await loadSL();
+  function loadSL() {
+    api('/api/syslog?username=' + encodeURIComponent($('sl_user').value.trim()) +
+        '&action=' + encodeURIComponent($('sl_action').value.trim())).then(function(rows) {
+      let h = '<table><tr><th>时间</th><th>操作员</th><th>操作</th><th>详情</th></tr>';
+      rows.forEach(function(r) {
+        h += '<tr><td>' + esc(r.mdate) + '</td><td>' + esc(r.username) + '</td><td>' + esc(r.action) + '</td><td>' + esc(r.detail) + '</td></tr>';
+      });
+      grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无日志</div>');
+      status('共 ' + rows.length + ' 条(最多显示500)');
+    });
+  }
+}
+
+/* ---- 系统初始化 ---- */
+async function initPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#c0392b">系统初始化</b> <span style="font-size:12px;color:#c0392b">危险操作! 清空数据前请先备份!</span>';
+  grid.innerHTML = '<div style="padding:16px;max-width:560px">' +
+    '<div style="padding:12px;background:#fdeaea;border:1px solid #c0392b;border-radius:4px;color:#c0392b;font-size:13px;margin-bottom:12px">' +
+    '此操作不可恢复! 执行前强烈建议先到【数据备份】备份一次。</div>' +
+    '<div style="font-size:13px;line-height:2">' +
+    '<label><input type="checkbox" id="in_bills" checked> 清空全部单据(销售/采购/订单/报价/盘点/调拨/报损溢/委外/收付款/发票/收支)</label><br>' +
+    '<label><input type="checkbox" id="in_stock" checked> 清空库存及流水</label><br>' +
+    '<label><input type="checkbox" id="in_products"> 清空商品资料(含BOM/协议价)</label><br>' +
+    '<label><input type="checkbox" id="in_partners"> 清空客户/供应商资料</label></div>' +
+    '<div style="margin-top:12px;font-size:13px">输入 <b>RESET</b> 确认: <input id="in_confirm" style="width:120px"></div>' +
+    '<div class="dlgbtns"><button class="btn red" id="in_go">执行初始化</button></div></div>';
+  $('in_go').onclick = function() {
+    if ($('in_confirm').value !== 'RESET') { alert('请输入 RESET 确认'); return; }
+    api('/api/init_data', 'POST', { confirm: 'RESET',
+      clear_bills: $('in_bills').checked ? 1 : 0, clear_stock: $('in_stock').checked ? 1 : 0,
+      clear_products: $('in_products').checked ? 1 : 0, clear_partners: $('in_partners').checked ? 1 : 0 })
+    .then(function(r) { alert('初始化完成, 已清空: ' + r.cleared.join(', ')); })
+    .catch(function(e) { alert(e.message); });
+  };
+}
+
+/* ---- 数据导入(CSV) ---- */
+async function importPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">数据导入</b> <span style="font-size:12px;color:#888">支持CSV文件(用Excel另存为CSV即可), 首行为表头, 已存在自动跳过</span>';
+  grid.innerHTML = '<div style="padding:16px;max-width:640px">' +
+    '<div class="frm">' +
+    '<label>导入类型</label><select id="im_kind"><option value="products">商品资料</option><option value="customers">客户资料</option><option value="suppliers">供应商资料</option></select>' +
+    '<label>CSV文件</label><input type="file" id="im_file" accept=".csv,.txt"></div>' +
+    '<div style="margin-top:10px;font-size:13px;color:#2b528c">商品CSV列: 编码,名称,拼音码,分类,规格,单位,进价,售价<br>' +
+    '客户/供应商CSV列: 名称,全称,联系人,电话,手机,地址</div>' +
+    '<div class="dlgbtns"><button class="btn green" id="im_go">开始导入</button></div>' +
+    '<div id="im_result" style="margin-top:12px;color:#27863f"></div></div>';
+  $('im_go').onclick = function() {
+    const f = $('im_file').files[0];
+    if (!f) { alert('请选择CSV文件'); return; }
+    const reader = new FileReader();
+    reader.onload = function() {
+      const text = reader.result;
+      const lines = text.split(/\r?\n/).filter(function(l){ return l.trim(); });
+      if (lines.length < 2) { alert('文件为空或只有表头'); return; }
+      const header = lines[0].split(',').map(function(s){ return s.trim(); });
+      const FIELD_MAP = {
+        products: ['code', 'name', 'pym', 'sort', 'spec', 'unit', 'price_in', 'price_sale'],
+        customers: ['name', 'allname', 'person', 'phone', 'mobile', 'address'],
+        suppliers: ['name', 'allname', 'person', 'phone', 'mobile', 'address']
+      };
+      const kind = $('im_kind').value;
+      const fields = FIELD_MAP[kind];
+      const rows = [];
+      for (let i = 1; i < lines.length; i++) {
+        const cells = lines[i].split(',');
+        const row = {};
+        header.forEach(function(hd, k2) {
+          const f = fields.find(function(x){ return x === hd || FIELD_LABEL[hd] === x; });
+          if (f) row[f] = (cells[k2] || '').trim();
+        });
+        if (Object.keys(row).length) rows.push(row);
+      }
+      if (!rows.length) { alert('没有解析到有效数据(检查表头是否匹配)'); return; }
+      api('/api/import', 'POST', { kind: kind, rows: rows }).then(function(r) {
+        $('im_result').textContent = '导入完成: 新增 ' + r.added + ' 条, 跳过(重复/无效) ' + r.skipped + ' 条';
+      }).catch(function(e) { $('im_result').textContent = '失败: ' + e.message; });
+    };
+    reader.readAsText(f, 'utf-8');
+  };
+}
+const FIELD_LABEL = { '编码': 'code', '名称': 'name', '商品名称': 'name', '拼音码': 'pym', '分类': 'sort', '规格': 'spec', '单位': 'unit', '进价': 'price_in', '售价': 'price_sale', '全称': 'allname', '联系人': 'person', '电话': 'phone', '手机': 'mobile', '地址': 'address' };
+
+
+/* ---- 客户类别/供应商类别管理 ---- */
+const CS_CFG = { customers: ['客户类别设置', '客户'], suppliers: ['供应商类别设置', '供应商'] };
+async function csPage(kind, bar, grid) {
+  const info = CS_CFG[kind];
+  bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '</b>' +
+    ' <input id="cs_name" placeholder="新类别名称">' +
+    ' <button class="btn green" id="cs_add">新增类别</button>' +
+    ' <button class="btn" onclick="nav(\'' + kind + '_sort\')">刷新</button>';
+  $('cs_add').onclick = function() {
+    if (!$('cs_name').value.trim()) { alert('请输入类别名称'); return; }
+    api('/api/csort/' + kind, 'POST', { name: $('cs_name').value.trim() })
+      .then(function(){ nav(kind + '_sort'); }).catch(function(e){ alert(e.message); });
+  };
+  const rows = await api('/api/csort/' + kind);
+  let h = '<table><tr><th>ID</th><th>类别名称</th><th>操作</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td>' + r.id + '</td><td>' + esc(r.name) + '</td>' +
+      '<td><button class="btn red" style="padding:2px 8px;font-size:12px" data-cid="' + r.id + '">删</button></td></tr>';
+  });
+  grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无类别</div>');
+  status('共 ' + rows.length + ' 个类别');
+  grid.querySelectorAll('button[data-cid]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除该类别?')) return;
+      api('/api/csort/' + kind + '/' + b.dataset.cid, 'DELETE').then(function(){ nav(kind + '_sort'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}
+
+
+/* ---- MRP运算查询(历史) ---- */
+async function mrpLogPage(bar, grid) {
+  bar.innerHTML = '<b style="color:#2b528c">MRP运算查询</b>' +
+    ' <button class="btn" onclick="nav(\'mrp_log\')">刷新</button>';
+  const rows = await api('/api/mrp/runs');
+  let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>成品ID</th><th>计划数量</th><th>说明</th><th>操作员</th></tr>';
+  rows.forEach(function(r) {
+    h += '<tr><td><button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button>' +
+      ' <button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
+      '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + (r.pid || '-') + '</td>' +
+      '<td style="text-align:right">' + (r.plan_qty || '-') + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
+  });
+  grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无保存的运算结果</div>');
+  status('共 ' + rows.length + ' 次运算记录');
+  grid.querySelectorAll('button[data-view]').forEach(function(b) {
+    b.onclick = async function() {
+      const d = await api('/api/mrp/runs/' + b.dataset.view);
+      let h2 = '<h3>MRP运算 ' + esc(b.dataset.view) + '</h3>' +
+        '<div class="billhead"><label>日期</label><span>' + esc(d.mdate) + '</span>' +
+        '<label>说明</label><span>' + esc(d.note) + '</span>' +
+        '<label>操作员</label><span>' + esc(d.operator) + '</span></div>' +
+        '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
+      d.result.forEach(function(x) {
+        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + x.need + '</td>' +
+          '<td style="text-align:right">' + x.stock + '</td>' +
+          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + x.short + '</td>' +
+          '<td style="font-size:12px">' + esc(x.src) + '</td></tr>';
+      });
+      h2 += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
+      dlgOpen(h2);
+    };
+  });
+  grid.querySelectorAll('button[data-del]').forEach(function(b) {
+    b.onclick = function() {
+      if (!confirm('删除运算记录 ' + b.dataset.del + ' ?')) return;
+      api('/api/mrp/runs/' + b.dataset.del, 'DELETE').then(function(){ nav('mrp_log'); }).catch(function(e){ alert(e.message); });
+    };
+  });
+}

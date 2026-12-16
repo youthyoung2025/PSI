@@ -1,0 +1,181 @@
+// Document metadata mirrors the desktop pages. The server decides access at request time.
+const groups = [
+  ['采购', 'green', [
+    ['purchase_order','采购订单','Tickets','porder/purchase','supplier','order'],
+    ['purchase','采购入库','Download','purchase','supplier','bill'],
+    ['purchase_return','采购退货','Back','purchase_return','supplier','return','purchase?numfilter=CT']
+  ]],
+  ['销售', 'blue', [
+    ['quote','销售报价','Document','quote','customer','order'],
+    ['sale_order','销售订单','ShoppingCart','porder/sale','customer','order'],
+    ['sale','销售出库','Upload','sale','customer','bill'],
+    ['sale_return','销售退货','RefreshLeft','sale_return','customer','return','purchase?numfilter=XT']
+  ]],
+  ['生产', 'orange', [
+    ['prod_out','生产领料','Box','production/out_batch','','production','productions?ptype=生产领料'],
+    ['prod_in','生产入库','SetUp','production/in_batch','','production','productions?ptype=生产入库'],
+    ['scrt','生产退料','RefreshRight','misc/scrt','','misc']
+  ]],
+  ['库存', 'green', [
+    ['stock','实时库存','Goods','stock','','stock'],
+    ['moves','出入库明细','Sort','moves','','moves'],
+    ['transfer','库存调拨','Switch','transfer','','transfer','miscq?bname=调拨'],
+    ['check','库存盘点','Finished','check','','check','miscq?bname=盘点'],
+    ['misc_in','其它入库','BottomLeft','misc/misc_in','','misc'],
+    ['misc_out','其它出库','TopRight','misc/misc_out','','misc'],
+    ['baoyi','库存报溢','CirclePlus','misc/baoyi','','misc'],
+    ['baosun','库存报损','Remove','misc/baosun','','misc']
+  ]],
+  ['往来', 'blue', [
+    ['c_sum','应收对账','DataLine','finance/summary2?kind=customer','customer','summary'],
+    ['s_sum','应付对账','DataAnalysis','finance/summary2?kind=supplier','supplier','summary'],
+    ['shoukuan','客户收款','Wallet','bank/bill','customer','bank','bank/bills?btype=收款单','收款单'],
+    ['fukuan','供应商付款','Money','bank/bill','supplier','bank','bank/bills?btype=付款单','付款单'],
+    ['c_inv','客户发票','Postcard','invoices','customer','invoice','invoices?itype=客户发票','客户发票'],
+    ['s_inv','供应商发票','DocumentChecked','invoices','supplier','invoice','invoices?itype=供应商发票','供应商发票'],
+    ['c_prepaid','客户预收','Coin','fundbill','customer','prepaid','fundbill?btype=预收款','预收款'],
+    ['s_prepaid','供应商预付','CreditCard','fundbill','supplier','prepaid','fundbill?btype=预付款','预付款']
+  ]],
+  ['资金', 'orange', [
+    ['income','收入单','Bottom','income_expense','','expense','income_expense?ietype=收入','收入'],
+    ['expense','支出单','Top','income_expense','','expense','income_expense?ietype=支出','支出'],
+    ['zhuanzhang','银行转账','Connection','bank/bill','','bank','bank/bills?btype=银行转账','银行转账']
+  ]],
+  ['资料', 'green', [
+    ['products','产品资料','Files','products','','master'],
+    ['customers','客户资料','User','customers','','master'],
+    ['suppliers','供应商资料','OfficeBuilding','suppliers','','master']
+  ]]
+]
+const docs = {}
+for (const [group, color, pages] of groups) {
+  for (const [key, label, icon, path, party, type, query, kind] of pages) {
+    const lines = ['bill','return','order','production','transfer','check','misc'].includes(type)
+    const priced = lines && !['transfer','check'].includes(type)
+    const funds = ['bank','prepaid','expense','invoice'].includes(type)
+    const review = ['bill','prepaid','expense','transfer','check','production'].includes(type) || ['misc_in','misc_out'].includes(key)
+    docs[key] = {key, label, icon, color, group, path, party, type, kind, lines, priced, funds, review,
+      query:query || path, partnerLabel:party === 'customer' ? '客户' : '供应商'}
+  }
+}
+const actionLabels = {
+  approve:'审批通过', audit:'确认审核', recall:'撤回审批', reverse:'反审核'
+}
+const messages = {
+  bill:'保存后立即更新库存和往来余额。审核不会重复记账。',
+  return:'保存后立即退货，调整库存和往来余额。',
+  order:'保存后等待转单，暂不变更库存。',
+  production:'保存后等待审核。审核只增加成品库存，原料由生产领料单扣减。',
+  prod_out:'保存为待审核的生产领料单，审核时扣减领料仓库库存。',
+  transfer:'保存后立即从调出仓转入调入仓。',
+  check:'保存后用实盘数覆盖所选商品的库存，数量为 0 将清空该商品库存。',
+  misc:'保存后立即更新库存。',
+  bank:'保存后立即更新账户余额。收付款按往来单位入账。',
+  prepaid:'保存后立即更新账户余额，预收付单独记录。',
+  expense:'保存后立即更新账户余额。',
+  invoice:'登记发票，不改变资金余额。',
+  master:'保存到系统基础资料。'
+}
+const money = n => '¥' + Number(n || 0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})
+const qty = n => Number(Number(n || 0).toFixed(6)).toString()
+const amount = r => Number(r.total || 0) + Number(r.freight || 0) + Number(r.misc_fee || 0) - Number(r.discount || 0)
+const lineTotal = x => Math.round(Number(x.qty) * Number(x.price) * (x.discont ?? 100)) / 100
+const dateOf = r => (r.mdate || r.created_at || r.updated_at || '').slice(0,10)
+const partner = r => r.customer || r.supplier || r.partner || ''
+const stateOf = (d,r) => {
+  if (d.type === 'return') return '已退货'
+  if (d.type === 'bank') return '已记账'
+  if (d.type === 'invoice') return '已登记'
+  if (d.type === 'moves') return r.direction > 0 ? '入库' : '出库'
+  if (d.type === 'master') return r.stop ? '停用' : ''
+  return r.status || r.audit || (d.review ? '待审核' : '')
+}
+function rowText(d,r) {
+  const name = r.name || partner(r) || r.dept || r.warehouse || r.category || r.account || r.reason || d.label
+  const sub = [r.num || r.billnum || r.code, dateOf(r), r.plan_num]
+  let value = ''
+  if (d.key === 'prod_out') sub.push(r.receiver, r.warehouse)
+  if (d.type === 'transfer') sub.push(r.wname_from + ' → ' + r.wname_to)
+  if (d.type === 'summary') return [name,`发生 ${money(r.payable)} · 已${d.key==='c_sum'?'收':'付'} ${money(r.paid)}`,money(r.owed)]
+  if (['moves','stock'].includes(d.type)) {
+    sub.push(r.warehouse, r.spec, r.btype)
+    value = qty(r.qty) + (r.unit || '')
+  } else if (d.type === 'master') {
+    sub.push(r.spec,r.person,r.mobile || r.phone)
+  } else if (d.funds) value = money(r.amount)
+  else if (d.priced && r.total != null) value = money(amount(r))
+  return [name,sub.filter(Boolean).join(' · '),value]
+}
+function consolidate(rows) {
+  const heads = new Map()
+  for (const r of rows) {
+    if (!heads.has(r.num)) heads.set(r.num,{...r, total:0, names:[]})
+    const h = heads.get(r.num)
+    h.total += r.price * r.qty
+    h.names.push(r.pname)
+  }
+  return [...heads.values()]
+}
+function buildBody(d,f,opts) {
+  const required = (ok,text) => { if (!ok) throw new Error(text) }
+  const valid = n => n !== '' && n != null && Number.isFinite(+n) && +n >= 0
+  if (d.type === 'master') {
+    required(f.name,'请填写名称')
+    if (d.key === 'products') {
+      for (const k of ['code','pym','unit','sort']) required(f[k],'请补齐编号、拼音码、单位和类别')
+      required(valid(f.price_in) && valid(f.price_sale),'请核对进价和售价')
+    }
+    return {...f}
+  }
+  const body = {mdate:f.mdate, memo:f.memo, keyman:f.keyman}
+  required(f.mdate,'请选择日期')
+  if (d.party) {
+    required(f.partner && opts.partners?.some(x => x.name === f.partner),'请选择' + d.partnerLabel)
+    body[d.type === 'bill' || d.key === 'quote' ? d.party : 'partner'] = f.partner
+  }
+  if (d.funds) {
+    required(valid(f.amount) && f.amount > 0 && Math.abs(f.amount*100 - Math.round(f.amount*100)) < 1e-6,'金额须大于零，最多两位小数')
+    body.amount = +f.amount
+    if (d.type === 'invoice') {
+      required(f.invoicenum,'请填写发票号码')
+      return {...body,itype:d.kind,invoicenum:f.invoicenum,billnum:f.billnum}
+    }
+    required(f.account,'请选择资金账户')
+    if (d.key === 'zhuanzhang') required(f.account_to && f.account !== f.account_to,'请选择不同的转入账户')
+    if (d.type === 'expense') required(f.category,'请填写收支类别')
+    return {...body,[d.type === 'expense' ? 'ietype' : 'btype']:d.kind,account:f.account,
+      account_to:f.account_to,way:f.way,category:f.category}
+  }
+  const wh = opts.warehouses.find(w => w.id === f.wid)
+  required(wh,'请选择仓库')
+  if (d.key === 'transfer') {
+    required(f.wid_to && f.wid_to !== f.wid,'请选择不同的调入仓库')
+    Object.assign(body,{wid_from:f.wid,wid_to:f.wid_to})
+  } else body.wid = f.wid
+  if (d.key === 'prod_out') {
+    required(f.dept,'请选择领料部门')
+    required(f.receiver,'请填写领料人')
+    Object.assign(body,{dept:String(f.dept),receiver:f.receiver})
+  }
+  if (d.key === 'prod_in') body.dept = f.dept
+  if (opts.plans) body.plan_num = f.plan_num || ''
+  if (d.type === 'misc') body.reason = f.memo
+  required(f.items.length,'请添加商品')
+  body.items = f.items.map((x,i)=>{
+    const row = `第 ${i+1} 行`
+    required(valid(x.qty) && (d.key === 'check' || +x.qty > 0),row+'数量有误')
+    if (d.priced) required(valid(x.price),row+'单价有误')
+    if (['sale','sale_order','quote'].includes(d.key)) required(+x.price > 0,row+'销售单价须大于零')
+    if (d.key === 'sale') required(valid(x.discont) && x.discont <= 100,row+'折扣须在 0 至 100 之间')
+    return {pid:x.pid,qty:+x.qty,price:+x.price || 0,discont:+(x.discont ?? 100),batchno:x.batchno || '',memo:x.memo || ''}
+  })
+  if (d.type === 'bill') {
+    for (const k of ['freight','misc_fee','discount']) {
+      required(valid(f[k]),'请检查运费、杂费和优惠')
+      body[k] = +f[k]
+    }
+    required(amount({...body,total:f.items.reduce((n,x)=>n+lineTotal(x),0)}) >= 0,'优惠不能超过本单金额')
+    body.deal_type = '赊账'
+  }
+  return body
+}
