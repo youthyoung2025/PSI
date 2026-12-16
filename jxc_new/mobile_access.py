@@ -1,0 +1,128 @@
+"""Menu and API scope of the mobile web session."""
+import re
+
+# Key, module, query menu. The entry menu uses the key unless it is read-only.
+PAGES = {
+    'purchase_order': ('purchase', 'q_cg_order'), 'purchase': ('purchase', 'q_cg_in'),
+    'purchase_return': ('purchase', 'q_cg_ret'), 'quote': ('sale', 'q_xs_quote'),
+    'sale_order': ('sale', 'q_xs_order'), 'sale': ('sale', 'q_xs_out'),
+    'sale_return': ('sale', 'q_xs_ret'),
+    'prod_in': ('stock', 'q_prod_in'), 'prod_out': ('stock', 'q_prod_out'),
+    'scrt': ('stock', 'q_sc_ret'), 'misc_in': ('stock', 'q_qt_in'),
+    'misc_out': ('stock', 'q_qt_out'), 'check': ('stock', 'r2_pandian'),
+    'transfer': ('stock', 'r2_diaobo'), 'baoyi': ('stock', 'r2_baoyi'),
+    'baosun': ('stock', 'r2_baosun'), 'stock': ('stock', 'stock'), 'moves': ('stock', 'moves'),
+    'shoukuan': ('bank', 'q_c_rec'), 'fukuan': ('bank', 'q_s_pay'),
+    'c_inv': ('bank', 'q_c_inv'), 's_inv': ('bank', 'q_s_inv'),
+    'c_sum': ('bank', 'c_sum'), 's_sum': ('bank', 's_sum'),
+    'c_prepaid': ('bank', 'c_prepaid'), 's_prepaid': ('bank', 's_prepaid'),
+    'income': ('bank', 'income'), 'expense': ('bank', 'expense'),
+    'zhuanzhang': ('bank', 'zhuanzhang'),
+    'customers': ('customers', 'customers'), 'suppliers': ('suppliers', 'suppliers'),
+    'products': ('products', 'products'),
+}
+READ_ONLY = {'stock', 'moves', 'c_sum', 's_sum'}
+CUSTOMER = {'sale', 'sale_order', 'sale_return', 'quote', 'shoukuan', 'c_inv', 'c_prepaid'}
+SUPPLIER = {'purchase', 'purchase_order', 'purchase_return', 'fukuan', 's_inv', 's_prepaid'}
+LINES = {k for k, (mod, _) in PAGES.items() if mod in ('purchase', 'sale', 'stock') and k not in READ_ONLY}
+ACCOUNTS = {'shoukuan', 'fukuan', 'income', 'expense', 'c_prepaid', 's_prepaid', 'zhuanzhang'}
+TYPED_POSTS = {
+    '/api/bank/bill': ('btype', {'收款单': 'shoukuan', '付款单': 'fukuan', '银行转账': 'zhuanzhang'}),
+    '/api/fundbill': ('btype', {'预收款': 'c_prepaid', '预付款': 's_prepaid'}),
+    '/api/invoices': ('itype', {'客户发票': 'c_inv', '供应商发票': 's_inv'}),
+    '/api/income_expense': ('ietype', {'收入': 'income', '支出': 'expense'}),
+    '/api/approve': ('btype', {'采购单': 'purchase', '销售单': 'sale'}),
+}
+
+
+def rights(admin, perms):
+    # users.is_admin is an integer. Mobile clients expect JSON booleans.
+    is_admin = admin == 1
+
+    def enabled(name):
+        return is_admin or perms.get(name) is not False
+
+    out = {}
+    for key, (module, query) in PAGES.items():
+        if not enabled(module):
+            continue
+        read = enabled('menu:' + query)
+        write = key not in READ_ONLY and enabled('menu:' + key)
+        if key in LINES and not enabled('products'):
+            write = False
+        if (key in CUSTOMER and not enabled('customers')) or (key in SUPPLIER and not enabled('suppliers')):
+            write = False
+        if read or write:
+            out[key] = {'read': read, 'write': write}
+            if key in ('s_sum', 'c_sum'):
+                out[key]['statement'] = enabled('menu:s_doc' if key == 's_sum' else 'menu:c_flow')
+    return out
+
+
+def allowed(pages, method, path, query, body):
+    def can(key, verb='read'):
+        return pages.get(key, {}).get(verb, False)
+
+    if not path.startswith('/api/') or 'token' in query:
+        return False
+    route = path[5:]
+    if method == 'GET':
+        if route in ('mobile/workspace', 'mobile/queue'):
+            return True
+        if route.startswith('mobile/options/'):
+            return can(route[15:].split('/')[0], 'write')
+        if route in ('products', 'suppliers', 'customers', 'stock', 'moves', 'sale', 'quote'):
+            return can(route)
+        if route == 'purchase':
+            return can({'XT': 'sale_return', 'CT': 'purchase_return'}.get(query.get('numfilter'), 'purchase'))
+        if route in ('finance/summary2', 'finance/statement'):
+            key = {'customer': 'c_sum', 'supplier': 's_sum'}.get(query.get('kind'))
+            return can(key) and (not route.endswith('/statement') or can(key, 'statement'))
+        if route == 'productions':
+            return can({'生产入库': 'prod_in', '生产领料': 'prod_out'}.get(query.get('ptype')))
+        if route == 'miscq':
+            return can({'调拨': 'transfer', '盘点': 'check'}.get(query.get('bname')))
+        if route == 'bank/bills' or path in TYPED_POSTS:
+            field, types = TYPED_POSTS['/api/bank/bill' if route == 'bank/bills' else path]
+            return route not in ('bank/bill', 'approve') and can(types.get(query.get(field)))
+        if re.fullmatch('purchase/[^/]+', route):
+            return can({'CT': 'purchase_return', 'XT': 'sale_return', 'PD': None}.get(route[9:11], 'purchase'))
+        if re.fullmatch('(sale|quote)/[^/]+', route):
+            return can(route.split('/')[0])
+        if re.fullmatch('(approvals|approval/logs)/[^/]+', route) and not route.endswith('/pending'):
+            return can({'XS': 'sale', 'CG': 'purchase'}.get(route.split('/')[-1][:2]))
+        if re.fullmatch('porder/(purchase|sale)(/[^/]+)?', route):
+            return can(route.split('/')[1] + '_order')
+        if re.fullmatch('misc/(misc_in|misc_out|baoyi|baosun|scrt)', route):
+            return can(route.split('/')[1])
+    if method == 'POST':
+        if route == 'logout':
+            return True
+        if route in ('products', 'customers', 'suppliers', 'check', 'transfer', 'quote',
+                     'purchase', 'sale', 'purchase_return', 'sale_return'):
+            return can(route, 'write')
+        if route.startswith('approve/'):
+            return can(TYPED_POSTS['/api/approve'][1].get(str(body.get('btype'))))
+        if path in TYPED_POSTS:
+            field, types = TYPED_POSTS[path]
+            return can(types.get(str(body.get(field))), 'write')
+        if route == 'production/in_batch':
+            return can('prod_in', 'write')
+        if route == 'production/out_batch':
+            return can('prod_out', 'write')
+        if route == 'quote/tosale':
+            return can('quote', 'write') and can('sale', 'write')
+        if re.fullmatch('porder/(purchase|sale)(/tobill)?', route):
+            key = route.split('/')[1]
+            return can(key + '_order', 'write') and (not route.endswith('/tobill') or can(key, 'write'))
+        if re.fullmatch('misc/(misc_in|misc_out|baoyi|baosun|scrt)', route):
+            return can(route.split('/')[1], 'write')
+        if re.fullmatch('(sale|purchase)/[^/]+/audit', route):
+            return can(route.split('/')[0], 'write')
+    # Shared detail and audit routes have to be checked against the stored type.
+    if method in ('GET', 'POST') and re.fullmatch('mobile/document/[a-z_]+/[^/]+(/audit)?', route):
+        key = route.split('/')[2]
+        if key == 'prod_out' and method == 'POST' and not can(key):
+            return False
+        return can(key, 'write' if method == 'POST' else 'read')
+    return False

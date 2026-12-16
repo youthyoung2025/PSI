@@ -1,0 +1,20 @@
+# 依赖与缓存
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache
+**/node_modules
+
+# 本地数据库与临时文件(容器内用 PostgreSQL; 保留 jxc_new.db 作为首次初始化种子)
+jxc_new/_tmp.xlsx
+jxc_new/库存导出测试.xlsx
+jxc_new/backups/
+pg/
+backup/
+e2e/
+*.log
+*.dump
+
+# 其他
+.dockerignore
+DOCKER.md
+C_阶段说明.md

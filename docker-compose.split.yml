@@ -1,0 +1,103 @@
+# ---------- 前后端分离部署(可选): api 后端包 + web 前端包 ----------
+# 用法: docker compose -f docker-compose.split.yml up -d --build
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-jxc_pg_pass}
+      POSTGRES_DB: jxc
+      TZ: Asia/Shanghai
+    volumes: [jxc_pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d jxc"]
+      interval: 10s
+      retries: 10
+    networks: [jxcnet]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-jxc_redis_pass}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes: [jxc_redisdata:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-jxc_redis_pass} --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      retries: 10
+    networks: [jxcnet]
+
+  api:
+    build:
+      context: .
+      dockerfile: jxc_new/Dockerfile
+      args: {VERSION: "${APP_VERSION:-dev}"}
+    image: jxc-api:${APP_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    environment:
+      JXC_DB_DSN: "host=db port=5432 dbname=jxc user=postgres password=${PG_PASSWORD:-jxc_pg_pass}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-jxc_redis_pass}@redis:6379/0"
+      JXC_DB_LOCK: "0"
+      PORT: "8899"
+      WORKERS: "${WORKERS:-1}"
+      TZ: Asia/Shanghai
+    volumes: [jxc_backups:/app/backups]
+    expose: ["8899"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8899/api/health || exit 1"]
+      interval: 30s
+      retries: 3
+      start_period: 30s
+    networks: [jxcnet]
+
+  web:
+    build:
+      context: .
+      dockerfile: jxc_new/Dockerfile.web
+    image: jxc-web:${APP_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      api: {condition: service_healthy}
+    ports: ["${WEB_PORT:-8080}:80"]
+    networks: [jxcnet]
+
+  worker:
+    image: jxc-api:${APP_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    environment:
+      JXC_DB_DSN: "host=db port=5432 dbname=jxc user=postgres password=${PG_PASSWORD:-jxc_pg_pass}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-jxc_redis_pass}@redis:6379/0"
+      JXC_DB_LOCK: "0"
+      EXPORT_DIR: "/app/backups/exports"
+    volumes: [jxc_backups:/app/backups]
+    working_dir: /app/jxc_new
+    entrypoint: ["rq", "worker", "jxc", "--url", "redis://:${REDIS_PASSWORD:-jxc_redis_pass}@redis:6379/0"]
+    healthcheck: {disable: true}
+    networks: [jxcnet]
+
+  scheduler:
+    image: jxc-api:${APP_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      JXC_DB_DSN: "host=db port=5432 dbname=jxc user=postgres password=${PG_PASSWORD:-jxc_pg_pass}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-jxc_redis_pass}@redis:6379/0"
+    volumes: [jxc_backups:/app/backups]
+    working_dir: /app/jxc_new
+    entrypoint: ["python", "/app/jxc_new/scheduler.py"]
+    healthcheck: {disable: true}
+    networks: [jxcnet]
+
+volumes:
+  jxc_pgdata:
+  jxc_redisdata:
+  jxc_backups:
+networks:
+  jxcnet: {driver: bridge}

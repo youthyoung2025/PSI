@@ -1,0 +1,274 @@
+/* ================= 开单页 易特化 (采购入库单/销售出库单) ================= */
+
+const BE_CFG = {
+  purchase: { title: '采购入库单', api: '/api/purchase', partner: '供应商', partnerSrc: 'suppliers',
+              priceLabel: '进价', dateLabel: '入库日期', queryDate: 'q_cg_in', billPrefix: 'CG' },
+  sale:     { title: '销售出库单', api: '/api/sale', partner: '客户', partnerSrc: 'customers',
+              priceLabel: '售价', dateLabel: '出库日期', queryDate: 'q_xs_out', billPrefix: 'XS' }
+};
+
+let BE = null;
+
+function beState(kind) {
+  BE = { kind: kind, mode: 'new', num: '', items: [], bills: [], idx: -1 };
+  window.BE = BE;
+}
+
+async function billEntryPage(kind, bar, grid) {
+  const cfg = BE_CFG[kind];
+  beState(kind);
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const [products, partners, accounts] = await Promise.all([
+    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc), apiGet('/api/bank/accounts')]);
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
+  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
+
+  bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
+    ' <button class="btn green" id="be_save">保存</button>' +
+    ' <button class="btn" id="be_audit">审核</button>' +
+    ' <button class="btn" id="be_unaudit">反审</button>' +
+    ' <button class="btn gray" id="be_print">' + (kind === "sale" ? "打印销售单" : "打印") + '</button>' +
+    (kind === "sale" ? ' <button class="btn gray" id="be_print_ship">打印发货单</button>' : '') +
+    ' <button class="btn" id="be_prev">上一单</button>' +
+    ' <button class="btn" id="be_next">下一单</button>' +
+    ' <button class="btn" id="be_query">单据查询</button>' +
+    ' <button class="btn gray" onclick="nav(\'' + kind + '\')">重置</button>' +
+    ' <span id="be_mode" style="font-size:12px;color:#888"></span>';
+
+  grid.innerHTML =
+    '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
+    '<b style="font-size:20px;color:#2b528c">' + cfg.title + '</b>' +
+    '<span id="be_audit_badge" style="background:#e67e22;color:#fff;padding:2px 10px;border-radius:3px;font-size:13px">待审核</span>' +
+    '<label style="font-size:13px">' + cfg.dateLabel + '</label><input id="be_mdate" type="date" value="' + today + '" style="width:120px">' +
+    '<label style="font-size:13px">付款日期</label><input id="be_paydate" type="date" value="' + today + '" style="width:120px">' +
+    '<label style="font-size:13px">自定义单号</label><input id="be_custom" style="width:120px" placeholder="可空">' +
+    '<label style="font-size:13px">单据编号</label><input id="be_num" readonly placeholder="保存时生成" style="width:140px;background:#f4f6f9">' +
+    '</div>' +
+    '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
+    '<label style="text-align:right;color:#555">' + cfg.partner + '</label><select id="be_partner"><option value="">(未选择)</option>' + partOpts + '</select>' +
+    '<label style="text-align:right;color:#555">联系人</label><input id="be_contact">' +
+    '<label style="text-align:right;color:#555">手机</label><input id="be_mobile">' +
+    '<label style="text-align:right;color:#555">开票类型</label><select id="be_invtype"><option>未开票</option><option>已开票</option></select>' +
+    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">经手人</label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">付款账户</label><select id="be_account">' + acctOpts + '</select>' +
+    '<label style="text-align:right;color:#555">交易类型</label><select id="be_dealtype"><option>现结</option><option>赊账</option></select>' +
+    '</div>' +
+    '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:8px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
+    '<span style="color:#555">可输入产品编号、条码、名称、规格或拼音码查询</span>' +
+    '<input id="be_quick" placeholder="编号/条码/名称/拼音码" style="width:200px">' +
+    '<label style="color:#555">数量:</label><input id="be_qty" type="number" value="1" style="width:60px">' +
+    '<button class="btn green" id="be_addq">回车添加</button>' +
+    '<button class="btn green" id="be_addrow">添加空白行</button>' +
+    '<button class="btn" id="be_pick">选择产品明细</button></div>' +
+    '<div id="be_items" style="min-height:180px;max-height:380px;overflow:auto"></div>' +
+    '<div style="background:#e8f0fb;border:1px solid #c8d8ec;border-radius:4px;padding:8px 12px;margin-top:6px;font-size:14px">' +
+    '<b>合计:</b> 数量 <b id="be_tqty">0</b>　金额 <b id="be_tamt" style="color:#c0392b">0.00</b></div>' +
+    '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-top:8px;font-size:13px">' +
+    '<label style="text-align:right;color:#555">应付</label><input id="be_payable" readonly value="0.00" style="background:#fdf6e3">' +
+    '<label style="text-align:right;color:#555">已付/预付</label><input id="be_paid" type="number" step="any" value="0">' +
+    '<label style="text-align:right;color:#555">运费</label><input id="be_freight" type="number" step="any" value="0">' +
+    '<label style="text-align:right;color:#555">杂费</label><input id="be_misc" type="number" step="any" value="0">' +
+    '<label style="text-align:right;color:#555">优惠</label><input id="be_disc" type="number" step="any" value="0">' +
+    '<label style="text-align:right;color:#555">制单</label><input id="be_maker" readonly value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">备注</label><input id="be_memo" style="grid-column:2/7">' +
+    '</div>';
+
+  // 供应商选择 → 自动带联系人/手机
+  $('be_partner').onchange = function() {
+    const p = partners.find(function(x){ return x.name === $('be_partner').value; });
+    if (p) { $('be_contact').value = p.person || ''; $('be_mobile').value = p.mobile || ''; }
+  };
+
+  // 快速录入: 回车搜索
+  $('be_quick').addEventListener('keydown', function(e) {
+    if (e.key !== 'Enter') return;
+    const kw = $('be_quick').value.trim().toLowerCase();
+    if (!kw) return;
+    const qty = parseFloat($('be_qty').value || 1);
+    const hits = products.filter(function(p) {
+      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
+             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1 ||
+             (p.spec || '').toLowerCase().indexOf(kw) !== -1;
+    });
+    if (hits.length === 1) { beAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
+    else if (hits.length > 1) { bePickFrom(hits, qty); $('be_quick').value = ''; }
+    else { alert('未找到产品: ' + kw); }
+  });
+  $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
+  $('be_addrow').onclick = function(){ beAddBlank(); };
+  $('be_pick').onclick = function(){ bePickFrom(products, 1); };
+
+  // 工具条
+  $('be_save').onclick = beSave;
+  $('be_audit').onclick = function(){ beAudit('已审核'); };
+  $('be_unaudit').onclick = function(){ beAudit('待审核'); };
+  $('be_print').onclick = bePrint;
+  if (kind === 'sale') $('be_print_ship').onclick = bePrintShip;
+  $('be_query').onclick = function(){ nav(cfg.queryDate); };
+
+  // 上一单/下一单
+  const bills = await api(cfg.api);
+  BE.bills = bills.map(function(x){ return x.num; });
+  $('be_prev').onclick = function() { beNav(-1); };
+  $('be_next').onclick = function() { beNav(1); };
+
+  beAddBlank();
+  updateMode();
+
+  function updateMode() {
+    $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
+    $('be_audit_badge').textContent = BE.mode === 'edit' ? '已保存' : '待保存';
+  }
+
+  function beNav(dir) {
+    if (!BE.bills.length) { alert('暂无已保存单据'); return; }
+    if (BE.mode !== 'edit') { BE.idx = BE.bills.length - 1; }
+    else { BE.idx += dir; if (BE.idx < 0) BE.idx = 0; if (BE.idx >= BE.bills.length) BE.idx = BE.bills.length - 1; }
+    beLoad(BE.bills[BE.idx]);
+  }
+
+  async function beLoad(num) {
+    const d = await api(cfg.api + '/' + num);
+    const head = d.head, items = d.items;
+    BE.mode = 'edit'; BE.num = num;
+    $('be_num').value = head.num;
+    $('be_mdate').value = head.mdate;
+    if ($('be_paydate')) $('be_paydate').value = head.pay_date || head.mdate;
+    $('be_custom').value = head.custom_num || '';
+    $('be_partner').value = (kind === 'sale') ? (head.customer || '') : (head.supplier || '');
+    $('be_contact').value = head.contact || '';
+    $('be_mobile').value = head.mobile || '';
+    $('be_invtype').value = head.invoice_type || '未开票';
+    $('be_wid').value = head.wid;
+    $('be_keyman').value = head.keyman || '';
+    $('be_account').value = head.pay_account || '';
+    $('be_dealtype').value = head.deal_type || '现结';
+    $('be_paid').value = head.paid || 0;
+    $('be_freight').value = head.freight || 0;
+    $('be_misc').value = head.misc_fee || 0;
+    $('be_disc').value = head.discount || 0;
+    $('be_memo').value = head.memo || '';
+    $('be_audit_badge').textContent = head.audit || '待审核';
+    BE.items = items.map(function(it) {
+      return { pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit || '', spec: it.spec || '',
+               color: it.color || '', brand: it.brand || '', qty: it.qty,
+               price: it.price, memo: it.memo || '' };
+    });
+    updateMode();
+    beRender();
+    status('已载入单据 ' + num + ' (修改后保存即更新)');
+  }
+
+  function beAddBlank() { BE.items.push({ pid: 0, pcode: '', pname: '', unit: '', spec: '', color: '', brand: '', qty: 1, price: 0, memo: '' }); beRender(); }
+  function beAddItem(p, qty) {
+    const row = BE.items.find(function(x){ return !x.pid; });
+    const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '',
+                   color: p.color || '', brand: p.brand || '', qty: qty,
+                   price: kind === 'purchase' ? p.price_in : p.price_sale, memo: '' };
+    if (row) Object.assign(row, data); else BE.items.push(data);
+    beRender();
+  }
+  function bePickFrom(list, qty) {
+    const d2 = document.getElementById('dlg');
+    d2.innerHTML = '<h3>选择产品 (' + list.length + ' 个匹配)</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选择</th><th>编号</th><th>名称</th><th>规格</th><th>' + cfg.priceLabel + '</th></tr>' +
+      list.map(function(p) {
+        return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
+          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + p.price_sale + '</td></tr>';
+      }).join('') + '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>';
+    dlgOpen(d2.innerHTML);
+    $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
+      b.onclick = function() {
+        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        dlgClose();
+        if (p) { beAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1)); }
+      };
+    });
+  }
+  window.beRender = beRender;
+  window.BE = BE;
+  function beRender() {
+    const box = $('be_items');
+    let h = '<table><tr><th>序</th><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>颜色</th><th>品牌</th>' +
+      '<th>数量</th><th>单价</th><th>金额</th><th>备注</th><th>删除</th></tr>';
+    BE.items.forEach(function(it, i) {
+      h += '<tr><td style="text-align:center">' + (i + 1) + '</td>' +
+        '<td><input value="' + esc(it.pcode) + '" style="width:90px" onchange="BE.items[' + i + '].pcode=this.value"></td>' +
+        '<td><input value="' + esc(it.pname) + '" style="width:150px" onchange="BE.items[' + i + '].pname=this.value"></td>' +
+        '<td><input value="' + esc(it.unit) + '" style="width:50px" onchange="BE.items[' + i + '].unit=this.value"></td>' +
+        '<td><input value="' + esc(it.spec) + '" style="width:60px" onchange="BE.items[' + i + '].spec=this.value"></td>' +
+        '<td><input value="' + esc(it.color) + '" style="width:50px" onchange="BE.items[' + i + '].color=this.value"></td>' +
+        '<td><input value="' + esc(it.brand) + '" style="width:60px" onchange="BE.items[' + i + '].brand=this.value"></td>' +
+        '<td><input type="number" step="any" value="' + it.qty + '" style="width:70px" onchange="BE.items[' + i + '].qty=parseFloat(this.value||0);beRender()"></td>' +
+        '<td><input type="number" step="any" value="' + it.price + '" style="width:70px" onchange="BE.items[' + i + '].price=parseFloat(this.value||0);beRender()"></td>' +
+        '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+        '<td><input value="' + esc(it.memo) + '" style="width:80px" onchange="BE.items[' + i + '].memo=this.value"></td>' +
+        '<td><button class="btn red" style="padding:1px 6px" onclick="BE.items.splice(' + i + ',1);beRender()">删</button></td></tr>';
+    });
+    window.BE = BE;
+    box.innerHTML = h + '</table>';
+    let tq = 0, ta = 0;
+    BE.items.forEach(function(it){ tq += it.qty || 0; ta += (it.qty || 0) * (it.price || 0); });
+    $('be_tqty').textContent = tq.toFixed(0);
+    $('be_tamt').textContent = ta.toFixed(2);
+    const payable = ta + parseFloat($('be_freight') ? $('be_freight').value || 0 : 0) + parseFloat($('be_misc') ? $('be_misc').value || 0 : 0) - parseFloat($('be_disc') ? $('be_disc').value || 0 : 0);
+    $('be_payable').value = payable.toFixed(2);
+    ['be_freight', 'be_misc', 'be_disc'].forEach(function(id2) {
+      const e = $(id2);
+      if (e && !e._hook) { e._hook = 1; e.onchange = beRender; }
+    });
+  }
+
+  function beCollect() {
+    return {
+      mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择', wid: parseInt($('be_wid').value),
+      keyman: $('be_keyman').value, paytype: $('be_dealtype').value === '赊账' ? '挂账' : $('be_way') ? '现金' : '现金',
+      paid: parseFloat($('be_paid').value || 0), memo: $('be_memo').value,
+      custom_num: $('be_custom').value, pay_date: $('be_paydate').value,
+      invoice_type: $('be_invtype').value, deal_type: $('be_dealtype').value,
+      contact: $('be_contact').value, mobile: $('be_mobile').value, pay_account: $('be_account').value,
+      freight: parseFloat($('be_freight').value || 0), misc_fee: parseFloat($('be_misc').value || 0),
+      discount: parseFloat($('be_disc').value || 0),
+      items: BE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x) {
+        return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo };
+      })
+    };
+  }
+
+  function beSave() {
+    const body = beCollect();
+    if (!body.items.length) { alert('没有有效明细行'); return; }
+    const req = (BE.mode === 'edit') ? api(cfg.api + '/' + BE.num, 'PUT', body) : api(cfg.api, 'POST', body);
+    req.then(function(r) {
+      alert('已保存!\n单号: ' + r.num + '\n金额: ' + r.total);
+      if (BE.mode !== 'edit') { BE.num = r.num; $('be_num').value = r.num; }
+      BE.mode = 'edit';
+      if (BE.bills.indexOf(BE.num) === -1) BE.bills.push(BE.num);
+      updateMode();
+      beLoad(BE.num);
+    }).catch(function(e) { alert(e.message); });
+  }
+
+  function beAudit(st) {
+    if (BE.mode !== 'edit') { alert('请先保存单据'); return; }
+    api(cfg.api + '/' + BE.num + '/audit', 'POST', { status: st }).then(function(result) {
+      $('be_audit_badge').textContent = result.status;
+      status('单据 ' + BE.num + ' ' + result.status);
+    }).catch(function(e) { alert(e.message); });
+  }
+
+  function bePrint() {
+    if (BE.mode !== 'edit') { alert('请先保存单据'); return; }
+    printBill(kind, BE.num);
+  }
+  function bePrintShip() {
+    if (BE.mode !== 'edit') { alert('请先保存单据'); return; }
+    printBill(kind, BE.num, 'sale_ship');
+  }
+}
+
+/* 采购/销售 开单页入口覆盖 */
+async function purchasePage(bar, grid) { return billEntryPage('purchase', bar, grid); }
+async function salePage(bar, grid) { return billEntryPage('sale', bar, grid); }

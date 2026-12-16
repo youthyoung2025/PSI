@@ -1,0 +1,53 @@
+"""Production tests use a new database per test, with process locking disabled."""
+import importlib.util
+import os
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture(scope="session")
+def pg(tmp_path_factory):
+    if os.environ.get("JXC_TEST_TEMP_PG") != "1":
+        yield None
+        return
+    from pgserver import get_server
+    with get_server(tmp_path_factory.mktemp("pg")) as instance:
+        yield instance
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch, pg):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setenv("JXC_DB_LOCK", "0")
+    monkeypatch.setenv("JXC_DB_DSN", "")
+    monkeypatch.setenv("REDIS_URL", "")
+    import dbcompat
+    import redisx
+    monkeypatch.setattr(redisx, "_r", None)
+    monkeypatch.setattr(dbcompat, "_PG", pg is not None)
+    monkeypatch.setattr(dbcompat, "SQLITE_PATH", str(tmp_path / "test.db"))
+    if pg:
+        import psycopg2
+        import uuid
+        name = "jxc_test_" + uuid.uuid4().hex
+        with closing(psycopg2.connect(pg.get_uri())) as admin:
+            admin.autocommit = True
+            admin.cursor().execute("CREATE DATABASE " + name)
+        monkeypatch.setattr(dbcompat, "psycopg2", psycopg2, raising=False)
+        monkeypatch.setattr(dbcompat, "_POOL", None)
+        monkeypatch.setattr(dbcompat, "DSN", pg.get_uri(database=name))
+    spec = importlib.util.spec_from_file_location("production_test_app", root / "server.py")
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO products(code,name) VALUES ('A','Material'),('B','Product')")
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,1,10)")
+        c.commit()
+    with TestClient(server.app) as client:
+        token = client.post("/api/login", json={"username": "admin", "password": "admin"}).json()["token"]
+        client.headers.update({"Authorization": "Bearer " + token})
+        yield client, server

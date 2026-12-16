@@ -1,0 +1,218 @@
+/* ================= 通用基础资料: Vue3 + Element Plus CRUD 组件 ================= */
+(function () {
+  if (!window.Vue || !window.ElementPlus) return;
+
+  var NUM_KEYS = (typeof NUMF !== 'undefined') ? NUMF : [];
+  function fieldFromPair(p) {
+    var k = p[0], l = p[1];
+    var type = k === 'stop' ? 'switch' : (NUM_KEYS.indexOf(k) >= 0 ? 'number' : 'text');
+    return { key: k, label: l, type: type, required: k === 'name' };
+  }
+  function fieldsFromPairs(arr) { return arr.map(fieldFromPair); }
+
+  var CFG = {
+    customers: {
+      title: '客户资料', api: '/api/customers', canDelete: true,
+      fields: (typeof FIELDS !== 'undefined' && FIELDS.customers) ? fieldsFromPairs(FIELDS.customers) : [],
+      columns: [
+        { key: 'name', label: '客户名称', width: 160 }, { key: 'pym', label: '拼音码', width: 90 },
+        { key: 'person', label: '联系人', width: 100 }, { key: 'phone', label: '电话', width: 130 },
+        { key: 'mobile', label: '手机', width: 120 }, { key: 'sort', label: '类别', width: 100 },
+        { key: 'address', label: '地址', minWidth: 180 }, { key: 'money', label: '应收款', width: 110, align: 'right' },
+        { key: 'stop', label: '状态', width: 80, align: 'center', tag: true }
+      ]
+    },
+    suppliers: {
+      title: '供应商资料', api: '/api/suppliers', canDelete: true,
+      fields: (typeof FIELDS !== 'undefined' && FIELDS.suppliers) ? fieldsFromPairs(FIELDS.suppliers) : [],
+      columns: [
+        { key: 'name', label: '供应商名称', width: 170 }, { key: 'pym', label: '拼音码', width: 90 },
+        { key: 'person', label: '联系人', width: 100 }, { key: 'phone', label: '电话', width: 130 },
+        { key: 'mobile', label: '手机', width: 120 }, { key: 'sort', label: '类别', width: 100 },
+        { key: 'address', label: '地址', minWidth: 180 }, { key: 'money', label: '应付款', width: 110, align: 'right' },
+        { key: 'stop', label: '状态', width: 80, align: 'center', tag: true }
+      ]
+    },
+    categories: {
+      title: '产品类别设置', api: '/api/categories', canDelete: true,
+      fields: [
+        { key: 'name', label: '类别名称', type: 'text', required: true },
+        { key: 'parent', label: '上级类别', type: 'text' },
+        { key: 'sortcode', label: '排序码', type: 'number' }
+      ],
+      columns: [
+        { key: 'id', label: 'ID', width: 70 }, { key: 'name', label: '类别名称', minWidth: 180 },
+        { key: 'parent', label: '上级类别', width: 150 }, { key: 'sortcode', label: '排序码', width: 100, align: 'right' }
+      ]
+    },
+    customers_sort: {
+      title: '客户类别设置', api: '/api/csort/customers', canDelete: true,
+      fields: [{ key: 'name', label: '类别名称', type: 'text', required: true }],
+      columns: [{ key: 'id', label: 'ID', width: 80 }, { key: 'name', label: '类别名称', minWidth: 220 }]
+    },
+    suppliers_sort: {
+      title: '供应商类别设置', api: '/api/csort/suppliers', canDelete: true,
+      fields: [{ key: 'name', label: '类别名称', type: 'text', required: true }],
+      columns: [{ key: 'id', label: 'ID', width: 80 }, { key: 'name', label: '类别名称', minWidth: 220 }]
+    },
+    bank_accounts: {
+      title: '银行账户设置', api: '/api/bank/accounts', canDelete: false,
+      fields: [
+        { key: 'name', label: '账户名称', type: 'text', required: true },
+        { key: 'person', label: '经手人', type: 'text' },
+        { key: 'bankname', label: '银行名称', type: 'text' },
+        { key: 'accountno', label: '银行账号', type: 'text' },
+        { key: 'balance', label: '期初余额', type: 'number' },
+        { key: 'stop', label: '停用', type: 'switch' }
+      ],
+      columns: [
+        { key: 'name', label: '账户名称', minWidth: 180 }, { key: 'person', label: '经手人', width: 110 },
+        { key: 'bankname', label: '银行名称', width: 150 }, { key: 'accountno', label: '银行账号', width: 170 },
+        { key: 'balance', label: '当前余额', width: 120, align: 'right' },
+        { key: 'stop', label: '状态', width: 80, align: 'center', tag: true }
+      ]
+    }
+  };
+
+  var TPL = `
+<div class="vcrud-wrap">
+  <div class="vcrud-toolbar list-head">
+    <span class="vcrud-title">{{ cfg.title }}</span>
+    <span class="list-count">共 {{ filtered.length }} 条</span>
+    <div class="list-tools">
+      <el-input v-model="kw" :prefix-icon="icons.Search" placeholder="搜索关键字" clearable style="width:240px"/>
+      <el-button :icon="icons.Refresh" aria-label="刷新" title="刷新" @click="load"/>
+      <el-button type="primary" :icon="icons.Plus" @click="openAdd">新增</el-button>
+    </div>
+  </div>
+  <div class="vcrud-table" v-loading="loading">
+    <el-table :data="filtered" stripe size="small" height="100%" highlight-current-row @current-change="r => current = r">
+      <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>暂无符合条件的记录</div></template>
+      <el-table-column v-for="c in cfg.columns" :key="c.key" :prop="c.key" :label="c.label" :width="c.width" :min-width="c.minWidth" :align="c.align || 'left'">
+        <template #default="s">
+          <el-tag v-if="c.tag && s.row[c.key]" type="info" size="small">停用</el-tag>
+          <el-tag v-else-if="c.tag" type="success" size="small">正常</el-tag>
+          <span v-else>{{ s.row[c.key] }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" :width="cfg.canDelete ? 150 : 90" align="center" fixed="right">
+        <template #default="s">
+          <el-button link type="primary" :icon="icons.Edit" @click="openEdit(s.row)">修改</el-button>
+          <el-button v-if="cfg.canDelete" link type="danger" :icon="icons.Delete" @click="delRow(s.row)">删除</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+  </div>
+  <el-dialog v-model="dlg" :title="form.id ? '修改' + cfg.title : '新增' + cfg.title" :width="cfg.fields.length>6?'930px':'620px'" class="vcrud-dlg" destroy-on-close>
+    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" scroll-to-error>
+      <template v-for="section in fieldGroups" :key="section.name">
+      <h3 v-if="section.name">{{section.name}}</h3>
+      <el-row :gutter="12">
+        <el-col :span="!section.name ? 12 : f.key==='address' ? 16 : 8" v-for="f in section.fields" :key="f.key">
+          <el-form-item :label="f.key==='stop'?'停用':f.label" :prop="f.key">
+            <el-switch v-if="f.type==='switch'" v-model="form[f.key]" :active-value="1" :inactive-value="0"/>
+            <el-input-number v-else-if="f.type==='number'" v-model="form[f.key]" :controls="false" style="width:100%"/>
+            <el-input v-else v-model="form[f.key]" :type="f.type==='password'?'password':'text'" clearable/>
+          </el-form-item>
+        </el-col>
+      </el-row>
+      </template>
+    </el-form>
+    <template #footer>
+      <el-button @click="dlg=false">取消</el-button>
+      <el-button type="primary" @click="save">保存</el-button>
+    </template>
+  </el-dialog>
+</div>`;
+
+  function mountCrudVue(kind, bar, grid) {
+    var cfg = CFG[kind];
+    if (!cfg) return false;
+    bar.innerHTML = '';
+    grid.innerHTML = '<div id="vue-crud-app" style="height:100%"></div>';
+    var app = Vue.createApp({
+      template: TPL,
+      data: function () {
+        var rules = {};
+        cfg.fields.forEach(function (f) {
+          if (f.required) rules[f.key] = [{ required: true, message: f.label + '必填', trigger: 'blur' }];
+        });
+        return { icons: Vue.markRaw(ElementPlusIconsVue), cfg: cfg, rows: [], kw: '', current: null, loading: false, dlg: false, form: {}, rules: rules };
+      },
+      computed: {
+        fieldGroups: function () {
+          if (!['customers','suppliers'].includes(kind)) return [{name:'',fields:cfg.fields}];
+          const groups = {'基本信息':[], '联系方式':[], '财务与结算':[], '备注':[]};
+          for (const f of cfg.fields) {
+            const name = f.key.startsWith('memo') ? '备注' :
+              ['person','phone','fax','mobile','email','web','address'].includes(f.key) ? '联系方式' :
+              ['bankname','banknum','taxnum','paytype','credit','payday','stmtmonth','money'].includes(f.key) ? '财务与结算' : '基本信息';
+            groups[name].push(f);
+          }
+          return Object.entries(groups).map(([name,fields])=>({name,fields}));
+        },
+        filtered: function () {
+          var k = (this.kw || '').trim().toLowerCase();
+          if (!k) return this.rows;
+          var cols = cfg.columns.map(function (c) { return c.key; });
+          return this.rows.filter(function (r) {
+            return cols.some(function (key) { return String(r[key] == null ? '' : r[key]).toLowerCase().indexOf(k) >= 0; });
+          });
+        }
+      },
+      methods: {
+        async load() {
+          this.loading = true;
+          try { this.rows = await apiGet(cfg.api); }
+          catch (e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
+          this.loading = false;
+        },
+        emptyForm() {
+          var f = { id: 0 };
+          cfg.fields.forEach(function (x) { f[x.key] = x.type === 'number' ? 0 : (x.type === 'switch' ? 0 : ''); });
+          return f;
+        },
+        openAdd() { this.form = this.emptyForm(); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
+        openEdit(r) { this.form = Object.assign(this.emptyForm(), r); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
+        async save() {
+          var self = this;
+          await this.$refs.fref.validate(async function (ok) {
+            if (!ok) return;
+            var body = {};
+            cfg.fields.forEach(function (x) {
+              var v = self.form[x.key];
+              if (x.type === 'number') v = parseFloat(v || 0);
+              else if (x.type === 'switch') v = v ? 1 : 0;
+              body[x.key] = v;
+            });
+            try {
+              if (self.form.id) await api(cfg.api + '/' + self.form.id, 'PUT', body);
+              else await api(cfg.api, 'POST', body);
+              ElementPlus.ElMessage.success('保存成功');
+              self.dlg = false;
+              await self.load();
+            } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
+          });
+        },
+        async delRow(r) {
+          try {
+            await ElementPlus.ElMessageBox.confirm('确定删除「' + r.name + '」?', '提示', { type: 'warning' });
+            await api(cfg.api + '/' + r.id, 'DELETE');
+            ElementPlus.ElMessage.success('已删除');
+            this.current = null;
+            await this.load();
+          } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
+        }
+      },
+      mounted: function () { this.load(); }
+    });
+    app.use(ElementPlus);
+    if (window.ElementPlusIconsVue) {
+      Object.keys(ElementPlusIconsVue).forEach(function (k) { app.component(k, ElementPlusIconsVue[k]); });
+    }
+    app.mount('#vue-crud-app');
+    return true;
+  }
+
+  window.mountCrudVue = mountCrudVue;
+})();

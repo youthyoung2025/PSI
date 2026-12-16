@@ -1,0 +1,326 @@
+const {createApp,h} = Vue
+const app = createApp({
+  data:()=>({
+    groups,docs,money,qty,amount,dateOf,partner,actionLabels,lineTotal,
+    tabs:[['home','工作台','Grid'],['tasks','待办','Checked'],['new','开单','CirclePlus'],['me','我的','User']],
+    username:'',password:'',showPassword:false,token:sessionStorage.getItem('jxc.mobile') || '',
+    user:null, route:{view:'home'}, trail:[], rows:[], queue:[], detail:null, opts:{}, f:{}, filters:{},
+    loading:false, busy:false, error:'', note:'', modal:null, limit:40, products:[], searching:false,
+    tick:0, searchId:0, taskFilter:'', uncertain:false
+  }),
+  computed:{
+    view(){return this.route.view},
+    d(){return docs[this.route.key] || {}},
+    title(){
+      return ({home:'进销存',tasks:'我的待办',me:'我的',new:'新建单据',list:this.d.label,
+        detail:this.d.label,statement:'往来对账单',form:'新建'+this.d.label})[this.view]
+    },
+    rights(){return this.user?.rights || {}},
+    sections(){
+      const words = (this.route.menuQuery || '').trim().toLowerCase().split(/\s+/)
+      return groups.map(([name,color,entries])=>({name,color,items:entries.map(([k])=>docs[k])
+        .filter(d=>this.view==='new' ? this.can(d.key,'write') : this.rights[d.key])
+        .filter(d=>words.every(w=>(name+d.label).toLowerCase().includes(w)))})).filter(g=>g.items.length)
+    },
+    tasks(){return (this.user?.tasks || []).filter(t=>!this.taskFilter || t.key===this.taskFilter)},
+    shortList(){return ['prod_out','stock','purchase','sale','prod_in','check','shoukuan','fukuan'].filter(k=>this.rights[k]).slice(0,4)},
+    receivers(){return (this.opts.staff || []).filter(s=>s.dept_id===this.f.dept)},
+    statusList(){return [...new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))]},
+    warehouseList(){return [...new Set(this.rows.map(r=>r.warehouse).filter(Boolean))]},
+    results(){
+      const {q,from,to,status,wh} = this.filters
+      return this.rows.filter(r=>{
+        if (status && stateOf(this.d,r)!==status || wh && wh!==r.warehouse) return false
+        if (this.d.type!=='summary' && (from && dateOf(r)<from || to && dateOf(r)>to)) return false
+        return !q || Object.values(r).some(x=>String(x ?? '').toLowerCase().includes(q.toLowerCase()))
+      })
+    },
+    visibleRows(){return this.results.slice(0,this.limit).map(r=>({r,text:rowText(this.d,r),status:stateOf(this.d,r)}))},
+    total(){return amount({...this.f,total:(this.f.items || []).reduce((n,x)=>n+lineTotal(x),0)})},
+    head(){return this.detail?.head || {}},
+    state(){return stateOf(this.d,this.head)},
+    actions(){
+      const {key,type,review} = this.d, r=this.head
+      if (!this.detail || this.view!=='detail') return []
+      const out=[]
+      if (this.detail.step) out.push(['approve',`第 ${this.detail.step.level} 级审批通过`])
+      if (this.can(key,'write')) {
+        if (type==='order' && ['待下单','待出库','待入库'].includes(this.state) && this.can(this.target,'write'))
+          out.push(['convert',this.target==='sale'?'转销售出库':'转采购入库'])
+        if (review && this.state==='待审核' && !r.mobile_posted) out.push(['audit',type==='bill'?'提交审核':'确认审核'])
+        if (type==='bill' && this.state==='审批中' && r.operator===this.user.username) out.push(['recall','撤回审批'])
+      }
+      if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
+      return out
+    },
+    target(){return this.d.key==='purchase_order'?'purchase':'sale'},
+    summaryKey(){return this.d.party==='supplier'?'s_sum':'c_sum'},
+    settleKey(){return this.d.party==='supplier'?'fukuan':'shoukuan'},
+    invoiceKey(){return this.d.party==='supplier'?'s_inv':'c_inv'},
+    info(){
+      const r=this.head, d=this.d
+      return [['日期',dateOf(r) || r.makedate], [d.partnerLabel,partner(r)],['名称',r.name],['编码',r.code],
+        ['条码',r.barcode],['规格',r.spec],['单位',r.unit],['联系人',r.person],['电话',r.mobile || r.phone],['地址',r.address],
+        ['材料领用计划',r.plan_num],
+        ['仓库',r.warehouse || r.wid_name || this.user?.warehouses?.[r.wid] || (r.wid && `仓库 ${r.wid}`)],
+        ['调出仓',r.wname_from],['调入仓',r.wname_to],['部门',r.dept],['领料人',r.receiver],
+        ['资金账户',r.account],['转入账户',r.account_to],['收付方式',r.way],
+        ['发票号码',r.invoicenum],['关联单号',r.billnum],['类别',r.category || r.sort],['经办人',r.keyman],
+        ['制单人',r.operator],['审核人',r.auditor],['运费',r.freight?money(r.freight):''],['杂费',r.misc_fee?money(r.misc_fee):''],
+        ['优惠',r.discount?money(r.discount):''],['随单收付',r.paid?money(r.paid):''],['备注',r.memo || r.reason || r.memo1]
+      ].filter(([,val])=>val)
+    },
+    choices(){
+      if (!this.modal) return []
+      if (this.modal.pick==='products') return this.products
+      return (this.opts[this.modal.pick] || []).filter(x=>x.name.toLowerCase().includes(this.modal.q.toLowerCase())).slice(0,100)
+    }
+  },
+  methods:{
+    can(k,verb='read'){return !!this.rights[k]?.[verb]},
+    flash(text){clearTimeout(this.timer);this.note=text;this.timer=setTimeout(()=>this.note='',3000)},
+    clear(){
+      sessionStorage.removeItem('jxc.mobile')
+      this.token=''; this.user=null; this.password=''; this.tick++; this.modal=null
+      this.trail=[]; this.route={view:'home'}; this.detail=null; this.rows=[]; this.queue=[]; this.opts={}; this.f={}; this.products=[]
+      this.error='';this.note='';this.loading=false;this.taskFilter='';this.uncertain=false
+    },
+    async api(path,method='GET',body){
+      const headers={'X-JXC-Client':'mobile-web'}
+      if (this.token) headers.Authorization='Bearer '+this.token
+      if (body) headers['Content-Type']='application/json'
+      const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),30000)
+      let res,data
+      try {
+        res=await fetch('/api/'+path,{method,headers,body:body?JSON.stringify(body):undefined,
+          cache:'no-store',signal:controller.signal})
+        data=await res.json()
+      } catch {
+        if (method!=='GET' && !['login','logout'].includes(path)) this.uncertain=true
+        throw new Error(this.uncertain?'未收到提交结果，请先查询原单或流水，避免重复提交。':'连接失败，请检查网络后重试')
+      } finally {clearTimeout(timeout)}
+      if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
+      if (!res.ok) {
+        if(res.status>=500 && method!=='GET' && !['login','logout'].includes(path))this.uncertain=true
+        throw new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
+      }
+      return data
+    },
+    async login(){
+      if(this.busy) return
+      this.busy=true;this.error=''
+      try{
+        const {token}=await this.api('login','POST',{username:this.username.trim(),password:this.password})
+        this.password='';this.showPassword=false;this.token=token;sessionStorage.setItem('jxc.mobile',token)
+        await this.load()
+      }catch(e){this.error=e.message}finally{this.busy=false}
+    },
+    async logout(){
+      this.busy=true
+      try{await this.api('logout','POST');this.clear()}
+      catch{this.clear();this.flash('服务未响应，本机已退出')}
+      finally{this.busy=false}
+    },
+    tab(view){
+      if(this.busy) return
+      this.trail=[];this.taskFilter='';this.route={view};this.load()
+    },
+    go(next,replace=false){
+      if(!replace) {
+        this.trail.push({...this.route,filters:{...this.filters},scroll:window.scrollY,limit:this.limit})
+        history.pushState({mobile:true},'')
+      }
+      this.route=next;this.load()
+    },
+    back(){
+      if(this.busy) return
+      if(this.modal){this.close();return}
+      if(this.view==='form' && !confirm('离开后未保存的内容将丢失，确定离开？')) return
+      this.route=this.trail.pop() || {view:'home'}
+      this.load()
+    },
+    open(k){
+      if(this.view==='new' || !this.can(k)) this.form(k)
+      else this.go({view:'list',key:k})
+    },
+    form(key,seed={}){this.go({view:'form',key,seed})},
+    show(key,row,replace=false){
+      if(docs[key].type==='summary'){
+        if(this.can(key,'statement')) this.go({view:'statement',key,row,from:this.filters.from,to:this.filters.to})
+        else this.flash('当前账号仅可查看汇总')
+      }else this.go({view:'detail',key,row},replace)
+    },
+    async load(){
+      if(!this.token) return
+      const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
+      this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={};this.f={};this.modal=null;this.uncertain=false
+      this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
+      window.scrollTo(0,0)
+      try{
+        const user=await this.api('mobile/workspace')
+        if(seq!==this.tick)return
+        this.user=user
+        if(view==='tasks'){
+          const queue=await this.api('mobile/queue')
+          if(seq===this.tick)this.queue=queue
+        }
+        if(!key)return
+        if(!this.can(key,view==='form'?'write':'read')) throw new Error('当前账号没有该操作权限')
+        if(view==='list'){
+          let query=d.query
+          if(['summary','moves','production','misc','transfer','check'].includes(d.type)){
+            const f=this.filters
+            query+=(query.includes('?')?'&':'?')+new URLSearchParams({d1:f.from,d2:f.to,...(d.type==='moves'?{kw:f.q}:{})})
+          }
+          const rows=await this.api(query)
+          if(seq===this.tick)this.rows=d.type==='production'?consolidate(rows):rows
+        }else if(view==='statement'){
+          const statement=await this.api('finance/statement?'+new URLSearchParams({kind:d.party,partner:row.partner,d1:route.from||'',d2:route.to||''}))
+          if(seq===this.tick)this.detail=statement
+        }else if(view==='form'){
+          const opts=d.type==='master'?{}:await this.api('mobile/options/'+key)
+          if(seq!==this.tick)return
+          this.opts=opts
+          this.f=d.type==='master'?{name:'',memo:'',price_in:0,price_sale:0}:{
+            mdate:user.today,partner:'',wid:opts.warehouses?.length===1?opts.warehouses[0].id:'',wid_to:'',
+            plan_num:'',dept:'',keyman:user.realname||user.username,receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
+            way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
+          }
+        }else if(view==='detail'){
+          const id=encodeURIComponent(row.num)
+          let data={head:row,items:[],logs:[]}
+          if(d.lines){
+            const path=d.type==='return'?'purchase':['bill','order'].includes(d.type)?d.path:'mobile/document/'+key
+            data=await this.api(`${path}/${id}`)
+            if(key==='transfer') Object.assign(data.head,{wname_from:row.wname_from || user.warehouses?.[data.head.wid_from],
+              wname_to:row.wname_to || user.warehouses?.[data.head.wid_to]})
+            if(d.type==='bill'){
+              const [steps,logs]=await Promise.all([this.api('approvals/'+id),this.api('approval/logs/'+id)])
+              data.logs=logs;data.steps=steps
+              data.step=user.tasks.find(t=>t.num===row.num && t.key===key && steps.some(s=>s.id===t.id && s.status==='待审批'))
+            }
+          }else if(d.funds){
+            data.head=(await this.api(d.query)).find(r=>r.num===row.num)
+            if(!data.head)throw new Error('该单据已不存在')
+          }
+          if(seq===this.tick)this.detail=data
+        }
+      }catch(e){if(seq===this.tick)this.error=e.message}
+      finally{
+        if(seq===this.tick){
+          this.loading=false
+          if(route.scroll)this.$nextTick(()=>window.scrollTo(0,route.scroll))
+        }
+      }
+    },
+    applyFilters(){
+      if(this.filters.to && this.filters.from>this.filters.to)return this.flash('开始日期不能晚于结束日期')
+      this.route.filters={...this.filters};this.route.scroll=0;this.route.limit=40;this.load()
+    },
+    choose(pick){
+      if(pick==='products' && !this.f.wid)return this.flash('请先选择仓库')
+      this.modal={pick,q:'',title:pick==='products'?'选择商品':'选择'+this.d.partnerLabel}
+      if(pick==='products')this.findProducts()
+      this.$nextTick(()=>this.$refs.search?.focus())
+    },
+    close(){this.searchId++;clearTimeout(this.debounce);this.modal=null;this.searching=false;this.products=[]},
+    findProducts(){
+      if(this.modal?.pick!=='products')return
+      const n=++this.searchId
+      clearTimeout(this.debounce);this.searching=true;this.products=[]
+      this.debounce=setTimeout(async()=>{
+        try {
+          const list=await this.api('mobile/options/'+this.d.key+'/products?'+new URLSearchParams({wid:this.f.wid,kw:this.modal.q.trim()}))
+          if(this.searchId===n)this.products=list
+        }catch(e){this.flash(e.message)}finally{if(this.searchId===n)this.searching=false}
+      },180)
+    },
+    select(p){
+      const f=this.f
+      if(this.modal.pick==='partners')f.partner=p.name
+      else{
+        if(f.items.some(r=>r.pid===p.id) && this.d.type!=='bill')return this.flash('已添加此商品，请直接修改数量')
+        f.items.push({pid:p.id,pname:p.name,pcode:p.code,spec:p.spec,unit:p.unit,available:p.available,
+          qty:this.d.key==='check'?'':1,price:p.price || 0,discont:100,batchno:'',memo:''})
+      }
+      this.close()
+      this.$nextTick(()=>this.$refs.add?.scrollIntoView({block:'nearest'}))
+    },
+    save(){
+      if(this.busy || this.uncertain)return
+      try{
+        const d=this.d, f=this.f, body=buildBody(d,f,this.opts)
+        const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
+        const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
+          this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
+          f.items?.length && `${f.items.length} 项`,d.priced?money(this.total):d.funds?money(f.amount):''].filter(Boolean)
+        let text=messages[d.key] || messages[d.type]
+        if(['misc_in','misc_out'].includes(d.key))text='保存为待审核，审核时变更库存。'
+        this.modal={title:'保存'+d.label,summary:summary.join(' · '),text,action:'save',body}
+      }catch(e){this.flash(e.message)}
+    },
+    action([action,label]){
+      const r=this.head, d=this.d
+      if(action==='balance'){
+        if(this.can(this.summaryKey,'statement') && partner(r))return this.go({view:'statement',key:this.summaryKey,row:{partner:partner(r)}})
+        return this.go({view:'list',key:this.summaryKey,filters:{q:partner(r)}})
+      }
+      const text={
+        convert:`按 ${this.user.today} 整单转换，立即更新库存和往来余额。`,
+        recall:'当前审批步骤将失效，单据恢复待审核。',
+        audit:d.key==='prod_in'?'审核只增加成品库存，原料由生产领料单扣减。':
+          d.key==='prod_out'?'审核后将从领料仓库扣减本单材料。':
+          ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
+      }[action]
+      this.modal={title:label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
+    },
+    async submit(){
+      if(this.busy || !this.modal || this.uncertain)return
+      const m=this.modal, d=this.d, a=m.action, id=encodeURIComponent(this.head.num)
+      this.busy=true
+      try{
+        let result, dest=d.key, message='操作成功'
+        if(a==='save'){
+          result=await this.api(d.path,'POST',m.body)
+          message='已保存'
+        }else if(a==='convert'){
+          dest=this.target
+          result=await this.api(d.path+(d.key==='quote'?'/tosale':'/tobill'),'POST',{num:this.head.num,mdate:this.user.today})
+          message='已生成'+docs[dest].label
+        }else if(a==='approve'){
+          const {id:stepId,btype,level}=this.detail.step
+          result=await this.api('approve/'+id,'POST',{id:stepId,btype,level})
+          message=result.remain?'已通过，等待下一步审批':'已审核'
+        }else if(['audit','recall'].includes(a)){
+          const base=d.type==='bill'?d.path:'mobile/document/'+d.key
+          result=await this.api(`${base}/${id}/audit`,'POST',{status:a==='recall'?'待审核':'已审核'})
+          message=result.status || '已审核'
+        }else throw new Error('无效操作')
+        const num=result.billnum || result.num
+        this.flash(message+(num?' · '+num:''))
+        if(a==='save' || a==='convert'){
+          if(this.can(dest) && num)this.show(dest,{num},true)
+          else if(this.can(dest))this.go({view:'list',key:dest},true)
+          else {this.route=this.trail.pop() || {view:'home'};this.load()}
+        }else this.load()
+      }catch(e){
+        this.close();this.flash(e.message)
+        if(a!=='save' && this.token && !this.uncertain)this.load()
+      }finally{this.busy=false}
+    }
+  },
+  mounted(){
+    if(this.token)this.load()
+    window.addEventListener('popstate',()=>{
+      if(this.trail.length || this.modal || this.busy){
+        this.back()
+        if(this.trail.length || this.modal || this.view==='form')history.pushState({mobile:true},'')
+      }
+    })
+    document.addEventListener('visibilitychange',()=>{
+      if(!document.hidden && this.token && ['tasks','home','detail'].includes(this.view) && !this.modal && !this.busy)this.load()
+    })
+  }
+})
+app.component('ico',{props:['name'],render(){return h(ElementPlusIconsVue[this.name] || ElementPlusIconsVue.Document,{class:'ico','aria-hidden':'true'})}})
+app.mount('#app')
