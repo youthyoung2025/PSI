@@ -1,0 +1,1023 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:jxc_mobile/api.dart';
+import 'package:jxc_mobile/business.dart';
+import 'package:jxc_mobile/demo.dart';
+import 'package:jxc_mobile/main.dart';
+
+const shots = String.fromEnvironment('PREVIEW_DIR');
+const fonts = String.fromEnvironment('ICON_FILE');
+const chinese = String.fromEnvironment('FONT_FILE');
+
+Future<void> loadFonts() async {
+  if (shots.isEmpty) return;
+  for (final e in {
+    'Roboto': chinese,
+    'Preview': chinese,
+    'MaterialIcons': fonts,
+  }.entries) {
+    final data = File(e.value).readAsBytesSync();
+    await (FontLoader(
+      e.key,
+    )..addFont(Future.value(ByteData.sublistView(data)))).load();
+  }
+}
+
+Future<void> screenshot(WidgetTester tester, String name) async {
+  if (shots.isEmpty) return;
+  await tester.pumpAndSettle();
+  final boundary = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(const Key('preview')),
+  );
+  await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 2);
+    final png = await image.toByteData(format: ui.ImageByteFormat.png);
+    await File('$shots/$name.png').writeAsBytes(png!.buffer.asUint8List());
+    image.dispose();
+  });
+}
+
+void size(WidgetTester t, double width, double height) {
+  t.view.devicePixelRatio = 1;
+  t.view.physicalSize = Size(width, height);
+  addTearDown(t.view.resetPhysicalSize);
+  addTearDown(t.view.resetDevicePixelRatio);
+}
+
+Future<void> tap(WidgetTester t, String title) async {
+  expect(find.text(title), findsWidgets, reason: title);
+  final f = find.text(title).first;
+  await t.ensureVisible(f);
+  await t.pumpAndSettle();
+  await t.tap(f);
+  await t.pumpAndSettle();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(loadFonts);
+  setUp(() {
+    const channel = MethodChannel('jxc/server');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  });
+  test('自定义服务器地址与协议', () {
+    expect(serverOrigin(' 192.168.2.8:9900/ '), 'http://192.168.2.8:9900');
+    expect(serverOrigin('http://10.5.2.7:8088'), 'http://10.5.2.7:8088');
+    expect(serverOrigin('172.16.9.2'), 'http://172.16.9.2');
+    expect(serverOrigin('172.31.9.2:443/'), 'https://172.31.9.2');
+    expect(serverOrigin('https://10.0.0.1:8443/'), 'https://10.0.0.1:8443');
+    expect(
+      serverOrigin('stock.example.org:9443'),
+      'https://stock.example.org:9443',
+    );
+    expect(
+      serverOrigin('https://stock.example.org/'),
+      'https://stock.example.org',
+    );
+    expect(serverOrigin('[fd00::8]:8899'), 'http://[fd00::8]:8899');
+    for (final source in [
+      '',
+      '  ',
+      'http://',
+      'http://other.invalid',
+      'http://172.32.1.2',
+      'https://admin@other.invalid',
+      'https://other.invalid/m',
+      '10.1.0.5:0',
+      '10.0.0.256:8899',
+      '10.0.0.1:90000',
+      '10.0.0.1:',
+      '10.0.0.1:abc',
+      'https://example.org?q=1',
+      'https://example.org#section',
+      'ftp://example.org',
+    ]) {
+      expect(
+        () => serverOrigin(source),
+        throwsA(isA<Problem>()),
+        reason: source,
+      );
+    }
+  });
+  test('识别布尔权限和旧版整数权限，缺失值和其他格式均拒绝', () {
+    final api = ServerApi('https://example.org', () {});
+    addTearDown(api.close);
+    for (final value in [
+      true,
+      1,
+      false,
+      0,
+      null,
+      -1,
+      2,
+      '1',
+      'true',
+      'false',
+    ]) {
+      api.user = {
+        'rights': {
+          'prod_out': {'read': value, 'write': value},
+          'c_sum': {'statement': value},
+        },
+      };
+      final allowed = value == true || value == 1;
+      expect(api.can('prod_out'), allowed);
+      expect(api.can('prod_out', 'write'), allowed);
+      expect(api.can('c_sum', 'statement'), allowed);
+      expect(api.can('c_sum', 'write'), isFalse);
+      expect(api.can('stock'), isFalse);
+    }
+    for (final rights in [
+      null,
+      1,
+      {'prod_out': true},
+    ]) {
+      api.user = {'rights': rights};
+      expect(api.can('prod_out'), isFalse);
+    }
+  });
+  test('重复提交保护', () async {
+    var calls = 0;
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        calls++;
+        return http.Response('bad gateway', 502);
+      }),
+    );
+    await expectLater(
+      api.post('sale', {}),
+      throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+    );
+    expect(calls, 1);
+  });
+  test('报表模块停用时限制四个报表查询，保留单独授予的开单权限', () async {
+    for (final admin in [0, 1]) {
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient(
+          (req) async => http.Response.bytes(
+            utf8.encode(
+              jsonEncode(
+                req.url.path == '/api/login'
+                    ? {
+                        'token': 'mw.test',
+                        'is_admin': admin,
+                        'perms': {'reports': false},
+                      }
+                    : DemoApi().user,
+              ),
+            ),
+            200,
+          ),
+        ),
+      );
+      addTearDown(api.close);
+      await api.login('operator', 'test');
+      await api.refresh();
+      expect(api.accountType, admin == 1 ? '管理员' : '操作员');
+      for (final k in ['check', 'transfer', 'baoyi', 'baosun']) {
+        expect(api.can(k), admin == 1);
+        expect(api.can(k, 'write'), isTrue);
+      }
+      expect(api.can('stock'), isTrue);
+    }
+  });
+
+  testWidgets('生产工作台、按权限筛选、隐藏菜单保留待办与账号隔离', (t) async {
+    size(t, 390, 844);
+    const channel = MethodChannel('jxc/server');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final saved = <String, List<String>>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'loadHidden') return saved[call.arguments];
+      if (call.method == 'saveHidden') {
+        saved[call.arguments['scope']] = List<String>.from(
+          call.arguments['hidden'],
+        );
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    var username = 'operator01';
+    Data access = {
+      'prod_out': {'read': true, 'write': true},
+      'prod_in': {'read': true, 'write': true},
+      'scrt': {'read': true, 'write': true},
+    };
+    await t.pumpWidget(
+      RepaintBoundary(
+        key: const Key('preview'),
+        child: JxcApp(
+          font: shots == '' ? null : 'Preview',
+          connect: (host, expire) => ServerApi(
+            host,
+            expire,
+            client: MockClient((req) async {
+              http.Response ok(dynamic data) =>
+                  http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+              switch (req.url.path) {
+                case '/api/login':
+                  return ok({'token': 'mw.test', 'is_admin': 0});
+                case '/api/mobile/workspace':
+                  return ok({
+                    'username': username,
+                    'realname': '林晓',
+                    'version': '2.7.1',
+                    'rights': access,
+                    'tasks': [
+                      {'key': 'sale', 'num': 'XS-UNAUTHORIZED'},
+                    ],
+                  });
+                case '/api/mobile/queue':
+                  return ok([
+                    {'key': 'prod_out', 'count': 2, 'status': '待审核'},
+                    {'key': 'sale', 'count': 14, 'status': '待审核'},
+                  ]);
+                case '/api/logout':
+                  return ok({'ok': 1});
+                default:
+                  fail(req.url.path);
+              }
+            }),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    Future<void> enter(String server) async {
+      await t.enterText(find.byKey(const Key('server')), server);
+      await t.enterText(find.byKey(const Key('username')), username);
+      await t.enterText(find.byKey(const Key('password')), 'test');
+      await tap(t, '登录');
+    }
+
+    await enter('192.168.2.8:8899');
+    expect(find.text('生产领料'), findsOneWidget);
+    expect(find.text('销售出库'), findsNothing);
+    expect(find.text('我的审批'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    await screenshot(t, 'production');
+    await tap(t, '我的');
+    expect(find.text('操作员'), findsOneWidget);
+    expect(find.text('0.3.1'), findsOneWidget);
+    expect(find.text('共享 2 笔'), findsOneWidget);
+    await screenshot(t, 'profile');
+    await tap(t, '菜单显示');
+    expect(find.byType(SwitchListTile), findsNWidgets(3));
+    await tap(t, '生产领料');
+    await screenshot(t, 'production-menus');
+    await tap(t, '保存显示设置');
+    expect(saved, {
+      'http://192.168.2.8:8899\noperator01': ['prod_out'],
+    });
+    expect(find.text('已隐藏 1 项'), findsOneWidget);
+    await tap(t, '开单');
+    expect(find.text('生产领料'), findsNothing);
+    await tap(t, '工作台');
+    expect(find.text('生产领料'), findsNothing);
+    await tap(t, '待办');
+    expect(find.text('生产领料'), findsOneWidget);
+    expect(find.text('销售出库'), findsNothing);
+    expect(find.text('XS-UNAUTHORIZED'), findsNothing);
+    for (final record in [
+      ('operator02', '192.168.2.8:8899', true),
+      ('operator01', '192.168.2.9:8899', true),
+      ('operator01', '192.168.2.8:8899', false),
+    ]) {
+      await tap(t, '我的');
+      await tap(t, '退出登录');
+      username = record.$1;
+      await enter(record.$2);
+      expect(find.text('生产领料'), record.$3 ? findsOneWidget : findsNothing);
+    }
+    await tap(t, '开单');
+    access = {
+      'stock': {'read': true, 'write': false},
+    };
+    await t.tap(find.byTooltip('刷新'));
+    await t.pumpAndSettle();
+    expect(find.text('开单'), findsNothing);
+    expect(find.text('待办'), findsNothing);
+    expect(find.text('实时库存'), findsOneWidget);
+    expect(find.text('生产入库'), findsNothing);
+    await tap(t, '我的');
+    await tap(t, '菜单显示');
+    expect(find.text('仅查询'), findsOneWidget);
+    expect(find.text('生产领料'), findsNothing);
+    await tap(t, '全部隐藏');
+    await tap(t, '保存显示设置');
+    await tap(t, '工作台');
+    expect(find.text('业务菜单已全部隐藏'), findsOneWidget);
+    await tap(t, '菜单显示');
+    await tap(t, '全部显示');
+    await tap(t, '保存显示设置');
+    expect(find.text('实时库存'), findsOneWidget);
+    expect(find.text('生产领料'), findsNothing);
+    access = {
+      'prod_in': {'read': false, 'write': true},
+    };
+    await tap(t, '我的');
+    await tap(t, '菜单显示');
+    expect(find.text('仅新建'), findsOneWidget);
+    expect(find.text('实时库存'), findsNothing);
+    await tap(t, '保存显示设置');
+    expect(find.text('开单'), findsOneWidget);
+    expect(find.text('待办'), findsNothing);
+  });
+
+  testWidgets('跨月待审分组、制单人无审核权限时仍可查询、完整单号恢复查询', (t) async {
+    size(t, 360, 780);
+    var audit = false;
+    const mine = 'SCQ20261201003';
+    const other = 'SCQ20261201002';
+    final queries = <Map<String, String>>[];
+    final queues = <Map<String, String>>[];
+    final api = ServerApi(
+      'http://127.0.0.1',
+      () {},
+      client: MockClient((req) async {
+        http.Response ok(dynamic data) =>
+            http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+        final q = req.url.queryParameters;
+        switch (req.url.path) {
+          case '/api/login':
+            return ok({'token': 'mw.test', 'is_admin': 0});
+          case '/api/mobile/workspace':
+            return ok({
+              'username': 'maker',
+              'realname': '制单员',
+              'version': '2.9.0',
+              'production_views': true,
+              'rights': {
+                'prod_out': {'read': true, 'write': false},
+              },
+              'production': {
+                'prod_out': {'audit': audit, 'self_audit': false},
+              },
+            });
+          case '/api/mobile/queue':
+            queues.add(q);
+            return ok([
+              {'key': 'prod_out', 'status': '待审核', 'mine': true, 'count': 1},
+              if (audit) {'key': 'prod_out', 'status': '待审核', 'count': 1},
+            ]);
+          case '/api/productions':
+            queries.add(q);
+            return ok([
+              {
+                'num': mine,
+                'operator': 'maker',
+                'mdate': '2026-11-30',
+                'receiver': '领料甲',
+                'audit': '待审核',
+                'actions': [],
+              },
+              {
+                'num': other,
+                'operator': 'peer',
+                'mdate': '2026-11-30',
+                'receiver': '领料乙',
+                'audit': '待审核',
+                'actions': ['audit'],
+              },
+            ]);
+          default:
+            fail(req.url.path);
+        }
+      }),
+    );
+    await api.refresh();
+    await t.pumpWidget(
+      RepaintBoundary(
+        key: const Key('preview'),
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(fontFamily: shots == '' ? null : 'Preview'),
+          home: Home(api, () async {}),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    await tap(t, '待办');
+    expect(find.text('待我审核'), findsNothing);
+    expect(find.text('我制单的待审单据'), findsOneWidget);
+    await tap(t, '生产领料');
+    expect(queries.last['mine'], '1');
+    expect(queries.last.containsKey('d1'), isFalse);
+    expect(find.textContaining(mine), findsOneWidget);
+    expect(find.textContaining(other), findsNothing);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    audit = true;
+    await t.tap(find.byTooltip('刷新'));
+    await t.pumpAndSettle();
+    expect(find.text('待我审核'), findsOneWidget);
+    await screenshot(t, 'production-tasks');
+    await tap(t, '生产领料');
+    expect(queries.last['pending'], '1');
+    expect(find.textContaining(mine), findsNothing);
+    expect(find.textContaining(other), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, '工作台');
+    await tap(t, '生产领料');
+    await t.enterText(find.byType(TextField), mine.toLowerCase());
+    await t.pumpAndSettle();
+    expect(queries.last['num'], mine);
+    expect(queries.last.containsKey('d1'), isFalse);
+    await screenshot(t, 'production-search');
+    expect(find.textContaining(mine), findsOneWidget);
+    expect(find.textContaining(other), findsNothing);
+    await t.enterText(find.byType(TextField), '');
+    await t.pumpAndSettle();
+    expect(queries.last.containsKey('num'), isFalse);
+    expect(find.textContaining(other), findsOneWidget);
+    expect(queues, isNotEmpty);
+    expect(queues.map((q) => q['include_created']), everyElement('1'));
+    expect(queries.map((q) => q['ptype']), everyElement('生产领料'));
+  });
+
+  testWidgets('窄屏菜单筛选、分组开关、取消修改和审批保留', (t) async {
+    size(t, 320, 640);
+    await t.pumpWidget(const JxcApp(font: shots == '' ? null : 'Preview'));
+    await t.pumpAndSettle();
+    await tap(t, '体验示例');
+    await tap(t, '我的');
+    await tap(t, '菜单显示');
+    await t.enterText(find.byType(TextField), '生产');
+    await t.pumpAndSettle();
+    await tap(t, '隐藏该组');
+    expect(find.text('已显示 29 / 32 项'), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.text('全部显示'), findsOneWidget);
+    await tap(t, '菜单显示');
+    await tap(t, '全部隐藏');
+    await tap(t, '保存显示设置');
+    expect(find.text('已隐藏 32 项'), findsOneWidget);
+    await tap(t, '我的待办');
+    expect(find.text('第 1 级审批'), findsOneWidget);
+    expect(find.text('开单'), findsNothing);
+  });
+  testWidgets('初始为空，退出保留输入，清空和登录失败也更新最近输入', (t) async {
+    size(t, 320, 640);
+    const channel = MethodChannel('jxc/server');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final saved = <String, String>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'saveInputs') {
+        saved.addAll(Map<String, String>.from(call.arguments));
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final targets = <String>[];
+    await t.pumpWidget(
+      JxcApp(
+        connect: (host, expire) {
+          targets.add(host);
+          return ServerApi(
+            host,
+            expire,
+            client: MockClient((req) async {
+              expect(req.url.origin, host);
+              if (req.url.path == '/api/login') {
+                if (host == 'https://other.example.org') {
+                  return http.Response('{"detail":"denied"}', 400);
+                }
+                return http.Response('{"token":"mw.test"}', 200);
+              }
+              if (req.url.path == '/api/mobile/queue') {
+                return http.Response('[]', 200);
+              }
+              return http.Response(
+                '{"username":"demo","rights":{},"tasks":[]}',
+                200,
+              );
+            }),
+          );
+        },
+      ),
+    );
+    await t.pumpAndSettle();
+    final field = find.byKey(const Key('server'));
+    String address() => t.widget<TextField>(field).controller!.text;
+    expect(address(), isEmpty);
+    await tap(t, '登录');
+    expect(find.text('请填写服务器地址'), findsOneWidget);
+    expect(targets, isEmpty);
+    Future<void> signIn(String host) async {
+      await t.enterText(field, host);
+      await t.enterText(find.byKey(const Key('username')), 'test');
+      await t.enterText(find.byKey(const Key('password')), 'test');
+      await tap(t, '登录');
+    }
+
+    await signIn('10.1.2.3:8080');
+    await tap(t, '我的');
+    await t.scrollUntilVisible(
+      find.text('退出登录'),
+      140,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tap(t, '退出登录');
+    expect(address(), '10.1.2.3:8080');
+    expect(saved, {'server': '10.1.2.3:8080', 'username': 'test'});
+    expect(
+      t.widget<TextField>(find.byKey(const Key('username'))).controller!.text,
+      'test',
+    );
+    await t.tap(find.byTooltip('清空地址'));
+    await t.pumpAndSettle();
+    expect(address(), isEmpty);
+    expect(saved['server'], isEmpty);
+    await signIn('other.example.org');
+    expect(find.text('denied'), findsOneWidget);
+    expect(saved, {'server': 'other.example.org', 'username': 'test'});
+    await signIn('https://erp.example.org:9443/');
+    expect(saved['server'], 'https://erp.example.org:9443/');
+    expect(targets, [
+      'http://10.1.2.3:8080',
+      'https://other.example.org',
+      'https://erp.example.org:9443',
+    ]);
+  });
+  test('生产审核与开单独立，单据动作以服务端为准，默认使用授权部门', () async {
+    final api = DemoApi();
+    for (final key in ['prod_out', 'prod_in']) {
+      final d = docs[key]!;
+      api.user['rights'][key]['write'] = false;
+      api.user['production'] = {
+        key: {'scope': 'department', 'audit': true, 'reverse': true},
+      };
+      expect(api.permissionLabel(d), '查询 · 审核 · 反审核');
+      expect(api.canProcess(d), isTrue);
+      expect(api.canAct(d, {}, 'audit'), isFalse);
+      final head = <String, dynamic>{
+        'actions': ['reverse'],
+      };
+      expect(api.canAct(d, head, 'reverse'), isTrue);
+      expect(api.canAct(d, head, 'audit'), isFalse);
+      expect(api.canAct(d, head, 'delete'), isFalse);
+      head['mobile_posted'] = true;
+      expect(api.canAct(d, head, 'reverse'), isFalse);
+      api.user['rights'][key]['write'] = true;
+      final options = await api.options(d);
+      options['departments'] = [
+        {'id': 3, 'name': '仓库部'},
+      ];
+      final draft = Draft(d, options, api.user);
+      draft.fields.addAll({'wid': 1, 'receiver': '王师傅'});
+      draft.add(api.goods.first);
+      expect(draft.build()['dept'], key == 'prod_out' ? '3' : '仓库部');
+    }
+  });
+  testWidgets('只有修改和查询权限的账号可修改待审原单，不能新建和审核', (t) async {
+    size(t, 320, 680);
+    final demo = DemoApi();
+    final d = docs['prod_out']!;
+    final opts = await demo.options(d);
+    final head = <String, dynamic>{
+      'num': 'SCQ001',
+      'mdate': demo.user['today'],
+      'wid': 1,
+      'dept': '装配车间',
+      'receiver': '王师傅',
+      'audit': '待审核',
+      'revision': 55,
+      'unposted': true,
+      'actions': ['edit'],
+      'plan_num': '',
+    };
+    final client = MockClient((req) async {
+      http.Response ok(dynamic data) =>
+          http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+      switch (req.url.path) {
+        case '/api/mobile/workspace':
+          return ok({
+            'username': 'editor',
+            'today': demo.user['today'],
+            'rights': {
+              'prod_out': {'read': true, 'write': false},
+            },
+            'production': {
+              'prod_out': {'scope': 'all', 'edit': 'scope'},
+            },
+          });
+        case '/api/mobile/options/prod_out':
+          return ok(opts);
+        case '/api/mobile/document/prod_out/SCQ001':
+          if (req.method == 'PUT') {
+            final body = jsonDecode(utf8.decode(req.bodyBytes));
+            expect(body['revision'], 55);
+            expect(body['items'][0]['qty'], 1);
+            expect(body['dept'], '1');
+            head['revision'] = 56;
+            return ok({'ok': 1, 'num': 'SCQ001'});
+          }
+          return ok({
+            'head': head,
+            'items': [
+              {'pid': 1, 'pname': '材料', 'qty': 1, 'price': 3},
+            ],
+          });
+        default:
+          fail(req.url.path);
+      }
+    });
+    final api = ServerApi('https://erp.example.org', () {}, client: client);
+    await t.pumpWidget(MaterialApp(home: Detail(api, d, head)));
+    await t.pumpAndSettle();
+    expect(find.text('确认审核'), findsNothing);
+    expect(find.text('删除单据'), findsNothing);
+    await tap(t, '修改');
+    expect(find.text('修改生产领料'), findsOneWidget);
+    await tap(t, '保存单据');
+    await tap(t, '确认保存');
+    expect(head['revision'], 56);
+    expect(find.text('修改'), findsOneWidget);
+    api.close();
+  });
+  test('生产领料只允许正数量，盘点允许清零', () async {
+    final api = DemoApi();
+    final doc = docs['prod_out']!;
+    final f = Draft(doc, await api.options(doc), api.user);
+    f.fields.addAll({'wid': 1, 'dept': 1, 'receiver': '王师傅'});
+    f.add(api.goods.first);
+    expect(() => f.add(api.goods.first), throwsA(isA<Problem>()));
+    expect(f.build()['dept'], '1');
+    f.items.first['qty'] = '0';
+    expect(f.build, throwsA(isA<Problem>()));
+    final stock = Draft(docs['check']!, f.options, api.user);
+    stock.fields['wid'] = 1;
+    stock.add(api.goods.first);
+    expect(stock.build, throwsA(isA<Problem>()));
+    stock.items.first['qty'] = '0';
+    expect(stock.build()['items'][0]['qty'], 0);
+    expect(
+      groupProductions([
+        {'num': 'a', 'qty': 2, 'price': 4},
+        {'num': 'a', 'qty': 1, 'price': 5},
+      ]).single['total'],
+      13,
+    );
+  });
+  test('领料、入库和退料沿用同一计划，阻止旧服务端重复扣料', () async {
+    final api = DemoApi();
+    for (final key in ['prod_out', 'prod_in', 'scrt']) {
+      final doc = docs[key]!;
+      final opts = await api.options(doc);
+      final draft = Draft(doc, opts, api.user);
+      final plan = opts['plans'][0]['num'];
+      draft.fields.addAll({
+        'wid': 1,
+        'dept': 1,
+        'receiver': '王师傅',
+        'plan_num': plan,
+      });
+      draft.add(api.goods.first);
+      expect(draft.build()['plan_num'], plan);
+      if (key == 'prod_in') {
+        expect(doc.impact, contains('只增加成品库存'));
+        opts.remove('plans');
+        expect(draft.build, throwsA(isA<Problem>()));
+      }
+    }
+  });
+  test('金额与跨账户转账校验', () async {
+    final api = DemoApi();
+    final d = docs['zhuanzhang']!;
+    final f = Draft(d, await api.options(d), api.user);
+    f.fields.addAll({'account': 'A', 'account_to': 'A', 'amount': '12.34'});
+    expect(f.build, throwsA(isA<Problem>()));
+    f.fields['account_to'] = 'B';
+    expect(f.build()['amount'], 12.34);
+    f.fields['amount'] = '12.345';
+    expect(f.build, throwsA(isA<Problem>()));
+  });
+  testWidgets('示例模式浏览、领料、确认、退出', (t) async {
+    size(t, 390, 844);
+    await t.pumpWidget(
+      const RepaintBoundary(
+        key: Key('preview'),
+        child: JxcApp(font: shots == '' ? null : 'Preview'),
+      ),
+    );
+    await t.pumpAndSettle();
+    await screenshot(t, 'login');
+    await tap(t, '体验示例');
+    await screenshot(t, 'home');
+    await tap(t, '我的');
+    await screenshot(t, 'demo-profile');
+    await tap(t, '菜单显示');
+    await screenshot(t, 'menus');
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, '工作台');
+    expect(find.text('生产领料'), findsWidgets);
+    await tap(t, '待办');
+    await screenshot(t, 'tasks');
+    await tap(t, '生产领料');
+    expect(find.text('待审核'), findsWidgets);
+    await screenshot(t, 'queue');
+    await tap(t, '装配车间');
+    await screenshot(t, 'detail');
+    await tap(t, '确认审核');
+    expect(find.textContaining('不会提交'), findsOneWidget);
+    await tap(t, '返回');
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, '开单');
+    await tap(t, '生产领料');
+    for (final title in [
+      '仓库',
+      '原料仓',
+      '领料部门',
+      '装配车间',
+      '领料人',
+      '王师傅',
+      '添加商品',
+      '铝合金型材',
+    ]) {
+      await tap(t, title);
+    }
+    await screenshot(t, 'issue');
+    await tap(t, '预览确认');
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('审核时扣减'),
+      ),
+      findsOneWidget,
+    );
+    await tap(t, '返回');
+    await tap(t, '装配车间');
+    await tap(t, '加工车间');
+    expect(find.text('王师傅'), findsNothing);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, '离开');
+    await tap(t, '我的');
+    await tap(t, '退出示例');
+    expect(find.text('登录'), findsOneWidget);
+  });
+  testWidgets('窄屏下所有列表、表单和单据详情可渲染', (t) async {
+    size(t, 320, 640);
+    final api = DemoApi();
+    Future<void> page(Widget child) async {
+      await t.pumpWidget(
+        MaterialApp(
+          key: UniqueKey(),
+          locale: const Locale('zh', 'CN'),
+          supportedLocales: const [Locale('zh', 'CN')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          theme: ThemeData(fontFamily: shots == '' ? null : 'Preview'),
+          home: child,
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      expect(find.text('重新加载'), findsNothing);
+    }
+
+    await page(Home(api, () async {}));
+    expect(docs.length, 32);
+    for (final d in catalog) {
+      await page(Records(api, d));
+      final r = (await api.list(d)).first;
+      await page(
+        d.type == 'summary' ? Statement(api, d, partner(r)) : Detail(api, d, r),
+      );
+      if (!d.readOnly) await page(Editor(api, d));
+    }
+  });
+  testWidgets('登录、最小权限、会话失效后清空页面', (t) async {
+    size(t, 360, 800);
+    var expired = false;
+    final client = MockClient((req) async {
+      expect(req.headers['X-JXC-Client'], 'mobile-web');
+      if (req.url.path == '/api/login') {
+        return http.Response('{"token":"mw.example"}', 200);
+      }
+      expect(req.headers['Authorization'], 'Bearer mw.example');
+      if (expired) return http.Response('{}', 401);
+      if (req.url.path == '/api/mobile/queue') return http.Response('[]', 200);
+      return http.Response(
+        jsonEncode({
+          'username': 'onlyStock',
+          'rights': {
+            'stock': {'read': true, 'write': false},
+          },
+          'tasks': [],
+        }),
+        200,
+      );
+    });
+    await t.pumpWidget(
+      JxcApp(
+        connect: (host, expire) => ServerApi(host, expire, client: client),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.enterText(find.byKey(const Key('server')), '10.2.1.10:8899');
+    await t.enterText(find.byKey(const Key('username')), 'test');
+    await t.enterText(find.byKey(const Key('password')), 'test');
+    await tap(t, '登录');
+    expect(find.text('生产领料'), findsNothing);
+    expect(find.text('实时库存'), findsWidgets);
+    expired = true;
+    await tap(t, '实时库存');
+    expect(find.text('登录已过期，请重新登录'), findsOneWidget);
+    expect(find.text('实时库存'), findsNothing);
+  });
+  test('删除入口须有服务端授权且单据待审、无库存记录、无历史关联', () {
+    final api = DemoApi();
+    final doc = docs['prod_out']!;
+    final head = <String, dynamic>{'audit': '待审核', 'unposted': true};
+    expect(api.deleteImpact(doc, head), isNotEmpty);
+    for (final change in [
+      {'audit': '已审核'},
+      {'audit': '审批中'},
+      {'unposted': false},
+      {'mobile_posted': true},
+    ]) {
+      expect(api.deleteImpact(doc, {...head, ...change}), isEmpty);
+    }
+    api.user['rights']['prod_out']['write'] = false;
+    expect(api.deleteImpact(doc, head), isEmpty);
+    api.user['rights']['prod_out']['write'] = true;
+    api.user.remove('delete_impact');
+    expect(api.deleteImpact(doc, head), isEmpty);
+  });
+
+  for (final remove in [false, true]) {
+    testWidgets(remove ? '重复领料取消及确认、待审单取消删除再删除' : '直接领料保存后审核，返回列表显示最新状态', (
+      t,
+    ) async {
+      size(t, remove ? 320 : 390, remove ? 680 : 844);
+      String audit = '待审核';
+      int writes = 0;
+      final attempts = <String>[];
+      final List<Data> list = [];
+      final api = DemoApi();
+      final opts = await api.options(docs['prod_out']!);
+      final client = MockClient((req) async {
+        http.Response ok(dynamic data) =>
+            http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+        switch (req.url.path) {
+          case '/api/login':
+            return ok({'token': 'mw.test'});
+          case '/api/mobile/workspace':
+            return ok({
+              ...api.user,
+              'rights': {
+                'prod_out': {'read': 1, 'write': 1},
+                'stock': {'read': 1, 'write': false},
+              },
+            });
+          case '/api/mobile/queue':
+            return ok([]);
+          case '/api/productions':
+            return ok(list);
+          case '/api/mobile/options/prod_out':
+            return ok(opts);
+          case '/api/mobile/options/prod_out/products':
+            return ok(api.goods);
+          case '/api/production/out_batch':
+            final body = jsonDecode(utf8.decode(req.bodyBytes));
+            expect(body['receiver'], '王师傅');
+            expect(body['dept'], '1');
+            expect(body['items'].single['qty'], 1);
+            expect(body['request_id'], isNotEmpty);
+            attempts.add(body['request_id']);
+            if (remove && body['duplicate_confirmation'] == null) {
+              return http.Response.bytes(
+                utf8.encode(jsonEncode({'detail': '已存在相同领料单 SCQ000'})),
+                409,
+                headers: {'X-JXC-Duplicate': 'guard'},
+              );
+            }
+            if (remove) {
+              expect(body['duplicate_confirmation'], 'guard');
+              expect(attempts[1], attempts[2]);
+            }
+            writes++;
+            list.add({
+              'num': 'SCQ001',
+              'audit': audit,
+              'unposted': true,
+              'qty': 1,
+              'price': 28.5,
+              'dept': '装配车间',
+            });
+            return ok({'num': 'SCQ001'});
+          case '/api/mobile/document/prod_out/SCQ001':
+            if (req.method == 'DELETE') {
+              expect(req.headers['Authorization'], 'Bearer mw.test');
+              list.clear();
+              writes++;
+              return ok({'ok': 1});
+            }
+            return ok({
+              'head': list.single,
+              'items': [
+                {'pname': '铝合金型材', 'qty': 1, 'price': 28.5},
+              ],
+            });
+          case '/api/mobile/document/prod_out/SCQ001/audit':
+            audit = jsonDecode(utf8.decode(req.bodyBytes))['status'];
+            list.single['audit'] = audit;
+            writes++;
+            return ok({'status': audit});
+          default:
+            fail(req.url.path);
+        }
+      });
+      await t.pumpWidget(
+        JxcApp(
+          connect: (host, expire) => ServerApi(host, expire, client: client),
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.enterText(
+        find.byKey(const Key('server')),
+        'https://erp.example.org',
+      );
+      await t.enterText(find.byKey(const Key('username')), 'test');
+      await t.enterText(find.byKey(const Key('password')), 'test');
+      for (final title in [
+        '登录',
+        '生产领料',
+        '新建',
+        '仓库',
+        '原料仓',
+        '领料部门',
+        '装配车间',
+        '领料人',
+        '王师傅',
+        '添加商品',
+        '铝合金型材',
+        '保存单据',
+        '确认保存',
+      ]) {
+        await tap(t, title);
+      }
+      if (remove) {
+        expect(find.textContaining('SCQ000'), findsOneWidget);
+        await tap(t, '取消');
+        expect(writes, 0);
+        await tap(t, '保存单据');
+        await tap(t, '确认保存');
+        await tap(t, '仍要新建');
+        expect(writes, 1);
+        await tap(t, '删除单据');
+        expect(find.textContaining('不可恢复'), findsOneWidget);
+        await tap(t, '取消');
+        expect(writes, 1);
+        await tap(t, '删除单据');
+        await tap(t, '确认删除');
+        expect(writes, 2);
+        expect(find.text('新建'), findsOneWidget);
+        expect(find.text('暂无符合条件的记录'), findsOneWidget);
+        expect(find.text('删除单据'), findsNothing);
+        return;
+      }
+      expect(find.text('待审核'), findsOneWidget);
+      expect(find.text('删除单据'), findsOneWidget);
+      await tap(t, '确认审核');
+      await tap(t, '确认');
+      expect(find.text('删除单据'), findsNothing);
+      await t.pump(const Duration(seconds: 5));
+      await t.pumpAndSettle();
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('新建'), findsOneWidget);
+      expect(find.text('已审核'), findsOneWidget);
+      expect(find.text('待审核'), findsNothing);
+      expect(writes, 2);
+    });
+  }
+}
