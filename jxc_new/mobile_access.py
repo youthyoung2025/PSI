@@ -22,6 +22,12 @@ PAGES = {
     'products': ('products', 'products'),
 }
 READ_ONLY = {'stock', 'moves', 'c_sum', 's_sum'}
+DELETE_IMPACT = {
+    **dict.fromkeys(('prod_out', 'prod_in', 'misc_in', 'misc_out'), '此单尚未执行库存，删除不会改变库存。'),
+    **dict.fromkeys(('purchase', 'sale'), '删除将撤销本单的库存变动和往来账款，并解除关联订单的转单状态。'),
+    **dict.fromkeys(('check', 'transfer'), '删除将撤销本单已经执行的库存变动。'),
+    **dict.fromkeys(('income', 'expense', 'c_prepaid', 's_prepaid'), '删除将撤销本单的资金记录及账户余额变动。'),
+}
 CUSTOMER = {'sale', 'sale_order', 'sale_return', 'quote', 'shoukuan', 'c_inv', 'c_prepaid'}
 SUPPLIER = {'purchase', 'purchase_order', 'purchase_return', 'fukuan', 's_inv', 's_prepaid'}
 LINES = {k for k, (mod, _) in PAGES.items() if mod in ('purchase', 'sale', 'stock') and k not in READ_ONLY}
@@ -66,6 +72,9 @@ def allowed(pages, method, path, query, body):
     if not path.startswith('/api/') or 'token' in query:
         return False
     route = path[5:]
+    if method == 'DELETE' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
+        key = route.split('/')[2]
+        return key in DELETE_IMPACT and can(key) and can(key, 'write')
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True

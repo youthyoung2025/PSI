@@ -118,6 +118,9 @@ def test_direct_issue_cross_device(app):
     detail=client.get('/api/mobile/document/prod_out/'+num,headers=phone).json()
     assert detail['head']['audit']=='已审核' and detail['head']['receiver']=='A'
     assert not detail['head']['mobile_posted']
+    warning=client.post('/api/production/out_batch',json=data)
+    assert warning.status_code==409 and num in warning.json()['detail']
+    data['duplicate_confirmation']=warning.headers['X-JXC-Duplicate']
     num=client.post('/api/production/out_batch',json=data).json()['num']
     assert client.post(f'/api/mobile/document/prod_in/{num}/audit',headers=phone,json=audit).status_code==404
     assert client.post(f'/api/mobile/document/prod_out/{num}/audit',headers=phone,json=audit).is_success
@@ -143,6 +146,7 @@ def test_direct_issue_menu_permissions(app):
     assert client.post('/api/production/out_batch',json=data).status_code==403
     assert client.get('/api/mobile/options/prod_out').status_code==403
     assert client.post(f'/api/mobile/document/prod_out/{num}/audit',json={'status':'已审核'}).status_code==403
+    assert client.delete(f'/api/mobile/document/prod_out/{num}').status_code==403
     assert not client.get('/api/mobile/queue').json()
     with closing(server.db()) as c:
         c.execute("UPDATE users SET perms=? WHERE username='viewer'",(json.dumps({'menu:q_prod_out':False}),))
@@ -150,7 +154,8 @@ def test_direct_issue_menu_permissions(app):
     assert client.get('/api/mobile/workspace').json()['rights']['prod_out']==dict(read=False,write=True)
     assert client.get('/api/mobile/document/prod_out/'+num).status_code==403
     assert client.post(f'/api/mobile/document/prod_out/{num}/audit',json={'status':'已审核'}).status_code==403
-    assert client.post('/api/production/out_batch',json=data).is_success
+    assert client.delete(f'/api/mobile/document/prod_out/{num}').status_code==403
+    assert client.post('/api/production/out_batch',json={**data,'receiver':'B'}).is_success
 
 
 def test_quote_conversion_is_atomic(app):
