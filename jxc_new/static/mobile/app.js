@@ -23,6 +23,21 @@ const app = createApp({
         .filter(d=>words.every(w=>(name+d.label).toLowerCase().includes(w)))})).filter(g=>g.items.length)
     },
     tasks(){return (this.user?.tasks || []).filter(t=>!this.taskFilter || t.key===this.taskFilter)},
+    productionGroups(){
+      const keys=['prod_out','prod_in'].filter(k=>this.can(k))
+      return [false,true].map(mine=>({
+        mine, label:mine?'我制单的待审单据':'待我审核',
+        items:keys.filter(k=>mine || this.user.production?.[k]?.audit)
+          .map(key=>({key,count:this.queue.find(r=>r.key===key && !!r.mine===mine)?.count || 0}))
+      })).filter(group=>group.items.length)
+    },
+    sharedQueue(){return this.queue.filter(r=>docs[r.key]?.type!=='production')},
+    productionTask(){return this.d.type==='production' && (this.route.pending || this.route.mine)},
+    exactNum(){
+      const num=(this.filters.q || '').trim().toUpperCase()
+      return this.d.type==='production' && /^SC[QLR][0-9]{11,}$/.test(num)?num:''
+    },
+    acrossDates(){return this.d.type==='production' && (this.productionTask || this.exactNum || this.filters.status==='待审核')},
     shortList(){return ['prod_out','stock','purchase','sale','prod_in','check','shoukuan','fukuan'].filter(k=>this.rights[k]).slice(0,4)},
     receivers(){return (this.opts.staff || []).filter(s=>s.dept_id===this.f.dept)},
     statusList(){return [...new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))]},
@@ -31,7 +46,7 @@ const app = createApp({
       const {q,from,to,status,wh} = this.filters
       return this.rows.filter(r=>{
         if (status && stateOf(this.d,r)!==status || wh && wh!==r.warehouse) return false
-        if (this.d.type!=='summary' && (from && dateOf(r)<from || to && dateOf(r)>to)) return false
+        if (!this.acrossDates && this.d.type!=='summary' && (from && dateOf(r)<from || to && dateOf(r)>to)) return false
         return !q || Object.values(r).some(x=>String(x ?? '').toLowerCase().includes(q.toLowerCase()))
       })
     },
@@ -176,15 +191,14 @@ const app = createApp({
         if(seq!==this.tick)return
         this.user=user
         if(view==='tasks'){
-          const queue=await this.api('mobile/queue')
+          const queue=await this.api('mobile/queue?include_created=1')
           if(seq===this.tick)this.queue=queue
         }
         if(!key)return
         if(!this.can(key,view==='form' && !route.edit?'write':'read')) throw new Error('当前账号没有该操作权限')
         if(view==='list'){
-          let query=d.query
-          if(route.pending && d.type==='production')query+='&pending=1'
-          if(['summary','moves','production','misc','transfer','check'].includes(d.type)){
+          let query=d.type==='production'?this.productionQuery():d.query
+          if(['summary','moves','misc','transfer','check'].includes(d.type)){
             const f=this.filters
             query+=(query.includes('?')?'&':'?')+new URLSearchParams({d1:f.from,d2:f.to,...(d.type==='moves'?{kw:f.q}:{})})
           }
@@ -241,8 +255,33 @@ const app = createApp({
         }
       }
     },
+    productionQuery(){
+      const params=new URLSearchParams()
+      if(this.route.pending)params.set('pending','1')
+      if(this.route.mine)params.set('mine','1')
+      if(!this.productionTask && this.filters.status==='待审核')params.set('awaiting','1')
+      if(this.exactNum)params.set('num',this.exactNum)
+      if(!this.acrossDates){
+        params.set('d1',this.filters.from)
+        params.set('d2',this.filters.to)
+      }
+      return this.d.query+'&'+params
+    },
+    async searchList(value){
+      this.limit=40
+      const previous=this.exactNum
+      this.filters.q=value.trim()
+      if(previous===this.exactNum)return
+      const seq=++this.tick
+      this.route.filters={...this.filters}
+      this.rows=[]
+      try {
+        const rows=await this.api(this.productionQuery())
+        if(seq===this.tick)this.rows=consolidate(rows)
+      } catch(e){if(seq===this.tick)this.error=e.message}
+    },
     applyFilters(){
-      if(this.filters.to && this.filters.from>this.filters.to)return this.flash('开始日期不能晚于结束日期')
+      if(!this.acrossDates && this.filters.to && this.filters.from>this.filters.to)return this.flash('开始日期不能晚于结束日期')
       this.route.filters={...this.filters};this.route.scroll=0;this.route.limit=40;this.load()
     },
     choose(pick){

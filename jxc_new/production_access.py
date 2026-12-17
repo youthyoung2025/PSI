@@ -106,7 +106,7 @@ def actions(user, row):
     return [k for k in choices if allowed(user, row, k)]
 
 
-def condition(user, key=None, pending=False):
+def condition(user, key=None, pending=False, mine=False):
     """Filter before LIMIT, aggregation and export. The SQL alias is always pr."""
     parts, args = [], []
     for k, title in TYPES.items():
@@ -123,22 +123,42 @@ def condition(user, key=None, pending=False):
             values.extend(rule['departments'])
         elif rule['scope'] != 'all':
             continue
-        if pending:
+        if pending or mine:
             clause.extend(["pr.audit='待审核'",
                            'NOT EXISTS (SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num)'])
-            if not rule['self_audit']:
+            if mine:
+                clause.append('pr.operator=?')
+                values.append(user['username'])
+            if pending and not rule['self_audit']:
                 clause.append("COALESCE(pr.operator,'')<>?")
                 values.append(user['username'])
         parts.append('(' + ' AND '.join(clause) + ')')
         args.extend(values)
     condition = '(' + (' OR '.join(parts) or '1=0') + ')'
-    if parts and not user['is_admin']:
+    if parts and (not user['is_admin'] or pending or mine):
         # A document must have one owner and department across all its lines.
+        fields = ('ptype', 'operator', 'dept')
+        if pending or mine:
+            fields += ('audit', 'stock_applied', 'plan_num')
         consistent = ' AND '.join(f'(p2.{field}=pr.{field} OR (p2.{field} IS NULL AND pr.{field} IS NULL))'
-                                  for field in ('ptype', 'operator', 'dept'))
+                                  for field in fields)
         condition += (' AND NOT EXISTS (SELECT 1 FROM productions p2 WHERE p2.num=pr.num AND '
                       'NOT COALESCE((' + consistent + '),FALSE))')
     return condition, args
+
+
+def pending_counts(c, user, include_created=True):
+    counts = {}
+    for key, rule in user['production'].items():
+        if not rule['read']:
+            continue
+        counts[key] = {}
+        for view, enabled in (('mine', include_created), ('review', rule['audit'])):
+            if enabled:
+                where, args = condition(user, key, pending=view == 'review', mine=view == 'mine')
+                counts[key][view] = c.execute(
+                    'SELECT COUNT(DISTINCT pr.num) FROM productions pr WHERE ' + where, args).fetchone()[0]
+    return counts
 
 
 def movement_condition(user):

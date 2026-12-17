@@ -6098,6 +6098,11 @@ const __VUE_Q_TPL = `
 <div class="vp-wrap query-page">
   <div class="vp-toolbar list-head">
     <h2>{{cfg.title}}</h2><span class="list-count">共 {{filtered.length}} 条</span>
+    <el-radio-group v-if="production" v-model="view" size="small" aria-label="生产单据范围" @change="changeView">
+      <el-radio-button label="list">单据查询</el-radio-button>
+      <el-radio-button label="mine">我制单的待审单据{{counts.mine==null?'':' · '+counts.mine}}</el-radio-button>
+      <el-radio-button v-if="counts.review!=null" label="review">待我审核 · {{counts.review}}</el-radio-button>
+    </el-radio-group>
     <div class="list-tools">
       <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
       <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
@@ -6110,11 +6115,12 @@ const __VUE_Q_TPL = `
       :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load">
         <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/>
     </el-select>
-    <div class="date-pair">
+    <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号 · 不限日期':'待审核 · 不限日期'}}</span>
+    <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
       <span>至</span><el-date-picker v-model="d2" type="date" placeholder="结束日期" value-format="YYYY-MM-DD"/>
     </div>
-    <el-select v-if="cfg.audit" v-model="audit" clearable placeholder="审核状态" class="filter-status">
+    <el-select v-if="cfg.audit && view==='list'" v-model="audit" clearable placeholder="审核状态" class="filter-status" @change="production && load()">
       <el-option label="待审核" value="待审核"/><el-option v-if="cfgKey==='q_cg_in' || cfgKey==='q_xs_out'" label="审批中" value="审批中"/><el-option label="已审核" value="已审核"/>
     </el-select>
     <div class="filter-actions">
@@ -6197,8 +6203,17 @@ function mountQueryVue(key, bar, grid) {
   const app = Vue.createApp({
     template: __VUE_Q_TPL,
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
+      production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{},
       dlg: false, curNum: '', curHead: null, curItems: [], curLogs: [] }; },
+    watch: { exactNum() { this.load(); } },
     computed: {
+      exactNum() {
+        const num = this.keyword.trim().toUpperCase();
+        return this.production && /^SC[QLR][0-9]{11,}$/.test(num) ? num : '';
+      },
+      acrossDates() {
+        return this.production && (this.view!=='list' || this.audit==='待审核' || !!this.exactNum);
+      },
       actionWidth() {
         if (['q_prod_in','q_prod_out','q_qt_in'].includes(key)) return 186;
         return key === 'q_qt_out' ? 142 : 74;
@@ -6212,8 +6227,8 @@ function mountQueryVue(key, bar, grid) {
           r = r.filter(x => fields.some(k => String(x[k] ?? '').toLowerCase().includes(kw)));
         }
         if (this.cfg.partnerField && this.partner) r = r.filter(x => (x[this.cfg.partnerField]||'') === this.partner);
-        if (this.d1) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) >= this.d1);
-        if (this.d2) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) <= this.d2);
+        if (!this.acrossDates && this.d1) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) >= this.d1);
+        if (!this.acrossDates && this.d2) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) <= this.d2);
         if (this.cfg.audit && this.audit) r = r.filter(x => (x.audit||'待审核') === this.audit);
         return r;
       }
@@ -6226,6 +6241,11 @@ function mountQueryVue(key, bar, grid) {
         }
         if (c[0] === 'num') return 165;
         return c[2] === 'r' ? 100 : 115;
+      },
+      changeView() {
+        this.keyword = this.audit = '';
+        this.rows = [];
+        this.load();
       },
       reset() {
         this.keyword = this.audit = this.partner = '';
@@ -6241,19 +6261,27 @@ function mountQueryVue(key, bar, grid) {
         return row[k];
       },
       async load() {
-        if (this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+        if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
         const id = ++request;
         this.loading = true;
         try {
           const params = [];
           if (this.cfg.ptype) params.push('ptype=' + encodeURIComponent(this.cfg.ptype));
-          if (this.d1) params.push('d1=' + encodeURIComponent(this.d1));
-          if (this.d2) params.push('d2=' + encodeURIComponent(this.d2));
+          if (!this.acrossDates && this.d1) params.push('d1=' + encodeURIComponent(this.d1));
+          if (!this.acrossDates && this.d2) params.push('d2=' + encodeURIComponent(this.d2));
+          if (this.view==='mine') params.push('mine=1');
+          if (this.view==='review') params.push('pending=1');
+          if (this.production && this.audit==='待审核') params.push('awaiting=1');
+          if (this.exactNum) params.push('num=' + encodeURIComponent(this.exactNum));
           let url = this.cfg.api;
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
-          const rows = await api(url);
-          if (id === request) this.rows = rows;
-        } catch(e) { if (id === request) { this.rows=[]; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
+          const [rows, counts] = await Promise.all([api(url), this.production ? api('/api/production_pending') : null]);
+          if (id === request) {
+            this.rows = rows;
+            this.counts = counts?.[key.slice(2)] || {};
+            if (this.view==='review' && this.counts.review==null) this.view='list';
+          }
+        } catch(e) { if (id === request) { this.rows=[]; this.counts={}; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
         finally { if (id === request) this.loading = false; }
       },
       summary({columns}) {
@@ -6271,7 +6299,7 @@ function mountQueryVue(key, bar, grid) {
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        printGrid({ title: this.cfg.title, subtitle: '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows, tpl: tpl });
+        printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows, tpl: tpl });
       },
       exportCsv() {
         if (!this.filtered.length) { ElementPlus.ElMessage.warning('无数据'); return; }

@@ -25,6 +25,75 @@ def body(receiver, dept='3'):
                 items=[dict(pid=1, qty=1)])
 
 
+@pytest.mark.parametrize('key,kind,title', [('prod_out','out','生产领料'), ('prod_in','in','生产入库')])
+def test_cross_month_mine_review_and_number(app, key, kind, title):
+    client, server = app
+    uid, maker, phone = account(client, server, 'creator')
+    rid, reviewer, mobile_review = account(client, server, 'approver')
+    _, peer, peer_phone = account(client, server, 'peer')
+    grant(client, uid, key, dict(scope='all', audit=True, self_audit=False))
+    grant(client, rid, key, dict(scope='department', department=3, create=False, audit=True, reverse=True))
+    req = body('approver')
+    req['mdate'] = '2024-11-30'
+    req['items'].append(dict(pid=1, qty=1))
+    create = '/api/production/' + kind + '_batch'
+    num = client.post(create, json=req, headers=maker).json()['num']
+    other = client.post(create, json=body('other','2')).json()['num']
+    query = '/api/productions'
+    dates = dict(ptype=title, d1='2024-12-01', d2='2024-12-31')
+    def listed(h, **kw):
+        res = client.get(query, headers=h, params={**dates, **kw})
+        res.raise_for_status()
+        return [r['num'] for r in res.json()]
+    def counts(h):
+        return client.get('/api/production_pending',headers=h).json()[key]
+    def queue(h):
+        return [r for r in client.get('/api/mobile/queue?include_created=1', headers=h).json() if r['key']==key]
+    assert counts(maker)==dict(mine=1, review=1)
+    assert counts(reviewer)==dict(mine=0, review=1)
+    assert counts(peer)==dict(mine=0)
+    assert queue(phone)==[dict(key=key, status='待审核', count=1),dict(key=key, status='待审核', count=1,mine=True)]
+    assert queue(mobile_review)==[dict(key=key, status='待审核', count=1)]
+    assert queue(peer_phone)==[]
+    for h in (maker, phone):
+        assert num not in listed(h)
+        assert set(listed(h, awaiting=1))=={num,other}
+        assert listed(h, mine=1)==[num,num]
+        assert listed(h, pending=1)==[other]
+        assert not listed(h, pending=1, num=num)
+        assert not listed(h, mine=1, num=other)
+        assert listed(h, num=' '+num.lower()+' ')==[num,num]
+        assert listed(h, num=num[:-1])==[]
+        assert not listed(h, pending=1, mine=1)
+    for h in (reviewer, mobile_review):
+        assert listed(h, pending=1)==[num,num]
+        assert not listed(h, mine=1)
+        assert not listed(h, num=other)
+    for h in (peer, peer_phone):
+        assert not listed(h, num=num)
+        assert not listed(h, mine=1)
+        assert not listed(h, pending=1)
+    url = '/api/mobile/document/'+key+'/'+num+'/audit'
+    client.post(url,headers=mobile_review,json={'status':'已审核'}).raise_for_status()
+    assert not listed(phone, mine=1)
+    assert listed(phone, awaiting=1)==[other]
+    assert not listed(mobile_review, pending=1)
+    assert not queue(mobile_review)
+    assert counts(maker)['mine']==0
+    assert listed(phone, num=num)==[num,num]
+    client.post(url,headers=mobile_review,json={'status':'待审核'}).raise_for_status()
+    assert counts(maker)['mine']==1
+    assert listed(phone, mine=1)==[num,num]
+    assert listed(mobile_review, pending=1)==[num,num]
+    assert client.post(url,headers=phone,json={'status':'已审核'}).status_code==403
+    grant(client, uid, key, dict(scope='self', create=False, audit=True, self_audit=True))
+    assert listed(phone, mine=1)==listed(phone, pending=1)==[num,num]
+    grant(client, uid, key, dict(scope='self',create=False), **{'menu:q_'+key:False})
+    assert key not in client.get('/api/production_pending', headers=maker).json()
+    assert not queue(phone)
+    assert client.get(query, params={'ptype':title,'num':num},headers=phone).status_code==403
+
+
 def grant(client, uid, key, rule, **extra):
     response = client.put(f'/api/users/{uid}/perms',
                           json={'perms': dict(extra, production={key: rule})})

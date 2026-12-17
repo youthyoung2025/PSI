@@ -12,7 +12,7 @@
   <script defer src="/static/vendor/vue.global.prod.js"></script>
   <script defer src="/static/vendor/element-plus-icons.iife.min.js"></script>
   <script defer src="/static/mobile/business.js?v=270"></script>
-  <script defer src="/static/mobile/app.js?v=280"></script>
+  <script defer src="/static/mobile/app.js?v=290"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -46,7 +46,7 @@
         <template v-if="view==='home'||view==='new'">
           <section v-if="view==='home'" class="welcome line">
             <h2><ico name="User"></ico>{{user.realname || user.username}}</h2>
-            <button class="pending" @click="tab('tasks')"><ico name="Checked"></ico>我的待办 <strong>{{user.tasks.length}}</strong><ico name="ArrowRight"></ico></button>
+            <button class="pending" @click="tab('tasks')"><ico name="Checked"></ico>我的待办 <strong v-if="user.tasks.length">{{user.tasks.length}}</strong><ico name="ArrowRight"></ico></button>
           </section>
           <div class="menu-search">
             <span class="field"><ico name="Search"></ico>
@@ -72,10 +72,19 @@
               <span class="status">{{t.status}}</span><ico name="ArrowRight"></ico>
             </button>
           </section>
-          <div class="empty" v-if="!tasks.length"><ico name="CircleCheck"></ico>暂无个人待办</div>
-          <section v-if="queue.length && !taskFilter" class="panel">
+          <div class="empty" v-if="!tasks.length && (taskFilter || (!productionGroups.length && !sharedQueue.length))"><ico name="CircleCheck"></ico>暂无个人待办</div>
+          <template v-if="!taskFilter">
+            <section v-for="group in productionGroups" :key="group.label" class="panel">
+              <h2>{{group.label}} <small>不限日期</small></h2>
+              <button class="record" v-for="item in group.items" :key="item.key" @click="go({view:'list',key:item.key,mine:group.mine,pending:!group.mine})">
+                <div><b>{{docs[item.key].label}}</b></div>
+                <span class="status">{{item.count}} 笔</span><ico name="ArrowRight"></ico>
+              </button>
+            </section>
+          </template>
+          <section v-if="sharedQueue.length && !taskFilter" class="panel">
             <h2>待处理单据 <small>本账号可操作</small></h2>
-            <button class="record" v-for="item in queue" :key="item.key" @click="go({view:'list',key:item.key,pending:true,filters:{status:item.status}})">
+            <button class="record" v-for="item in sharedQueue" :key="item.key" @click="go({view:'list',key:item.key,pending:true,filters:{status:item.status}})">
               <div><b>{{docs[item.key].label}}</b></div>
               <span class="status">{{item.status}} · {{item.count}}</span><ico name="ArrowRight"></ico>
             </button>
@@ -90,16 +99,17 @@
         <template v-else-if="view==='list'">
           <section class="filters">
             <form class="line" @submit.prevent="applyFilters">
-              <span class="field"><ico name="Search"></ico><input type="search" aria-label="搜索" v-model.trim="filters.q" @input="limit=40" placeholder="搜索名称、单号或编码"></span>
+              <span class="field"><ico name="Search"></ico><input v-if="d.type==='production'" type="search" aria-label="搜索" :value="filters.q" @input="searchList($event.target.value)" placeholder="搜索单号、领料人或商品"><input v-else type="search" aria-label="搜索" v-model.trim="filters.q" @input="limit=40" placeholder="搜索名称、单号或编码"></span>
               <button v-if="d.type==='moves'" class="sub">查询</button>
-              <select v-if="statusList.length" aria-label="状态" v-model="filters.status">
-                <option value="">全部状态</option><option v-for="s in statusList">{{s}}</option>
+              <select v-if="!productionTask && (statusList.length || d.type==='production')" aria-label="状态" v-model="filters.status" @change="d.type==='production' && applyFilters()">
+                <option value="">全部状态</option><option v-for="s in (d.type==='production'?['待审核','已审核']:statusList)">{{s}}</option>
               </select>
               <select v-if="d.key==='stock'" aria-label="仓库" v-model="filters.wh">
                 <option value="">全部仓库</option><option v-for="w in warehouseList">{{w}}</option>
               </select>
             </form>
-            <details v-if="!['master','stock'].includes(d.type)" :open="!!(route.filters?.from || route.filters?.to)">
+            <small v-if="acrossDates">{{productionTask?(route.mine?'我制单的待审单据':'待我审核'):exactNum?'完整单号':'待审核'}} · 不限日期</small>
+            <details v-else-if="!['master','stock'].includes(d.type)" :open="!!(route.filters?.from || route.filters?.to)">
               <summary>日期范围<span>{{route.filters?.from || '不限'}} 至 {{route.filters?.to || '不限'}}</span></summary>
               <div class="dates"><input v-model="filters.from" aria-label="开始日期" type="date"><input v-model="filters.to" aria-label="结束日期" type="date">
                 <button class="sub" @click="applyFilters">筛选</button></div>
