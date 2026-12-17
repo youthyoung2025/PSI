@@ -1820,23 +1820,39 @@ def production_permissions(token: str = ''):
     return auth(token)['production']
 
 
+@app.get('/api/production_pending')
+def production_pending(token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        return access.pending_counts(c, user)
+
+
 @app.get('/api/productions')
-def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '', pending: bool = False):
+def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '', pending: bool = False,
+                     mine: bool = False, num: str = '', awaiting: bool = False):
     user = auth(token)
     key = access.KEYS.get(ptype)
     if ptype and (not key or not user['production'][key]['read']):
         raise HTTPException(403, '没有该生产单据的查询权限')
-    scope, args = access.condition(user, key, pending)
+    scope, args = access.condition(user, key, pending, mine)
     conds = [scope]
-    if d1: conds.append('substr(pr.mdate,1,10)>=?'); args.append(d1)
-    if d2: conds.append('substr(pr.mdate,1,10)<=?'); args.append(d2)
+    if awaiting:
+        conds.append("pr.audit='待审核'")
+    if num.strip():
+        conds.append('pr.num=?')
+        args.append(num.strip().upper())
+    elif not (pending or mine or awaiting):
+        if d1: conds.append('substr(pr.mdate,1,10)>=?'); args.append(d1)
+        if d2: conds.append('substr(pr.mdate,1,10)<=?'); args.append(d2)
+    # The two worklists must include all lines of every document in their counts.
+    limit = '' if pending or mine or awaiting or num.strip() else ' LIMIT 5000'
     c = db()
     rows = [dict(r) for r in c.execute(
         'SELECT pr.*, p.code AS pcode, p.name AS pname, w.name AS warehouse, '
         'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
         'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id'
         + ' WHERE ' + ' AND '.join(conds) +
-        ' ORDER BY pr.makedate DESC LIMIT 5000', args)]
+        ' ORDER BY pr.makedate DESC, pr.num DESC, pr.id' + limit, args)]
     dept_map = {int(r['id']): r['name'] for r in c.execute('SELECT id,name FROM departments')}
     for r in rows:
         r['actions'] = access.actions(user, r)
@@ -6146,7 +6162,7 @@ def _web_scope(key=None, verb='read'):
 
 
 @app.get('/api/mobile/queue')
-def web_open_documents():
+def web_open_documents(include_created: bool = False):
     """Shared work by document type, separate from personally assigned approval steps."""
     user = _web_scope()
     rights = user['rights']
@@ -6175,13 +6191,11 @@ def web_open_documents():
                 count(kind, kind + '_orders')
         if rights.get('sale', {}).get('write'):
             count('quote', 'quote_orders', '待下单')
-        for key in access.TYPES:
-            if not user['production'][key]['audit']:
-                continue
-            scope, args = access.condition(user, key, pending=True)
-            n = c.execute('SELECT COUNT(DISTINCT pr.num) FROM productions pr WHERE ' + scope, args).fetchone()[0]
-            if n:
-                queue.append(dict(key=key, status='待审核', count=n))
+        for key, counts in access.pending_counts(c, user, include_created).items():
+            if counts.get('review'):
+                queue.append(dict(key=key, status='待审核', count=counts['review']))
+            if counts.get('mine'):
+                queue.append(dict(key=key, status='待审核', count=counts['mine'], mine=True))
         for key in ('misc_in', 'misc_out', 'check', 'transfer'):
             count(key, 'misc_stock', subtype=('btype', _WEB_MISC[key]))
         for key, name in _WEB_FUNDS.items():
@@ -6210,7 +6224,7 @@ def web_workspace():
                      if rights.get(k, {}).get('read') and
                      (user['production'][k]['delete'] != 'none' if k in access.TYPES else rights[k]['write'])}
     return dict(username=user['username'], realname=user['realname'], rights=rights, delete_impact=delete_impact,
-                production=user['production'], is_admin=user['is_admin'],
+                production=user['production'], production_views=True, is_admin=user['is_admin'],
                 tasks=tasks, warehouses=warehouses, today=date.today().isoformat(), version=APP_VERSION)
 
 
