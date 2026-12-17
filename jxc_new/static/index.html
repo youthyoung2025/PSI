@@ -78,7 +78,7 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=20261212d">
+<link rel="stylesheet" href="/static/theme.css?v=280">
 <link rel="stylesheet" href="/static/vendor/element-plus.css">
 <link rel="stylesheet" href="/static/forms.css?v=262">
 <link rel="stylesheet" href="/static/workspace.css?v=263">
@@ -569,7 +569,10 @@ function applyPerms() {
 }
 function navGuard(pg, silent) {
   if (pg === 'q_mobile_req' || pg === 'mobile_roles') return false;
+  if (['users','backup','custauth'].includes(pg) && !ME?.is_admin) return false;
+  if (pg === 'prod_out' && window.__PROD_OUT_EDIT__ || pg === 'prod_in' && window.__PROD_IN_EDIT__) return true;
   if (ME && !ME.is_admin && ME.perms) {
+    if (['prod_out','prod_in'].includes(pg) && (ME.perms.production?.[pg]?.create === false || ME.perms.products === false)) return false;
     if (pg && ME.perms['menu:' + pg] === false) { if (!silent) status('没有该菜单权限'); return false; }
     let mod = (typeof REP2_LIST !== 'undefined' && REP2_LIST[pg]) ? 'reports' : (typeof Q2_CFG !== 'undefined' && Q2_CFG[pg]) ? Q2_CFG[pg].mod : PAGE_MODULE[pg];
     if (!mod && typeof BQ_CFG !== 'undefined' && BQ_CFG[pg]) mod = BQ_CFG[pg].mod;
@@ -1574,21 +1577,22 @@ async function loadWarehouses() {
 <script src="/static/vendor/element-plus.full.min.js"></script>
 <script src="/static/vendor/element-plus-icons.iife.min.js"></script>
 <script src="/static/forms.js?v=263"></script>
-<script src="/static/dist/app.a8ef3ef6.js?v=271"></script>
+<script src="/static/dist/app.a8ef3ef6.js?v=280"></script>
 <script src="/static/vue_menu.js?v=262"></script>
 <script src="/static/vue_warehouse.js?v=20261119e"></script>
 <script src="/static/vue_crud.js?v=263"></script>
 <script src="/static/vue_bom_pages.js?v=20261119f"></script>
 <script src="/static/vue_settings.js?v=263"></script>
-<script src="/static/vue_users.js?v=20261119k"></script>
+<script src="/static/vue_users.js?v=280"></script>
 <script src="/static/vue_invoice.js?v=262"></script>
 <script src="/static/vue_page_shell.js?v=262"></script>
 <script src="/static/workspace.js?v=263"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {
-  fetch('/api/userprefs', { headers: { 'Authorization': 'Bearer ' + TOKEN } }).then(function(r) {
-    if (r.ok) showMain(); else showLogin();
+  apiGet('/api/current_user').then(function(user) {
+    ME = user;
+    showMain();
   }).catch(showLogin);
 } else showLogin();
 </script>

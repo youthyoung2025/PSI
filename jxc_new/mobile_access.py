@@ -65,21 +65,29 @@ def rights(admin, perms):
     return out
 
 
-def allowed(pages, method, path, query, body):
+def allowed(pages, method, path, query, body, production=None):
     def can(key, verb='read'):
         return pages.get(key, {}).get(verb, False)
 
     if not path.startswith('/api/') or 'token' in query:
         return False
     route = path[5:]
+    def editable(key):
+        return bool(production and key in production and can(key)
+                    and production[key]['edit'] in ('self', 'scope'))
+    if method == 'PUT' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
+        return editable(route.split('/')[2])
     if method == 'DELETE' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
         key = route.split('/')[2]
+        if production and key in production:
+            return can(key) and production[key]['delete'] in ('self', 'scope')
         return key in DELETE_IMPACT and can(key) and can(key, 'write')
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True
         if route.startswith('mobile/options/'):
-            return can(route[15:].split('/')[0], 'write')
+            key = route[15:].split('/')[0]
+            return can(key, 'write') or editable(key)
         if route in ('products', 'suppliers', 'customers', 'stock', 'moves', 'sale', 'quote'):
             return can(route)
         if route == 'purchase':
@@ -131,6 +139,8 @@ def allowed(pages, method, path, query, body):
     # Shared detail and audit routes have to be checked against the stored type.
     if method in ('GET', 'POST') and re.fullmatch('mobile/document/[a-z_]+/[^/]+(/audit)?', route):
         key = route.split('/')[2]
+        if production and key in production and method == 'POST':
+            return can(key) and (production[key]['audit'] or production[key]['reverse'])
         if key == 'prod_out' and method == 'POST' and not can(key):
             return False
         return can(key, 'write' if method == 'POST' else 'read')

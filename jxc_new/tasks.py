@@ -20,6 +20,16 @@ def _collect(kind, params):
     import server
     d1 = params.get('d1', '') if params else ''
     d2 = params.get('d2', '') if params else ''
+    if kind in ('report2:production_in', 'report2:production_out'):
+        user = server._web_account(params['requested_by'])
+        if params['production_scope'] != server._production_export_scope(user, kind):
+            raise ValueError('生产单据权限已变更，请重新导出')
+        previous = server._ctx_account.set(user)
+        try:
+            d = server.report2(kind.split(':')[1], d1=d1, d2=d2)
+            return d['title'], d['cols'], d['rows']
+        finally:
+            server._ctx_account.reset(previous)
     tok = _sys_token()
     if kind.startswith('report2:'):
         rtype = kind.split(':', 1)[1]
