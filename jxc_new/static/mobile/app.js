@@ -48,6 +48,9 @@ const app = createApp({
         if (type==='order' && ['待下单','待出库','待入库'].includes(this.state) && this.can(this.target,'write'))
           out.push(['convert',this.target==='sale'?'转销售出库':'转采购入库'])
         if (review && this.state==='待审核' && !r.mobile_posted) out.push(['audit',type==='bill'?'提交审核':'确认审核'])
+        if (this.user.delete_impact?.[key] && this.can(key) && r.audit==='待审核' && this.state==='待审核' &&
+            !r.mobile_posted && (type!=='production' || r.unposted===true) &&
+            (!['misc_in','misc_out'].includes(key) || r.stock_applied===0)) out.push(['delete','删除单据'])
         if (type==='bill' && this.state==='审批中' && r.operator===this.user.username) out.push(['recall','撤回审批'])
       }
       if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
@@ -102,7 +105,9 @@ const app = createApp({
       if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
       if (!res.ok) {
         if(res.status>=500 && method!=='GET' && !['login','logout'].includes(path))this.uncertain=true
-        throw new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
+        const error=new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
+        if(res.status===409)error.duplicate=res.headers.get('X-JXC-Duplicate')
+        throw error
       }
       return data
     },
@@ -247,9 +252,10 @@ const app = createApp({
       this.$nextTick(()=>this.$refs.add?.scrollIntoView({block:'nearest'}))
     },
     save(){
-      if(this.busy || this.uncertain)return
+      if(this.busy || this.modal || this.uncertain)return
       try{
         const d=this.d, f=this.f, body=buildBody(d,f,this.opts)
+        if(d.key==='prod_out')body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
         const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
           this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
@@ -260,6 +266,7 @@ const app = createApp({
       }catch(e){this.flash(e.message)}
     },
     action([action,label]){
+      if(this.busy || this.modal || this.uncertain)return
       const r=this.head, d=this.d
       if(action==='balance'){
         if(this.can(this.summaryKey,'statement') && partner(r))return this.go({view:'statement',key:this.summaryKey,row:{partner:partner(r)}})
@@ -268,11 +275,12 @@ const app = createApp({
       const text={
         convert:`按 ${this.user.today} 整单转换，立即更新库存和往来余额。`,
         recall:'当前审批步骤将失效，单据恢复待审核。',
+        delete:this.user.delete_impact?.[d.key]+' 删除后不可恢复。',
         audit:d.key==='prod_in'?'审核只增加成品库存，原料由生产领料单扣减。':
           d.key==='prod_out'?'审核后将从领料仓库扣减本单材料。':
           ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
       }[action]
-      this.modal={title:label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
+      this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
     },
     async submit(){
       if(this.busy || !this.modal || this.uncertain)return
@@ -282,7 +290,14 @@ const app = createApp({
         let result, dest=d.key, message='操作成功'
         if(a==='save'){
           result=await this.api(d.path,'POST',m.body)
-          message='已保存'
+          message=result.replayed?'沿用已保存的领料单':'已保存'
+        }else if(a==='delete'){
+          result=await this.api(`mobile/document/${d.key}/${id}`,'DELETE')
+          if(result?.ok!==1)throw new Error('删除结果未确认，请刷新单据')
+          this.flash('已删除 '+this.head.num)
+          this.route=this.trail.pop() || {view:'list',key:d.key}
+          this.load()
+          return
         }else if(a==='convert'){
           dest=this.target
           result=await this.api(d.path+(d.key==='quote'?'/tosale':'/tobill'),'POST',{num:this.head.num,mdate:this.user.today})
@@ -304,6 +319,10 @@ const app = createApp({
           else {this.route=this.trail.pop() || {view:'home'};this.load()}
         }else this.load()
       }catch(e){
+        if(a==='save' && d.key==='prod_out' && e.duplicate){
+          this.modal={...m,title:'可能重复领料',text:e.message,body:{...m.body,duplicate_confirmation:e.duplicate}}
+          return
+        }
         this.close();this.flash(e.message)
         if(a!=='save' && this.token && !this.uncertain)this.load()
       }finally{this.busy=false}

@@ -140,6 +140,10 @@ MIGRATIONS = [
       "CREATE INDEX idx_production_plan ON productions(plan_num,ptype)",
       "CREATE INDEX idx_return_plan ON misc_stock(plan_num,btype)",
       "CREATE INDEX IF NOT EXISTS idx_plan_items_num ON material_plan_items(num)"]),
+    (27, '生产领料请求去重及近期单据查询',
+     ['CREATE TABLE IF NOT EXISTS issue_requests(username TEXT NOT NULL, request_id TEXT NOT NULL, '
+      'payload_hash TEXT NOT NULL, result TEXT, PRIMARY KEY(username,request_id))',
+      'CREATE INDEX IF NOT EXISTS idx_recent_issue ON productions(ptype,mdate,wid,makedate)']),
 ]
 
 

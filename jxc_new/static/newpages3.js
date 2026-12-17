@@ -226,6 +226,21 @@ async function showMaterialPlan(num, reload) {
         };
       } catch(e) { alert(e.message); }
 }
+async function submitIssue(path, body, button) {
+  const payload = JSON.stringify(body);
+  if (button.issuePayload !== payload) {
+    button.issuePayload = payload;
+    button.issueId = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
+  }
+  body.request_id = button.issueId;
+  try {
+    return await api(path, 'POST', body);
+  } catch (e) {
+    if (!e.duplicate) throw e;
+    if (!button.isConnected || !confirm(e.message + '\n\n确定另开一张领料单吗？')) return null;
+    return api(path, 'POST', {...body, duplicate_confirmation:e.duplicate});
+  }
+}
 function bindPlanActions(el) {
   el.querySelectorAll('button[data-to]').forEach(function(b) {
     b.onclick = async function() {
@@ -237,15 +252,18 @@ function bindPlanActions(el) {
           <label>领料人</label><input id="mp_receiver"></div>
           <div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="mp_convert">生成待审核领料单</button></div>`);
         $('mp_convert').onclick = async function() {
+          if (this.disabled) return;
           const dept = $('mp_dept').value, receiver = $('mp_receiver').value.trim(), mdate = $('mp_day').value;
           if (!dept || !receiver || !mdate) return alert('请填写日期、领料部门和领料人');
           this.disabled = true;
           try {
-            const r = await api('/api/matplan/toling', 'POST', {num:b.dataset.to, mdate, dept, receiver});
+            const r = await submitIssue('/api/matplan/toling', {num:b.dataset.to, mdate, dept, receiver}, this);
+            if (!r) return;
             dlgClose();
             alert('领料单 ' + r.num + ' 待审核，审核后扣减原料库存');
             await loadMplList();
-          } catch(e) { alert(e.message); this.disabled = false; }
+          } catch(e) { alert(e.message); }
+          finally { this.disabled = false; }
         };
       } catch(e) { alert(e.message); }
     };

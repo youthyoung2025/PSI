@@ -8,7 +8,8 @@ import secrets
 import math
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
+from decimal import Decimal
 from io import BytesIO
 from urllib.parse import quote
 from typing import Optional
@@ -785,6 +786,8 @@ def sale_del(num: str, token: str = ''):
     auth(token)
     with DB_LOCK, closing(db()) as c:
         head = _editable_bill(c, '销售单', num)
+        if _ctx_web_user.get():
+            _check_pending_delete(head)
         _restore_order(c, 'sale', num)
         items = c.execute('SELECT pid,qty,price,batchno FROM sale_items WHERE num=?', (num,)).fetchall()
         _restore_sale(c, num, head['wid'], items)
@@ -807,6 +810,8 @@ def purchase_del(num: str, token: str = ''):
     auth(token)
     with DB_LOCK, closing(db()) as c:
         head = _editable_bill(c, '采购单', num)
+        if _ctx_web_user.get():
+            _check_pending_delete(head)
         _restore_order(c, 'purchase', num)
         items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
@@ -1769,6 +1774,8 @@ class ProdReq(BaseModel):
     plan_num: str = ''
     dept: str = ''
     receiver: str = ''
+    request_id: str = ''
+    duplicate_confirmation: str = ''
 
 @app.post('/api/production/in')
 def production_in(req: ProdReq, token: str = ''):
@@ -1777,12 +1784,7 @@ def production_in(req: ProdReq, token: str = ''):
 
 @app.post('/api/production/out')
 def production_out(req: ProdReq, token: str = ''):
-    user = auth(token)
-    with DB_LOCK, closing(db()) as c:
-        result = _save_issue(c, user, req.mdate, req.wid, [dict(pid=req.pid, qty=req.qty)],
-                             req.dept, req.receiver, req.memo, '', req.plan_num, 'SCL')
-        c.commit()
-        return result
+    return _submit_issue(auth(token), dict(req, items=[dict(pid=req.pid, qty=req.qty)]), 'single')
 
 @app.get('/api/productions')
 def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = ''):
@@ -2202,6 +2204,9 @@ def misc_del(btype: str, num: str, token: str = ''):
         head = _locked_row(c, 'SELECT wid, audit, plan_num, COALESCE(stock_applied,1) AS stock_applied FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
             c.close(); raise HTTPException(404, '不存在')
+        if _ctx_web_user.get():
+            _check_pending_delete(head)
+            _check_unposted(c, num, head['stock_applied'])
         if btype in ('misc_in', 'misc_out') and (head['audit'] or '已审核') == '已审核':
             c.close(); raise HTTPException(400, '已审核单据请先反审后再删除')
         items = c.execute('SELECT pid,qty,price FROM misc_stock_items WHERE num=?', (num,)).fetchall()
@@ -2574,19 +2579,12 @@ class ToLingReq(BaseModel):
     num: str; mdate: str
     dept: str = ''
     receiver: str = ''
+    request_id: str = ''
+    duplicate_confirmation: str = ''
 
 @app.post('/api/matplan/toling')
 def matplan_toling(req: ToLingReq, token: str = ''):
-    user = auth(token)
-    with DB_LOCK, closing(db()) as c:
-        head = plans.lock(c, req.num)
-        if not head or head['status'] != '待领料':
-            raise HTTPException(409, '该计划已转领料，请核对现有领料单')
-        items = [dict(r) for r in c.execute('SELECT pid,qty FROM material_plan_items WHERE num=?', (head['num'],))]
-        result = _save_issue(c, user, req.mdate, head['wid'], items, req.dept.strip(), req.receiver.strip(),
-                             '由领料计划转入', user.get('realname') or user['username'], head['num'], 'SCL')
-        c.commit()
-        return result
+    return _submit_issue(auth(token), dict(req), 'plan')
 
 
 class LinkIssue(BaseModel):
@@ -2755,10 +2753,16 @@ def ie_add(req: IEItem, token: str = ''):
 @app.delete('/api/income_expense/{num}')
 def ie_del(num: str, token: str = ''):
     auth(token)
+    return _delete_income_expense(num)
+
+
+def _delete_income_expense(num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         row = _locked_row(c, 'SELECT * FROM income_expense WHERE num=?', (num,))
         if not row:
             raise HTTPException(404, '不存在')
+        if mobile_key:
+            _check_pending_delete(row, 'ietype', _WEB_FUNDS[mobile_key])
         _open_periods(c, row['mdate'])
         if row['account']:
             r2 = c.execute('SELECT id,balance FROM bank_accounts WHERE name=?', (row['account'],)).fetchone()
@@ -4247,10 +4251,15 @@ def production_get(num: str, token: str = ''):
         if drow: dept = drow['name']
     logs = [dict(r) for r in c.execute(
         'SELECT action,from_status,to_status,username,realname,memo,created_at FROM production_audit_logs WHERE num=? ORDER BY id', (num,))]
+    unposted = (all(r['audit'] == '待审核' and r['stock_applied'] == 0 and not r['mobile_posted']
+                    and not r['receipt_moves_hash'] for r in rows)
+                and not c.execute('SELECT 1 FROM stock_moves WHERE billnum=? LIMIT 1', (num,)).fetchone())
     c.close()
     head = {k: r0.get(k) for k in ['num', 'mdate', 'ptype', 'wid', 'wid_name', 'receiver', 'keyman', 'memo', 'audit', 'auditor', 'operator', 'makedate']}
     head['dept'] = dept or ''
     head['mobile_posted'] = bool(r0['mobile_posted'])
+    if _ctx_web_user.get():
+        head['unposted'] = unposted
     head['plan_num'] = r0['plan_num'] or ''
     items = [{'pid': r['pid'], 'pcode': r.get('pcode', ''), 'pname': r.get('pname', ''),
               'unit': r.get('unit', ''), 'spec': r.get('spec', ''), 'qty': r.get('qty', 0),
@@ -4313,8 +4322,16 @@ def production_update(num: str, req: dict, token: str = ''):
 @app.delete('/api/production/{num}')
 def production_delete(num: str, token: str = ''):
     auth(token)
+    return _delete_production(num)
+
+
+def _delete_production(num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         rows = _locked_production(c, num)
+        if mobile_key:
+            for row in rows:
+                _check_pending_delete(row, 'ptype', _WEB_PROD[mobile_key])
+            _check_unposted(c, num, rows[0]['stock_applied'])
         if any((r.get('audit') or '待审核') == '已审核' for r in rows):
             raise HTTPException(400, '已审核单据请先反审后再删除')
         ptype = rows[0].get('ptype') or '生产领料'
@@ -4360,19 +4377,102 @@ def wh_del(wid: int, token: str = ''):
 
 
 
-def _save_issue(c, user, mdate, wid, items, dept, receiver, memo, keyman, plan_num, prefix):
-    plan = plans.lock(c, plan_num)
+ISSUE_WINDOW = 5
+
+
+def _issue_amounts(items):
+    amounts = defaultdict(Decimal)
+    for item in items:
+        amounts[int(item['pid'])] += Decimal(str(float(item['qty'])))
+    return amounts
+
+
+def _check_recent_issues(c, mdate, wid, dept, receiver, items, now, digest, confirmation):
+    # 领料端传部门编号，旧单也可能保存部门名称。
+    names = {str(r[0]): r[1] for r in c.execute('SELECT id,name FROM departments')}
+    dept = names.get(dept, dept)
+    since = (now - timedelta(minutes=ISSUE_WINDOW)).strftime('%Y-%m-%d %H:%M:%S')
+    recent = defaultdict(list)
+    for row in c.execute(
+            "SELECT id,num,mdate,ptype,wid,dept,receiver,pid,qty,audit,makedate FROM productions "
+            "WHERE num IN (SELECT num FROM productions WHERE ptype='生产领料' AND mdate=? AND wid=? AND makedate>=?) "
+            "ORDER BY id DESC", (mdate, wid, since)):
+        recent[row['num']].append(row)
+    amounts = _issue_amounts(items)
+    for num, rows in recent.items():
+        if any(r['ptype'] != '生产领料' or r['mdate'] != mdate or r['wid'] != wid or
+               names.get(r['dept'], r['dept'] or '') != dept or (r['receiver'] or '').strip() != receiver or
+               not r['pid'] or not r['qty'] for r in rows):
+            continue
+        if _issue_amounts(rows) != amounts:
+            continue
+        head = rows[0]
+        # 只确认本次提交和当前匹配的最新单。另一端抢先开单后需重新核对。
+        challenge = hashlib.sha256(f"{digest}:{head['id']}:{head['audit']}".encode()).hexdigest()
+        if confirmation == challenge:
+            return
+        account = _ctx_web_user.get()
+        can_read = not account or account['rights'].get('prod_out', {}).get('read')
+        reference = f" {num}（{head['audit']}，{head['makedate']}）" if can_read else ''
+        msg = (f"近 {ISSUE_WINDOW} 分钟已有相同领料单{reference}。"
+               "领料日期、部门、领料人、仓库、物料和数量均相同。请核对是否确需再领一次。")
+        raise HTTPException(409, msg, headers={'X-JXC-Duplicate': challenge})
+
+
+def _submit_issue(user, req, source):
+    request_id = req.get('request_id', '')
+    if not isinstance(request_id, str) or len(request_id) > 128 or request_id.strip() != request_id or '\0' in request_id:
+        raise HTTPException(400, '领料请求编号无效')
+    username = user['username']
+    body = {k: v for k, v in req.items() if k != 'duplicate_confirmation'}
+    digest = hashlib.sha256(json.dumps([username, source, body], sort_keys=True).encode()).hexdigest()
+    with DB_LOCK, closing(db()) as c:
+        if request_id:
+            # 与建单共用事务。并发重试等首笔提交后复用原结果，失败或取消不占用编号。
+            inserted = c.execute('INSERT INTO issue_requests(username,request_id,payload_hash) VALUES(?,?,?) '
+                                 'ON CONFLICT(username,request_id) DO NOTHING', (username, request_id, digest))
+            if not inserted.rowcount:
+                row = c.execute('SELECT payload_hash,result FROM issue_requests WHERE username=? AND request_id=?',
+                                (username, request_id)).fetchone()
+                if row['payload_hash'] != digest:
+                    raise HTTPException(409, '领料请求编号已使用，提交内容不同，请先核对原单')
+                result = json.loads(row['result'])
+                current = c.execute('SELECT audit FROM productions WHERE num=? LIMIT 1', (result['num'],)).fetchone()
+                if not current:
+                    raise HTTPException(409, '原领料单已删除，请重新开单')
+                return dict(result, audit=current[0], replayed=True)
+        plan = plans.lock(c, req.get('num') if source == 'plan' else req.get('plan_num'))
+        if source == 'plan':
+            if not plan or plan['status'] != '待领料':
+                raise HTTPException(409, '该计划已转领料，请核对现有领料单')
+            req = dict(req, wid=plan['wid'], memo='由领料计划转入', keyman=user.get('realname') or username,
+                       items=[dict(r) for r in c.execute('SELECT pid,qty FROM material_plan_items WHERE num=?', (plan['num'],))])
+        result = _save_issue(c, user, req, plan, 'SCQ' if source == 'batch' else 'SCL', digest)
+        if request_id:
+            c.execute('UPDATE issue_requests SET result=? WHERE username=? AND request_id=?',
+                      (json.dumps(result), username, request_id))
+        c.commit()
+        return result
+
+
+def _save_issue(c, user, req, plan, prefix, digest):
+    wid, mdate, items = req['wid'], req['mdate'], req['items']
+    dept, receiver = req['dept'].strip(), req['receiver'].strip()
+    memo, keyman = req.get('memo', ''), req.get('keyman', '')
     plans.validate(c, plan, '生产领料', wid, items)
+    # 相同物料的并发保存先按顺序锁定库存，再核对刚提交的单据。
     _check_outgoing(c, wid, items)
+    now = datetime.now()
+    _check_recent_issues(c, mdate, wid, dept, receiver, items, now, digest, req.get('duplicate_confirmation'))
     num = _next_production_num(c, prefix)
     total = 0
     for it in items:
         pid, qty = int(it['pid']), float(it['qty'])
         price = c.execute('SELECT price_in FROM products WHERE id=?', (pid,)).fetchone()[0] or 0
-        c.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman,plan_num) '
-                  'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        c.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman,plan_num,makedate) '
+                  'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                   (num, mdate, '生产领料', pid, wid, qty, user['username'], memo or it.get('memo', ''),
-                   dept, receiver, '待审核', price, 0, keyman, plan['num'] if plan else ''))
+                   dept, receiver, '待审核', price, 0, keyman, plan['num'] if plan else '', now.strftime('%Y-%m-%d %H:%M:%S')))
         total += qty * price
     plans.refresh(c, plan)
     return {'num': num, 'total': round(total, 2), 'audit': '待审核', 'materials': len(items)}
@@ -4384,19 +4484,15 @@ def production_out_batch(req: dict, token: str = ''):
     try:
         wid = int(req.get('wid'))
         mdate = date.fromisoformat(req.get('mdate')).isoformat()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise HTTPException(400, '请核对领料日期和仓库')
     dept = str(req.get('dept') or '').strip()
     receiver = str(req.get('receiver') or '').strip()
-    keyman = req.get('keyman', ''); memo = req.get('memo', '')
     items = req.get('items', [])
     if not dept: raise HTTPException(400, '领料部门必填')
     if not receiver: raise HTTPException(400, '领料人必填')
     if not items: raise HTTPException(400, '没有明细行')
-    with DB_LOCK, closing(db()) as c:
-        result = _save_issue(c, user, mdate, wid, items, dept, receiver, memo, keyman, req.get('plan_num'), 'SCQ')
-        c.commit()
-        return result
+    return _submit_issue(user, dict(req, wid=wid, mdate=mdate, dept=dept, receiver=receiver), 'batch')
 
 
 
@@ -4599,16 +4695,37 @@ def _reverse_check(c, head, moves):
 @app.delete('/api/miscq/{num}')
 def miscq_del(num: str, token: str = ''):
     auth(token)
+    return _delete_miscq(num)
+
+
+def _delete_miscq(num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=?', (num,))
         if not head:
             raise HTTPException(404, '不存在')
+        if mobile_key:
+            _check_pending_delete(head, 'btype', _WEB_MISC[mobile_key])
         if head['btype'] == '生产退料':
             raise HTTPException(409, '请从生产退料查询撤销退料单')
         moves = c.execute('SELECT btype,pid,wid,qty,direction FROM stock_moves WHERE billnum=?', (num,)).fetchall()
         cur = c.cursor()
         if head['btype'] == '盘点' or num.startswith('PD'):
             _reverse_check(c, head, moves)
+        elif head['btype'] == '调拨':
+            _open_periods(c, head['mdate'])
+            source, target = head['wid_from'], head['wid_to']
+            items = [dict(r) for r in c.execute('SELECT pid,qty FROM misc_stock_items WHERE num=?', (num,))]
+            expected = Counter((it['pid'], wid, it['qty'], sign) for it in items
+                               for wid, sign in ((source, -1), (target, 1)))
+            actual = Counter((m['pid'], m['wid'], m['qty'], m['direction']) for m in moves)
+            if not source or not target or source == target or not items or expected != actual or any(
+                    m['btype'] != '库存调拨' for m in moves):
+                raise HTTPException(409, '调拨明细与库存流水不符，请核对原单')
+            _check_outgoing(c, target, items)
+            for m in moves:
+                if c.execute('UPDATE stock SET qty=qty-? WHERE pid=? AND wid=?',
+                             (m['direction'] * m['qty'], m['pid'], m['wid'])).rowcount != 1:
+                    raise HTTPException(409, '调拨库存记录缺失，请核对原单')
         else:
             for m in moves:
                 stock_add(cur, m['pid'], m['wid'], m['qty'], 0, -m['direction'])
@@ -4790,10 +4907,16 @@ def fundbill_add(req: FundBillReq, token: str = ''):
 @app.delete('/api/fundbill/{num}')
 def fundbill_del(num: str, token: str = ''):
     auth(token)
+    return _delete_fundbill(num)
+
+
+def _delete_fundbill(num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         row = _locked_row(c, 'SELECT * FROM bank_bills WHERE num=?', (num,))
         if not row:
             c.close(); raise HTTPException(404, '不存在')
+        if mobile_key:
+            _check_pending_delete(row, 'btype', _WEB_FUNDS[mobile_key])
         _open_periods(c, row['mdate'])
         if row['btype'] not in ('预付款', '预收款'):
             raise HTTPException(409, '请从原业务单据删除此流水')
@@ -5957,7 +6080,9 @@ def web_workspace():
     if any(k in rights for k in mobile_access.LINES):
         with closing(db()) as c:
             warehouses = {r[0]: r[1] for r in c.execute('SELECT id,name FROM warehouses')}
-    return dict(username=user['username'], realname=user['realname'], rights=rights,
+    delete_impact = {k: text for k, text in mobile_access.DELETE_IMPACT.items()
+                     if rights.get(k, {}).get('read') and rights[k]['write']}
+    return dict(username=user['username'], realname=user['realname'], rights=rights, delete_impact=delete_impact,
                 tasks=tasks, warehouses=warehouses, today=date.today().isoformat(), version=APP_VERSION)
 
 
@@ -6039,6 +6164,44 @@ def web_document(key: str, num: str):
     if key in _WEB_MISC:
         return miscq_detail(num)
     raise HTTPException(404, '此单据无明细')
+
+
+def _check_pending_delete(row, column=None, expected=None):
+    # 必须在删除事务中锁住原单后复核，详情页显示的状态可能已经过期。
+    if column and row[column] != expected:
+        raise HTTPException(404, '单据不存在或类型不匹配')
+    if row['audit'] != '待审核':
+        raise HTTPException(409, '只能删除待审核单据，请刷新后核对')
+
+
+def _check_unposted(c, num, applied):
+    if applied != 0 or c.execute('SELECT 1 FROM stock_moves WHERE billnum=? LIMIT 1', (num,)).fetchone():
+        raise HTTPException(409, '单据已涉及库存流水，请在电脑端核对')
+
+
+@app.delete('/api/mobile/document/{key}/{num}')
+def web_document_delete(key: str, num: str):
+    _web_scope(key)
+    _web_scope(key, 'write')
+    if key not in mobile_access.DELETE_IMPACT:
+        raise HTTPException(403, '此类单据不支持手机删除')
+    if key in _WEB_PROD:
+        return _delete_production(num, key)
+    if key in ('misc_in', 'misc_out'):
+        return misc_del(key, num)
+    if key in ('transfer', 'check'):
+        return _delete_miscq(num, key)
+    if key in ('income', 'expense'):
+        return _delete_income_expense(num, key)
+    if key in ('c_prepaid', 's_prepaid'):
+        return _delete_fundbill(num, key)
+    if num.startswith(('XT', 'CT', 'PD')):
+        raise HTTPException(404, '单据类型不匹配')
+    if key == 'sale':
+        return sale_del(num)
+    if key == 'purchase':
+        return purchase_del(num)
+    raise HTTPException(403, '不支持删除')
 
 
 @app.post('/api/mobile/document/{key}/{num}/audit')

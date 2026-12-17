@@ -252,8 +252,8 @@ def test_period_close_race_and_income(trade):
 def test_competing_issue_audits(trade):
     client, server = trade
     paths = []
-    for _ in range(2):
-        num = post(client, "production/out_batch", wid=1, mdate=DAY, dept="3", receiver="A", items=[line(6)])["num"]
+    for receiver in ('A', 'B'):
+        num = post(client, "production/out_batch", wid=1, mdate=DAY, dept="3", receiver=receiver, items=[line(6)])["num"]
         paths.append("/api/production/" + num + "/audit")
     assert parallel(lambda: client.post(paths.pop(), json={"status":"已审核"})) == [200, 400]
     assert scalar(server, "SELECT qty FROM stock") == 4

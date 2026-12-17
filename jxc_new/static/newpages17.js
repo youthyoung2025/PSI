@@ -315,12 +315,11 @@ async function showProductionDetail(num) {
   dlgOpen(h2);
 }
 /* 生产领料单 易特式多行明细开单页 */
-let POUT = null;
 async function prodOutPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  POUT = { items: [], num: '', editMode: false };
+  const POUT = { items: [], num: '', editMode: false };
   window.POUT_ITEMS = POUT.items;
   const products = await apiGet('/api/products');
   const st = await apiGet('/api/stock');
@@ -461,7 +460,8 @@ async function prodOutPage(bar, grid) {
   $('po2_dept').onchange = fillReceivers;
   fillReceivers();
 
-  $('po2_save').onclick = function() {
+  $('po2_save').onclick = async function() {
+    if (this.disabled) return;
     const items = POUT.items.filter(function(x){ return x.pid && x.qty > 0; });
     if (!items.length) { alert('没有有效明细行'); return; }
     const dept = $('po2_dept').value.trim();
@@ -470,22 +470,23 @@ async function prodOutPage(bar, grid) {
     if (!receiver) { alert('领料人必填'); $('po2_receiver').focus(); return; }
     const wasEdit = POUT.editMode;
     const saveApi = wasEdit ? ('/api/production/' + encodeURIComponent(POUT.num)) : '/api/production/out_batch';
-    const saveMethod = wasEdit ? 'PUT' : 'POST';
-    const saveButton = $('po2_save');
-    saveButton.disabled = true;
-    api(saveApi, saveMethod, { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
+    const body = { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
       plan_num: $('po2_plan').value, dept: dept, receiver: receiver, keyman: $('be_keyman').value, memo: $('be_memo').value,
-      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price || 0, memo: x.memo }; }) })
-    .then(function(r) {
+      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price || 0, memo: x.memo }; }) };
+    const buttons = [this, $('po2_audit'), $('po2_unaudit')];
+    buttons.forEach(b => b.disabled = true);
+    try {
+      const r = wasEdit ? await api(saveApi, 'PUT', body) : await submitIssue(saveApi, body, this);
+      if (!r || !this.isConnected) return;
       $('po2_num').value = r.num || POUT.num;
-      $('po2_badge').textContent = '待审核';
+      $('po2_badge').textContent = r.audit || '待审核';
       POUT.num = r.num || POUT.num;
       POUT.editMode = true;
-      apiGet('/api/stock').then(function(s2) { st.length = 0; s2.forEach(function(x){ st.push(x); }); po2Render(); });
+      apiGet('/api/stock').then(s2 => { if (this.isConnected) { st.splice(0, st.length, ...s2); po2Render(); } });
+      if (r.replayed) return alert('已保存过本次领料，沿用原单 ' + r.num);
       alert(wasEdit ? ('生产领料单已修改!\n单号: ' + POUT.num) : ('生产领料单已保存!\n单号: ' + r.num + '\n金额: ' + r.total));
-    })
-    .catch(function(e) { alert(e.message); })
-    .finally(function() { saveButton.disabled = false; });
+    } catch (e) { alert(e.message); }
+    finally { buttons.forEach(b => b.disabled = false); }
   };
   $('po2_audit').onclick = function() {
     if (!POUT.num) { alert('请先保存单据'); return; }

@@ -30,7 +30,7 @@ APP_VERSION=2.5.0 docker compose up -d
 curl -s http://<host>:8899/api/version     # version 应为 2.5.0
 ```
 
-## 三、部署到 YOUR_SERVER_IP（当前流程）
+## 三、部署到 192.168.76.50（当前流程）
 1. 上传：`VERSION` / 变更的 `*.py` / `static/index.html` / `static/index.src.html` / `static/dist/app.<hash>.js`
 2. 服务器：`cd /opt/jxc && APP_VERSION=<ver> docker compose up -d --build`
 3. 校验：`docker ps` 镜像 tag = 版本号；`/api/version` 一致；前端标题 `v<ver>`

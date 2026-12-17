@@ -418,7 +418,7 @@ tr:hover td { background: #eef4fb; }
 <script src="/static/designer.js?v=20261115"></script>
 <script src="/static/newpages.js?v=270"></script>
 <script src="/static/newpages2.js?v=20261115"></script>
-<script src="/static/newpages3.js?v=270"></script>
+<script src="/static/newpages3.js?v=271"></script>
 <script src="/static/newpages4.js?v=20261115"></script>
 <script src="/static/newpages5.js?v=20261115"></script>
 <script src="/static/newpages6.js?v=20261115"></script>
@@ -431,7 +431,7 @@ tr:hover td { background: #eef4fb; }
 <script src="/static/newpages15.js?v=20261115"></script>
 <script src="/static/newpages14.js?v=20261115"></script>
 <script src="/static/newpages16.js?v=270"></script>
-<script src="/static/newpages17.js?v=270"></script>
+<script src="/static/newpages17.js?v=271"></script>
 <script src="/static/newpages18.js?v=262"></script>
 <script src="/static/newpages19.js?v=262"></script>
 <script src="/static/newpages20.js?v=20261115"></script>
@@ -458,7 +458,9 @@ function api(path, method, body) {
     if (r.status === 401) { showLogin(); throw new Error('未登录'); }
     if (!r.ok) {
       return r.json().catch(function() { return {}; }).then(function(d) {
-        throw new Error(d.detail || ('请求失败 ' + r.status));
+        const error = new Error(d.detail || ('请求失败 ' + r.status));
+        if (r.status === 409) error.duplicate = r.headers.get('X-JXC-Duplicate');
+        throw error;
       });
     }
     return r.json();

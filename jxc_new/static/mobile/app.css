@@ -27,6 +27,8 @@ button:disabled{opacity:.55;cursor:wait}
 .sub{color:var(--accent);background:var(--mint)}
 .full{width:100%}
 .danger,.warning{color:#b53b2e}
+.primary.destructive{background:#b52d23}
+.actionbar .danger{color:#b52d23;background:white;border:1px solid #e3b3ae}
 .warning{padding:12px;background:#fff1ec}
 .logo{display:grid;place-items:center;background:#1d62d6;color:white;height:54px;width:54px;border-radius:8px}
 .logo .ico{width:34px;height:34px}
