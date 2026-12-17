@@ -1,0 +1,483 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:http/http.dart' as http;
+
+import 'business.dart';
+
+String issueRequestId() {
+  final random = Random.secure();
+  return base64Url.encode(List.generate(16, (_) => random.nextInt(256)));
+}
+
+class DuplicateIssue extends Problem {
+  const DuplicateIssue(super.message, this.confirmation);
+  final String confirmation;
+}
+
+class InvalidSession extends Problem {
+  const InvalidSession() : super('登录已过期，请重新登录');
+}
+
+// The original server travels inside the encrypted session, separate from
+// the editable login fields. Only the server supplies current menu rights.
+class SavedSession {
+  const SavedSession._(
+    this.origin,
+    this.username,
+    this._token,
+    this._admin,
+    this._reportsDisabled,
+  );
+  final String origin, username, _token;
+  final bool? _admin;
+  final bool _reportsDisabled;
+
+  factory SavedSession.decode(String text) {
+    try {
+      final data = jsonDecode(text);
+      if (data is Data &&
+          data['origin'] is String &&
+          serverOrigin(data['origin']) == data['origin'] &&
+          data['username'] is String &&
+          s(data['username']).isNotEmpty &&
+          data['token'] is String &&
+          RegExp(r'^mw\.[a-zA-Z0-9_-]+$').hasMatch(data['token']) &&
+          data['admin'] is bool? &&
+          data['reportsDisabled'] is bool) {
+        return SavedSession._(
+          data['origin'],
+          data['username'],
+          data['token'],
+          data['admin'],
+          data['reportsDisabled'],
+        );
+      }
+    } on FormatException {
+      throw const InvalidSession();
+    } on Problem {
+      throw const InvalidSession();
+    }
+    throw const InvalidSession();
+  }
+}
+
+bool _privateAddress(String host) {
+  final ip = InternetAddress.tryParse(host);
+  if (ip == null) return false;
+  if (ip.isLoopback) return true;
+  final bytes = ip.rawAddress;
+  if (ip.type == InternetAddressType.IPv6) return (bytes[0] & 0xfe) == 0xfc;
+  return bytes[0] == 10 ||
+      (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+      (bytes[0] == 192 && bytes[1] == 168);
+}
+
+String serverOrigin(String input) {
+  final text = input.trim();
+  if (text.isEmpty) throw const Problem('请填写服务器地址');
+  const invalid = Problem('请填写有效的服务器根地址，不要带网页路径或账号');
+  if (RegExp(r'[\s\\@%?#]').hasMatch(text)) throw invalid;
+  // Uri normalizes a schemeless :0 to an omitted port.
+  if (RegExp(r':0*/?$').hasMatch(text)) {
+    throw const Problem('请填写 1 到 65535 之间的端口号');
+  }
+  final explicit = text.contains('://');
+  final uri = Uri.tryParse(explicit ? text : '//$text');
+  if (uri == null ||
+      !uri.hasAuthority ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      !{'', '/'}.contains(uri.path) ||
+      (explicit && !{'http', 'https'}.contains(uri.scheme))) {
+    throw invalid;
+  }
+  if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) {
+    throw const Problem('请填写 1 到 65535 之间的端口号');
+  }
+  if (RegExp(r'^[\d.]+$').hasMatch(uri.host) &&
+      InternetAddress.tryParse(uri.host) == null) {
+    throw invalid;
+  }
+  final local = _privateAddress(uri.host);
+  if (uri.scheme == 'http' && !local) {
+    throw const Problem('HTTP 仅限内网 IP，其他地址请使用 HTTPS');
+  }
+  if (!explicit) {
+    return uri
+        .replace(scheme: local && uri.port != 443 ? 'http' : 'https')
+        .origin;
+  }
+  return uri.origin;
+}
+
+abstract class Api {
+  Data user = {};
+  bool? _loginAdmin;
+  bool _reportsDisabled = false;
+  int _refreshId = 0;
+  String get accountType {
+    if (demo) return '示例账号';
+    final flag = user['is_admin'] ?? _loginAdmin;
+    if (flag == null) return '已登录';
+    return flag == 1 || flag == true ? '管理员' : '操作员';
+  }
+
+  List<Doc> get available =>
+      catalog.where((d) => can(d.key) || can(d.key, 'write')).toList();
+
+  String permissionLabel(Doc d) {
+    if (!can(d.key)) return '仅新建';
+    final rule = user['production']?[d.key];
+    final labels = [
+      '查询',
+      if (can(d.key, 'write')) '新建',
+      if (['scope', 'self'].contains(rule?['edit'])) '修改',
+      if (rule?['audit'] == true) '审核',
+      if (rule?['reverse'] == true) '反审核',
+      if (['scope', 'self'].contains(rule?['delete'])) '删除',
+    ];
+    return labels.length == 1 ? '仅查询' : labels.join(' · ');
+  }
+
+  bool canProcess(Doc d) {
+    if (!can(d.key)) return false;
+    if (d.type == 'production' && user['production'] is Map) {
+      return user['production'][d.key]?['audit'] == true;
+    }
+    return can(d.key, 'write') &&
+        (d.review || (d.type == 'order' && can(d.target, 'write')));
+  }
+
+  bool canAct(Doc d, Data head, String action) {
+    if (!can(d.key)) return false;
+    if (d.type == 'production' &&
+        (user.containsKey('production') || head.containsKey('actions'))) {
+      final actions = head['actions'];
+      return actions is List &&
+          actions.contains(action) &&
+          head['mobile_posted'] != true;
+    }
+    return action != 'reverse' && action != 'edit' && can(d.key, 'write');
+  }
+
+  bool get demo => false;
+  bool get productionViews => user['production_views'] == true;
+  String get origin;
+  Future<dynamic> get(String path, [Map<String, String> query = const {}]);
+  Future<Data> post(String path, Data body);
+  Future<Data> put(String path, Data body) async =>
+      throw const Problem('当前连接不支持修改');
+  Future<Data> delete(String path) async => throw const Problem('当前连接不支持删除');
+  String deleteImpact(Doc d, Data head) {
+    if (!canAct(d, head, 'delete') ||
+        head['audit'] != '待审核' ||
+        d.state(head) != '待审核' ||
+        head['mobile_posted'] == true ||
+        (d.type == 'production' && head['unposted'] != true) ||
+        ({'misc_in', 'misc_out'}.contains(d.key) &&
+            head['stock_applied'] != 0)) {
+      return '';
+    }
+    return s(user['delete_impact']?[d.key]);
+  }
+
+  void close() {}
+  bool can(String key, [String verb = 'read']) {
+    // Desktop routes these four query menus through the reports module.
+    if (verb == 'read' &&
+        _reportsDisabled &&
+        const {'check', 'transfer', 'baoyi', 'baosun'}.contains(key)) {
+      return false;
+    }
+    final rights = user['rights'];
+    final page = rights is Map ? rights[key] : null;
+    final value = page is Map ? page[verb] : null;
+    // Servers before 2.6.4 used integer 1 for administrator permissions.
+    return value == true || (value is int && value == 1);
+  }
+
+  Rows get tasks =>
+      rows(user['tasks'])
+          .where((r) => docs.containsKey(r['key']) && can(r['key']))
+          .toList();
+  String get name => first([user['realname'], user['username']]);
+  Future<void> refresh() async {
+    final id = ++_refreshId;
+    final Data result = await get('mobile/workspace');
+    if (id != _refreshId) return;
+    if (result['rights'] is! Map || s(result['username']).isEmpty) {
+      throw const Problem('读取账号权限失败，请重新登录');
+    }
+    user = result;
+  }
+
+  Future<Rows> list(
+    Doc d, {
+    bool pending = false,
+    bool mine = false,
+    bool awaiting = false,
+    String from = '',
+    String to = '',
+    String keyword = '',
+  }) async {
+    final production = d.type == 'production';
+    final number = production ? productionNumber(keyword) : '';
+    final allDates =
+        production && (pending || mine || awaiting || number.isNotEmpty);
+    if (mine && (!production || !productionViews)) {
+      throw const Problem('当前服务端不支持本人待审查询');
+    }
+    final out = rows(
+      await get(d.query, {
+        if (pending && production) 'pending': '1',
+        if (mine) 'mine': '1',
+        if (awaiting && production) 'awaiting': '1',
+        if (number.isNotEmpty) 'num': number,
+        if (!allDates &&
+            {
+              'summary',
+              'production',
+              'moves',
+              'misc',
+              'transfer',
+              'check',
+            }.contains(d.type)) ...{
+          'd1': from,
+          'd2': to,
+        },
+        if (d.key == 'moves') 'kw': keyword,
+      }),
+    );
+    if (!production) return out;
+    return groupProductions(
+      out
+          .where(
+            (row) =>
+                (number.isEmpty || s(row['num']) == number) &&
+                (!mine || row['operator'] == user['username']) &&
+                (!(mine || pending || awaiting) || d.state(row) == '待审核') &&
+                (!pending || !productionViews || canAct(d, row, 'audit')),
+          )
+          .toList(),
+    );
+  }
+
+  Future<Data> options(Doc d) async =>
+      d.type == 'master' ? {} : await get('mobile/options/${d.key}');
+  Future<Rows> products(Doc d, dynamic wid, String kw) async => rows(
+    await get('mobile/options/${d.key}/products', {
+      'wid': s(wid),
+      'kw': kw.trim(),
+    }),
+  );
+  Future<Data> detail(Doc d, Data row) async {
+    final id = Uri.encodeComponent(s(row['num']));
+    if (d.lines) {
+      final Data out = await get('${d.detailPath}/$id');
+      if (d.type == 'bill') {
+        final steps = rows(await get('approvals/$id'));
+        out['steps'] = steps;
+        out['logs'] = await get('approval/logs/$id');
+        out['step'] = tasks
+            .where(
+              (t) =>
+                  t['key'] == d.key &&
+                  t['num'] == row['num'] &&
+                  steps.any((a) => a['id'] == t['id'] && a['status'] == '待审批'),
+            )
+            .firstOrNull;
+      }
+      return out;
+    }
+    if (d.funds) {
+      final head = (await list(d))
+          .where((r) => r['num'] == row['num'])
+          .firstOrNull;
+      if (head == null) throw const Problem('未找到这张单据');
+      return {'head': head};
+    }
+    return {'head': row};
+  }
+
+  Future<Data> statement(Doc d, String name, String from, String to) async =>
+      await get('finance/statement', {
+        'kind': d.party,
+        'partner': name,
+        'd1': from,
+        'd2': to,
+      });
+  Future<Data> action(Doc d, Data detail, String action) {
+    final num = detail['head']['num'];
+    final id = Uri.encodeComponent(num);
+    final Data? step = detail['step'];
+    switch (action) {
+      case 'delete':
+        if (deleteImpact(d, detail['head']).isEmpty) {
+          throw const Problem('当前单据不可删除');
+        }
+        return delete('mobile/document/${d.key}/$id');
+      case 'convert':
+        return post('${d.path}/${d.key == 'quote' ? 'tosale' : 'tobill'}', {
+          'num': num,
+          'mdate': user['today'],
+        });
+      case 'approve':
+        if (step == null) throw const Problem('没有可处理的审批');
+        return post('approve/$id', {
+          for (final k in ['id', 'btype', 'level']) k: step[k],
+        });
+      case 'audit':
+      case 'reverse':
+      case 'recall':
+        if (d.type == 'production' && !canAct(d, detail['head'], action)) {
+          throw const Problem('当前账号没有此单据的操作权限');
+        }
+        return post('${d.detailPath}/$id/audit', {
+          'status': action == 'audit' ? '已审核' : '待审核',
+        });
+      default:
+        throw const Problem('此操作不可用');
+    }
+  }
+}
+
+class ServerApi extends Api {
+  ServerApi(String address, this.expired, {http.Client? client})
+    : origin = serverOrigin(address),
+      _client = client ?? http.Client();
+  @override
+  final String origin;
+  final void Function() expired;
+  final http.Client _client;
+  String _token = '';
+  bool _closed = false;
+
+  Future<void> login(String username, String password) async {
+    final data = await post('login', {
+      'username': username.trim(),
+      'password': password,
+    });
+    _token = s(data['token']);
+    if (!_token.startsWith('mw.')) throw const Problem('请检查服务器是否支持移动端登录');
+    final admin = data['is_admin'];
+    _loginAdmin = admin == null ? null : admin == 1 || admin == true;
+    final perms = data['perms'];
+    _reportsDisabled =
+        _loginAdmin != true && perms is Map && perms['reports'] == false;
+    await refresh();
+  }
+
+  String exportSession() {
+    if (_closed || _token.isEmpty || s(user['username']).isEmpty) {
+      throw const InvalidSession();
+    }
+    return jsonEncode({
+      'origin': origin,
+      'username': user['username'],
+      'token': _token,
+      'admin': _loginAdmin,
+      'reportsDisabled': _reportsDisabled,
+    });
+  }
+
+  Future<void> resume(SavedSession saved) async {
+    if (_closed || origin != saved.origin) throw const InvalidSession();
+    _token = saved._token;
+    _loginAdmin = saved._admin;
+    _reportsDisabled = saved._reportsDisabled;
+    await refresh();
+    if (user['username'] != saved.username) throw const InvalidSession();
+  }
+
+  @override
+  void close() {
+    _closed = true;
+    _token = '';
+    _client.close();
+  }
+
+  @override
+  Future<dynamic> get(String path, [Map<String, String> query = const {}]) =>
+      _send('GET', path, query, null);
+  @override
+  Future<Data> post(String path, Data body) async =>
+      await _send('POST', path, {}, body);
+  @override
+  Future<Data> put(String path, Data body) async =>
+      await _send('PUT', path, {}, body);
+  @override
+  Future<Data> delete(String path) async {
+    final result = await _send('DELETE', path, {}, null);
+    if (result['ok'] != 1) {
+      throw const Problem('删除结果未确认，请返回查单。', uncertain: true);
+    }
+    return result;
+  }
+
+  Future<dynamic> _send(
+    String method,
+    String path,
+    Map<String, String> query,
+    Data? body,
+  ) async {
+    if (_closed) throw const Problem('登录已结束');
+    final base = Uri.parse('$origin/api/$path');
+    final url = query.isEmpty
+        ? base
+        : base.replace(queryParameters: {...base.queryParameters, ...query});
+    final req = http.Request(method, url)..followRedirects = false;
+    req.headers['X-JXC-Client'] = 'mobile-web';
+    if (_token.isNotEmpty) req.headers['Authorization'] = 'Bearer $_token';
+    if (body != null) {
+      req.headers['Content-Type'] = 'application/json; charset=utf-8';
+      req.bodyBytes = utf8.encode(jsonEncode(body));
+    }
+    final write = method != 'GET' && path != 'login' && path != 'logout';
+    const unknown = Problem('未收到明确的提交结果，请先返回查单，避免重复提交。', uncertain: true);
+    try {
+      final response = await _client
+          .send(req)
+          .then(http.Response.fromStream)
+          .timeout(const Duration(seconds: 30));
+      final status = response.statusCode;
+      if (status == 401 && _token.isNotEmpty) {
+        if (!_closed) expired();
+        throw const InvalidSession();
+      }
+      if (path == 'mobile/workspace' && status >= 500) {
+        throw const Problem('服务器暂时不可用，请稍后重试');
+      }
+      if (write && status >= 500) throw unknown;
+      final result = jsonDecode(utf8.decode(response.bodyBytes));
+      if (status < 200 || status >= 300) {
+        final msg = result is Data ? result['detail'] : null;
+        final duplicate = response.headers.entries
+            .where((e) => e.key.toLowerCase() == 'x-jxc-duplicate')
+            .firstOrNull
+            ?.value;
+        if (path == 'production/out_batch' &&
+            status == 409 &&
+            duplicate != null &&
+            duplicate.isNotEmpty &&
+            msg is String) {
+          throw DuplicateIssue(msg, duplicate);
+        }
+        throw Problem(
+          msg is String
+              ? msg
+              : status == 401
+              ? '账号或密码不正确'
+              : '操作未完成，请检查权限和提交内容（$status）',
+        );
+      }
+      if (write && result is! Data) throw unknown;
+      return result;
+    } on Problem {
+      rethrow;
+    } catch (_) {
+      throw write ? unknown : const Problem('连接失败，请检查网络和服务器地址');
+    }
+  }
+}
