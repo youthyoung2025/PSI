@@ -47,17 +47,59 @@
     <template #footer><el-button @click="dlg=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存</el-button></template>
   </el-dialog>
 
-  <el-dialog v-model="permDlg" title="菜单权限设置" width="760px" top="5vh" destroy-on-close>
-    <div class="vperm-head">
-      <span>操作员：<b>{{ permUserRow ? (permUserRow.realname || permUserRow.username) : '' }}</b></span>
-      <span class="vperm-tip">勾选允许访问的菜单，取消勾选即不可用</span>
-      <el-button text type="primary" @click="toggleAll(true)">全选</el-button>
-      <el-button text @click="toggleAll(false)">全不选</el-button>
-    </div>
-    <div class="vperm-tree">
-      <el-tree ref="permTree" :data="menuTree" show-checkbox node-key="key" :default-checked-keys="checkedKeys"
-               :props="{ label: 'label', children: 'children' }" default-expand-all/>
-    </div>
+  <el-dialog v-model="permDlg" :title="'操作员权限 · ' + (permUserRow?.realname || permUserRow?.username || '')"
+             width="min(780px, 96vw)" top="4vh" destroy-on-close>
+    <el-tabs v-model="permissionTab">
+      <el-tab-pane label="菜单权限" name="menus">
+        <div class="vperm-head">
+          <span class="vperm-tip">{{checkedKeys.length}} 个菜单已启用</span>
+          <el-button text type="primary" @click="toggleAll(true)">全选</el-button>
+          <el-button text @click="toggleAll(false)">全不选</el-button>
+        </div>
+        <div class="vperm-tree">
+          <el-tree ref="permTree" :data="menuTree" show-checkbox node-key="key" :default-checked-keys="checkedKeys"
+                   @check="syncMenus" :props="{ label: 'label', children: 'children' }" default-expand-all/>
+        </div>
+      </el-tab-pane>
+      <el-tab-pane label="生产单据" name="production">
+        <div class="vperm-docs">
+          <section v-for="d in production" :key="d.key" class="vperm-doc">
+            <div class="vperm-line">
+              <strong>{{d.label}}</strong>
+              <el-checkbox v-model="d.read" :disabled="!d.stock" @change="updateMenu(d,'read')">查询</el-checkbox>
+              <el-checkbox v-model="d.rule.create" :disabled="!d.entry" @change="updateMenu(d,'create')">新建</el-checkbox>
+            </div>
+            <div class="vperm-line">
+              <span>查看范围</span>
+              <el-radio-group v-model="d.rule.scope" :disabled="!d.read" size="small">
+                <el-radio-button label="self">本人制单</el-radio-button>
+                <el-radio-button label="department">本部门</el-radio-button>
+                <el-radio-button label="all">全部</el-radio-button>
+              </el-radio-group>
+              <el-select v-if="d.rule.scope==='department'" v-model="d.rule.department" placeholder="选择授权部门" filterable style="width:170px">
+                <el-option v-for="dept in departments" :key="dept.id" :value="dept.id" :label="dept.name"/>
+              </el-select>
+            </div>
+            <div class="vperm-line">
+              <label v-for="item in [['edit','修改待审单'],['delete','删除待审单']]" :key="item[0]">
+                {{item[1]}}
+                <el-select v-model="d.rule[item[0]]" :disabled="!d.read || (item[0]==='edit' && !d.entry)" style="width:135px">
+                  <el-option value="none" label="不允许"/>
+                  <el-option value="self" label="仅本人制单"/>
+                  <el-option value="scope" label="查看范围内"/>
+                </el-select>
+              </label>
+            </div>
+            <div class="vperm-line">
+              <el-checkbox v-model="d.rule.audit" :disabled="!d.read" @change="v=>{if(!v)d.rule.self_audit=false}">审核</el-checkbox>
+              <el-checkbox v-model="d.rule.reverse" :disabled="!d.read">反审核</el-checkbox>
+              <el-checkbox v-model="d.rule.self_audit" :disabled="!d.read || !d.rule.audit">允许审核本人单据</el-checkbox>
+            </div>
+            <div v-if="d.read && d.rule.scope==='self' && d.rule.audit && !d.rule.self_audit" class="vperm-warning">仅能查看本人单据且未允许自审，当前没有可审核的单据。</div>
+          </section>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
     <template #footer><el-button @click="permDlg=false">取消</el-button><el-button type="primary" :loading="savingPerm" @click="savePerm">保存权限</el-button></template>
   </el-dialog>
 </div>`;
@@ -81,7 +123,7 @@
       var children = [];
       sub.querySelectorAll('.el-menu-item[data-pg]').forEach(function (li) {
         var pg = li.getAttribute('data-pg');
-        if (!pg || seen[pg]) return;
+        if (!pg || seen[pg] || ['users','backup','custauth'].includes(pg)) return;
         seen[pg] = true;
         children.push({ key: 'menu:' + pg, label: (li.innerText || '').trim(), pg: pg });
       });
@@ -99,7 +141,8 @@
         return {
           rows: [], kw: '', current: null, loading: false, saving: false,
           dlg: false, form: {}, rules: { username: [{ required: true, message: '用户名必填', trigger: 'blur' }] },
-          permDlg: false, permUserRow: null, menuTree: [], checkedKeys: [], savingPerm: false
+          permDlg: false, permUserRow: null, menuTree: [], checkedKeys: [], savingPerm: false,
+          permissionTab: 'menus', production: [], departments: []
         };
       },
       computed: {
@@ -114,7 +157,10 @@
       methods: {
         async load() {
           this.loading = true;
-          try { this.rows = await apiGet('/api/users'); }
+          try {
+            this.rows = await apiGet('/api/users');
+            this.departments = await apiGet('/api/departments');
+          }
           catch (e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
           this.loading = false;
         },
@@ -179,15 +225,42 @@
               if (ok) checked.push(c.key);
             });
           });
+          this.permissionTab = 'menus';
+          this.production = [['prod_out','生产领料'],['prod_in','生产入库']].map(([key,label]) => {
+            const stock = p.stock !== false;
+            const entry = stock && p.products !== false;
+            const read = stock && p['menu:q_' + key] !== false;
+            const enabled = entry && p['menu:' + key] !== false;
+            const change = enabled ? 'self' : 'none';
+            const rule = Object.assign({scope:'self',department:null,edit:change,delete:change,
+                audit:false,reverse:false,self_audit:false}, p.production?.[key]);
+            rule.create = enabled && rule.create !== false;
+            if (!rule.create) checked = checked.filter(k=>k!=='menu:'+key);
+            return {key,label,stock,entry,read,rule};
+          });
           this.checkedKeys = checked;
           this.permDlg = true;
           var self = this;
           this.$nextTick(function () { if (self.$refs.permTree) self.$refs.permTree.setCheckedKeys(checked); });
         },
+        syncMenus() {
+          this.checkedKeys = this.$refs.permTree.getCheckedKeys(true);
+          this.production.forEach(d => {
+            d.read = d.stock && this.checkedKeys.includes('menu:q_' + d.key);
+            d.rule.create = d.entry && this.checkedKeys.includes('menu:' + d.key);
+          });
+        },
+        updateMenu(d, action) {
+          const query = action === 'read';
+          this.$refs.permTree.setChecked('menu:' + (query ? 'q_' : '') + d.key,
+                                        query ? d.read : d.rule.create, false);
+          this.syncMenus();
+        },
         toggleAll(on) {
           var all = [];
           this.menuTree.forEach(function (g) { g.children.forEach(function (c) { all.push(c.key); }); });
           this.$refs.permTree.setCheckedKeys(on ? all : []);
+          this.syncMenus();
         },
         async savePerm() {
           if (!this.permUserRow) return;
@@ -199,10 +272,22 @@
           this.menuTree.forEach(function (g) {
             g.children.forEach(function (c) { perms[c.key] = !!on[c.key]; });
           });
+          perms.production = {};
+          for (const d of this.production) {
+            const rule = {...d.rule};
+            if (rule.scope === 'department' && !this.departments.some(x=>x.id===rule.department)) {
+              this.permissionTab = 'production';
+              return ElementPlus.ElMessage.warning('请选择' + d.label + '的授权部门');
+            }
+            if (rule.scope !== 'department') rule.department = null;
+            perms['menu:q_' + d.key] = d.read;
+            perms['menu:' + d.key] = rule.create;
+            perms.production[d.key] = rule;
+          }
           this.savingPerm = true;
           try {
             await api('/api/users/' + this.permUserRow.id + '/perms', 'PUT', { perms: perms });
-            ElementPlus.ElMessage.success('菜单权限已保存');
+            ElementPlus.ElMessage.success('操作员权限已保存');
             this.permDlg = false;
             await this.load();
           } catch (e) { ElementPlus.ElMessage.error('保存权限失败: ' + e.message); }

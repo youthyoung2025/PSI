@@ -12,7 +12,7 @@
   <script defer src="/static/vendor/vue.global.prod.js"></script>
   <script defer src="/static/vendor/element-plus-icons.iife.min.js"></script>
   <script defer src="/static/mobile/business.js?v=270"></script>
-  <script defer src="/static/mobile/app.js?v=271"></script>
+  <script defer src="/static/mobile/app.js?v=280"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -75,7 +75,7 @@
           <div class="empty" v-if="!tasks.length"><ico name="CircleCheck"></ico>暂无个人待办</div>
           <section v-if="queue.length && !taskFilter" class="panel">
             <h2>待处理单据 <small>本账号可操作</small></h2>
-            <button class="record" v-for="item in queue" :key="item.key" @click="go({view:'list',key:item.key,filters:{status:item.status}})">
+            <button class="record" v-for="item in queue" :key="item.key" @click="go({view:'list',key:item.key,pending:true,filters:{status:item.status}})">
               <div><b>{{docs[item.key].label}}</b></div>
               <span class="status">{{item.status}} · {{item.count}}</span><ico name="ArrowRight"></ico>
             </button>

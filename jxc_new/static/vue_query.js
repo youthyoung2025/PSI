@@ -42,10 +42,10 @@ const __VUE_Q_TPL = `
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
           <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
-            <el-button v-else size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
+            <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
+            <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
+            <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
+            <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
           </template>
           <template v-if="cfgKey==='q_qt_in' || cfgKey==='q_qt_out'">
             <el-button v-if="cfgKey!=='q_qt_in' || (s.row.audit||'待审核')!=='已审核'" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
@@ -158,7 +158,7 @@ function mountQueryVue(key, bar, grid) {
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
           const rows = await api(url);
           if (id === request) this.rows = rows;
-        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: '+e.message); }
+        } catch(e) { if (id === request) { this.rows=[]; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
         finally { if (id === request) this.loading = false; }
       },
       summary({columns}) {
@@ -196,7 +196,7 @@ function mountQueryVue(key, bar, grid) {
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions'].indexOf(k) < 0; });
       },
       editRow(row) {
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
@@ -234,7 +234,14 @@ function mountQueryVue(key, bar, grid) {
           this.curHead = d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
           this.curLogs = d.logs || [];
-        } catch(e) { this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = []; }
+        } catch(e) {
+          if (['q_prod_in','q_prod_out'].includes(this.cfgKey)) {
+            this.dlg=false; this.curHead=null; this.curItems=[]; this.curLogs=[];
+            this.load();
+            return ElementPlus.ElMessage.error(e.message);
+          }
+          this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = [];
+        }
         this.dlg = true;
       }
     },

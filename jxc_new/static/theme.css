@@ -327,6 +327,14 @@ input[type=checkbox]{width:14px;height:14px;accent-color:var(--c-primary);vertic
 .vperm-tip{color:#909399;font-size:12px;margin-right:auto}
 .vperm-tree{max-height:58vh;overflow:auto;border:1px solid #ebeef5;border-radius:6px;padding:8px 12px;background:#fafbfc}
 .vperm-tree .el-tree-node__label{font-size:13px}
+.vperm-docs{max-height:60vh;overflow:auto;padding:0 4px}
+.vperm-doc{padding:6px 8px 14px}
+.vperm-doc+.vperm-doc{border-top:1px solid #dce4ea;padding-top:14px}
+.vperm-line{display:flex;align-items:center;flex-wrap:wrap;gap:8px 22px;min-height:40px;font-size:14px;color:#304255}
+.vperm-line strong{font-size:16px;margin-right:auto}
+.vperm-line label{display:inline-flex;align-items:center;gap:8px}
+.vperm-line .el-checkbox{margin-right:0}
+.vperm-warning{color:#9e5018;font-size:13px}
 
 /* ================= 客户/供应商发票(Vue3 + Element Plus 单行) ================= */
 .vinv-wrap{display:flex;flex-direction:column;height:calc(100vh - 132px);background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.06)}

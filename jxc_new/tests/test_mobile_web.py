@@ -142,7 +142,8 @@ def test_direct_issue_menu_permissions(app):
     num=client.post('/api/production/out_batch',json=data).json()['num']
     client.headers.update(mobile(client,'viewer'))
     assert client.get('/api/mobile/workspace').json()['rights']['prod_out']==dict(read=True,write=False)
-    assert client.get('/api/mobile/document/prod_out/'+num).is_success
+    # An unconfigured operator can only view documents they created.
+    assert client.get('/api/mobile/document/prod_out/'+num).status_code == 404
     assert client.post('/api/production/out_batch',json=data).status_code==403
     assert client.get('/api/mobile/options/prod_out').status_code==403
     assert client.post(f'/api/mobile/document/prod_out/{num}/audit',json={'status':'已审核'}).status_code==403

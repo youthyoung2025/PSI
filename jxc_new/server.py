@@ -23,6 +23,7 @@ import redisx as RX
 import migrations
 import trade_ledger
 import mobile_access
+import production_access as access
 import production_plan as plans
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -161,6 +162,7 @@ _ensure_auth_tokens()
 import contextvars
 _ctx_token = contextvars.ContextVar('ctx_token', default='')
 _ctx_web_user = contextvars.ContextVar('ctx_web_user', default=None)
+_ctx_account = contextvars.ContextVar('ctx_account', default=None)
 
 @app.middleware('http')
 async def _ratelimit_mw(request, call_next):
@@ -215,6 +217,7 @@ async def _token_mw(request, call_next):
         tok2 = request.query_params.get('token', '')
     _ctx_token.set(tok2)
     _ctx_web_user.set(None)
+    _ctx_account.set(None)
     path = request.url.path
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
@@ -222,19 +225,23 @@ async def _token_mw(request, call_next):
         if not u:
             from fastapi.responses import JSONResponse
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
-        # 每次从DB读最新权限(管理员改权限立即生效)
-        is_admin = u.get('is_admin')
-        perms = u.get('perms') or {}
+        from fastapi.responses import JSONResponse
+        try:
+            account = _web_account(u['username'])
+        except HTTPException as exc:
+            return JSONResponse({'detail': exc.detail}, status_code=exc.status_code)
+        _ctx_account.set(account)
+        is_admin = account['is_admin']
+        perms = account['perms']
         if tok.startswith('mw.'):
-            from fastapi.responses import JSONResponse
             try:
-                account = _web_account(u['username'])
                 payload = {}
                 if request.method == 'POST' and (path in mobile_access.TYPED_POSTS or path.startswith('/api/approve/')):
                     payload = await request.json()
                     if not isinstance(payload, dict):
                         raise ValueError
-                if not mobile_access.allowed(account['rights'], request.method, path, request.query_params, payload):
+                if not mobile_access.allowed(account['rights'], request.method, path, request.query_params,
+                                             payload, account['production']):
                     return JSONResponse({'detail': '当前账号没有此操作权限'}, status_code=403)
             except HTTPException as exc:
                 return JSONResponse({'detail': exc.detail}, status_code=exc.status_code)
@@ -242,16 +249,10 @@ async def _token_mw(request, call_next):
                 return JSONResponse({'detail': '请求数据有误'}, status_code=400)
             _ctx_web_user.set(account)
             return await _web_response(request, call_next)
-        try:
-            cc = db()
-            row = cc.execute('SELECT is_admin, perms FROM users WHERE username=?', (u['username'],)).fetchone()
-            cc.close()
-            if row:
-                is_admin = row['is_admin']
-                perms = json.loads(row['perms'] or '{}')
-        except Exception:
-            pass
         if not is_admin:
+            if (path.startswith(('/api/users', '/api/backup', '/api/custauth')) or
+                    (path.startswith('/api/departments') and request.method != 'GET')):
+                return JSONResponse({'detail': '仅管理员可管理授权、部门和系统备份'}, status_code=403)
             for prefix, module in PERM_ROUTES:
                 if path.startswith(prefix):
                     if perms.get(module) is False:
@@ -267,12 +268,12 @@ async def _web_response(request, call_next):
     return response
 
 def auth(token: str):
-    if _ctx_token.get().startswith('mw.') and _ctx_web_user.get():
-        return _ctx_web_user.get()
+    if _ctx_account.get():
+        return _ctx_account.get()
     u = _token_get(token or _ctx_token.get())
     if not u:
         raise HTTPException(401, '未登录或登录超时')
-    return u
+    return _web_account(u['username'])
 
 _NUMBER_TABLES = {
     'XS': 'sale_orders', 'CT': 'sale_orders', 'CG': 'purchase_orders', 'XT': 'purchase_orders',
@@ -856,8 +857,11 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
         rows = purchase_list(token); fn = '采购入库.xlsx'
     elif table == 'moves':
         c = db()
+        condition, args = access.movement_condition(auth(token))
         rows = [dict(r) for r in c.execute(
-            'SELECT m.mdate,m.billnum,m.btype,p.code,p.name,w.name AS warehouse,m.qty,m.price,m.direction,m.operator FROM stock_moves m JOIN products p ON m.pid=p.id JOIN warehouses w ON m.wid=w.id ORDER BY m.id DESC')]
+            'SELECT sm.mdate,sm.billnum,sm.btype,p.code,p.name,w.name AS warehouse,sm.qty,sm.price,sm.direction,sm.operator '
+            'FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id '
+            'WHERE ' + condition + ' ORDER BY sm.id DESC', args)]
         c.close(); fn = '库存流水.xlsx'
     elif table == 'sales_summary':
         rows = report_sales(token, d1, d2); fn = '销售日报表.xlsx'
@@ -929,6 +933,8 @@ def users_add(req: UserReq, token: str = ''):
         c = db()
         if c.execute('SELECT 1 FROM users WHERE username=?', (req.username,)).fetchone():
             c.close(); raise HTTPException(400, '用户名已存在')
+        if c.execute('SELECT 1 FROM productions WHERE operator=? LIMIT 1', (req.username,)).fetchone():
+            c.close(); raise HTTPException(409, '该账号已有历史生产单据，请使用其他用户名')
         c.execute('INSERT INTO users(username,password,realname,is_admin,stop) VALUES(?,?,?,?,?)',
                   (req.username, req.password or '123456', req.realname, req.is_admin, req.stop))
         c.commit(); c.close()
@@ -939,6 +945,11 @@ def users_upd(uid: int, req: UserReq, token: str = ''):
     auth(token)
     with DB_LOCK:
         c = db()
+        previous = c.execute('SELECT username FROM users WHERE id=?', (uid,)).fetchone()
+        if not previous or previous[0] != req.username:
+            c.close(); raise HTTPException(400, '操作员账号不能更改')
+        if req.stop or req.password:
+            c.execute('DELETE FROM auth_tokens WHERE username=?', (req.username,))
         if req.password:
             c.execute('UPDATE users SET username=?,password=?,realname=?,is_admin=?,stop=? WHERE id=?',
                       (req.username, req.password, req.realname, req.is_admin, req.stop, uid))
@@ -956,6 +967,10 @@ def users_del(uid: int, token: str = ''):
         c = db()
         if c.execute('SELECT COUNT(*) FROM users').fetchone()[0] <= 1:
             c.close(); raise HTTPException(400, '至少保留一个操作员')
+        if c.execute('SELECT 1 FROM productions WHERE operator IN (SELECT username FROM users WHERE id=?) LIMIT 1',
+                     (uid,)).fetchone():
+            c.close(); raise HTTPException(409, '该账号已有生产单据，请改为停用')
+        c.execute('DELETE FROM auth_tokens WHERE username IN (SELECT username FROM users WHERE id=?)', (uid,))
         c.execute('DELETE FROM users WHERE id=?', (uid,))
         c.commit(); c.close()
     return {'ok': 1}
@@ -1462,10 +1477,17 @@ class PermsReq(BaseModel):
 def users_perms(uid: int, req: PermsReq, token: str = ''):
     u = auth(token)
     if not u.get('is_admin'): raise HTTPException(400, '仅管理员可设置权限')
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
+        row = _locked_row(c, 'SELECT is_admin,perms FROM users WHERE id=?', (uid,))
+        if not row or row[0]:
+            raise HTTPException(400, '请选择普通操作员')
+        if 'production' not in req.perms:
+            old = json.loads(row[1] or '{}')
+            if 'production' in old:
+                req.perms['production'] = old['production']
+        access.validate(c, req.perms.get('production', {}))
         c.execute('UPDATE users SET perms=? WHERE id=?', (json.dumps(req.perms, ensure_ascii=False), uid))
-        c.commit(); c.close()
+        c.commit()
     return {'ok': 1}
 
 @app.get('/api/report/sales_summary')
@@ -1579,6 +1601,7 @@ def changepassword(req: PwdReq, token: str = ''):
     if len(req.new) < 3:
         c.close(); raise HTTPException(400, '新密码太短')
     c.execute('UPDATE users SET password=? WHERE username=?', (req.new, user['username']))
+    c.execute('DELETE FROM auth_tokens WHERE username=? AND token<>?', (user['username'], _ctx_token.get()))
     c.commit(); c.close()
     return {'ok': 1}
 
@@ -1786,23 +1809,37 @@ def production_in(req: ProdReq, token: str = ''):
 def production_out(req: ProdReq, token: str = ''):
     return _submit_issue(auth(token), dict(req, items=[dict(pid=req.pid, qty=req.qty)]), 'single')
 
+@app.get('/api/current_user')
+def current_user(token: str = ''):
+    user = auth(token)
+    return {k: user[k] for k in ('username', 'realname', 'is_admin', 'perms')}
+
+
+@app.get('/api/production_permissions')
+def production_permissions(token: str = ''):
+    return auth(token)['production']
+
+
 @app.get('/api/productions')
-def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = ''):
-    auth(token)
+def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '', pending: bool = False):
+    user = auth(token)
+    key = access.KEYS.get(ptype)
+    if ptype and (not key or not user['production'][key]['read']):
+        raise HTTPException(403, '没有该生产单据的查询权限')
+    scope, args = access.condition(user, key, pending)
+    conds = [scope]
+    if d1: conds.append('substr(pr.mdate,1,10)>=?'); args.append(d1)
+    if d2: conds.append('substr(pr.mdate,1,10)<=?'); args.append(d2)
     c = db()
-    conds, args = [], []
-    if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
-    if d2: conds.append('substr(mdate,1,10)<=?'); args.append(d2)
-    if ptype: conds.append('ptype=?'); args.append(ptype)
-    where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
     rows = [dict(r) for r in c.execute(
         'SELECT pr.*, p.code AS pcode, p.name AS pname, w.name AS warehouse, '
         'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
         'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id'
-        + where.replace('mdate','pr.mdate').replace('ptype','pr.ptype') +
+        + ' WHERE ' + ' AND '.join(conds) +
         ' ORDER BY pr.makedate DESC LIMIT 5000', args)]
     dept_map = {int(r['id']): r['name'] for r in c.execute('SELECT id,name FROM departments')}
     for r in rows:
+        r['actions'] = access.actions(user, r)
         r.pop('receipt_moves_hash', None)
         dv = r.get('dept')
         if dv is not None and str(dv).strip().isdigit() and int(dv) in dept_map:
@@ -2554,12 +2591,16 @@ def matplan_list(token: str = ''):
 
 @app.get('/api/matplan/{num}')
 def matplan_detail(num: str, token: str = ''):
-    auth(token)
+    user = auth(token)
     c = db()
     head = c.execute('SELECT * FROM material_plans WHERE num=?', (num,)).fetchone()
     if not head:
         c.close(); raise HTTPException(404, '不存在')
     data = plans.summary(c, head)
+    scope, args = access.condition(user)
+    permitted = {r[0] for r in c.execute('SELECT pr.num FROM productions pr WHERE pr.plan_num=? AND ' + scope,
+                                        [num, *args])}
+    data['documents'] = [d for d in data['documents'] if d['kind'] not in access.KEYS or d['num'] in permitted]
     c.close()
     return {'head': dict(head), **data}
 
@@ -2794,24 +2835,38 @@ BILL_REPORTS = {
         'SELECT o.num AS "单号", COALESCE(o.custom_num,"") AS "自定义单号", o.customer AS "客户", o.mdate AS "单据日期", COALESCE(w.name,"") AS "仓库", o.keyman AS "经手人", COALESCE(o.auditor,"") AS "审核人", o.operator AS "制单人", COALESCE(o.memo,"") AS "备注", o.total AS "金额", o.paid AS "已收", COALESCE(o.discount,0) AS "优惠", COALESCE(o.audit,"待审核") AS "审核" FROM sale_orders o LEFT JOIN warehouses w ON o.wid=w.id WHERE o.num NOT LIKE "CT%" ORDER BY o.makedate DESC',
         ['单号','自定义单号','客户','单据日期','仓库','经手人','审核人','制单人','备注','金额','已收','优惠','审核']),
     'production_in': ('生产入库报表',
-        'SELECT num AS "单号", mdate AS "日期", pid AS "商品ID", wid AS "仓库", qty AS "数量", COALESCE(audit,"待审核") AS "审核", operator AS "操作员" FROM productions WHERE ptype=\'生产入库\' ORDER BY makedate DESC',
+        'SELECT num AS "单号", mdate AS "日期", pid AS "商品ID", wid AS "仓库", qty AS "数量", COALESCE(audit,\'待审核\') AS "审核", operator AS "操作员" FROM productions pr',
         ['单号','日期','商品ID','仓库','数量','审核','操作员']),
     'production_out': ('生产领料报表',
-        'SELECT num AS "单号", mdate AS "日期", COALESCE(dept,"") AS "部门", pid AS "商品ID", wid AS "仓库", qty AS "数量", COALESCE(audit,"待审核") AS "审核", operator AS "操作员" FROM productions WHERE ptype=\'生产领料\' ORDER BY makedate DESC',
+        'SELECT num AS "单号", mdate AS "日期", COALESCE(dept,\'\') AS "部门", pid AS "商品ID", wid AS "仓库", qty AS "数量", COALESCE(audit,\'待审核\') AS "审核", operator AS "操作员" FROM productions pr',
         ['单号','日期','部门','商品ID','仓库','数量','审核','操作员']),
 }
 
 MISC_REPORTS = {'misc_in': '其它入库报表', 'misc_out': '其它出库报表', 'baoyi': '报溢报表', 'baosun': '报损报表',
                 'wailiao': '委外加工领料报表', 'watui': '委外加工退料报表', 'wairu': '委外加工入库报表'}
 
+def _production_report_key(user, rtype):
+    prod_key = {'production_out': 'prod_out', 'production_in': 'prod_in'}.get(rtype)
+    if prod_key and (not user['production'][prod_key]['read'] or
+                     (not user['is_admin'] and (user['perms'].get('reports') is False or
+                                                user['perms'].get('menu:r2_' + rtype) is False))):
+        raise HTTPException(403, '没有该生产报表的查看权限')
+    return prod_key
+
+
 @app.get('/api/report2/{rtype}')
 def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
-    auth(token)
+    user = auth(token)
+    prod_key = _production_report_key(user, rtype)
     c = db()
     rows, cols, title = [], [], rtype
     if rtype in BILL_REPORTS:
         title, sql, cols = BILL_REPORTS[rtype]
-        rows = [dict(r) for r in c.execute(sql)]
+        args = []
+        if prod_key:
+            scope, args = access.condition(user, prod_key)
+            sql += ' WHERE ' + scope + ' ORDER BY pr.makedate DESC'
+        rows = [dict(r) for r in c.execute(sql, args)]
     elif rtype in MISC_REPORTS:
         info = MISC_TYPES.get(rtype)
         title = MISC_REPORTS[rtype]
@@ -2996,6 +3051,9 @@ def dept_upd(did: int, req: DeptReq, token: str = ''):
         dup = c.execute('SELECT 1 FROM departments WHERE name=? AND id<>?', (req.name, did)).fetchone()
         if dup:
             c.close(); raise HTTPException(400, '部门已存在')
+        if c.execute('SELECT 1 FROM departments d JOIN productions p ON p.dept=d.name '
+                     'WHERE d.id=? AND d.name<>? LIMIT 1', (did, req.name)).fetchone():
+            c.close(); raise HTTPException(409, '历史生产单据引用该部门名称，不能直接改名')
         c.execute('UPDATE departments SET name=? WHERE id=?', (req.name, did))
         c.commit(); c.close()
     return {'ok': 1}
@@ -3005,6 +3063,9 @@ def dept_del(did: int, token: str = ''):
     auth(token)
     with DB_LOCK:
         c = db()
+        if c.execute('SELECT 1 FROM productions WHERE dept=? OR dept=(SELECT name FROM departments WHERE id=?) '
+                     'LIMIT 1', (str(did), did)).fetchone():
+            c.close(); raise HTTPException(409, '该部门已有生产单据，不能删除')
         c.execute('UPDATE staff SET dept_id=0 WHERE dept_id=?', (did,))
         c.execute('DELETE FROM departments WHERE id=?', (did,))
         c.commit(); c.close()
@@ -3994,9 +4055,9 @@ def sale_return_del(num: str, token: str = ''):
 @app.get('/api/moves')
 def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode: str = '',
                 billnum: str = '', pname: str = '', wid: int = 0, direction: int = 0, btype: str = ''):
-    auth(token)
+    scope, args = access.movement_condition(auth(token))
     c = db()
-    conds, args = ['1=1'], []
+    conds = [scope]
     if d1: conds.append("substr(sm.mdate,1,10)>=?"); args.append(d1)
     if d2: conds.append("substr(sm.mdate,1,10)<=?"); args.append(d2)
     if wid: conds.append('sm.wid=?'); args.append(wid)
@@ -4139,7 +4200,8 @@ class ProdItem(BaseModel):
 @app.post('/api/production/in_batch')
 def production_in_batch(req: dict, token: str = ''):
     user = auth(token)
-    mdate = req.get('mdate'); wid = int(req.get('wid')); dept = req.get('dept', '')
+    access.require_entry(user, 'prod_in', req.get('dept'))
+    mdate = req.get('mdate'); wid = int(req.get('wid')); dept = str(req.get('dept') or '').strip()
     keyman = req.get('keyman', ''); memo = req.get('memo', '')
     items = req.get('items', [])
     if not items: raise HTTPException(400, '没有明细行')
@@ -4173,12 +4235,16 @@ class ProdAuditReq(BaseModel):
 
 @app.post('/api/production/{num}/audit')
 def production_audit(num: str, req: ProdAuditReq, token: str = ''):
+    return _audit_production(auth(token), num, req)
+
+
+def _audit_production(user, num, req, mobile_key=None):
     """生产入库/领料审核与反审：保存待审核不动库存，审核时执行库存，反审时回冲。"""
-    user = auth(token)
     if req.status not in ('已审核', '待审核'):
         raise HTTPException(400, '生产单审核状态无效')
     with DB_LOCK, closing(db()) as c:
         rows = _locked_production(c, num)
+        access.require(user, rows, 'audit' if req.status == '已审核' else 'reverse', mobile_key)
         old_audit = rows[0].get('audit') or '待审核'
         if old_audit == req.status:
             return {'ok': 1}
@@ -4222,7 +4288,8 @@ def production_audit(num: str, req: ProdAuditReq, token: str = ''):
             act = '反审' if old_audit == '已审核' and req.status != '已审核' else '审核'
             c.execute('INSERT INTO production_audit_logs(num,action,from_status,to_status,username,realname,memo,created_at) VALUES(?,?,?,?,?,?,?,?)',
                       (num, act, old_audit, req.status, user['username'], user.get('realname') or user['username'], req.auditor or '', datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
-            c.execute('UPDATE productions SET audit=?, auditor=? WHERE num=?', (req.status, req.auditor or user['realname'], num))
+            c.execute('UPDATE productions SET audit=?, auditor=? WHERE num=?',
+                      (req.status, user.get('realname') or user['username'], num))
             plans.refresh(c, plan)
             c.commit()
         except HTTPException:
@@ -4235,7 +4302,11 @@ def production_audit(num: str, req: ProdAuditReq, token: str = ''):
 
 @app.get('/api/production/{num}')
 def production_get(num: str, token: str = ''):
-    auth(token)
+    user = auth(token)
+    return _get_production(user, num)
+
+
+def _get_production(user, num, mobile_key=None):
     c = db()
     rows = [dict(r) for r in c.execute(
         'SELECT pr.*, p.code AS pcode, p.name AS pname, p.unit AS unit, p.spec AS spec, w.name AS wid_name, '
@@ -4244,6 +4315,11 @@ def production_get(num: str, token: str = ''):
         'WHERE pr.num=? ORDER BY pr.id', (num,))]
     if not rows:
         c.close(); raise HTTPException(404, '生产单不存在')
+    try:
+        access.require(user, rows, 'read', mobile_key)
+    except HTTPException:
+        c.close()
+        raise
     r0 = rows[0]
     dept = r0.get('dept')
     if dept and str(dept).isdigit():
@@ -4258,8 +4334,12 @@ def production_get(num: str, token: str = ''):
     head = {k: r0.get(k) for k in ['num', 'mdate', 'ptype', 'wid', 'wid_name', 'receiver', 'keyman', 'memo', 'audit', 'auditor', 'operator', 'makedate']}
     head['dept'] = dept or ''
     head['mobile_posted'] = bool(r0['mobile_posted'])
+    head['actions'] = access.actions(user, r0)
     if _ctx_web_user.get():
         head['unposted'] = unposted
+        head['revision'] = r0['id']
+        if not unposted:
+            head['actions'] = [a for a in head['actions'] if a not in ('edit', 'delete')]
     head['plan_num'] = r0['plan_num'] or ''
     items = [{'pid': r['pid'], 'pcode': r.get('pcode', ''), 'pname': r.get('pname', ''),
               'unit': r.get('unit', ''), 'spec': r.get('spec', ''), 'qty': r.get('qty', 0),
@@ -4268,15 +4348,26 @@ def production_get(num: str, token: str = ''):
 
 @app.put('/api/production/{num}')
 def production_update(num: str, req: dict, token: str = ''):
-    user = auth(token)
+    return _update_production(auth(token), num, req)
+
+
+def _update_production(user, num, req, mobile_key=None):
     items = req.get('items', [])
     if not items: raise HTTPException(400, '没有明细行')
     wid = int(req.get('wid'))
-    dept = (req.get('dept') or '').strip()
+    dept = str(req.get('dept') or '').strip()
     receiver = (req.get('receiver') or '').strip()
     if not dept: raise HTTPException(400, '生产部门必填')
     with DB_LOCK, closing(db()) as c:
         old = _locked_production(c, num)
+        access.require(user, old, 'edit', mobile_key)
+        if mobile_key:
+            if old[0]['audit'] != '待审核':
+                raise HTTPException(409, '只能修改待审核单据，请刷新后核对')
+            _check_unposted(c, num, old[0]['stock_applied'])
+            if req.get('revision') != old[0]['id']:
+                raise HTTPException(409, '单据已被修改，请返回详情刷新后再编辑')
+        access.require_entry(user, access.KEYS[old[0]['ptype']], dept, 'edit')
         if any((r.get('audit') or '待审核') == '已审核' for r in old):
             raise HTTPException(400, '已审核单据请先反审后再修改')
         ptype = old[0].get('ptype') or '生产领料'
@@ -4321,13 +4412,13 @@ def production_update(num: str, req: dict, token: str = ''):
 
 @app.delete('/api/production/{num}')
 def production_delete(num: str, token: str = ''):
-    auth(token)
-    return _delete_production(num)
+    return _delete_production(auth(token), num)
 
 
-def _delete_production(num, mobile_key=None):
+def _delete_production(user, num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         rows = _locked_production(c, num)
+        access.require(user, rows, 'delete', mobile_key)
         if mobile_key:
             for row in rows:
                 _check_pending_delete(row, 'ptype', _WEB_PROD[mobile_key])
@@ -4387,14 +4478,14 @@ def _issue_amounts(items):
     return amounts
 
 
-def _check_recent_issues(c, mdate, wid, dept, receiver, items, now, digest, confirmation):
+def _check_recent_issues(c, user, mdate, wid, dept, receiver, items, now, digest, confirmation):
     # 领料端传部门编号，旧单也可能保存部门名称。
     names = {str(r[0]): r[1] for r in c.execute('SELECT id,name FROM departments')}
     dept = names.get(dept, dept)
     since = (now - timedelta(minutes=ISSUE_WINDOW)).strftime('%Y-%m-%d %H:%M:%S')
     recent = defaultdict(list)
     for row in c.execute(
-            "SELECT id,num,mdate,ptype,wid,dept,receiver,pid,qty,audit,makedate FROM productions "
+            "SELECT id,num,mdate,ptype,wid,dept,receiver,pid,qty,audit,makedate,operator FROM productions "
             "WHERE num IN (SELECT num FROM productions WHERE ptype='生产领料' AND mdate=? AND wid=? AND makedate>=?) "
             "ORDER BY id DESC", (mdate, wid, since)):
         recent[row['num']].append(row)
@@ -4411,8 +4502,7 @@ def _check_recent_issues(c, mdate, wid, dept, receiver, items, now, digest, conf
         challenge = hashlib.sha256(f"{digest}:{head['id']}:{head['audit']}".encode()).hexdigest()
         if confirmation == challenge:
             return
-        account = _ctx_web_user.get()
-        can_read = not account or account['rights'].get('prod_out', {}).get('read')
+        can_read = all(access.allowed(user, row) for row in rows)
         reference = f" {num}（{head['audit']}，{head['makedate']}）" if can_read else ''
         msg = (f"近 {ISSUE_WINDOW} 分钟已有相同领料单{reference}。"
                "领料日期、部门、领料人、仓库、物料和数量均相同。请核对是否确需再领一次。")
@@ -4420,6 +4510,7 @@ def _check_recent_issues(c, mdate, wid, dept, receiver, items, now, digest, conf
 
 
 def _submit_issue(user, req, source):
+    access.require_entry(user, 'prod_out', req.get('dept'))
     request_id = req.get('request_id', '')
     if not isinstance(request_id, str) or len(request_id) > 128 or request_id.strip() != request_id or '\0' in request_id:
         raise HTTPException(400, '领料请求编号无效')
@@ -4463,7 +4554,7 @@ def _save_issue(c, user, req, plan, prefix, digest):
     # 相同物料的并发保存先按顺序锁定库存，再核对刚提交的单据。
     _check_outgoing(c, wid, items)
     now = datetime.now()
-    _check_recent_issues(c, mdate, wid, dept, receiver, items, now, digest, req.get('duplicate_confirmation'))
+    _check_recent_issues(c, user, mdate, wid, dept, receiver, items, now, digest, req.get('duplicate_confirmation'))
     num = _next_production_num(c, prefix)
     total = 0
     for it in items:
@@ -5891,18 +5982,41 @@ class JobExportReq(BaseModel):
     d2: str = ''
     ftype: str = 'supplier'
 
+def _production_export_scope(user, kind):
+    if kind not in ('report2:production_in', 'report2:production_out'):
+        return None
+    key = _production_report_key(user, kind.split(':')[1])
+    if not user['is_admin'] and user['perms'].get('export') is False:
+        raise HTTPException(403, '没有导出权限')
+    scope = json.dumps([user['username'], kind, user['production'][key]], sort_keys=True)
+    return hashlib.sha256(scope.encode()).hexdigest()
+
+
+def _check_production_job(user, job):
+    args = job.args
+    if not args or args[0] not in ('report2:production_in', 'report2:production_out'):
+        return
+    params = args[1] if len(args) > 1 else {}
+    if (params.get('requested_by') != user['username'] or
+            _production_export_scope(user, args[0]) != params.get('production_scope')):
+        raise HTTPException(403, '当前账号无权访问此报表，请重新导出')
+
+
 @app.post('/api/jobs/export')
 def job_export(req: JobExportReq, token: str = ''):
-    auth(token)
+    user = auth(token)
+    params = {'d1': req.d1, 'd2': req.d2, 'ftype': req.ftype}
+    scope = _production_export_scope(user, req.kind)
+    if scope:
+        params.update(requested_by=user['username'], production_scope=scope)
     q = _rq_queue()
     if q is None:
         import tasks
         import uuid as _u
-        import uuid as _u
         jid = _u.uuid4().hex[:12]
-        res = tasks.export_excel(req.kind, {'d1': req.d1, 'd2': req.d2, 'ftype': req.ftype})
+        res = tasks.export_excel(req.kind, params)
         return {'mode': 'sync', 'job_id': jid, 'status': 'finished', 'result': res}
-    job = q.enqueue('tasks.export_excel', req.kind, {'d1': req.d1, 'd2': req.d2, 'ftype': req.ftype},
+    job = q.enqueue('tasks.export_excel', req.kind, params,
                     job_timeout=600, result_ttl=86400)
     return {'mode': 'async', 'job_id': job.id, 'status': job.get_status(refresh=True)}
 
@@ -5922,27 +6036,31 @@ def job_month_close(req: JobMonthReq, token: str = ''):
 
 @app.get('/api/jobs/{job_id}')
 def job_status(job_id: str, token: str = ''):
-    auth(token)
+    user = auth(token)
     url = os.environ.get('REDIS_URL', '').strip()
     try:
         import redis as _redis
         from rq.job import Job
         conn = _redis.Redis.from_url(url)
         job = Job.fetch(job_id, connection=conn)
+        _check_production_job(user, job)
         return {'job_id': job_id, 'status': job.get_status(refresh=True),
                 'result': job.result if job.is_finished else None,
                 'error': job.exc_info[-500:] if job.is_failed else None}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(404, '任务不存在或已过期: ' + str(e)[:80])
 
 @app.get('/api/jobs/{job_id}/download')
 def job_download(job_id: str, token: str = ''):
-    auth(token)
+    user = auth(token)
     url = os.environ.get('REDIS_URL', '').strip()
     import redis as _redis
     from rq.job import Job
     conn = _redis.Redis.from_url(url)
     job = Job.fetch(job_id, connection=conn)
+    _check_production_job(user, job)
     res = job.result or {}
     fn = res.get('file') if isinstance(res, dict) else None
     if not fn or not os.path.exists(fn):
@@ -5952,7 +6070,7 @@ def job_download(job_id: str, token: str = ''):
 
 @app.get('/api/jobs')
 def job_list(token: str = ''):
-    auth(token)
+    user = auth(token)
     url = os.environ.get('REDIS_URL', '').strip()
     import redis as _redis
     from rq import Queue
@@ -5962,6 +6080,7 @@ def job_list(token: str = ''):
         try:
             from rq.job import Job
             j = Job.fetch(jid, connection=_redis.Redis.from_url(url))
+            _check_production_job(user, j)
             out.append({'job_id': jid, 'status': j.get_status(refresh=True), 'desc': j.description, 'enqueued': str(j.enqueued_at)})
         except Exception:
             pass
@@ -6005,16 +6124,17 @@ def _web_account(username):
     with closing(db()) as c:
         row = c.execute('SELECT username,realname,is_admin,perms FROM users WHERE username=? AND stop=0',
                         (username,)).fetchone()
-    if not row:
-        raise HTTPException(401, '账号已停用，请重新登录')
-    user = dict(row)
-    try:
-        user['perms'] = json.loads(user['perms'] or '{}')
-        if not isinstance(user['perms'], dict):
-            raise ValueError
-    except ValueError:
-        raise HTTPException(403, '权限配置有误，请联系管理员')
-    user['rights'] = mobile_access.rights(user['is_admin'], user['perms'])
+        if not row:
+            raise HTTPException(401, '账号已停用，请重新登录')
+        user = dict(row)
+        try:
+            user['perms'] = json.loads(user['perms'] or '{}')
+            if not isinstance(user['perms'], dict):
+                raise ValueError
+            user['rights'] = mobile_access.rights(user['is_admin'], user['perms'])
+            access.configure(c, user)
+        except (ValueError, AttributeError, TypeError):
+            raise HTTPException(403, '权限配置有误，请联系管理员')
     return user
 
 
@@ -6028,7 +6148,8 @@ def _web_scope(key=None, verb='read'):
 @app.get('/api/mobile/queue')
 def web_open_documents():
     """Shared work by document type, separate from personally assigned approval steps."""
-    rights = _web_scope()['rights']
+    user = _web_scope()
+    rights = user['rights']
     queue = []
     with closing(db()) as c:
         def count(key, table, state='待审核', subtype=None):
@@ -6054,8 +6175,13 @@ def web_open_documents():
                 count(kind, kind + '_orders')
         if rights.get('sale', {}).get('write'):
             count('quote', 'quote_orders', '待下单')
-        count('prod_in', 'productions', subtype=('ptype', '生产入库'))
-        count('prod_out', 'productions', subtype=('ptype', '生产领料'))
+        for key in access.TYPES:
+            if not user['production'][key]['audit']:
+                continue
+            scope, args = access.condition(user, key, pending=True)
+            n = c.execute('SELECT COUNT(DISTINCT pr.num) FROM productions pr WHERE ' + scope, args).fetchone()[0]
+            if n:
+                queue.append(dict(key=key, status='待审核', count=n))
         for key in ('misc_in', 'misc_out', 'check', 'transfer'):
             count(key, 'misc_stock', subtype=('btype', _WEB_MISC[key]))
         for key, name in _WEB_FUNDS.items():
@@ -6081,15 +6207,24 @@ def web_workspace():
         with closing(db()) as c:
             warehouses = {r[0]: r[1] for r in c.execute('SELECT id,name FROM warehouses')}
     delete_impact = {k: text for k, text in mobile_access.DELETE_IMPACT.items()
-                     if rights.get(k, {}).get('read') and rights[k]['write']}
+                     if rights.get(k, {}).get('read') and
+                     (user['production'][k]['delete'] != 'none' if k in access.TYPES else rights[k]['write'])}
     return dict(username=user['username'], realname=user['realname'], rights=rights, delete_impact=delete_impact,
+                production=user['production'], is_admin=user['is_admin'],
                 tasks=tasks, warehouses=warehouses, today=date.today().isoformat(), version=APP_VERSION)
+
+
+def _web_form_user(key):
+    user = _web_scope()
+    if key in access.TYPES and user['production'][key]['edit'] in ('self', 'scope'):
+        return user
+    return _web_scope(key, 'write')
 
 
 @app.get('/api/mobile/options/{key}')
 def web_options(key: str):
     """Only the fields needed by the current form, never bank or partner balances."""
-    user = _web_scope(key, 'write')
+    user = _web_form_user(key)
     result = {}
     with closing(db()) as c:
         def choices(sql):
@@ -6100,8 +6235,13 @@ def web_options(key: str):
                 result['plans'] = plans.choices(c)
             if key in ('prod_out', 'prod_in'):
                 result['departments'] = choices('SELECT id,name FROM departments ORDER BY id')
+                policy = user['production'][key]
+                if policy['scope'] == 'department':
+                    result['departments'] = [d for d in result['departments'] if str(d['id']) in policy['departments']]
             if key == 'prod_out':
                 result['staff'] = choices('SELECT dept_id,name FROM staff WHERE COALESCE(stop,0)=0 AND dept_id>0 ORDER BY id')
+                if policy['scope'] == 'department':
+                    result['staff'] = [s for s in result['staff'] if str(s['dept_id']) in policy['departments']]
         if key in mobile_access.ACCOUNTS:
             result['accounts'] = choices('SELECT name FROM bank_accounts WHERE COALESCE(stop,0)=0 ORDER BY id')
         if key in mobile_access.CUSTOMER:
@@ -6114,7 +6254,7 @@ def web_options(key: str):
 
 @app.get('/api/mobile/options/{key}/products')
 def web_products(key: str, kw: str = '', wid: int = 0):
-    user = _web_scope(key, 'write')
+    user = _web_form_user(key)
     if key not in mobile_access.LINES:
         raise HTTPException(400, '该单据无商品明细')
     price = 'p.price_sale' if key in mobile_access.CUSTOMER else 'p.price_in'
@@ -6160,7 +6300,7 @@ def web_document(key: str, num: str):
     _web_scope(key)
     _web_document_type(key, num)
     if key in _WEB_PROD:
-        return production_get(num)
+        return _get_production(_web_scope(key), num, key)
     if key in _WEB_MISC:
         return miscq_detail(num)
     raise HTTPException(404, '此单据无明细')
@@ -6179,14 +6319,21 @@ def _check_unposted(c, num, applied):
         raise HTTPException(409, '单据已涉及库存流水，请在电脑端核对')
 
 
+@app.put('/api/mobile/document/{key}/{num}')
+def web_document_update(key: str, num: str, req: dict):
+    if key not in _WEB_PROD:
+        raise HTTPException(403, '该单据不支持手机修改')
+    return _update_production(_web_scope(key), num, req, key)
+
+
 @app.delete('/api/mobile/document/{key}/{num}')
 def web_document_delete(key: str, num: str):
-    _web_scope(key)
-    _web_scope(key, 'write')
+    user = _web_scope(key)
     if key not in mobile_access.DELETE_IMPACT:
         raise HTTPException(403, '此类单据不支持手机删除')
     if key in _WEB_PROD:
-        return _delete_production(num, key)
+        return _delete_production(user, num, key)
+    _web_scope(key, 'write')
     if key in ('misc_in', 'misc_out'):
         return misc_del(key, num)
     if key in ('transfer', 'check'):
@@ -6206,12 +6353,12 @@ def web_document_delete(key: str, num: str):
 
 @app.post('/api/mobile/document/{key}/{num}/audit')
 def web_document_audit(key: str, num: str, req: AuditReq):
+    if key in _WEB_PROD:
+        return _audit_production(_web_scope(key), num, ProdAuditReq(status=req.status), key)
     _web_scope(key, 'write')
     _web_document_type(key, num)
     if req.status != '已审核':
         raise HTTPException(400, '仅支持审核')
-    if key in _WEB_PROD:
-        return production_audit(num, ProdAuditReq(status=req.status))
     if key in ('misc_in', 'misc_out'):
         return misc_audit(key, num, {'status': req.status})
     if key in ('transfer', 'check'):

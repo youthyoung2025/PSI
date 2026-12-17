@@ -833,13 +833,14 @@ async function matplanPage(bar, grid) {
 }
 async function loadMplList() {
   const rows = await api('/api/matplan');
+  const issue = (await apiGet('/api/production_permissions')).prod_out;
   const el = $('mpl_list');
   if (!el) return;
   let h = '<table><tr><th>操作</th><th>计划号</th><th>日期</th><th>成品</th><th>领料仓库</th><th>计划数量</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
       '<button class="btn" data-view="' + esc(r.num) + '">明细</button> ' +
-      (r.status === '待领料' ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' +
+      (r.status === '待领料' ? (issue.create ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' : '') +
         '<button class="btn red" data-del="' + esc(r.num) + '">删除</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pname || String(r.pid)) + '</td><td>' + esc(r.warehouse) + '</td>' +
       '<td style="text-align:right">' + r.plan_qty + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
@@ -898,7 +899,8 @@ function bindPlanActions(el) {
   el.querySelectorAll('button[data-to]').forEach(function(b) {
     b.onclick = async function() {
       try {
-        const depts = await apiGet('/api/departments');
+        const rule = (await apiGet('/api/production_permissions')).prod_out;
+        const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
         dlgOpen(`<h3>转生产领料 · ${esc(b.dataset.to)}</h3><div class="frm">
           <label>领料日期</label><input type="date" id="mp_day" value="${esc($('b_date').value)}">
           <label>领料部门</label><select id="mp_dept"><option value="">请选择部门</option>${depts.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
@@ -3353,17 +3355,33 @@ async function porderPage(kind, a, b, c) {
   status((isSale ? '销售订单' : '采购订单') + ' — 保存后到订单查询里【转单】生成出入库单');
 }
 
+function productionButtons(prefix, actions) {
+  for (const [button, action] of [['save','edit'], ['audit','audit'], ['unaudit','reverse']]) {
+    const el = $(prefix + '_' + button);
+    if (el) el.style.setProperty('display', actions?.includes(action) ? '' : 'none', 'important');
+  }
+}
+async function refreshProductionButtons(prefix, num, rule) {
+  productionButtons(prefix, []);
+  if (!rule.read) return;
+  try {
+    const doc = await apiGet('/api/production/' + encodeURIComponent(num));
+    if ($(prefix + '_num')?.value === num) productionButtons(prefix, doc.head.actions);
+  } catch (e) { status(e.message); }
+}
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };
 /* ---- 生产入库单 易特式多行明细开单页 ---- */
 let PIN = null;
 async function prodInPage(bar, grid) {
+  const rule = (await apiGet('/api/production_permissions')).prod_in;
+  if (!window.__PROD_IN_EDIT__ && !rule.create) return status('没有生产入库新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   PIN = { items: [], num: '', editMode: false };
   window.PIN_ITEMS = PIN.items;
   const products = await apiGet('/api/products');
-  const piDepts = await apiGet('/api/departments');
+  const piDepts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
   const piStaff = await apiGet('/api/staff');
   const planField = await materialPlanField('pi_plan', true);
   const piDeptOpts = piDepts.map(function(d){ return '<option value="' + esc(d.name) + '">' + esc(d.name) + '</option>'; }).join('');
@@ -3457,10 +3475,12 @@ async function prodInPage(bar, grid) {
 
   const editNum = window.__PROD_IN_EDIT__ || '';
   window.__PROD_IN_EDIT__ = '';
+  productionButtons('pi', editNum ? [] : ['edit']);
   if (editNum) {
     PIN.editMode = true; PIN.num = editNum;
     apiGet('/api/production/' + encodeURIComponent(editNum)).then(function(d) {
       const h = d.head || d;
+      productionButtons('pi', h.actions);
       $('pi_num').value = editNum;
       $('pi_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
@@ -3506,6 +3526,7 @@ async function prodInPage(bar, grid) {
       $('pi_badge').textContent = '待审核';
       PIN.num = r.num || PIN.num;
       PIN.editMode = true;
+      refreshProductionButtons('pi', PIN.num, rule);
       alert(wasEdit ? ('生产入库单已修改!\n单号: ' + PIN.num) : ('生产入库单已保存!\n单号: ' + r.num + '\n审核后只增加成品库存\n金额: ' + r.total));
     })
     .catch(function(e) { alert(e.message); })
@@ -3515,6 +3536,7 @@ async function prodInPage(bar, grid) {
     if (!PIN.num) { alert('请先保存单据'); return; }
     api('/api/production/' + PIN.num + '/audit', 'POST', { status: '已审核' }).then(function() {
       $('pi_badge').textContent = '已审核';
+      refreshProductionButtons('pi', PIN.num, rule);
       status('生产入库单 ' + PIN.num + ' 已审核');
     }).catch(function(e) { alert(e.message); });
   };
@@ -3522,6 +3544,7 @@ async function prodInPage(bar, grid) {
     if (!PIN.num) { alert('请先保存单据'); return; }
     api('/api/production/' + PIN.num + '/audit', 'POST', { status: '待审核' }).then(function() {
       $('pi_badge').textContent = '待审核';
+      refreshProductionButtons('pi', PIN.num, rule);
       status('生产入库单 ' + PIN.num + ' 已反审');
     }).catch(function(e) { alert(e.message); });
   };
@@ -3544,12 +3567,14 @@ async function showProductionDetail(num) {
     h2 += '<tr><td>' + esc(it.pcode || '') + '</td><td>' + esc(it.pname || '') + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td>' + esc(it.memo || '') + '</td></tr>';
   });
   h2 += '</table><div class="dlgbtns">';
-  if ((h.audit || '待审核') !== '已审核') h2 += '<button class="btn green" onclick="dlgClose();editProdIssue(' + JSON.stringify(num) + ')">修改</button>';
+  if (h.actions?.includes('edit')) h2 += '<button class="btn green" onclick="dlgClose();editProdIssue(' + esc(JSON.stringify(num)) + ')">修改</button>';
   h2 += '<button class="btn gray" onclick="dlgClose()">关闭</button></div>';
   dlgOpen(h2);
 }
 /* 生产领料单 易特式多行明细开单页 */
 async function prodOutPage(bar, grid) {
+  const rule = (await apiGet('/api/production_permissions')).prod_out;
+  if (!window.__PROD_OUT_EDIT__ && !rule.create) return status('没有生产领料新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
@@ -3557,7 +3582,7 @@ async function prodOutPage(bar, grid) {
   window.POUT_ITEMS = POUT.items;
   const products = await apiGet('/api/products');
   const st = await apiGet('/api/stock');
-  const depts = await apiGet('/api/departments');
+  const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
   const staffRows = await apiGet('/api/staff');
   const planField = await materialPlanField('po2_plan');
   const deptOpts = depts.map(function(d){ return '<option value="' + d.id + '">' + esc(d.name) + '</option>'; }).join('');
@@ -3656,10 +3681,12 @@ async function prodOutPage(bar, grid) {
 
   const editNum = window.__PROD_OUT_EDIT__ || '';
   window.__PROD_OUT_EDIT__ = '';
+  productionButtons('po2', editNum ? [] : ['edit']);
   if (editNum) {
     POUT.editMode = true; POUT.num = editNum;
     apiGet('/api/production/' + encodeURIComponent(editNum)).then(function(d) {
       const h = d.head || d;
+      productionButtons('po2', h.actions);
       $('po2_num').value = editNum;
       $('po2_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
@@ -3716,6 +3743,7 @@ async function prodOutPage(bar, grid) {
       $('po2_badge').textContent = r.audit || '待审核';
       POUT.num = r.num || POUT.num;
       POUT.editMode = true;
+      refreshProductionButtons('po2', POUT.num, rule);
       apiGet('/api/stock').then(s2 => { if (this.isConnected) { st.splice(0, st.length, ...s2); po2Render(); } });
       if (r.replayed) return alert('已保存过本次领料，沿用原单 ' + r.num);
       alert(wasEdit ? ('生产领料单已修改!\n单号: ' + POUT.num) : ('生产领料单已保存!\n单号: ' + r.num + '\n金额: ' + r.total));
@@ -3726,6 +3754,7 @@ async function prodOutPage(bar, grid) {
     if (!POUT.num) { alert('请先保存单据'); return; }
     api('/api/production/' + POUT.num + '/audit', 'POST', { status: '已审核' }).then(function() {
       $('po2_badge').textContent = '已审核';
+      refreshProductionButtons('po2', POUT.num, rule);
       status('生产领料单 ' + POUT.num + ' 已审核');
       apiGet('/api/stock').then(function(s2) { st.length = 0; s2.forEach(function(x){ st.push(x); }); po2Render(); });
     }).catch(function(e) { alert(e.message); });
@@ -3734,6 +3763,7 @@ async function prodOutPage(bar, grid) {
     if (!POUT.num) { alert('请先保存单据'); return; }
     api('/api/production/' + POUT.num + '/audit', 'POST', { status: '待审核' }).then(function() {
       $('po2_badge').textContent = '待审核';
+      refreshProductionButtons('po2', POUT.num, rule);
       status('生产领料单 ' + POUT.num + ' 已反审');
       apiGet('/api/stock').then(function(s2) { st.length = 0; s2.forEach(function(x){ st.push(x); }); po2Render(); });
     }).catch(function(e) { alert(e.message); });
@@ -6107,10 +6137,10 @@ const __VUE_Q_TPL = `
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
           <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
-            <el-button v-if="(s.row.audit||'待审核')!=='已审核'" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
-            <el-button v-else size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
+            <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
+            <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
+            <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
+            <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
           </template>
           <template v-if="cfgKey==='q_qt_in' || cfgKey==='q_qt_out'">
             <el-button v-if="cfgKey!=='q_qt_in' || (s.row.audit||'待审核')!=='已审核'" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
@@ -6223,7 +6253,7 @@ function mountQueryVue(key, bar, grid) {
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
           const rows = await api(url);
           if (id === request) this.rows = rows;
-        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: '+e.message); }
+        } catch(e) { if (id === request) { this.rows=[]; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
         finally { if (id === request) this.loading = false; }
       },
       summary({columns}) {
@@ -6261,7 +6291,7 @@ function mountQueryVue(key, bar, grid) {
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions'].indexOf(k) < 0; });
       },
       editRow(row) {
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
@@ -6299,7 +6329,14 @@ function mountQueryVue(key, bar, grid) {
           this.curHead = d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
           this.curLogs = d.logs || [];
-        } catch(e) { this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = []; }
+        } catch(e) {
+          if (['q_prod_in','q_prod_out'].includes(this.cfgKey)) {
+            this.dlg=false; this.curHead=null; this.curItems=[]; this.curLogs=[];
+            this.load();
+            return ElementPlus.ElMessage.error(e.message);
+          }
+          this.curHead = Object.assign({}, row); this.curItems = []; this.curLogs = [];
+        }
         this.dlg = true;
       }
     },
