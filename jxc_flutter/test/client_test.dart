@@ -343,8 +343,8 @@ void main() {
   testWidgets('跨月待审分组、制单人无审核权限时仍可查询、完整单号恢复查询', (t) async {
     size(t, 360, 780);
     var audit = false;
-    const mine = 'SCQ20261201003';
-    const other = 'SCQ20261201002';
+    const mine = 'SCQ20000101991';
+    const other = 'SCQ20000101992';
     final queries = <Map<String, String>>[];
     final queues = <Map<String, String>>[];
     final api = ServerApi(

@@ -15,19 +15,8 @@ jxc_new 现已支持 **双引擎**，同一套代码、176 个路由零改动：
 | `start_sqlite.bat` | 回滚：不设 DSN，走 SQLite |
 | `backup_db.bat` | 同时备份 PG(pg_dump -Fc) 与 SQLite 文件 |
 
-## 部署路径
-- PG 二进制：`D:\deepseek\pg\pgsql`（便携免安装）
-- 数据目录：`D:\deepseek\pg\pgdata`
-- 数据库：`jxc`（用户 postgres，trust 认证，仅本机 5433）
-- 连接串：`host=127.0.0.1 port=5433 dbname=jxc user=postgres`
-
-## 切换方式
-```
-启动PG模式:   双击 D:\deepseek\start_pg.bat
-回滚SQLite:   双击 D:\deepseek\start_sqlite.bat
-重新迁移:     python D:\deepseek\migrate_to_pg.py
-备份:         双击 D:\deepseek\backup_db.bat
-```
+## 部署与切换
+此文记录早期迁移工作。当前版本的配置、备份与切换步骤见[容器部署说明](DOCKER.md)及[升级与核对](docs/upgrade-2.9.1.md)。
 
 ## 已验证
 - `/api/engine` = postgresql

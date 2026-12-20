@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次9: BOM查询/客户资料授权/客户料号维护 ================= */
 
 /* ---- 产品BOM查询(只读) ---- */
@@ -17,7 +18,7 @@ async function _legacy_bomQueryPage_unused(bar, grid) {
     const el = $('grid').querySelector('#bq_list') || grid;
     let h = '<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th><th>当前库存</th></tr>';
     rows.forEach(function(r) {
-      h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.stock_qty + '</td></tr>';
+      h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.stock_qty) + '</td></tr>';
     });
     el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">该成品暂无BOM</div>');
     status('BOM材料: ' + rows.length + ' 种');
@@ -56,7 +57,7 @@ async function custAuthPage(bar, grid) {
       authRows.forEach(function(r2){ allowed[r2.customer] = true; });
       $('ca_list').innerHTML = customers.map(function(c2) {
         return '<label style="display:block;padding:4px;font-size:13px"><input type="checkbox" class="ca_chk" data-cust="' + esc(c2.name) + '"' +
-          (allowed[c2.name] ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + c2.money + ')</span>' : '') + '</label>';
+          (allowed[c2.name] ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + jxcUI.money(c2.money) + ')</span>' : '') + '</label>';
       }).join('');
       $('ca_current').innerHTML = '<div style="font-size:12px;color:#2b528c">已授权: ' + authRows.length + ' 个客户</div>';
     });

@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次3: 财务管理补全 ================= */
 
 /* ---- 往来账务(供应商/客户) ---- */
@@ -23,12 +24,12 @@ async function financeFlowPage(kind, bar, grid) {
       let h = '<table><tr><th>日期</th><th>单号</th><th>类型</th><th>' + info[1] + '</th><th>借方(增加)</th><th>贷方(减少)</th><th>余额</th><th>操作员</th></tr>';
       r.rows.forEach(function(x) {
         h += '<tr><td>' + esc(x.mdate) + '</td><td>' + esc(x.num) + '</td><td>' + esc(x.billtype) + '</td><td>' + esc(x.partner) + '</td>' +
-          '<td style="text-align:right">' + (x.debit ? x.debit : '') + '</td>' +
-          '<td style="text-align:right">' + (x.credit ? x.credit : '') + '</td>' +
-          '<td style="text-align:right;font-weight:bold">' + x.balance + '</td><td>' + esc(x.operator) + '</td></tr>';
+          '<td style="text-align:right">' + (x.debit ? jxcUI.money(x.debit) : '') + '</td>' +
+          '<td style="text-align:right">' + (x.credit ? jxcUI.money(x.credit) : '') + '</td>' +
+          '<td style="text-align:right;font-weight:bold">' + jxcUI.money(x.balance) + '</td><td>' + esc(x.operator) + '</td></tr>';
       });
       grid.innerHTML = h + '</table>' + (r.rows.length ? '' : '<div style="padding:10px;color:#888">无往来记录</div>');
-      status('最终余额: ' + r.final_balance);
+      status('最终余额: ' + jxcUI.money(r.final_balance));
     }).catch(function(e) { alert(e.message); });
   }
 }
@@ -40,15 +41,14 @@ async function financeSummaryPage(kind, title, bar, grid) {
     ' <button class="btn" onclick="nav(\'' + kind + (title.indexOf('汇总') >= 0 ? '_sum' : '_bal') + '\')">刷新</button>';
   const rows = await api('/api/finance/summary?kind=' + kind);
   let h = '<table><tr><th>' + info[0] + '</th><th>' + info[1] + '发生额</th><th>已收/付款</th><th>余额(' + info[1] + '欠款为正)</th></tr>';
-  let tb = 0;
+  const tb = jxcAmount.sumText(rows.map(r => r.balance));
   rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + r.total_bills + '</td>' +
-      '<td style="text-align:right">' + r.paid + '</td>' +
-      '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + r.balance + '</td></tr>';
-    tb += r.balance;
+    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + jxcUI.money(r.total_bills) + '</td>' +
+      '<td style="text-align:right">' + jxcUI.money(r.paid) + '</td>' +
+      '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + jxcUI.money(r.balance) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
-  status(info[0] + '余额合计: ' + tb.toFixed(2));
+  status(info[0] + '余额合计: ' + jxcUI.money(tb));
   grid.querySelector('table');
 }
 
@@ -70,7 +70,7 @@ async function invoicePage(itype, title, bar, grid) {
     '<div style="margin-top:16px"><b style="color:#2b528c">' + title + '列表</b></div><div id="iv_list"></div></div>';
   $('iv_save').onclick = function() {
     api('/api/invoices', 'POST', { mdate: $('iv_date').value, itype: itype, partner: $('iv_partner').value,
-      amount: parseFloat($('iv_amount').value || 0), billnum: $('iv_billnum').value,
+      amount: pageDecimal('iv_amount'), billnum: $('iv_billnum').value,
       invoicenum: $('iv_invoicenum').value, memo: $('iv_memo').value })
     .then(function(r) { alert('发票已登记! 单号: ' + r.num); loadInvList(); })
     .catch(function(e) { alert(e.message); });
@@ -84,7 +84,7 @@ async function invoicePage(itype, title, bar, grid) {
       rows.forEach(function(r) {
         h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
           '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.partner) + '</td>' +
-          '<td style="text-align:right">' + r.amount + '</td><td>' + esc(r.billnum) + '</td><td>' + esc(r.invoicenum) + '</td><td>' + esc(r.memo) + '</td></tr>';
+          '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.billnum) + '</td><td>' + esc(r.invoicenum) + '</td><td>' + esc(r.memo) + '</td></tr>';
       });
       el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无发票记录</div>');
       el.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -121,7 +121,7 @@ async function _legacy_iePage(kind, bar, grid) {
   $('ie_save').onclick = function() {
     api('/api/income_expense', 'POST', { mdate: $('ie_date').value, ietype: info[1],
       category: $('ie_cat').value, account: $('ie_account').value,
-      amount: parseFloat($('ie_amount').value || 0), way: $('ie_way').value, memo: $('ie_memo').value })
+      amount: pageDecimal('ie_amount'), way: $('ie_way').value, memo: $('ie_memo').value })
     .then(function(r) { alert(info[1] + '已登记! 单号: ' + r.num); loadIeList(); })
     .catch(function(e) { alert(e.message); });
   };
@@ -131,15 +131,14 @@ async function _legacy_iePage(kind, bar, grid) {
       const el = $('ie_list');
       if (!el) return;
       let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>类别</th><th>金额</th><th>账户</th><th>方式</th><th>备注</th></tr>';
-      let t = 0;
+      const t = jxcAmount.sumText(rows.map(r => r.amount));
       rows.forEach(function(r) {
         h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
           '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.category) + '</td>' +
-          '<td style="text-align:right">' + r.amount + '</td><td>' + esc(r.account) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.memo) + '</td></tr>';
-        t += r.amount;
+          '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.account) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.memo) + '</td></tr>';
       });
       el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无记录</div>');
-      status(info[1] + '合计: ' + t.toFixed(2));
+      status(info[1] + '合计: ' + jxcUI.money(t));
       el.querySelectorAll('button[data-del]').forEach(function(b) {
         b.onclick = function() {
           if (!confirm('删除记录 ' + b.dataset.del + ' ?\n账户余额将自动回冲!')) return;
@@ -160,9 +159,9 @@ async function prepaidPage(kind, bar, grid) {
   const pre = rows.filter(function(r){ return r.balance < 0; });
   let h = '<table><tr><th>' + (kind === 'supplier' ? '供应商' : '客户') + '</th><th>发生额</th><th>已收/付</th><th>余额</th><th>预付/预收金额</th></tr>';
   pre.forEach(function(r) {
-    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + r.total_bills + '</td>' +
-      '<td style="text-align:right">' + r.paid + '</td><td style="text-align:right">' + r.balance + '</td>' +
-      '<td style="text-align:right;font-weight:bold;color:#27863f">' + (-r.balance) + '</td></tr>';
+    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + jxcUI.money(r.total_bills) + '</td>' +
+      '<td style="text-align:right">' + jxcUI.money(r.paid) + '</td><td style="text-align:right">' + jxcUI.money(r.balance) + '</td>' +
+      '<td style="text-align:right;font-weight:bold;color:#27863f">' + jxcUI.money(-r.balance) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>' + (pre.length ? '' : '<div style="padding:10px;color:#888">当前无预付/预收</div>');
   status('预付/预收 ' + info[0] + '数: ' + pre.length);

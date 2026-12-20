@@ -1,6 +1,19 @@
+# Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md.
 """Material plan snapshots and stock document links. All writes use the caller's transaction."""
 import math
 from fastapi import HTTPException
+from decimal import Decimal, localcontext
+from amounts import check, line, money_sum, ratio
+from quantities import qadd
+
+
+def _scale(a, b, divisor):
+    if not divisor:
+        return 0
+    with localcontext() as ctx:
+        ctx.prec = 40
+        return ratio(Decimal(str(a)) * Decimal(str(b)), divisor)
+
 
 
 def lock(c, num):
@@ -22,7 +35,7 @@ def choices(c):
                COALESCE(done.qty,0) AS received
         FROM material_plans m LEFT JOIN products p ON p.id=m.pid
         LEFT JOIN warehouses w ON w.id=m.wid
-        LEFT JOIN (SELECT plan_num,SUM(qty) AS qty FROM productions WHERE ptype='生产入库'
+        LEFT JOIN (SELECT plan_num,jxc_sum(qty) AS qty FROM productions WHERE ptype='生产入库'
                    AND stock_applied=1 AND audit='已审核' AND plan_num<>'' GROUP BY plan_num) done
           ON done.plan_num=m.num
         ORDER BY m.mdate DESC,m.num DESC""")]
@@ -36,7 +49,7 @@ def validate(c, plan, kind, wid, items):
     pids = set()
     for it in items:
         try:
-            pid, qty = int(it['pid']), float(it['qty'])
+            pid, qty = int(it['pid']), check(it['qty'])
         except (KeyError, ValueError, TypeError, OverflowError):
             raise HTTPException(400, '请核对商品与数量')
         if not math.isfinite(qty) or qty <= 0:
@@ -83,20 +96,20 @@ def summary(c, plan):
         if row['stock_applied'] != 1 or row['audit'] != '已审核':
             continue
         if kind == '生产入库':
-            received += row['qty']
+            received = qadd(received, row['qty'])
         elif kind == '生产领料':
             item = items[row['pid']]
-            item['issued'] += row['qty']
-            item['amount'] += row['qty'] * (row['price'] or 0)
+            item['issued'] = qadd(item['issued'], row['qty'])
+            item['amount'] = money_sum(item['amount'], line(row['qty'], row['price']))
         elif kind == '生产退料':
-            items[row['pid']]['returned'] += row['qty']
+            item = items[row['pid']]
+            item['returned'] = qadd(item['returned'], row['qty'])
     for item in items.values():
         issued = item['issued']
-        net = issued - item['returned']
-        item['net'] = 0 if math.isclose(issued, item['returned'], rel_tol=1e-12) else net
-        item['expected'] = item['qty'] * received / plan['plan_qty'] if plan['plan_qty'] else 0
-        item['variance'] = item['net'] - item['expected']
-        item['amount'] = round(item['amount'] * item['net'] / issued, 2) if issued else 0
+        item['net'] = qadd(issued, -item['returned'])
+        item['expected'] = _scale(item['qty'], received, plan['plan_qty'])
+        item['variance'] = qadd(item['net'], -item['expected'])
+        item['amount'] = _scale(item['amount'], item['net'], issued)
     return dict(received=received, items=list(items.values()), documents=list(docs.values()))
 
 
@@ -109,8 +122,8 @@ def refresh(c, plan):
     target = plan['plan_qty']
     if not data['items'] or not target or target <= 0:
         raise HTTPException(409, '计划明细或数量异常，请核对原计划')
-    complete = math.isclose(received, target, rel_tol=1e-12)
-    if received > target and not complete:
+    complete = received == target
+    if received > target:
         raise HTTPException(409, '累计入库数量超过计划数量，请核对分批入库记录')
     for item in data['items']:
         name = item['pname'] or str(item['pid'])

@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 // Document metadata mirrors the desktop pages. The server decides access at request time.
 const groups = [
   ['采购', 'green', [
@@ -76,10 +78,30 @@ const messages = {
   invoice:'登记发票，不改变资金余额。',
   master:'保存到系统基础资料。'
 }
-const money = n => '¥' + Number(n || 0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})
-const qty = n => Number(Number(n || 0).toFixed(6)).toString()
-const amount = r => Number(r.total || 0) + Number(r.freight || 0) + Number(r.misc_fee || 0) - Number(r.discount || 0)
-const lineTotal = x => Math.round(Number(x.qty) * Number(x.price) * (x.discont ?? 100)) / 100
+// Keep the raw input text until validation. Vue coerces type="number" to a
+// binary float before the application can reject an eleventh decimal place.
+function qty(value) {
+  try { return jxcAmount.fmt(value) } catch { return '—' }
+}
+function money(value) {
+  const text = qty(value)
+  if (text === '—') return text
+  const [whole, fraction = ''] = text.split('.')
+  return '¥' + whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + fraction.padEnd(2, '0')
+}
+const amount = r => {
+  try { return jxcAmount.net(r.total, ...[r.freight,r.misc_fee,r.discount].map(jxcAmount.check)) }
+  catch { return NaN }
+}
+const lineTotal = x => {
+  try { return jxcAmount.line(...[x.qty,x.price,x.discont ?? 100].map(jxcAmount.check)) }
+  catch { return NaN }
+}
+function sumRows(rows, key) {
+  try {
+    return jxcAmount.sumText(rows.map(row => key ? jxcAmount.check(row[key]) : lineTotal(row)))
+  } catch { return NaN }
+}
 const dateOf = r => (r.mdate || r.created_at || r.updated_at || '').slice(0,10)
 const partner = r => r.customer || r.supplier || r.partner || ''
 const stateOf = (d,r) => {
@@ -111,19 +133,20 @@ function consolidate(rows) {
   for (const r of rows) {
     if (!heads.has(r.num)) heads.set(r.num,{...r, total:0, names:[]})
     const h = heads.get(r.num)
-    h.total += r.price * r.qty
+    h.total = jxcAmount.moneySum(h.total, jxcAmount.line(r.qty, r.price))
     h.names.push(r.pname)
   }
   return [...heads.values()]
 }
 function buildBody(d,f,opts) {
   const required = (ok,text) => { if (!ok) throw new Error(text) }
-  const valid = n => n !== '' && n != null && Number.isFinite(+n) && +n >= 0
+  const valid = n => n != null && String(n).trim() !== '' && jxcAmount.check(n) >= 0
   if (d.type === 'master') {
     required(f.name,'请填写名称')
     if (d.key === 'products') {
       for (const k of ['code','pym','unit','sort']) required(f[k],'请补齐编号、拼音码、单位和类别')
       required(valid(f.price_in) && valid(f.price_sale),'请核对进价和售价')
+      return {...f,price_in:jxcAmount.check(f.price_in),price_sale:jxcAmount.check(f.price_sale)}
     }
     return {...f}
   }
@@ -134,8 +157,8 @@ function buildBody(d,f,opts) {
     body[d.type === 'bill' || d.key === 'quote' ? d.party : 'partner'] = f.partner
   }
   if (d.funds) {
-    required(valid(f.amount) && f.amount > 0 && Math.abs(f.amount*100 - Math.round(f.amount*100)) < 1e-6,'金额须大于零，最多两位小数')
-    body.amount = +f.amount
+    required(valid(f.amount) && f.amount > 0,'金额须大于零，最多 10 位小数')
+    body.amount = jxcAmount.check(f.amount)
     if (d.type === 'invoice') {
       required(f.invoicenum,'请填写发票号码')
       return {...body,itype:d.kind,invoicenum:f.invoicenum,billnum:f.billnum}
@@ -167,14 +190,16 @@ function buildBody(d,f,opts) {
     if (d.priced) required(valid(x.price),row+'单价有误')
     if (['sale','sale_order','quote'].includes(d.key)) required(+x.price > 0,row+'销售单价须大于零')
     if (d.key === 'sale') required(valid(x.discont) && x.discont <= 100,row+'折扣须在 0 至 100 之间')
-    return {pid:x.pid,qty:+x.qty,price:+x.price || 0,discont:+(x.discont ?? 100),batchno:x.batchno || '',memo:x.memo || ''}
+    const qty = jxcAmount.check(x.qty), price = jxcAmount.check(x.price), discont = jxcAmount.check(x.discont ?? 100)
+    return {pid:x.pid,qty,price,discont,batchno:x.batchno || '',memo:x.memo || ''}
   })
+  const total = d.priced ? jxcAmount.moneySumArray(body.items.map(x => jxcAmount.line(x.qty,x.price,x.discont))) : 0
   if (d.type === 'bill') {
     for (const k of ['freight','misc_fee','discount']) {
       required(valid(f[k]),'请检查运费、杂费和优惠')
-      body[k] = +f[k]
+      body[k] = jxcAmount.check(f[k])
     }
-    required(amount({...body,total:f.items.reduce((n,x)=>n+lineTotal(x),0)}) >= 0,'优惠不能超过本单金额')
+    required(jxcAmount.net(total,body.freight,body.misc_fee,body.discount) >= 0,'优惠不能超过本单金额')
     body.deal_type = '赊账'
   }
   return body

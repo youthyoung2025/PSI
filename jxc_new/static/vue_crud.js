@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local. Shared desktop paging in vue_stock.js. */
 /* ================= 通用基础资料: Vue3 + Element Plus CRUD 组件 ================= */
 (function () {
   if (!window.Vue || !window.ElementPlus) return;
@@ -86,13 +88,13 @@
     </div>
   </div>
   <div class="vcrud-table" v-loading="loading">
-    <el-table :data="filtered" stripe size="small" height="100%" highlight-current-row @current-change="r => current = r">
+    <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" highlight-current-row @current-change="r => current = r">
       <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>暂无符合条件的记录</div></template>
       <el-table-column v-for="c in cfg.columns" :key="c.key" :prop="c.key" :label="c.label" :width="c.width" :min-width="c.minWidth" :align="c.align || 'left'">
         <template #default="s">
           <el-tag v-if="c.tag && s.row[c.key]" type="info" size="small">停用</el-tag>
           <el-tag v-else-if="c.tag" type="success" size="small">正常</el-tag>
-          <span v-else>{{ s.row[c.key] }}</span>
+          <span v-else>{{ $decimal.cell(s.row[c.key]) }}</span>
         </template>
       </el-table-column>
       <el-table-column label="操作" :width="cfg.canDelete ? 150 : 90" align="center" fixed="right">
@@ -103,6 +105,7 @@
       </el-table-column>
     </el-table>
   </div>
+  ${JXC_LIST_FOOT}
   <el-dialog v-model="dlg" :title="form.id ? '修改' + cfg.title : '新增' + cfg.title" :width="cfg.fields.length>6?'930px':'620px'" class="vcrud-dlg" destroy-on-close>
     <el-form ref="fref" :model="form" :rules="rules" label-width="92px" scroll-to-error>
       <template v-for="section in fieldGroups" :key="section.name">
@@ -111,7 +114,7 @@
         <el-col :span="!section.name ? 12 : f.key==='address' ? 16 : 8" v-for="f in section.fields" :key="f.key">
           <el-form-item :label="f.key==='stop'?'停用':f.label" :prop="f.key">
             <el-switch v-if="f.type==='switch'" v-model="form[f.key]" :active-value="1" :inactive-value="0"/>
-            <el-input-number v-else-if="f.type==='number'" v-model="form[f.key]" :controls="false" style="width:100%"/>
+            <el-input inputmode="decimal" class="decimal-field" v-else-if="f.type==='number'" :model-value="$decimal.cell(form[f.key])" @update:model-value="form[f.key]=$event" style="width:100%"/>
             <el-input v-else v-model="form[f.key]" :type="f.type==='password'?'password':'text'" clearable/>
           </el-form-item>
         </el-col>
@@ -131,6 +134,7 @@
     bar.innerHTML = '';
     grid.innerHTML = '<div id="vue-crud-app" style="height:100%"></div>';
     var app = Vue.createApp({
+      mixins: [jxcPagedList('filtered')],
       template: TPL,
       data: function () {
         var rules = {};
@@ -139,6 +143,7 @@
         });
         return { icons: Vue.markRaw(ElementPlusIconsVue), cfg: cfg, rows: [], kw: '', current: null, loading: false, dlg: false, form: {}, rules: rules };
       },
+      watch: { kw() { this.pageNo = 1; } },
       computed: {
         fieldGroups: function () {
           if (!['customers','suppliers'].includes(kind)) return [{name:'',fields:cfg.fields}];
@@ -155,15 +160,15 @@
           var k = (this.kw || '').trim().toLowerCase();
           if (!k) return this.rows;
           var cols = cfg.columns.map(function (c) { return c.key; });
-          return this.rows.filter(function (r) {
+          return Vue.markRaw(this.rows.filter(function (r) {
             return cols.some(function (key) { return String(r[key] == null ? '' : r[key]).toLowerCase().indexOf(k) >= 0; });
-          });
+          }));
         }
       },
       methods: {
         async load() {
           this.loading = true;
-          try { this.rows = await apiGet(cfg.api); }
+          try { this.rows = Vue.markRaw(await apiGet(cfg.api)); }
           catch (e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
           this.loading = false;
         },
@@ -179,13 +184,13 @@
           await this.$refs.fref.validate(async function (ok) {
             if (!ok) return;
             var body = {};
-            cfg.fields.forEach(function (x) {
-              var v = self.form[x.key];
-              if (x.type === 'number') v = parseFloat(v || 0);
-              else if (x.type === 'switch') v = v ? 1 : 0;
-              body[x.key] = v;
-            });
             try {
+              cfg.fields.forEach(function (x) {
+                var v = self.form[x.key];
+                if (x.type === 'number') v = jxcAmount.check(v);
+                else if (x.type === 'switch') v = v ? 1 : 0;
+                body[x.key] = v;
+              });
               if (self.form.id) await api(cfg.api + '/' + self.form.id, 'PUT', body);
               else await api(cfg.api, 'POST', body);
               ElementPlus.ElMessage.success('保存成功');
@@ -206,6 +211,7 @@
       },
       mounted: function () { this.load(); }
     });
+    app.config.globalProperties.$decimal = jxcUI;
     app.use(ElementPlus);
     if (window.ElementPlusIconsVue) {
       Object.keys(ElementPlusIconsVue).forEach(function (k) { app.component(k, ElementPlusIconsVue[k]); });

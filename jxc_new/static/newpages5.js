@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次4: 统计报表补全 + 老板看板 ================= */
 const REP2_LIST = {
   r2_purchase_order: ['purchase_order', '采购订单报表'],
@@ -47,24 +48,17 @@ async function rep2Page(kind, bar, grid) {
     let h = '<table><tr>' + r.cols.map(function(c2){ return '<th>' + c2 + '</th>'; }).join('') + '</tr>';
     r.rows.forEach(function(row) {
       h += '<tr>' + r.cols.map(function(c2) {
-        const v = row[Object.keys(row).find(function(k){ return k === c2 || row[c2] !== undefined; })] || row[c2];
-        return '<td>' + esc(row[c2] !== undefined ? row[c2] : '') + '</td>';
+        return '<td>' + esc(jxcUI.cell(row[c2] ?? '')) + '</td>';
       }).join('') + '</tr>';
     });
-    // 合计行(数值列求和)
-    const numCols = r.cols.filter(function(c2){ return /金额|已付|已收|优惠|数量|金额/.test(c2); });
+    const numCols = r.cols.filter(c => /金额|已付|已收|优惠|数量/.test(c));
     if (numCols.length) {
-      let sumRow = '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (r.cols.length - numCols.length) + '" style="text-align:right">合计:</td>';
-      numCols.forEach(function(c2) {
-        let sum = 0;
-        r.rows.forEach(function(row){ sum += parseFloat(row[c2]) || 0; });
-        sumRow += '<td style="text-align:right;color:#c0392b">' + sum.toFixed(2) + '</td>';
+      const totals = numCols.map(c => {
+        const sum = jxcAmount.sumText(r.rows.map(row => row[c]));
+        return esc(c) + ' ' + (/数量/.test(c) ? jxcUI.num(sum) : jxcUI.money(sum));
       });
-      // 若合计列不在表格末尾则简化: 追加一行显示各数值列合计
-      h = h.replace('</table>', '') + '';
-      grid.innerHTML = h + '</table>';
-      grid.innerHTML += '<div style="text-align:right;padding:6px;font-weight:bold;color:#c0392b">合计: ' +
-        numCols.map(function(c2){ let sum=0; r.rows.forEach(function(row){ sum += parseFloat(row[c2])||0; }); return esc(c2) + ' ' + sum.toFixed(2); }).join(' | ') + '</div>';
+      grid.innerHTML = h + '</table><div style="text-align:right;padding:6px;font-weight:bold;color:#c0392b">' +
+        '合计: ' + totals.join(' | ') + '</div>';
       status(r.title + ': ' + r.rows.length + ' 行');
       return;
     }
@@ -87,18 +81,18 @@ async function dashboardPage(bar, grid) {
   cards.forEach(function(cd) {
     h += '<div style="background:' + cd[2] + ';color:#fff;border-radius:6px;padding:16px;text-align:center">' +
       '<div style="font-size:12px;opacity:.85">' + cd[0] + '</div>' +
-      '<div style="font-size:22px;font-weight:bold;margin-top:6px">' + (typeof cd[1] === 'number' ? cd[1].toFixed(2) : cd[1]) + '</div></div>';
+      '<div style="font-size:22px;font-weight:bold;margin-top:6px">' + (typeof cd[1] === 'number' ? jxcUI.money(cd[1]) : cd[1]) + '</div></div>';
   });
   h += '</div>';
   h += '<div style="display:flex;gap:14px;padding:0 14px 14px">';
   h += '<div style="flex:1"><b style="color:#2b528c">低库存预警(<=5)</b><table><tr><th>编码</th><th>商品</th><th>库存</th></tr>';
   d.low_stock.forEach(function(r) {
-    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:' + (r.qty <= 0 ? '#c0392b;font-weight:bold' : '#e67e22') + '">' + r.qty + '</td></tr>';
+    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:' + (r.qty <= 0 ? '#c0392b;font-weight:bold' : '#e67e22') + '">' + jxcUI.num(r.qty) + '</td></tr>';
   });
   h += '</table>' + (d.low_stock.length ? '' : '<div style="padding:8px;color:#27863f">库存充足</div>') + '</div>';
   h += '<div style="flex:1"><b style="color:#2b528c">最近销售单据</b><table><tr><th>单号</th><th>日期</th><th>客户</th><th>金额</th></tr>';
   d.recent_bills.forEach(function(r) {
-    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td><td style="text-align:right">' + r.total + '</td></tr>';
+    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td><td style="text-align:right">' + jxcUI.money(r.total) + '</td></tr>';
   });
   h += '</table></div></div>';
   grid.innerHTML = h;

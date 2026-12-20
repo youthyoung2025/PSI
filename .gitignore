@@ -1,3 +1,4 @@
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 # 本地环境与数据
 .env
 .env.*
@@ -36,3 +37,11 @@ mobile/.flutter-plugins-dependencies
 mobile/android/app/debug/
 mobile/android/app/profile/
 mobile/android/app/release/
+
+*.db.init.lock
+*.db-wal
+*.db-shm
+
+*.sql.gz
+.venv/
+venv/

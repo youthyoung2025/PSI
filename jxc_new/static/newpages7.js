@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次7: 单据查询页(易特 开单+查询 配对模式) ================= */
 
 const BQ_CFG = {
@@ -26,33 +28,33 @@ const BQ_CFG = {
   q_plan:      { title: '材料领用计划查询', api: '/api/matplan', detail: '/api/matplan/', del: true,
     cols: [['num','单号'],['mdate','日期'],['pname','成品'],['warehouse','领料仓库'],['plan_qty','计划数量'],['status','状态'],['operator','操作员']],
     delApi: '/api/matplan/' , mod: 'stock'},
-  q_prod_in:   { title: '生产入库查询', api: '/api/productions?type=生产入库', ptype: '生产入库',
-    cols: [['num','单号'],['mdate','日期'],['pid','成品ID'],['wid','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
-  q_prod_out:  { title: '生产领料查询', api: '/api/productions?type=生产领料', ptype: '生产领料',
-    cols: [['num','单号'],['mdate','日期'],['dept','部门'],['pid','商品ID'],['wid','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
+  q_prod_in:   { title: '生产入库查询', api: '/api/productions?ptype=生产入库', ptype: '生产入库',
+    cols: [['num','单号'],['mdate','日期'],['pid','成品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
+  q_prod_out:  { title: '生产领料查询', api: '/api/productions?ptype=生产领料', ptype: '生产领料',
+    cols: [['num','单号'],['mdate','日期'],['dept','部门'],['pid','商品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
   q_sc_ret:    { title: '生产退料查询', api: '/api/misc/scrt', detail: '/api/misc/scrt/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/scrt/' , mod: 'stock'},
   q_ww_in:     { title: '委外加工入库查询', api: '/api/misc/wairu', detail: '/api/misc/wairu/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','加工厂/事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','加工厂/事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/wairu/' , mod: 'stock'},
   q_ww_tui:    { title: '委外加工退料查询', api: '/api/misc/watui', detail: '/api/misc/watui/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/watui/' , mod: 'stock'},
   q_ww_ling:   { title: '委外加工领料查询', api: '/api/misc/wailiao', detail: '/api/misc/wailiao/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','加工厂/事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','加工厂/事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/wailiao/' , mod: 'stock'},
   q_misc_in:   { title: '其它入库查询', api: '/api/misc/misc_in', detail: '/api/misc/misc_in/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     mod: 'stock', delApi: '/api/misc/misc_in/' },
   q_misc_out:  { title: '其它出库查询', api: '/api/misc/misc_out', detail: '/api/misc/misc_out/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     mod: 'stock', delApi: '/api/misc/misc_out/' },
   q_qt_in:     { title: '其它入库查询', api: '/api/misc/misc_in', detail: '/api/misc/misc_in/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/misc_in/' , mod: 'stock'},
   q_qt_out:    { title: '其它出库查询', api: '/api/misc/misc_out', detail: '/api/misc/misc_out/', del: true,
-    cols: [['num','单号'],['mdate','日期'],['wid','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/misc_out/' , mod: 'stock'}
 };
 
@@ -78,7 +80,7 @@ async function bqPage(key, bar, grid) {
         (cfg.detail ? '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(num) + '">查看</button> ' : '') +
         (cfg.del ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
         '</td>';
-      cfg.cols.forEach(function(c2) { h += '<td>' + esc(r[c2[0]]) + '</td>'; });
+      cfg.cols.forEach(function(c2) { h += '<td>' + esc(jxcUI.cell(r[c2[0]])) + '</td>'; });
       h += '</tr>';
     });
     grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">无单据</div>');
@@ -91,12 +93,12 @@ async function bqPage(key, bar, grid) {
         let h2 = '<h3>' + cfg.title.replace('查询', '') + ' ' + esc(b.dataset.view) + '</h3>';
         h2 += '<div class="billhead">' + Object.keys(head).map(function(k2) {
           if (k2 in { id: 1, operator: 1, makedate: 1 }) return '';
-          return '<label>' + k2 + '</label><span>' + esc(head[k2]) + '</span>';
+          return '<label>' + k2 + '</label><span>' + esc(jxcUI.cell(head[k2])) + '</span>';
         }).join('') + '</div>';
         if (d.items) {
           h2 += '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th></tr>';
           d.items.forEach(function(it) {
-            h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td style="text-align:right">' + (it.total || '') + '</td></tr>';
+            h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + jxcUI.num(it.qty) + '</td><td>' + jxcUI.num(it.price) + '</td><td style="text-align:right">' + (it.total == null ? '' : jxcUI.money(it.total)) + '</td></tr>';
           });
           h2 += '</table>';
         }

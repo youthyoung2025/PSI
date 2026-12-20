@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """scheduler.py — 定时任务容器: 过期令牌清理 + 每日数据快照"""
 import os, time, sys, datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +33,8 @@ def maybe_snapshot(last=None):
             r = tasks.create_full_backup('auto')
             print('[scheduler] 全库备份完成:', r, flush=True)
         except Exception as e:
-            print('[scheduler] 全库备份失败:', e, flush=True)
+            print('[scheduler] 全库备份失败，本小时内下轮重试', type(e).__name__, flush=True)
+            return last
         return now
     return last
 

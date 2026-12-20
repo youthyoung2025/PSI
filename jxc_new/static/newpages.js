@@ -1,4 +1,32 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 第四阶段: 订单/生产/MRP/改密码 ================= */
+
+// Early order screens use inline controls. Keep edited text until it passes
+// the same precision check used by the newer line editor and the API.
+function pageDecimal(id, fallback = 0) {
+  const field = $(id);
+  if (field?.validity?.badInput) throw new jxcAmount.AmountError('请填写有效的十进制数');
+  return jxcAmount.check(field?.value || fallback);
+}
+function pageLineTotal(row) {
+  return jxcAmount.line(jxcAmount.check(row.qty), jxcAmount.check(row.price), row.discont ?? 100);
+}
+function pageDocumentLines(rows) {
+  const items = rows.filter(x => x.pid).map(x => {
+    const qty = jxcAmount.check(x.qty), price = jxcAmount.check(x.price);
+    if (qty <= 0) throw new jxcAmount.AmountError('数量必须大于零');
+    return {...x, qty, price};
+  });
+  jxcUI.sum(items, pageLineTotal);
+  return items;
+}
+function pageLineEdit(input, row, recalc) {
+  row[input.dataset.field] = input.value;
+  input.closest('tr').querySelector('.line-amount').textContent =
+    jxcUI.preview(() => jxcUI.money(pageLineTotal(row)));
+  recalc();
+}
 
 let PO_ITEMS = [];
 async function porderPage(kind, title, bar, grid) {
@@ -27,11 +55,11 @@ async function porderPage(kind, title, bar, grid) {
     renderPo();
   }); };
   $('save_bill').onclick = function() {
-    const items = PO_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(PO_ITEMS);
     if (!items.length) { alert('无有效明细'); return; }
     api('/api/porder/' + kind, 'POST', { mdate: $('b_date').value, partner: $('b_partner').value.trim() || '未指定',
       wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, memo: $('b_memo').value, items: items })
-    .then(function(r) { alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav(kind + '_order'); })
+    .then(function(r) { alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); nav(kind + '_order'); })
     .catch(function(e) { alert(e.message); });
   };
   loadPoList(kind);
@@ -43,17 +71,15 @@ function renderPo() {
   PO_ITEMS.forEach(function(it, i) {
     h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="PO_ITEMS[' + i + '].pcode=this.value"></td>' +
       '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="PO_ITEMS[' + i + '].pname=this.value"></td>' +
-      '<td><input type="number" step="any" value="' + it.qty + '" onchange="PO_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcPo()"></td>' +
-      '<td><input type="number" step="any" value="' + it.price + '" onchange="PO_ITEMS[' + i + '].price=parseFloat(this.value||0);calcPo()"></td>' +
-      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,PO_ITEMS[' + i + '],calcPo)"></td>' +
+      '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,PO_ITEMS[' + i + '],calcPo)"></td>' +
+      '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" onclick="PO_ITEMS.splice(' + i + ',1);renderPo()">删</button></td></tr>';
   });
   box.innerHTML = h + '</table>'; calcPo();
 }
 function calcPo() {
-  let t = 0;
-  PO_ITEMS.forEach(function(it){ t += it.qty * it.price; });
-  $('b_total').textContent = t.toFixed(2);
+  $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(PO_ITEMS, pageLineTotal)));
 }
 async function loadPoList(kind) {
   const rows = await api('/api/porder/' + kind);
@@ -67,7 +93,7 @@ async function loadPoList(kind) {
       (r.status === waitStatus ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转单</button> ' : '') +
       '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td>' +
-      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-to]').forEach(function(b) {
@@ -99,7 +125,7 @@ async function bomPage(bar, grid) {
     '<label></label><button class="btn green" id="bom_add">添加材料</button></div>' +
     '<div id="bom_list" style="margin-top:14px"></div></div>';
   $('bom_add').onclick = function() {
-    api('/api/bom', 'POST', { pid: parseInt($('bom_pid').value), mid: parseInt($('bom_mid').value), qty: parseFloat($('bom_qty').value || 1) })
+    api('/api/bom', 'POST', { pid: parseInt($('bom_pid').value), mid: parseInt($('bom_mid').value), qty: pageDecimal('bom_qty', 1) })
       .then(function(){ loadBomList(); }).catch(function(e){ alert(e.message); });
   };
   $('bom_pid').onchange = loadBomList;
@@ -112,7 +138,7 @@ async function loadBomList() {
   if (!el) return;
   let h = '<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th><th>当前库存</th><th>删除</th></tr>';
   rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td>' + r.qty + '</td><td>' + r.stock_qty + '</td>' +
+    h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td>' + jxcUI.num(r.qty) + '</td><td>' + jxcUI.num(r.stock_qty) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" data-bid="' + r.id + '">删</button></td></tr>';
   });
   el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">该成品暂无BOM</div>');
@@ -133,7 +159,7 @@ async function loadProdList() {
   if (!el) return;
   let h = '<table><tr><th>单号</th><th>日期</th><th>类型</th><th>商品ID</th><th>仓库</th><th>数量</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.ptype) + '</td><td>' + r.pid + '</td><td>' + r.wid + '</td><td>' + r.qty + '</td><td>' + esc(r.operator) + '</td></tr>';
+    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.ptype) + '</td><td>' + r.pid + '</td><td>' + r.wid + '</td><td>' + jxcUI.num(r.qty) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
 }
@@ -155,9 +181,9 @@ async function mrpPage(bar, grid) {
     api('/api/mrp').then(function(rows) {
       let h = '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
       rows.forEach(function(r) {
-        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + r.need + '</td>' +
-          '<td style="text-align:right">' + r.stock + '</td>' +
-          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + r.short + '</td>' +
+        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + jxcUI.num(r.need) + '</td>' +
+          '<td style="text-align:right">' + jxcUI.num(r.stock) + '</td>' +
+          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(r.short) + '</td>' +
           '<td style="font-size:12px">' + esc(r.src) + '</td></tr>';
       });
       grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:20px;color:#888">当前无待出库订单, 也无手动计划</div>');
@@ -172,13 +198,13 @@ async function changepwPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">修改密码</b>';
   grid.innerHTML = '<div style="padding:20px;max-width:440px"><div class="frm">' +
     '<label>原密码</label><input id="pw_old" type="password">' +
-    '<label>新密码</label><input id="pw_new" type="password">' +
+    '<label>新密码</label><input id="pw_new" type="password" autocomplete="new-password" placeholder="6 至 256 个字符">' +
     '<label>确认新密码</label><input id="pw_new2" type="password"></div>' +
     '<div class="dlgbtns"><button class="btn green" id="pw_save">保存</button></div></div>';
   $('pw_save').onclick = function() {
     if (pw_new.value !== pw_new2.value) { alert('两次新密码不一致'); return; }
     api('/api/changepassword', 'POST', { old: pw_old.value, new: pw_new.value })
-      .then(function() { alert('密码已修改!'); nav('products'); })
+      .then(function() { passwordChanged(); })
       .catch(function(e) { alert(e.message); });
   };
 }

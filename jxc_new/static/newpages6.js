@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次5: 系统管理补全 ================= */
 
 /* ---- 部门人员设置 ---- */
@@ -170,10 +172,11 @@ async function backupPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">数据备份</b>' +
     ' <button class="btn green" id="bk_now">立即全库备份</button>' +
     ' <button class="btn" onclick="nav(\'backup\')">刷新</button>' +
-    ' <span style="font-size:12px;color:#888">PostgreSQL 全库备份，可下载后在新建容器中恢复</span>';
+    ' <span style="font-size:12px;color:#888">请另存异机备份。网页恢复仅支持可信的 PostgreSQL 全库备份。</span>';
   $('bk_now').onclick = function() {
     if (!confirm('确认立即生成全库备份?')) return;
     api('/api/backup', 'POST').then(function(r) {
+      if (r.warning) alert(r.warning);
       alert('全库备份完成!\n文件: ' + r.file + '\n大小: ' + (r.size / 1024).toFixed(0) + ' KB');
       nav('backup');
     }).catch(function(e) { alert(e.message); });
@@ -188,8 +191,8 @@ async function backupPage(bar, grid) {
     '<button class="btn green" id="bk_cfg">保存设置</button></div>' +
     '<div style="margin:8px 0;color:#666;font-size:12px">保留天数=3/7/X，0 表示不按天数清理；最大文件数=3/7/X，0 表示不按数量清理。</div>' +
     '<div style="margin:10px 0;padding:8px;background:#f5f8fc;border:1px solid #dbe6f3;border-radius:4px">' +
-    '<input type="file" id="bk_file" accept=".gz,.sql,.db"> <button class="btn" id="bk_restore">导入恢复</button>' +
-    ' <span style="font-size:12px;color:#888">恢复会覆盖当前数据库，确认文本：RESTORE</span></div>' +
+    '<input type="file" id="bk_file" accept=".sql.gz"> <button class="btn" id="bk_restore">导入恢复</button>' +
+    ' <span style="font-size:12px;color:#888">恢复前暂停业务并备份现库。仅支持相同数据库结构版本。文件须与服务器备份目录中同名的 jxc_full_*.sql.gz 完全一致，异机恢复请先由管理员核验并放入。</span></div>' +
     '<table><tr><th>备份文件</th><th>大小</th><th>时间</th><th>格式</th><th>操作</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' + esc(r.name) + '</td><td style="text-align:right">' + (r.size / 1024).toFixed(0) + ' KB</td>' +
@@ -215,9 +218,9 @@ async function backupPage(bar, grid) {
     if (!f) { alert('请选择备份文件'); return; }
     if (!confirm('将用备份文件覆盖当前数据库，确认继续?')) return;
     const fd = new FormData(); fd.append('file', f); fd.append('confirm', 'RESTORE');
-    fetch('/api/backup/restore?token=' + encodeURIComponent(TOKEN), { method: 'POST', body: fd })
+    fetch('/api/backup/restore', { method: 'POST', headers: {Authorization: 'Bearer ' + TOKEN}, body: fd })
       .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(d.detail || '恢复失败'); return d; }); })
-      .then(function(d) { alert('恢复完成\n文件: ' + d.file); nav('backup'); })
+      .then(function(d) { alert('恢复完成，请重新登录。\n' + d.file); location.reload(); })
       .catch(function(e) { alert('恢复失败: ' + e.message); });
   };
   grid.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -308,6 +311,16 @@ async function importPage(bar, grid) {
           const f = fields.find(function(x){ return x === hd || FIELD_LABEL[hd] === x; });
           if (f) row[f] = (cells[k2] || '').trim();
         });
+        if (kind === 'products') {
+          for (const key of ['price_in','price_sale']) {
+            if (!row[key]) continue;
+            try { row[key] = jxcUI.num(jxcAmount.check(row[key])); }
+            catch (e) {
+              $('im_result').textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
+              return;
+            }
+          }
+        }
         if (Object.keys(row).length) rows.push(row);
       }
       if (!rows.length) { alert('没有解析到有效数据(检查表头是否匹配)'); return; }
@@ -361,7 +374,7 @@ async function mrpLogPage(bar, grid) {
     h += '<tr><td><button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button>' +
       ' <button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + (r.pid || '-') + '</td>' +
-      '<td style="text-align:right">' + (r.plan_qty || '-') + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + (r.plan_qty == null ? '-' : jxcUI.num(r.plan_qty)) + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无保存的运算结果</div>');
   status('共 ' + rows.length + ' 次运算记录');
@@ -374,9 +387,9 @@ async function mrpLogPage(bar, grid) {
         '<label>操作员</label><span>' + esc(d.operator) + '</span></div>' +
         '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
       d.result.forEach(function(x) {
-        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + x.need + '</td>' +
-          '<td style="text-align:right">' + x.stock + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + x.short + '</td>' +
+        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
+          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
+          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td>' +
           '<td style="font-size:12px">' + esc(x.src) + '</td></tr>';
       });
       h2 += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';

@@ -1,7 +1,51 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Keep decimal text intact through editing; validate before converting it for the API. */
+const jxcUI = (() => {
+  const num = jxcAmount.fmt;
+  function money(value) {
+    return padMoney(num(value));
+  }
+  function padMoney(text) {
+    const digits = text.split('.')[1];
+    return digits === undefined ? text + '.00' : text + (digits.length === 1 ? '0' : '');
+  }
+  function preview(calculate) {
+    try { return calculate(); }
+    catch (e) {
+      if (e.name !== 'AmountError') throw e;
+      return '请核对数值';
+    }
+  }
+  function sum(rows, read) { return jxcAmount.moneySumArray(rows.map(read)); }
+  function sumText(rows, read, currency = false) {
+    const text = jxcAmount.sumText(rows.map(read));
+    return currency ? padMoney(text) : text;
+  }
+  function cell(value) { return typeof value === 'number' ? num(value) : value; }
+  function column(row, col, value) { return cell(value); }
+  function atLeast(value, minimum) {
+    const number = jxcAmount.check(value);
+    if (number < minimum) throw new jxcAmount.AmountError('数值不能低于 ' + num(minimum));
+    return number;
+  }
+  function checkedFields(source, fields) {
+    return Object.fromEntries(fields.map(k => [k, jxcAmount.check(source[k])]));
+  }
+  function notify(event) {
+    const err = event.reason || event.error;
+    if (err?.name !== 'AmountError') return;
+    event.preventDefault();
+    ElementPlus.ElMessage.error(err.message);
+  }
+  window.addEventListener('error',notify);
+  window.addEventListener('unhandledrejection',notify);
+  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields});
+})();
+
 /* Shared line editor for the non-Vue document pages. */
 const entryForms = (() => {
-  const currency = new Intl.NumberFormat('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2});
-  const quantity = n => String(Number(n.toFixed(6)));
+  const { money, num, preview, sumText } = jxcUI;
+  const lineTotal = it => jxcAmount.line(jxcAmount.check(it.qty), jxcAmount.check(it.price), it.discont ?? 100);
   const icons = new Map();
   function icon(name) {
     if (!icons.has(name)) {
@@ -46,13 +90,13 @@ const entryForms = (() => {
         const number = key !== 'memo';
         return `<td><input data-field="${key}" aria-label="第${i+1}行${label}" ${
           number ? 'type="number" required step="any" inputmode="decimal"' : 'placeholder="选填"'
-        } value="${esc(String(it[key] ?? ''))}"></td>`;
+        } value="${esc(String(number ? jxcUI.cell(it[key]) ?? '' : it[key] ?? ''))}"></td>`;
       }
       return `<tr data-line="${i}"><td>${i+1}</td><td>${esc(it.pcode)}</td>
         <td class="line-name">${esc(it.pname)}</td><td>${esc(it.unit || '')}</td>
         ${priced ? `<td>${esc(it.spec || '')}</td>` : ''}
         ${field('qty','数量')}
-        ${priced ? (options.fixedPrice ? `<td class="num">${esc(String(it.price))}</td>` : field('price',options.priceLabel || '单价'))+'<td class="num line-amount"></td>' : ''}
+        ${priced ? (options.fixedPrice ? `<td class="num">${esc(num(it.price))}</td>` : field('price',options.priceLabel || '单价'))+'<td class="num line-amount"></td>' : ''}
         ${stock ? '<td class="num line-stock"></td>' : ''}${memo ? field('memo','备注') : ''}
         <td><button type="button" class="entry-delete" title="删除明细" aria-label="删除第${i+1}行">${icon('Delete')}</button></td></tr>`;
     });
@@ -60,19 +104,24 @@ const entryForms = (() => {
       (items.length ? '' : `<div class="entry-empty">${icon('Box')}暂无商品明细</div>`);
 
     function updateLine(row, it) {
-      if (priced) row.querySelector('.line-amount').textContent = currency.format(it.qty * it.price);
-      row.querySelector('[data-field="qty"]').setCustomValidity(it.qty>0 ? '' : '数量必须大于零');
+      if (priced) row.querySelector('.line-amount').textContent = preview(() => money(lineTotal(it)));
+      for (const input of row.querySelectorAll('input[type=number]')) {
+        try {
+          const value = jxcAmount.check(input.value);
+          input.setCustomValidity(input.dataset.field==='qty' && value<=0 ? '数量必须大于零' : '');
+        } catch (e) { input.setCustomValidity(e.message); }
+      }
       if (stock) {
         const available = stock.get(it.pid) || 0;
         const short = options.outgoing && it.qty > available;
         row.classList.toggle('short', !!short);
-        row.querySelector('.line-stock').textContent = (short ? '不足 · ' : '') + available;
+        row.querySelector('.line-stock').textContent = (short ? '不足 · ' : '') + num(available);
       }
     }
     function totals() {
       $('entry-count').textContent = items.length + ' 项';
-      $(prefix+'_tqty').textContent = quantity(items.reduce((n,it)=>n+Number(it.qty),0));
-      if (priced) $(prefix+'_tamt').textContent = currency.format(items.reduce((n,it)=>n+it.qty*it.price,0));
+      $(prefix+'_tqty').textContent = preview(() => sumText(items, it => jxcAmount.check(it.qty)));
+      if (priced) $(prefix+'_tamt').textContent = preview(() => sumText(items, lineTotal, true));
     }
     const body = box.querySelector('tbody');
     items.forEach((it,i)=>updateLine(body.rows[i],it));
@@ -85,7 +134,8 @@ const entryForms = (() => {
       const key = input.dataset.field;
       if (key === 'memo') { it.memo = input.value; return; }
       if (key !== 'price' && key !== 'qty') return;
-      it[key] = Number(input.value || 0);
+      try { it[key] = jxcAmount.check(input.value); }
+      catch (e) { it[key] = input.value; }
       updateLine(row,it);
       totals();
     };
@@ -158,7 +208,8 @@ const entryForms = (() => {
     const qty = $('be_qty');
     function validateQuantity(e) {
       if (e.type==='keydown' && e.key!=='Enter') return;
-      qty.setCustomValidity(qty.valueAsNumber>0 ? '' : '数量必须大于零');
+      try { qty.setCustomValidity(jxcAmount.check(qty.value)>0 ? '' : '数量必须大于零'); }
+      catch (err) { qty.setCustomValidity(err.message); }
       if (!qty.reportValidity()) e.stopImmediatePropagation();
     }
     $('be_quick').addEventListener('keydown',validateQuantity,true);

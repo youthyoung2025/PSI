@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 出入库明细 易特化(覆盖旧movesPage) ================= */
 
 async function movesPage(bar, grid) {
@@ -58,34 +60,33 @@ async function movesPage(bar, grid) {
       ['barcode','条码'],['name','产品名称'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],
       ['qty','数量'],['price','单价'],['amount','金额'],['memo1','备注1'],['memo2','备注2']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tq = 0, ta = 0;
+    const tq = jxcAmount.sumText(rows.map(r => r.direction > 0 ? r.qty : -r.qty));
+    const ta = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r, i) {
       h += '<tr data-i="' + i + '">';
       cols.forEach(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'amount') v = Number(v).toFixed(2);
+        if (c2[0] === 'amount') v = jxcUI.money(v);
         const right = ['qty','price','amount'].indexOf(c2[0]) >= 0;
         const style = right ? 'text-align:right' : '';
         if (c2[0] === 'partner') {
           // 客户/供应商: 根据类型着色
           const isCust = (r.btype||'').indexOf('销售') >= 0;
-          h += '<td style="color:' + (isCust ? '#2b6cb0' : '#8a5a00') + '">' + esc(v) + '</td>';
+          h += '<td style="color:' + (isCust ? '#2b6cb0' : '#8a5a00') + '">' + esc(jxcUI.cell(v)) + '</td>';
         } else if (c2[0] === 'qty') {
-          h += '<td style="text-align:right;color:' + (r.direction > 0 ? '#27863f' : '#c0392b') + '">' + (r.direction > 0 ? '+' : '-') + v + '</td>';
+          h += '<td style="text-align:right;color:' + (r.direction > 0 ? '#27863f' : '#c0392b') + '">' + (r.direction > 0 ? '+' : '-') + jxcUI.num(v) + '</td>';
         } else {
-          h += '<td' + (style ? ' style="' + style + '"' : '') + '>' + esc(v) + '</td>';
+          h += '<td' + (style ? ' style="' + style + '"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
         }
       });
       h += '</tr>';
-      tq += r.direction > 0 ? r.qty : -r.qty;
-      ta += Number(r.amount);
     });
     // 合计行(易特式: 数量/金额)
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="14" style="text-align:right">合计:</td>' +
-      '<td style="text-align:right">' + tq.toFixed(0) + '</td><td></td>' +
-      '<td style="text-align:right;color:#c0392b">' + ta.toFixed(2) + '</td><td></td><td></td></tr>';
+      '<td style="text-align:right">' + jxcUI.num(tq) + '</td><td></td>' +
+      '<td style="text-align:right;color:#c0392b">' + jxcUI.money(ta) + '</td><td></td><td></td></tr>';
     $('mv_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
-    status('出入库明细: ' + rows.length + ' 条 | 数量净额 ' + tq.toFixed(0) + ' | 金额合计 ' + ta.toFixed(2));
+    status('出入库明细: ' + rows.length + ' 条 | 数量净额 ' + jxcUI.num(tq) + ' | 金额合计 ' + jxcUI.money(ta));
   }
 }
 
@@ -115,11 +116,12 @@ async function transferPage(bar, grid) {
     '</div>' +
     entryForms.detail('tr');
   const products = await apiGet('/api/products');
+  const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -137,7 +139,7 @@ async function transferPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -151,10 +153,10 @@ async function transferPage(bar, grid) {
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: Number($('be_qty').value), memo: '' };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: pageDecimal('be_qty', 1), memo: '' };
           TRS.items.push(data);
           trRender();
         }
@@ -172,7 +174,7 @@ async function transferPage(bar, grid) {
 
   $('tr_save').onclick = function() {
     if ($('tr_from').value === $('tr_to').value) { alert('调出/调入仓库相同'); return; }
-    const items = TRS.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x){ return { pid: x.pid, qty: x.qty, memo: x.memo }; });
+    const items = pageDocumentLines(TRS.items).map(({pid, qty, memo}) => ({pid, qty, memo}));
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/transfer', 'POST', { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
       wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman') ? $('tr_keyman').value : '', memo: $('tr_memo').value, items: items })

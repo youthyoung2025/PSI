@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次3: 销售报价单/销售退货单 易特式开单页 ================= */
 
 async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
@@ -26,16 +28,17 @@ async function beQuotePage(bar, grid) {
     '<label style="text-align:right;color:#555">客户</label><select id="qo_cust"><option value="">(未选择)</option>' +
     customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
     '<label style="text-align:right;color:#555">出库仓库</label><select id="be_wid">' + whOpts + '</select>' +
-    '<label style="text-align:right;color:#555">经手人</label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="qo_memo">' +
     '</div>' +
     entryForms.detail('qo');
 
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const cust = $('qo_cust').value;
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
@@ -59,12 +62,12 @@ async function beQuotePage(bar, grid) {
     };
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
-      dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th></tr>' +
-        hits.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td></tr>'; }).join('') +
+      dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
+        hits.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td></tr>'; }).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -72,18 +75,17 @@ async function beQuotePage(bar, grid) {
     } else alert('未找到产品: ' + kw);
   });
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
-  $('be_pick').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: false })); $('be_quick').value = 'force_all'; $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   // 简化: be_pick 直接展示全部
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>售价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + p.price_sale + '</td></tr>'; }).join('') +
+      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_sale };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_sale };
           QO_STATE.items.push(data);
           qoRender();
         }
@@ -100,11 +102,11 @@ async function beQuotePage(bar, grid) {
   }
 
   $('qo_save').onclick = function() {
-    const items = QO_STATE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
+    const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: $('qo_cust').value || '未选择',
       wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo') ? $('qo_memo').value : '', items: items })
-    .then(function(r) { $('qo_num').value = r.num; alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); })
+    .then(function(r) { $('qo_num').value = r.num; alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); })
     .catch(function(e) { alert(e.message); });
   };
   status('销售报价单 — 保存后在 报价查询 里可【转销售订单】');
@@ -136,16 +138,17 @@ async function saleReturnPage(bar, grid) {
     '<label style="text-align:right;color:#555">退货客户</label><select id="xt_partner"><option value="">(未选择)</option>' +
     customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
     '<label style="text-align:right;color:#555">退回仓库</label><select id="be_wid">' + whOpts + '</select>' +
-    '<label style="text-align:right;color:#555">经手人</label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo">' +
     '</div>' +
     entryForms.detail('xt');
 
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -163,7 +166,7 @@ async function saleReturnPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -173,14 +176,14 @@ async function saleReturnPage(bar, grid) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>售价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + p.price_sale + '</td></tr>'; }).join('') +
+      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_sale, memo: '' };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_sale, memo: '' };
           XT_STATE.items.push(data);
           xtRender();
         }
@@ -197,7 +200,7 @@ async function saleReturnPage(bar, grid) {
   }
 
   $('xt_save').onclick = function() {
-    const items = XT_STATE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
+    const items = pageDocumentLines(XT_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value || '未选择',
       wid: parseInt($('be_wid').value), items: items })

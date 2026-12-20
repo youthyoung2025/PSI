@@ -1,13 +1,16 @@
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """Exercise the mobile web session against the same databases as the desktop endpoints."""
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
+from conftest import TEST_PASSWORD
 from contextlib import closing
 from datetime import date
 from threading import Barrier
 
 
 def mobile(client, username="admin"):
-    response = client.post("/api/login", json=dict(username=username, password="admin"),
+    response = client.post("/api/login", json=dict(username=username, password=TEST_PASSWORD if username == "admin" else "admin"),
                            headers={"X-JXC-Client": "mobile-web"})
     token = response.json()["token"]
     assert token.startswith("mw.")
@@ -89,8 +92,14 @@ def test_requisition_routes_removed(app):
     assert 'req' not in client.get('/api/mobile/workspace').json()['rights']
     assert client.post('/api/mobile/requisitions',json={}).status_code == 403
     assert client.get('/api/mobile/options/req').status_code == 403
-    for path in ('/', '/m', '/static/mobile/app.js', '/static/mobile/business.js', '/static/dist/app.a8ef3ef6.js'):
-        text=client.get(path).text
+    home = client.get('/')
+    assert home.status_code == 200
+    bundles = re.findall(r'src="(/static/dist/app\.[0-9a-f]{8}\.js(?:\?v=[\w.-]+)?)"', home.text)
+    assert len(bundles) == 1
+    for path in ('/', '/m', '/static/mobile/app.js', '/static/mobile/business.js', bundles[0]):
+        response = home if path == '/' else client.get(path)
+        assert response.status_code == 200 and response.content, path
+        text = response.text
         for term in ('领料申请','移动领料角色','mobile/requisitions','mobileRolesPage','workshop-approve'):
             assert term not in text
 

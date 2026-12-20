@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= BOM查询 易特化(覆盖旧bomQueryPage) ================= */
 
 async function bomQueryPage(bar, grid) {
@@ -15,12 +16,12 @@ async function bomQueryPage(bar, grid) {
     if (!pid) { alert('请先在表格中点击选择一个有BOM的产品'); return; }
     const qty = prompt('齐套计算: 计划生产数量', '10');
     if (!qty) return;
-    api('/api/mrp?pid=' + pid + '&qty=' + parseFloat(qty)).then(function(rows) {
-      let h = '<h3>齐套计算 (计划生产 ' + qty + ')</h3><table><tr><th>编码</th><th>材料</th><th>需求量</th><th>当前库存</th><th>缺口</th></tr>';
+    api('/api/mrp?pid=' + pid + '&qty=' + jxcUI.num(jxcAmount.check(qty))).then(function(rows) {
+      let h = '<h3>齐套计算 (计划生产 ' + jxcUI.num(qty) + ')</h3><table><tr><th>编码</th><th>材料</th><th>需求量</th><th>当前库存</th><th>缺口</th></tr>';
       rows.forEach(function(x) {
-        h += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + x.need + '</td>' +
-          '<td style="text-align:right">' + x.stock + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + x.short + '</td></tr>';
+        h += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
+          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
+          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td></tr>';
       });
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
       h += '</table><div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">' + (short_n ? '缺料 ' + short_n + ' 项, 不能齐套!' : '材料齐套, 可安排生产') + '</div>';
@@ -34,7 +35,7 @@ async function bomQueryPage(bar, grid) {
     api('/api/bom_reverse?kw=' + encodeURIComponent(kw)).then(function(rows) {
       let h = '<h3>逆向查询: 使用 "' + esc(kw) + '" 的产品</h3><table><tr><th>产品编码</th><th>产品名称</th><th>材料编码</th><th>材料名称</th><th>单件用量</th></tr>';
       rows.forEach(function(r) {
-        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td style="text-align:right">' + r.qty + '</td></tr>';
+        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td></tr>';
       });
       h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
@@ -57,8 +58,8 @@ async function bomQueryPage(bar, grid) {
       const sel = (window._bq_sel && window._bq_sel.id === r.id) ? ' style="background:#dceafa"' : '';
       h += '<tr data-pid="' + r.id + '" data-code="' + esc(r.code) + '" data-name="' + esc(r.name) + '"' + sel + '><td style="text-align:center">' + ((window._bq_sel && window._bq_sel.id === r.id) ? '▶' : '') + '</td>';
       cols.forEach(function(c2) {
-        const v = (c2[0] === 'bomcost') ? Number(r.bomcost).toFixed(2) : r[c2[0]];
-        h += '<td' + (c2[2] === 'r' || typeof v === 'number' ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        const v = (c2[0] === 'bomcost') ? jxcUI.num(r.bomcost) : r[c2[0]];
+        h += '<td' + (c2[2] === 'r' || typeof v === 'number' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       });
       h += '</tr>';
     });
@@ -77,13 +78,12 @@ async function bomQueryPage(bar, grid) {
     const rows = await api('/api/bom_cost/' + pid);
     $('bq_det_title').textContent = 'BOM明细: ' + pname + ' (材料 ' + rows.length + ' 种)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>颜色</th><th>品牌</th><th>数量</th><th>成本单价</th><th>金额</th></tr>';
-    let ta = 0;
+    const ta = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r) {
       h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td>' + esc(r.color) + '</td><td>' + esc(r.brand) + '</td>' +
-        '<td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.costprice + '</td><td style="text-align:right">' + r.amount.toFixed(2) + '</td></tr>';
-      ta += r.amount;
+        '<td style="text-align:right">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.costprice) + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td></tr>';
     });
-    h += '</table><div style="text-align:right;padding:6px;font-weight:bold">合计: ' + ta.toFixed(2) + '</div>';
+    h += '</table><div style="text-align:right;padding:6px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     $('bq_detail').innerHTML = h;
   }
 }

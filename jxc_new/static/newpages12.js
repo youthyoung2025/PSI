@@ -1,4 +1,53 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 易特化 (采购入库单/销售出库单) ================= */
+
+// 每个表单仅索引一次库存，切换仓库直接取对应的商品余额。
+function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = null) {
+  const input = $('be_quick');
+  const warehouse = $(warehouseId);
+  const byId = new Map(products.map(p => [p.id, p]));
+  const byWarehouse = new Map();
+  const empty = new Map();
+  const list = document.createElement('datalist');
+  list.id = 'be_prod_dl';
+  document.getElementById(list.id)?.remove();
+  input.insertAdjacentElement('afterend', list);
+  input.setAttribute('list', list.id);
+  input.dataset.stockHints = '1';
+  let loaded = false;
+
+  function stock() { return byWarehouse.get(Number(warehouse.value)) || empty; }
+  function quantity(pid) { return loaded ? jxcUI.num(stock().get(pid)) : '—'; }
+  function refresh() {
+    if (!input.isConnected) return;
+    const quantities = stock();
+    list.innerHTML = products.map(p => {
+      const hint = loaded ? ' 库存 ' + jxcUI.num(quantities.get(p.id)) : '';
+      return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
+        esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
+    }).join('');
+  }
+  function index(rows) {
+    if (!input.isConnected || !Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!byWarehouse.has(row.wid)) byWarehouse.set(row.wid, new Map());
+      byWarehouse.get(row.wid).set(row.pid, row.qty);
+    }
+    loaded = true;
+    refresh();
+  }
+  warehouse.addEventListener('change', refresh);
+  if (initialRows) index(initialRows);
+  else {
+    refresh();
+    // 无库存权限或查询失败时仍可选品，不把未知库存显示成零。
+    if (ME && (ME.is_admin || ME.perms?.stock !== false)) {
+      apiGet('/api/stock').then(index).catch(() => {});
+    }
+  }
+  return {byId, stock, quantity, refresh};
+}
 
 const BE_CFG = {
   purchase: { title: '采购入库单', api: '/api/purchase', partner: '供应商', partnerSrc: 'suppliers',
@@ -52,14 +101,14 @@ async function billEntryPage(kind, bar, grid) {
     '<label style="text-align:right;color:#555">手机</label><input id="be_mobile">' +
     '<label style="text-align:right;color:#555">开票类型</label><select id="be_invtype"><option>未开票</option><option>已开票</option></select>' +
     '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
-    '<label style="text-align:right;color:#555">经手人</label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">付款账户</label><select id="be_account">' + acctOpts + '</select>' +
     '<label style="text-align:right;color:#555">交易类型</label><select id="be_dealtype"><option>现结</option><option>赊账</option></select>' +
     '</div>' +
     '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:8px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<span style="color:#555">可输入产品编号、条码、名称、规格或拼音码查询</span>' +
     '<input id="be_quick" placeholder="编号/条码/名称/拼音码" style="width:200px">' +
-    '<label style="color:#555">数量:</label><input id="be_qty" type="number" value="1" style="width:60px">' +
+    '<label style="color:#555">数量:</label><input id="be_qty" type="number" step="any" value="1" style="width:105px">' +
     '<button class="btn green" id="be_addq">回车添加</button>' +
     '<button class="btn green" id="be_addrow">添加空白行</button>' +
     '<button class="btn" id="be_pick">选择产品明细</button></div>' +
@@ -77,17 +126,19 @@ async function billEntryPage(kind, bar, grid) {
     '</div>';
 
   // 供应商选择 → 自动带联系人/手机
+  const partnerByName = new Map(partners.map(p => [p.name, p]));
   $('be_partner').onchange = function() {
-    const p = partners.find(function(x){ return x.name === $('be_partner').value; });
+    const p = partnerByName.get($('be_partner').value);
     if (p) { $('be_contact').value = p.person || ''; $('be_mobile').value = p.mobile || ''; }
   };
 
   // 快速录入: 回车搜索
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1 ||
@@ -143,19 +194,20 @@ async function billEntryPage(kind, bar, grid) {
     $('be_mobile').value = head.mobile || '';
     $('be_invtype').value = head.invoice_type || '未开票';
     $('be_wid').value = head.wid;
+    hints.refresh();
     $('be_keyman').value = head.keyman || '';
     $('be_account').value = head.pay_account || '';
     $('be_dealtype').value = head.deal_type || '现结';
-    $('be_paid').value = head.paid || 0;
-    $('be_freight').value = head.freight || 0;
-    $('be_misc').value = head.misc_fee || 0;
-    $('be_disc').value = head.discount || 0;
+    $('be_paid').value = jxcUI.num(jxcAmount.check(head.paid));
+    $('be_freight').value = jxcUI.num(jxcAmount.check(head.freight));
+    $('be_misc').value = jxcUI.num(jxcAmount.check(head.misc_fee));
+    $('be_disc').value = jxcUI.num(jxcAmount.check(head.discount));
     $('be_memo').value = head.memo || '';
     $('be_audit_badge').textContent = head.audit || '待审核';
     BE.items = items.map(function(it) {
       return { pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit || '', spec: it.spec || '',
                color: it.color || '', brand: it.brand || '', qty: it.qty,
-               price: it.price, memo: it.memo || '' };
+               price: it.price, discont: it.discont ?? 100, memo: it.memo || '' };
     });
     updateMode();
     beRender();
@@ -176,14 +228,14 @@ async function billEntryPage(kind, bar, grid) {
     d2.innerHTML = '<h3>选择产品 (' + list.length + ' 个匹配)</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选择</th><th>编号</th><th>名称</th><th>规格</th><th>' + cfg.priceLabel + '</th></tr>' +
       list.map(function(p) {
         return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
-          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + p.price_sale + '</td></tr>';
+          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>';
       }).join('') + '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>';
     dlgOpen(d2.innerHTML);
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
-        if (p) { beAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1)); }
+        if (p) { beAddItem(p, pageDecimal('be_qty', 1)); }
       };
     });
   }
@@ -201,48 +253,51 @@ async function billEntryPage(kind, bar, grid) {
         '<td><input value="' + esc(it.spec) + '" style="width:60px" onchange="BE.items[' + i + '].spec=this.value"></td>' +
         '<td><input value="' + esc(it.color) + '" style="width:50px" onchange="BE.items[' + i + '].color=this.value"></td>' +
         '<td><input value="' + esc(it.brand) + '" style="width:60px" onchange="BE.items[' + i + '].brand=this.value"></td>' +
-        '<td><input type="number" step="any" value="' + it.qty + '" style="width:70px" onchange="BE.items[' + i + '].qty=parseFloat(this.value||0);beRender()"></td>' +
-        '<td><input type="number" step="any" value="' + it.price + '" style="width:70px" onchange="BE.items[' + i + '].price=parseFloat(this.value||0);beRender()"></td>' +
-        '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+        '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,BE.items[' + i + '],beTotals)"></td>' +
+        '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,BE.items[' + i + '],beTotals)"></td>' +
+        '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
         '<td><input value="' + esc(it.memo) + '" style="width:80px" onchange="BE.items[' + i + '].memo=this.value"></td>' +
         '<td><button class="btn red" style="padding:1px 6px" onclick="BE.items.splice(' + i + ',1);beRender()">删</button></td></tr>';
     });
     window.BE = BE;
     box.innerHTML = h + '</table>';
-    let tq = 0, ta = 0;
-    BE.items.forEach(function(it){ tq += it.qty || 0; ta += (it.qty || 0) * (it.price || 0); });
-    $('be_tqty').textContent = tq.toFixed(0);
-    $('be_tamt').textContent = ta.toFixed(2);
-    const payable = ta + parseFloat($('be_freight') ? $('be_freight').value || 0 : 0) + parseFloat($('be_misc') ? $('be_misc').value || 0 : 0) - parseFloat($('be_disc') ? $('be_disc').value || 0 : 0);
-    $('be_payable').value = payable.toFixed(2);
-    ['be_freight', 'be_misc', 'be_disc'].forEach(function(id2) {
-      const e = $(id2);
-      if (e && !e._hook) { e._hook = 1; e.onchange = beRender; }
-    });
+    beTotals();
   }
+
+  window.beTotals = beTotals;
+  function beTotals() {
+    const items = BE.items.filter(x => x.pid);
+    $('be_tqty').textContent = jxcUI.preview(() => jxcUI.num(jxcAmount.sumText(items.map(it => jxcAmount.check(it.qty)))));
+    const total = () => jxcUI.sum(items, pageLineTotal);
+    $('be_tamt').textContent = jxcUI.preview(() => jxcUI.money(total()));
+    $('be_payable').value = jxcUI.preview(() => jxcUI.money(jxcAmount.net(
+      total(), pageDecimal('be_freight'), pageDecimal('be_misc'), pageDecimal('be_disc'))));
+  }
+  for (const id of ['be_freight', 'be_misc', 'be_disc']) $(id).oninput = beTotals;
 
   function beCollect() {
     return {
       mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择', wid: parseInt($('be_wid').value),
       keyman: $('be_keyman').value, paytype: $('be_dealtype').value === '赊账' ? '挂账' : $('be_way') ? '现金' : '现金',
-      paid: parseFloat($('be_paid').value || 0), memo: $('be_memo').value,
+      paid: pageDecimal('be_paid'), memo: $('be_memo').value,
       custom_num: $('be_custom').value, pay_date: $('be_paydate').value,
       invoice_type: $('be_invtype').value, deal_type: $('be_dealtype').value,
       contact: $('be_contact').value, mobile: $('be_mobile').value, pay_account: $('be_account').value,
-      freight: parseFloat($('be_freight').value || 0), misc_fee: parseFloat($('be_misc').value || 0),
-      discount: parseFloat($('be_disc').value || 0),
-      items: BE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x) {
-        return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo };
+      freight: pageDecimal('be_freight'), misc_fee: pageDecimal('be_misc'),
+      discount: pageDecimal('be_disc'),
+      items: pageDocumentLines(BE.items).map(function(x) {
+        return { pid: x.pid, qty: x.qty, price: x.price, discont:x.discont ?? 100, memo: x.memo };
       })
     };
   }
 
   function beSave() {
     const body = beCollect();
+    jxcAmount.net(jxcUI.sum(body.items, pageLineTotal), body.freight, body.misc_fee, body.discount);
     if (!body.items.length) { alert('没有有效明细行'); return; }
     const req = (BE.mode === 'edit') ? api(cfg.api + '/' + BE.num, 'PUT', body) : api(cfg.api, 'POST', body);
     req.then(function(r) {
-      alert('已保存!\n单号: ' + r.num + '\n金额: ' + r.total);
+      alert('已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total));
       if (BE.mode !== 'edit') { BE.num = r.num; $('be_num').value = r.num; }
       BE.mode = 'edit';
       if (BE.bills.indexOf(BE.num) === -1) BE.bills.push(BE.num);

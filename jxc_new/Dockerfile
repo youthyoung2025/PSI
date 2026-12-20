@@ -1,6 +1,7 @@
+# Modified in PSI 2.8.0-local (2026-12-16). See CHANGELOG.md.
 # ---------- jxc_new 进销存系统 Dockerfile ----------
 FROM python:3.11-slim
-ARG VERSION=dev
+ARG VERSION=2.9.1
 ENV JXC_VERSION=${VERSION}
 
 ENV PYTHONUNBUFFERED=1 \
@@ -36,6 +37,6 @@ ENV JXC_DB_DSN="" \
 
 EXPOSE 8899
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:${PORT}/api/engine || exit 1
+  CMD curl -fsS http://127.0.0.1:${PORT}/api/health || exit 1
 
 ENTRYPOINT ["/app/jxc_new/docker/entrypoint.sh"]

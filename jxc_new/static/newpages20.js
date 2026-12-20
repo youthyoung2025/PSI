@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次5: 财务页易特化(日期筛选/期间参数) 覆盖旧版 ================= */
 
 async function _legacy_financeFlowPage_unused(kind, bar, grid) {
@@ -24,12 +25,12 @@ async function _legacy_financeFlowPage_unused(kind, bar, grid) {
       let h = '<table><tr><th>日期</th><th>单号</th><th>类型</th><th>' + info[1] + '</th><th>借方(增加)</th><th>贷方(减少)</th><th>余额</th><th>操作员</th></tr>';
       r.rows.forEach(function(x) {
         h += '<tr><td>' + esc(x.mdate) + '</td><td>' + esc(x.num) + '</td><td>' + esc(x.billtype) + '</td><td>' + esc(x.partner) + '</td>' +
-          '<td style="text-align:right">' + (x.debit ? x.debit : '') + '</td>' +
-          '<td style="text-align:right">' + (x.credit ? x.credit : '') + '</td>' +
-          '<td style="text-align:right;font-weight:bold">' + x.balance + '</td><td>' + esc(x.operator) + '</td></tr>';
+          '<td style="text-align:right">' + (x.debit ? jxcUI.money(x.debit) : '') + '</td>' +
+          '<td style="text-align:right">' + (x.credit ? jxcUI.money(x.credit) : '') + '</td>' +
+          '<td style="text-align:right;font-weight:bold">' + jxcUI.money(x.balance) + '</td><td>' + esc(x.operator) + '</td></tr>';
       });
       grid.innerHTML = h + '</table>' + (r.rows.length ? '' : '<div style="padding:10px;color:#888">该期间无往来记录</div>');
-      status('期间余额: ' + r.final_balance + ' (单据 ' + r.rows.length + ' 笔)');
+      status('期间余额: ' + jxcUI.money(r.final_balance) + ' (单据 ' + r.rows.length + ' 笔)');
     }).catch(function(e) { alert(e.message); });
   }
 }
@@ -49,9 +50,9 @@ async function _legacy_financeSummaryPage_unused(kind, title, bar, grid) {
     const rows = await api('/api/finance/summary?kind=' + kind + '&d1=' + d1 + '&d2=' + d2);
     let h = '<table><tr><th>' + info[0] + '</th><th>期间发生额</th><th>期间已收/付</th><th>余额(' + info[1] + '欠款为正)</th></tr>';
     rows.forEach(function(r) {
-      h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + r.total_bills + '</td>' +
-        '<td style="text-align:right">' + r.paid + '</td>' +
-        '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + r.balance + '</td></tr>';
+      h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + jxcUI.money(r.total_bills) + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(r.paid) + '</td>' +
+        '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + jxcUI.money(r.balance) + '</td></tr>';
     });
     grid.innerHTML = h + '</table>';
     status('共 ' + rows.length + ' 个' + info[0]);

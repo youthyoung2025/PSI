@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次2: 报价单/客户协议价/材料领用计划/委外加工 ================= */
 
 /* 委外类型并入 misc 体系 */
@@ -44,11 +45,11 @@ async function quotePage(bar, grid) {
     }
   }); };
   $('save_bill').onclick = function() {
-    const items = QO_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(QO_ITEMS);
     if (!items.length) { alert('无有效明细'); return; }
     api('/api/quote', 'POST', { mdate: $('b_date').value, customer: $('b_customer').value.trim() || '未指定',
       wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, memo: $('b_memo').value, items: items })
-    .then(function(r) { alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav('quote'); })
+    .then(function(r) { alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); nav('quote'); })
     .catch(function(e) { alert(e.message); });
   };
   loadQoList();
@@ -60,17 +61,15 @@ function renderQo() {
   QO_ITEMS.forEach(function(it, i) {
     h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="QO_ITEMS[' + i + '].pcode=this.value"></td>' +
       '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="QO_ITEMS[' + i + '].pname=this.value"></td>' +
-      '<td><input type="number" step="any" value="' + it.qty + '" onchange="QO_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcQo()"></td>' +
-      '<td><input type="number" step="any" value="' + it.price + '" onchange="QO_ITEMS[' + i + '].price=parseFloat(this.value||0);calcQo()"></td>' +
-      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,QO_ITEMS[' + i + '],calcQo)"></td>' +
+      '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,QO_ITEMS[' + i + '],calcQo)"></td>' +
+      '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" onclick="QO_ITEMS.splice(' + i + ',1);renderQo()">删</button></td></tr>';
   });
   box.innerHTML = h + '</table>'; calcQo();
 }
 function calcQo() {
-  let t = 0;
-  QO_ITEMS.forEach(function(it){ t += it.qty * it.price; });
-  $('b_total').textContent = t.toFixed(2);
+  $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(QO_ITEMS, pageLineTotal)));
 }
 async function loadQoList() {
   const rows = await api('/api/quote');
@@ -82,7 +81,7 @@ async function loadQoList() {
       (r.status === '待下单' ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转销售订单</button> ' : '') +
       '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td>' +
-      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-to]').forEach(function(b) {
@@ -115,11 +114,11 @@ async function custPricePage(bar, grid) {
     '<div style="margin-top:10px"><label style="font-size:13px">查看客户</label><select id="cp_view"><option value="">全部</option>' + custOpts + '</select></div>' +
     '<div id="cp_list" style="margin-top:10px"></div></div>';
   apiGet('/api/products').then(function(rows) {
-    $('cp_pid').innerHTML = rows.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + ' (售价' + r.price_sale + ')</option>'; }).join('');
+    $('cp_pid').innerHTML = rows.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + ' (售价' + jxcUI.num(r.price_sale) + ')</option>'; }).join('');
   });
   $('cp_save').onclick = function() {
     if (!$('cp_cust').value) { alert('请选择客户'); return; }
-    api('/api/custprice', 'POST', { customer: $('cp_cust').value, pid: parseInt($('cp_pid').value), price: parseFloat($('cp_price').value || 0) })
+    api('/api/custprice', 'POST', { customer: $('cp_cust').value, pid: parseInt($('cp_pid').value), price: pageDecimal('cp_price') })
       .then(function(){ loadCpList(); }).catch(function(e){ alert(e.message); });
   };
   $('cp_view').onchange = loadCpList;
@@ -133,7 +132,7 @@ async function loadCpList() {
   let h = '<table><tr><th>客户</th><th>编码</th><th>商品</th><th>协议价</th><th>删除</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' + esc(r.customer) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td>' +
-      '<td style="text-align:right">' + r.price + '</td>' +
+      '<td style="text-align:right">' + jxcUI.num(r.price) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" data-cid="' + r.id + '">删</button></td></tr>';
   });
   el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无协议价</div>');
@@ -172,7 +171,7 @@ async function matplanPage(bar, grid) {
     if (!$('b_date').value || !(Number($('mp_qty').value) > 0)) return alert('请核对计划日期和生产数量');
     this.disabled = true;
     api('/api/matplan', 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value),
-      pid: parseInt($('mp_pid').value), qty: parseFloat($('mp_qty').value || 1), memo: $('mp_memo').value })
+      pid: parseInt($('mp_pid').value), qty: pageDecimal('mp_qty', 1), memo: $('mp_memo').value })
     .then(function(r) { alert('领料计划已生成!\n单号: ' + r.num + '\n材料: ' + r.materials + ' 种'); loadMplList(); })
     .catch(function(e) { alert(e.message); }).finally(()=>{this.disabled=false;});
   };
@@ -190,7 +189,7 @@ async function loadMplList() {
       (r.status === '待领料' ? (issue.create ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' : '') +
         '<button class="btn red" data-del="' + esc(r.num) + '">删除</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pname || String(r.pid)) + '</td><td>' + esc(r.warehouse) + '</td>' +
-      '<td style="text-align:right">' + r.plan_qty + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.num(r.plan_qty) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-view]').forEach(function(b) {
@@ -202,14 +201,14 @@ async function showMaterialPlan(num, reload) {
       const url = '/api/matplan/' + encodeURIComponent(num);
       try {
         const d = await api(url);
-        const fmt = n => Number(Number(n || 0).toFixed(6));
+        const fmt = jxcUI.num;
         const lines = d.items.map(it => `<tr><td>${esc(it.pname)} ${esc(it.unit || '')}</td>
-          ${[it.qty,it.stock_qty,Math.max(0,it.qty-it.stock_qty),it.issued,it.returned,it.net,it.expected,it.variance].map(n=>`<td style="text-align:right">${fmt(n)}</td>`).join('')}
-          <td style="text-align:right">${it.amount.toFixed(2)}</td></tr>`).join('');
+          ${[it.qty,it.stock_qty,Math.max(0,jxcAmount.moneySum(it.qty,-it.stock_qty)),it.issued,it.returned,it.net,it.expected,it.variance].map(n=>`<td style="text-align:right">${fmt(n)}</td>`).join('')}
+          <td style="text-align:right">${jxcUI.money(it.amount)}</td></tr>`).join('');
         const docs = d.documents.map(doc=>`<tr><td>${esc(doc.kind)}</td><td>${esc(doc.num)}</td><td>${esc(doc.audit)}</td></tr>`).join('');
         dlgOpen(`<div style="max-width:85vw;overflow:auto">
           <h3>领料计划 ${esc(d.head.num)}</h3>
-          <p style="margin:12px 0">${esc(d.head.status)} · 成品入库 ${fmt(d.received)} / ${fmt(d.head.plan_qty)} · 净领料估算金额 ¥${d.items.reduce((sum,it)=>sum+it.amount,0).toFixed(2)}</p>
+          <p style="margin:12px 0">${esc(d.head.status)} · 成品入库 ${fmt(d.received)} / ${fmt(d.head.plan_qty)} · 净领料估算金额 ¥${jxcUI.money(jxcAmount.sumText(d.items.map(it => it.amount)))}</p>
           <table style="white-space:nowrap"><tr><th>材料</th><th>计划用量</th><th>建单库存</th><th>建单缺口</th><th>已领</th><th>已退</th><th>净领</th><th>理论用量</th><th>差异</th><th>估算金额</th></tr>${lines}</table>
           <p style="margin:12px 0 16px;color:#526275">理论用量按已入库数量折算。差异为净领减理论用量，金额按领料均价估算。</p>
           ${docs ? `<table><tr><th>关联业务</th><th>单号</th><th>状态</th></tr>${docs}</table>` : '<p>暂无关联单据</p>'}

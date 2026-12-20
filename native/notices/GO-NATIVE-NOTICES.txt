@@ -1,0 +1,24 @@
+Native Go runtime components
+
+The native library is built with Go 1.27.5 for linux/amd64 or
+windows/amd64. Go source code and the Go runtime are distributed under
+the terms reproduced in GO-LICENSE.txt. See also GO-PATENTS.txt.
+Copyright 2009 The Go Authors.
+https://go.dev/
+
+The Windows target uses the MinGW-w64 12.0.0 C runtime and the GCC 14.2
+cross-toolchain from Debian Trixie. MinGW-w64-12-COPYRIGHT.txt contains
+the original notices, disclaimers and license texts, including those of
+the C runtime and winpthreads. GCC runtime terms can be found in
+GCC-14-COPYRIGHT.txt, GPL-3.0.txt and
+GCC-Runtime-Library-Exception-3.1.txt. Package-wide notices also cover
+some components outside the native library.
+https://www.mingw-w64.org/
+https://gcc.gnu.org/
+
+SQLite extension interfaces are defined by SQLite 3.46.1's sqlite3.h
+and sqlite3ext.h. The authors of both header files disclaim copyright.
+The loadable extension obtains its SQLite API from the host connection.
+https://www.sqlite.org/
+
+The compiler tools are used only at build time.

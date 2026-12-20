@@ -1,0 +1,169 @@
+"""跨引擎报表验收。比较查询数量与业务结果，避免依赖主机负载的耗时断言。"""
+from contextlib import closing
+from datetime import date
+from pathlib import Path
+import sys
+
+import openpyxl
+import pytest
+
+
+def get(client, endpoint):
+    result = client.get('/api/' + endpoint)
+    assert result.is_success, result.text
+    return result.json()
+
+
+def put(client, endpoint, **data):
+    result = client.post('/api/' + endpoint, json=data)
+    assert result.is_success, result.text
+    return result.json()
+
+
+def test_period_report_boundaries_and_single_statement(app):
+    client, server = app
+    # A 有 10 件导入期初，没有对应流水。B 的结存为 2+4-1+3。
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO stock(pid,wid,qty,price,cost) VALUES (2,1,8,1,1)")
+        c.executemany("INSERT INTO stock_moves(pid,wid,mdate,direction,qty,btype) VALUES(2,1,?,?,?,'测试')", [
+            ('2024-12-31', 1, 2), ('2025-01-01', 1, 4), ('2025-01-31 23:59:59', -1, 1), ('2025-02-01', 1, 3)])
+        c.commit()
+        statements = []
+        class Counter:
+            def execute(self, sql, params=()):
+                statements.append(sql)
+                return c.execute(sql, params)
+        a, b = server.inventory_reports.period(Counter(), '2025-01-01', '2025-01-31')
+        assert len(statements) == 1
+        assert a['begin'] == a['end'] == 10
+        assert [b[k] for k in ('begin','inq','outq','end')] == [2, 4, 1, 5]
+        assert server.inventory_reports.period(c)[1]['begin'] == 0
+        assert server.inventory_reports.period(c, '', '2025-01-31')[1]['end'] == 5
+        assert server.inventory_reports.period(c, '2025-02-01')[1]['begin'] == 5
+        changed = get(client, 'report2/inout_summary?d1=2025-01-01&d2=2025-01-31')['rows']
+        assert (changed[0]['in_qty'], changed[0]['out_qty']) == (4, 1)
+        assert c.execute('SELECT COUNT(*) FROM stock_moves_daily').fetchone()[0] == 0
+    assert client.get('/api/report2/shoufacun?d1=2025-02-01&d2=2025-01-01').status_code == 400
+
+
+@pytest.mark.parametrize('method', ['fifo', 'moving'])
+def test_opening_inventory_and_cost_views(app, method):
+    client, _ = app
+    put(client, 'cost_method', method=method)
+    pid = put(client, 'products', code='X', name='X', sort='办公用品', pym='x', unit='件',
+              init_wid=1, init_qty=10, init_price=10)['id']
+    put(client,'purchase',supplier='S',wid=1,mdate=date.today().isoformat(),items=[dict(pid=pid,qty=10,price=20)])
+    for path, field in [('stock','total'), ('stock2','amount'), ('report/inventory_summary','amount')]:
+        row = next(r for r in get(client,path) if r['code']=='X')
+        assert row[field] == 300 and row['qty'] == 20
+    assert get(client,'cost/valuation')['total'] == get(client,'dashboard2')['stock_value'] == 300
+    assert client.post('/api/cost_method',json={'method':'other'}).status_code == 400
+
+
+def test_mrp_single_snapshot(app):
+    client, _ = app
+    assert get(client, 'mrp') == []
+    put(client, 'bom', pid=2, mid=1, qty=3)
+    row, = get(client, 'mrp?pid=2&qty=5')
+    assert (row['need'], row['stock'], row['short']) == (15, 10, 5)
+    row, = get(client, 'mrp?pid=1&qty=2')
+    assert (row['need'], row['stock'], row['short']) == (2, 10, 0)
+    for n in (3,4):
+        put(client, 'porder/sale', partner='C', wid=1, mdate=date.today().isoformat(), items=[dict(pid=2,qty=n,price=8)])
+    row, = get(client, 'mrp')
+    assert row['need'] == 21 and row['short'] == 11
+    assert row['src'].count('销售订单') == 2
+
+
+def test_async_headers_match_data(app, monkeypatch, tmp_path):
+    client, server = app
+    tasks = server._backup_tasks
+    monkeypatch.setitem(sys.modules,'server',server)
+    monkeypatch.setattr(tasks,'EXPORT_DIR',str(tmp_path))
+    put(client,'purchase',supplier='S',wid=1,mdate=date.today().isoformat(),items=[dict(pid=2,qty=3,price=20)])
+    exported = tasks.export_excel('report2:shoufacun')
+    path = Path(exported['file'])
+    book = openpyxl.load_workbook(path, read_only=True)
+    try:
+        header, a, b = list(book.active.values)
+        assert b[header.index('编码')] == 'B'
+        assert b[header.index('本期收入')] == b[header.index('期末结存')] == 3
+        assert a[header.index('期初')] == 10
+    finally:
+        book.close()
+
+
+def test_assets_cache_and_private_api(app):
+    client, _ = app
+    assert 'no-store' in client.get('/api/products').headers['cache-control']
+    js = client.get('/static/mobile/app.js?v=271',headers={'accept-encoding':'gzip'})
+    assert 'public' in js.headers['cache-control'] and js.headers.get('content-encoding') == 'gzip'
+    assert 'no-store' in client.get('/').headers['cache-control']
+
+
+def test_old_pg_single_precision_cost_is_upgraded(app):
+    _, server = app
+    with closing(server.db()) as c:
+        if c._is_pg:
+            c.execute('ALTER TABLE stock ALTER COLUMN cost TYPE FLOAT4')
+            c.execute('ALTER TABLE sale_items ALTER COLUMN cost TYPE FLOAT4')
+        c.execute('UPDATE stock SET cost=9.75 WHERE pid=1')
+        c.execute('DELETE FROM schema_migrations WHERE version=29')
+        c.commit()
+    assert server.migrations.apply_all() == [29]
+    with closing(server.db()) as c:
+        assert c.execute('SELECT cost FROM stock WHERE pid=1').fetchone()[0] == 9.75
+        if c._is_pg:
+            for table in ('stock','sale_items'):
+                assert c.execute("SELECT data_type FROM information_schema.columns WHERE table_name=? AND column_name='cost'",
+                                 (table,)).fetchone()[0] == 'double precision'
+
+
+def test_order_and_quote_reports(app):
+    client, _ = app
+    params = dict(wid=1, mdate=date.today().isoformat(), items=[dict(pid=2,qty=4,price=7)])
+    for route, partner, report in [('porder/purchase', {'partner':'S'}, 'purchase_order'),
+                                   ('porder/sale', {'partner':'C'}, 'sale_order'),
+                                   ('quote', {'customer':'C'}, 'sale_quote')]:
+        num = put(client, route, **params, **partner)['num']
+        data = get(client, 'report2/' + report)
+        assert len(data['rows']) == 1
+        assert data['rows'][0]['单号'] == num and data['rows'][0]['金额'] == 28
+        assert client.get('/api/export/' + report).is_success
+        assert get(client, 'report2/' + report + '?d2=1999-01-01')['rows'] == []
+        assert get(client, 'report2/' + report + '?d1=2099-12-31')['rows'] == []
+
+
+def test_transfer_one_row_and_warehouse_names(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO warehouses(name) VALUES ('Second')")
+        c.commit()
+    today = date.today().isoformat()
+    put(client,'purchase',supplier='S',wid=1,mdate=today,items=[dict(pid=2,qty=5,price=10)])
+    put(client,'transfer',mdate=today,wid_from=1,wid_to=2,items=[dict(pid=2,qty=3)])
+    row, = get(client, f'report2/diaobo?d1={today}&d2={today}')['rows']
+    assert (row['from_warehouse'], row['to_warehouse'], row['qty']) == ('总仓库','Second',3)
+    assert get(client, 'report2/diaobo?d2=1999-01-01')['rows'] == []
+    assert client.get('/api/report2/diaobo?d2=1999-01-01&d1=2001-01-01').status_code == 400
+
+
+def test_sync_export_without_redis(app, monkeypatch, tmp_path):
+    from io import BytesIO
+    client, server = app
+    monkeypatch.setitem(sys.modules,'server',server)
+    monkeypatch.setattr(server._backup_tasks,'EXPORT_DIR',str(tmp_path))
+    job = put(client, 'jobs/export', kind='report2:shoufacun')
+    assert job['mode'] == 'sync' and 'file' not in job['result']
+    uri = 'jobs/' + job['job_id']
+    assert get(client,uri)['status'] == 'finished'
+    data = client.get('/api/' + uri + '/download')
+    assert data.is_success
+    wb = openpyxl.load_workbook(BytesIO(data.content),read_only=True)
+    try:
+        header, a, _ = list(wb.active.values)
+        assert a[header.index('期初')] == 10
+    finally:
+        wb.close()
+    assert client.post('/api/jobs/export',json={'kind':'report2:missing'}).status_code == 400
+    assert client.get('/api/jobs/sync-missing/download').status_code == 404

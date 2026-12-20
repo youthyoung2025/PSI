@@ -1,3 +1,6 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local. Shared desktop paging in vue_stock.js. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 单据查询通用 Element Plus 组件 (覆盖 q2Page, 覆盖全部 q_* 查询页) ================= */
 const __VUE_Q_TPL = `
 <div class="vp-wrap query-page">
@@ -16,10 +19,8 @@ const __VUE_Q_TPL = `
   <div class="vp-toolbar list-filters">
     <el-input v-model="keyword" clearable :prefix-icon="icons.Search" @keyup.enter="load"
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
-    <el-select v-if="cfg.partnerField" v-model="partner" filterable clearable class="filter-party"
-      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load">
-        <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/>
-    </el-select>
+    <el-select-v2 v-if="cfg.partnerField" v-model="partner" filterable clearable class="filter-party" :options="partners"
+      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load"/>
     <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号 · 不限日期':'待审核 · 不限日期'}}</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
@@ -34,11 +35,11 @@ const __VUE_Q_TPL = `
     </div>
   </div>
   <div class="vp-table" :class="{'issue-table':cfgKey==='q_prod_out'}" v-loading="loading">
-    <el-table :data="filtered" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
+    <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的单据</div></template>
-      <el-table-column v-if="cfgKey!=='q_prod_out'" type="index" label="#" width="48" align="center" fixed="left"/>
+      <el-table-column v-if="cfgKey!=='q_prod_out'" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
       <el-table-column v-for="c in cfg.cols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
-        :align="c[2]==='r'?'right':'left'" sortable :fixed="c[0]==='num'?'left':false">
+        :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num'?'left':false">
         <template #default="{row}">
           <span v-if="(c[0]==='audit'||c[0]==='status') && row[c[0]]" class="state-label" :class="{complete:String(row[c[0]]).startsWith('已'),progress:row[c[0]]==='审批中'}">{{row[c[0]]}}</span>
           <span v-else :class="{'numeric-value':c[0]==='total'||c[0]==='amount','ref-no':c[0]==='num'}">{{fmt(row,c[0])}}</span>
@@ -65,6 +66,7 @@ const __VUE_Q_TPL = `
       </el-table-column>
     </el-table>
   </div>
+  ${JXC_LIST_FOOT}
 </div>
 
 <el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" width="720px">
@@ -74,11 +76,12 @@ const __VUE_Q_TPL = `
   <el-table v-if="curItems.length" :data="curItems" size="small" border style="margin-top:10px" max-height="320">
     <el-table-column prop="pcode" label="编码" width="110"/>
     <el-table-column prop="pname" label="名称" min-width="140"/>
-    <el-table-column prop="qty" label="数量" width="80" align="right"/>
-    <el-table-column prop="price" label="单价" width="90" align="right"/>
-    <el-table-column prop="total" label="金额" width="100" align="right"/>
+    <el-table-column prop="qty" label="数量" width="135" align="right" :formatter="$decimal.column"/>
+    <el-table-column prop="price" label="单价" width="135" align="right" :formatter="$decimal.column"/>
+    <el-table-column prop="total" label="金额" width="135" align="right" :formatter="$decimal.column"/>
     <el-table-column prop="memo" label="备注" min-width="100"/>
   </el-table>
+  <sale-batch-list v-if="cfgKey==='q_xs_out'" :moves="batchMoves"/>
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
     <el-table :data="curLogs" size="small" border max-height="220">
@@ -99,18 +102,35 @@ const __Q_DETAIL_API = {
 };
 
 function mountQueryVue(key, bar, grid) {
-  const cfg = Q2_CFG[key];
+  const cfg = {...Q2_CFG[key]};
+  // 这里的总额包含运杂费并扣减优惠，不改动传统页面的商品金额列。
+  if ((key === 'q_cg_in' || key === 'q_xs_out') && cfg.cols.some(([field]) => field === 'freight')) {
+    const label = key === 'q_cg_in' ? '应付金额' : '应收金额';
+    const relabel = col => col[0] === 'total' ? ['total', label, ...col.slice(2)] : col;
+    cfg.cols = cfg.cols.map(relabel);
+    cfg.totals = cfg.totals?.map(relabel);
+  }
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-q-app" style="height:100%"></div>';
   const now = new Date();
   const today = new Date(now.getTime() - now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  const searchFields = [...new Set([...cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
   let request = 0;
   const app = Vue.createApp({
+    mixins: [jxcPagedList('filtered')],
     template: __VUE_Q_TPL,
+    components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{},
-      dlg: false, curNum: '', curHead: null, curItems: [], curLogs: [] }; },
-    watch: { exactNum() { this.load(); } },
+      dlg: false, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
+    watch: {
+      exactNum() { this.load(); },
+      keyword() { this.pageNo = 1; },
+      partner() { this.pageNo = 1; },
+      audit() { this.pageNo = 1; },
+      d1() { this.pageNo = 1; },
+      d2() { this.pageNo = 1; }
+    },
     computed: {
       exactNum() {
         const num = this.keyword.trim().toUpperCase();
@@ -124,18 +144,23 @@ function mountQueryVue(key, bar, grid) {
         return key === 'q_qt_out' ? 142 : 74;
       },
       filtered() {
-        let r = this.rows.slice();
-        if (this.cfg.ptype) r = r.filter(x => (x.ptype||'') === this.cfg.ptype);
-        if (this.keyword) {
-          const kw = this.keyword.trim().toLowerCase();
-          const fields = [...new Set([...this.cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
-          r = r.filter(x => fields.some(k => String(x[k] ?? '').toLowerCase().includes(kw)));
+        const {keyword, partner, audit, d1, d2} = this;
+        const kw = keyword.trim().toLowerCase();
+        return Vue.markRaw(this.rows.filter(row => {
+          if (cfg.ptype && row.ptype !== cfg.ptype) return false;
+          if (cfg.partnerField && partner && row[cfg.partnerField] !== partner) return false;
+          if (cfg.audit && audit && (row.audit || '待审核') !== audit) return false;
+          const day = String(row[cfg.dateKey] || '').slice(0,10);
+          if (!this.acrossDates && ((d1 && day < d1) || (d2 && day > d2))) return false;
+          return !kw || searchFields.some(k => String(row[k] ?? '').toLowerCase().includes(kw));
+        }));
+      },
+      listTotals() {
+        const out = {num:'合计'};
+        for (const [key] of (cfg.totals || [])) {
+          out[key] = jxcUI.preview(() => jxcUI.sumText(this.filtered,row=>perNum(row,key,cfg), true));
         }
-        if (this.cfg.partnerField && this.partner) r = r.filter(x => (x[this.cfg.partnerField]||'') === this.partner);
-        if (!this.acrossDates && this.d1) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) >= this.d1);
-        if (!this.acrossDates && this.d2) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) <= this.d2);
-        if (this.cfg.audit && this.audit) r = r.filter(x => (x.audit||'待审核') === this.audit);
-        return r;
+        return out;
       }
     },
     methods: {
@@ -145,9 +170,10 @@ function mountQueryVue(key, bar, grid) {
           return { num:150, mdate:112, audit:98, dept:78, receiver:84, pcode:104, pname:110, warehouse:80, qty:76, operator:84 }[c[0]] || 110;
         }
         if (c[0] === 'num') return 165;
-        return c[2] === 'r' ? 100 : 115;
+        return c[2] === 'r' ? 142 : 115;
       },
       changeView() {
+        this.pageNo = 1;
         this.keyword = this.audit = '';
         this.rows = [];
         this.load();
@@ -161,9 +187,9 @@ function mountQueryVue(key, bar, grid) {
       fmt(row, k) {
         if (k === 'wid') return row.warehouse || row.wid;
         if (k === 'pid') return row.pcode || row.pid;
-        if (k === 'total' && row.freight !== undefined) return (Number(row.total||0)+Number(row.freight||0)+Number(row.misc_fee||0)-Number(row.discount||0)).toFixed(2);
-        if (/(total|amount|paid|freight|discount|misc_fee)$/.test(k) && row[k] !== undefined && row[k] !== null && row[k] !== '') return Number(row[k]).toFixed(2);
-        return row[k];
+        if (k === 'total' && row.freight !== undefined) return jxcUI.preview(() => jxcUI.money(perNum(row,k,cfg)));
+        if (/(total|amount|paid|freight|discount|misc_fee)$/.test(k) && row[k] !== undefined && row[k] !== null && row[k] !== '') return jxcUI.money(row[k]);
+        return jxcUI.cell(row[k]);
       },
       async load() {
         if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
@@ -182,36 +208,37 @@ function mountQueryVue(key, bar, grid) {
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
           const [rows, counts] = await Promise.all([api(url), this.production ? api('/api/production_pending') : null]);
           if (id === request) {
-            this.rows = rows;
+            this.rows = Vue.markRaw(rows);
             this.counts = counts?.[key.slice(2)] || {};
             if (this.view==='review' && this.counts.review==null) this.view='list';
           }
-        } catch(e) { if (id === request) { this.rows=[]; this.counts={}; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
+        } catch(e) {
+          if (id === request) {
+            this.rows=[]; this.counts={};
+            ElementPlus.ElMessage.error('加载失败: '+e.message);
+          }
+        }
         finally { if (id === request) this.loading = false; }
       },
       summary({columns}) {
-        const numKeys = (this.cfg.totals || []).map(t => t[0]);
-        return columns.map(({property}) => {
-          if (property === 'num') return '合计';
-          if (!numKeys.includes(property)) return '';
-          const s = this.filtered.reduce((a, r) => a + (perNum(r, property, this.cfg) || 0), 0);
-          return s.toFixed(2);
-        });
+        const totals = this.listTotals;
+        return columns.map(({property}) => totals[property] ?? '');
+      },
+      sortValue(row, key) {
+        return key === 'total' ? perNum(row,key,cfg) : row[key];
       },
       async doPrint() {
-        const rows = this.filtered || [];
+        const rows = this.orderedRows;
         if (!rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows, tpl: tpl });
+        printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
       exportCsv() {
         if (!this.filtered.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const head = this.cfg.cols.map(c => c[1]), keys = this.cfg.cols.map(c => c[0]);
-        const lines = [head.join(',')].concat(this.filtered.map(r => keys.map(k => '"' + String(this.fmt(r,k)==null?'':this.fmt(r,k)).replace(/"/g,'""') + '"').join(',')));
-        const blob = new Blob(['\ufeff'+lines.join('\r\n')], {type:'text/csv;charset=utf-8'});
-        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = this.cfg.title + '.csv'; a.click();
+        jxcListCsv(this.cfg.title, head, this.orderedRows, keys, this.fmt);
       },
       headLabel(k) {
         if (k === 'plan_num') return '材料领用计划';
@@ -220,11 +247,11 @@ function mountQueryVue(key, bar, grid) {
       },
       headValue(k, v) {
         if (k === 'wid' && this.curHead && this.curHead.wid_name) return this.curHead.wid_name;
-        return v;
+        return jxcUI.cell(v);
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked'].indexOf(k) < 0; });
       },
       editRow(row) {
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
@@ -250,6 +277,7 @@ function mountQueryVue(key, bar, grid) {
       async showDetail(row) {
         const apiBase = __Q_DETAIL_API[this.cfgKey];
         this.curNum = row.num;
+        this.batchMoves = null;
         if (!apiBase || !row.num) {
           this.curHead = row;
           this.curItems = [];
@@ -261,6 +289,7 @@ function mountQueryVue(key, bar, grid) {
           const d = await api(apiBase + encodeURIComponent(row.num));
           this.curHead = d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
+          this.batchMoves = d.batch_moves || null;
           this.curLogs = d.logs || [];
         } catch(e) {
           if (['q_prod_in','q_prod_out'].includes(this.cfgKey)) {
@@ -274,17 +303,19 @@ function mountQueryVue(key, bar, grid) {
       }
     },
     async mounted() {
-      if (this.cfg.partnerSrc) this.partners = await api('/api/' + this.cfg.partnerSrc).catch(()=>[]);
-      await this.load();
+      const loading = this.load();
+      if (cfg.partnerSrc) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc).catch(()=>[])).map(p => ({label:p.name,value:p.name})));
+      await loading;
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-q-app');
   window.__Q_VM = vm;
   status(cfg.title + ' (Element Plus 版)');
 }
 function perNum(r, k, cfg) {
-  if (k === 'total' && r.freight !== undefined) return Number(r.total||0)+Number(r.freight||0)+Number(r.misc_fee||0)-Number(r.discount||0);
-  return Number(r[k] || 0);
+  if (k === 'total' && r.freight !== undefined) return jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount);
+  return r[k] ?? 0;
 }
 async function q2Page(key, bar, grid) { return mountQueryVue(key, bar, grid); }

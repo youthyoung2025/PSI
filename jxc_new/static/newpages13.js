@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次10: 查询页易特化(筛选区+完整列+合计行) 覆盖旧bqPage ================= */
 
 const Q2_CFG = {
@@ -121,23 +122,20 @@ async function q2Page(key, bar, grid) {
       const ops = hasOps ? '<td><button class="btn" style="padding:2px 8px;font-size:12px" data-pview="' + esc(r.num || '') + '">查看</button>' + (cfg.edit ? ' <button class="btn green" style="padding:2px 8px;font-size:12px" data-pedit="' + esc(r.num || '') + '">修改</button>' : '') + '</td>' : '';
       h += '<tr data-num="' + esc(r.num || '') + '">' + ops + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'total' && r.freight !== undefined) v = (r.total + (r.freight || 0) + (r.misc_fee || 0) - (r.discount || 0)).toFixed(2);
-        return '<td' + (c2[2] === 'r' ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        if (c2[0] === 'total' && r.freight !== undefined) v = jxcUI.money(jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount));
+        return '<td' + (c2[2] === 'r' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
     // 合计行(易特式底部)
     if (cfg.totals) {
       h += '<tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right" colspan="' + cfg.cols.length + '">合计:</td></tr>';
       cfg.totals.forEach(function(t2) {
-        let sum = 0;
-        rows.forEach(function(r) {
-          if (t2[0] === 'total' && r.freight !== undefined) sum += (r.total + (r.freight || 0) + (r.misc_fee || 0) - (r.discount || 0));
-          else sum += parseFloat(r[t2[0]] || 0);
-        });
+        const sum = jxcAmount.sumText(rows.map(r => t2[0] === 'total' && r.freight !== undefined
+          ? jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount) : r[t2[0]]));
         const idx = cfg.cols.findIndex(function(c2){ return c2[0] === t2[0]; });
         const rowCells = cfg.cols.map(function(c2, i) {
           if (i === idx - 1) return '<td style="text-align:right">合计:</td>';
-          if (i === idx) return '<td style="text-align:right;color:#c0392b;font-weight:bold">' + sum.toFixed(2) + '</td>';
+          if (i === idx) return '<td style="text-align:right;color:#c0392b;font-weight:bold">' + jxcUI.money(sum) + '</td>';
           return '<td></td>';
         });
         h += '<tr style="background:#f4f6f9">' + rowCells.join('') + '</tr>';
@@ -161,12 +159,12 @@ async function q2Page(key, bar, grid) {
           const head = d.head || d;
           let h2 = '<h3>' + esc(cfg.title.replace('查询', '')) + ' ' + esc(num) + '</h3><div class="billhead">' +
             Object.keys(head).filter(function(k2){ return ['id','operator','makedate'].indexOf(k2) === -1; }).map(function(k2) {
-              return '<label>' + k2 + '</label><span>' + esc(head[k2]) + '</span>';
+              return '<label>' + k2 + '</label><span>' + esc(jxcUI.cell(head[k2])) + '</span>';
             }).join('') + '</div>';
           if (d.items) {
             h2 += '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
             d.items.forEach(function(it) {
-              h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td style="text-align:right">' + (it.total || '') + '</td><td>' + esc(it.memo || '') + '</td></tr>';
+              h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + jxcUI.num(it.qty) + '</td><td>' + jxcUI.num(it.price) + '</td><td style="text-align:right">' + (it.total == null ? '' : jxcUI.money(it.total)) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
             });
             h2 += '</table>';
           }

@@ -1,67 +1,51 @@
 #!/bin/sh
-# jxc_new 容器入口: 等待PG -> 首次自动建表迁移 -> 启动服务
-set -e
+# Modified in PSI 2.7.3-local (2026-12-16). See CHANGELOG.md.
+# 容器入口只负责环境、数据库就绪与进程选择。所有表结构迁移都在 server 内完成。
+set -eu
+cd /app/jxc_new
 
-echo "[entrypoint] JXC_DB_DSN=${JXC_DB_DSN:-<空, 使用SQLite>}"
+if [ -n "${REDIS_PASSWORD:-}" ]; then
+    REDIS_URL="$(python - <<'PY'
+import os
+from urllib.parse import quote
 
-if [ -n "$JXC_DB_DSN" ]; then
-  echo "[entrypoint] 等待 PostgreSQL ..."
-  python - <<'PY'
-import os, time, sys
+password = quote(os.environ['REDIS_PASSWORD'], safe='')
+print(f'redis://:{password}@redis:6379/0')
+PY
+)"
+    export REDIS_URL
+    export RQ_REDIS_URL="$REDIS_URL"
+fi
+
+if [ -n "${JXC_DB_DSN:-}" ]; then
+    python - <<'PY'
+import os
+import time
 import psycopg2
-dsn = os.environ.get('JXC_DB_DSN', '')
-ok = False
-for i in range(60):
+
+passwords = [os.environ[key] for key in ('PGPASSWORD', 'REDIS_PASSWORD', 'JXC_ADMIN_PASSWORD') if os.environ.get(key)]
+if len(passwords) != len(set(passwords)):
+    raise SystemExit('数据库、Redis 和初始管理员必须使用不同的密码')
+for attempt in range(60):
     try:
-        c = psycopg2.connect(dsn); c.close(); ok = True; break
-    except Exception as e:
+        conn = psycopg2.connect(os.environ['JXC_DB_DSN'], connect_timeout=3)
+        conn.close()
+        break
+    except psycopg2.OperationalError:
         time.sleep(2)
-if not ok:
-    print('[entrypoint] 数据库连接超时'); sys.exit(1)
-print('[entrypoint] PG 就绪')
-PY
-
-  echo "[entrypoint] 检查 schema ..."
-  python - <<'PY'
-import os, sys, subprocess
-import psycopg2
-dsn = os.environ.get('JXC_DB_DSN', '')
-c = psycopg2.connect(dsn); cur = c.cursor()
-cur.execute("SELECT to_regclass('public.products')")
-exists = cur.fetchone()[0] is not None
-c.close()
-if not exists:
-    print('[entrypoint] 首次启动: 从内置 SQLite 初始化并迁移 ...')
-    subprocess.check_call([sys.executable, '/app/migrate_to_pg.py'])
 else:
-    print('[entrypoint] schema 已存在, 跳过迁移')
+    raise SystemExit('PostgreSQL 连接超时，请核对数据库及环境配置')
 PY
 fi
 
-# 修复代码包 schema 缺失列（幂等，PostgreSQL 模式）
-if [ -n "$JXC_DB_DSN" ]; then
-  echo "[entrypoint] 应用 schema 补丁 ..."
-  python - <<'PY'
-import os, psycopg2
-dsn = os.environ.get('JXC_DB_DSN','')
-stmts = [
-  "ALTER TABLE products ADD COLUMN IF NOT EXISTS sortcode TEXT DEFAULT '0'",
-  "ALTER TABLE products ADD COLUMN IF NOT EXISTS discont_yn INTEGER DEFAULT 0",
-  "ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS code TEXT DEFAULT ''",
-  "ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS person TEXT DEFAULT ''",
-  "ALTER TABLE warehouses ADD COLUMN IF NOT EXISTS phone TEXT DEFAULT ''",
-]
-try:
-    c = psycopg2.connect(dsn); cur = c.cursor()
-    for st in stmts:
-        cur.execute(st)
-    c.commit(); c.close()
-    print('[entrypoint] schema 补丁完成')
-except Exception as e:
-    print('[entrypoint] schema 补丁跳过:', e)
-PY
-fi
-
-echo "[entrypoint] 启动 uvicorn :${PORT:-8899}"
-
-exec uvicorn server:app --app-dir /app/jxc_new --host 0.0.0.0 --port "${PORT:-8899}" --workers "${WORKERS:-2}"
+case "${1:-app}" in
+    app)
+        export JXC_PROCESS_ROLE=app
+        count=$(python capacity.py)
+        export WORKERS="$count"
+        echo "JXC Web workers: $WORKERS"
+        exec uvicorn server:app --no-access-log --host 0.0.0.0 --port "${PORT:-8899}" --workers "$WORKERS" ;;
+    worker) exec rq worker jxc ;;
+    scheduler) exec python scheduler.py ;;
+    *) exec "$@" ;;
+esac

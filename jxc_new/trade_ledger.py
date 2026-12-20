@@ -1,6 +1,9 @@
+# Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md.
 """采购、销售、退货和独立收付款共用的往来计算。"""
 from collections import defaultdict
 from fastapi import HTTPException
+
+from amounts import cut, money_sum, net
 
 
 def entries(c, kind, partner=''):
@@ -30,25 +33,25 @@ def entries(c, kind, partner=''):
         sql += ' WHERE partner=?'
         args.append(partner)
     opening = {}
-    movements = defaultdict(int)
+    movements = defaultdict(list)
     rows = []
     for row in c.execute(sql + ' ORDER BY mdate,num', args):
         r = dict(row)
         name = r['partner']
         balance = r.pop('money')
-        if balance is not None:
-            opening[name] = round(balance * 100)
+        if balance is not None and name not in opening:
+            opening[name] = cut(balance)
         if not r['num']:
             continue
         r['mdate'] = (r['mdate'] or '')[:10]
         for col in ('total', 'freight', 'misc_fee', 'discount', 'paid'):
-            r[col] = round(r[col] or 0, 2)
-        r['total'] = round(r['total'] + r['freight'] + r['misc_fee'] - r['discount'], 2)
-        r['owe'] = round(r['total'] - r['paid'], 2)
-        movements[name] += round(r['owe'] * 100)
+            r[col] = cut(r[col] or 0)
+        r['total'] = net(r['total'], r['freight'], r['misc_fee'], r['discount'])
+        r['owe'] = money_sum(r['total'], -r['paid'])
+        movements[name].append(-r['owe'])
         rows.append(r)
     # 老账套没有独立期初表。保留导入余额与可追溯流水之间的差额。
-    return rows, {name: (value - movements[name])/100 for name, value in opening.items()}
+    return rows, {name: money_sum(value, *movements[name]) for name, value in opening.items()}
 
 
 def window(c, kind, partner='', d1='', d2=''):
@@ -57,7 +60,7 @@ def window(c, kind, partner='', d1='', d2=''):
     for row in rows:
         name = row['partner']
         if d1 and row['mdate'] < d1:
-            opening[name] = round(opening.get(name, 0) + row['owe'], 2)
+            opening[name] = money_sum(opening.get(name, 0), row['owe'])
         elif not d2 or row['mdate'] <= d2:
             selected.append(row)
     return selected, opening
@@ -65,20 +68,20 @@ def window(c, kind, partner='', d1='', d2=''):
 
 def flow(c, kind, partner, d1, d2):
     rows, opening = window(c, kind, partner, d1, d2)
-    balance = round(sum(opening.values()), 2)
+    balance = money_sum(*opening.values())
     for r in rows:
-        balance = round(balance + r['owe'], 2)
+        balance = money_sum(balance, r['owe'])
         r.update(billtype=r['btype'], debit=max(r['total'], 0),
-                 credit=round(r['paid'] + max(-r['total'], 0), 2), balance=balance)
+                 credit=money_sum(r['paid'], max(-r['total'], 0)), balance=balance)
     return {'rows': rows, 'final_balance': balance}
 
 
 def totals(rows, opening):
-    payable = round(sum(r['total'] for r in rows), 2)
-    paid = round(sum(r['paid'] for r in rows), 2)
-    discount = round(sum(r['discount'] for r in rows), 2)
+    payable = money_sum(*(r['total'] for r in rows))
+    paid = money_sum(*(r['paid'] for r in rows))
+    discount = money_sum(*(r['discount'] for r in rows))
     return dict(payable=payable, paid=paid, discount=discount, prev_owed=opening,
-                cur_owed=round(payable-paid, 2), total_owed=round(opening+payable-paid, 2))
+                cur_owed=money_sum(payable, -paid), total_owed=money_sum(opening, payable, -paid))
 
 
 def summary(c, kind, d1, d2, *, include_empty=False):
@@ -89,7 +92,7 @@ def summary(c, kind, d1, d2, *, include_empty=False):
     for name, value in opening.items():
         if value or include_empty:
             groups.setdefault(name, [])
-    sql = 'SELECT partner,SUM(amount) AS amount FROM invoices WHERE itype=?'
+    sql = 'SELECT partner,jxc_sum(amount) AS amount FROM invoices WHERE itype=?'
     args = ['供应商发票' if kind == 'supplier' else '客户发票']
     if d1:
         sql += ' AND mdate>=?'
@@ -97,12 +100,12 @@ def summary(c, kind, d1, d2, *, include_empty=False):
     if d2:
         sql += ' AND substr(mdate,1,10)<=?'
         args.append(d2)
-    invoices = {r['partner']: round(r['amount'] or 0, 2) for r in c.execute(sql + ' GROUP BY partner', args)}
+    invoices = {r['partner']: r['amount'] or 0 for r in c.execute(sql + ' GROUP BY partner', args)}
     result = []
     for name in sorted(groups, key=lambda n: n or ''):
         s = totals(groups[name], opening.get(name, 0))
         invoiced = invoices.get(name, 0)
-        s.update(partner=name, owed=s['total_owed'], invoiced=invoiced, uninvoiced=round(s['payable']-invoiced, 2))
+        s.update(partner=name, owed=s['total_owed'], invoiced=invoiced, uninvoiced=money_sum(s['payable'], -invoiced))
         result.append(s)
     return result
 
@@ -130,10 +133,10 @@ def statement(c, kind, partner, d1, d2):
         adjustments = [('运费', bill['freight']), ('杂费', bill['misc_fee']), ('优惠', -bill['discount']),
                        (bill['btype'] if bill['btype'] in ('收款单', '付款单') else '随单收付', -bill['paid'])]
         if not items and bill['total']:
-            adjustments.insert(0, (bill['btype'], bill['total'] - bill['freight'] - bill['misc_fee'] + bill['discount']))
+            adjustments.insert(0, (bill['btype'], money_sum(bill['total'], -bill['freight'], -bill['misc_fee'], bill['discount'])))
         for name, amount in adjustments:
             if amount:
-                items.append(dict(pcode='', pname=name, unit='', spec='', qty=0, price=0, total=round(amount, 2)))
+                items.append(dict(pcode='', pname=name, unit='', spec='', qty=0, price=0, total=amount))
         for item in items:
             item.update(num=num, mdate=bill['mdate'], btype=bill['btype'])
             rows.append(item)
