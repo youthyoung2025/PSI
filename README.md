@@ -1,58 +1,27 @@
-# JXC 进销存系统（脱敏代码包）
+# JXC 进销存系统 · PSI 2.9.1
 
-当前系统版本为 **2.9.0**。生产领料审核扣原料，生产入库审核只增加成品。领料、退料和入库通过材料领用计划核对。请先阅读[生产单据权限说明](docs/production-permissions-2.8.0.md)，在操作员管理中指定审核员。原有[网页工作区说明](docs/workspace-2.6.3.md)和[表单说明](docs/forms-2.6.2.md)仍然适用。
+电脑网页、手机网页和 Android 客户端共用同一套单据与权限。电脑端访问服务首页，手机浏览器访问 `/m`。生产领料审核按实领数量扣减原料，生产入库审核只增加成品。详见[生产单据权限](docs/production-permissions-2.8.0.md)和[更新日志](CHANGELOG.md)。
 
-电脑打开服务首页，手机在同一地址后加 `/m` 打开工作台。Android 配套版本为 0.3.1，源码和 APK 见下文。详见 [手机操作说明](docs/mobile-2.6.0.md) 和 [生产流程升级说明](docs/production-2.7.0.md)。
+## 从旧版升级
 
-升级前请备份数据库、应用和配置。业务变更及历史单据处理范围见 [2.5.3 升级说明](docs/workflows-2.5.3.md)。
+数据库将迁移至 **v32**。先备份原数据库、代码与配置，在独立副本按[升级与核对](docs/upgrade-2.9.1.md)验收。旧版无批次库存需要额外核对，禁止在运行中的生产库执行离线核对脚本。升级后网页和 App 需重新登录一次。
 
-本包是从现有 JXC 项目整理出的代码包，已移除本地数据库、备份、导入导出临时文件、运行日志和真实环境地址/口令。
+## 首次运行
 
-## 重要说明
+使用 64 位 Python 3.11 或更新版本，在独立测试目录执行以下命令。使用 PostgreSQL 和 Redis 时请先阅读[容器部署说明](DOCKER.md)。
 
-- 本包不包含 `jxc_new/jxc_new.db` 等业务数据文件
-- 不包含 `.env`，只保留 `.env.example`
-- 部署前请从 `.env.example` 复制生成 `.env`，并设置新的数据库/Redis 密码
-- 默认应用账号/初始化数据由程序首次启动时创建，请在生产环境立即修改
+~~~sh
+python -m pip install -r jxc_new/requirements.txt
+python jxc_new/start_local.py
+~~~
 
-## Docker 部署
+仓库包含已构建的网页。修改网页源码后运行 `python tools/build_assets.py`。默认使用 Python 计算，启用[可选加速模块](native/go/README.md)时才需要编译 Go 和 C 代码。
 
-```bash
-cp .env.example .env
-# 编辑 .env，至少修改 PG_PASSWORD、REDIS_PASSWORD
-docker compose build
-docker compose up -d
-```
+## Android 客户端
 
-访问：
+沿用 **0.3.1+10**，已安装该版本的用户无需重装。安装包使用调试证书签名，仅供内部测试。首次登录请填写服务器根地址。
 
-```text
-http://YOUR_SERVER_IP:8899
-```
+- [Flutter 源码及构建说明](jxc_flutter/README.md)
+- [下载 Android 0.3.1 APK](https://github.com/youthyoung2025/PSI/releases/download/v2.9.0/JXC-Flutter-0.3.1-android.apk) · [核对 SHA-256](releases/README.md)
 
-## Flutter Android 客户端
-
-配套服务端版本为 2.9.0，客户端版本为 **0.3.1+10**。
-
-- Flutter 源码：[jxc_flutter/](jxc_flutter/)
-- Android 安装包：[JXC-Flutter-0.3.1-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.0/JXC-Flutter-0.3.1-android.apk)
-- 构建、登录和使用说明见 [客户端 README](jxc_flutter/README.md)
-
-## 生产领料
-
-电脑端进入「生产管理 → 生产领料单」，手机端进入「开单 → 生产领料」。两端共用同一张单据，保存后待审核，审核时扣减库存。
-
-## 更新日志
-
-完整更新日志见：
-
-```text
-docs/JXC系统更新日志_20261129.md
-```
-
-## 安全注意
-
-- 不要提交 `.env`
-- 不要提交 `*.db`、`backups/`、`pg/`、导入导出表和日志
-- 首次部署后修改默认管理员密码
-- 本仓库为公开仓库，提交前请确认没有加入真实业务数据、环境配置或服务器凭据
+本项目采用 [Apache-2.0 许可证](LICENSE)。第三方声明见 [NOTICE](NOTICE)。

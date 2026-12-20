@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次2: 杂项单据 易特式开单引擎(覆盖旧miscPage) + 订单开单页 ================= */
 
 const BE_MISC_CFG = {
@@ -42,33 +44,20 @@ async function miscPage(btype, bar, grid) {
     '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid">' + whOpts + '</select>' +
     planField +
     '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
-    '<label style="text-align:right;color:#555">经手人</label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
+    '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">制单</label><input readonly value="' + esc(ME ? ME.realname : '') + '">' +
     '</div>' +
     entryForms.detail('ms');
 
   const products = await apiGet('/api/products');
   const st = await apiGet('/api/stock');
-  var oldDl = document.getElementById('ms_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'ms_prod_dl';
-  function refreshMsDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + (sr ? sr.qty : 0) + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'ms_prod_dl');
-  refreshMsDl();
-  $('be_wid').addEventListener('change', refreshMsDl);
+  const hints = bindBillProductHints(products, 'be_wid', st);
 
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -98,6 +87,7 @@ async function miscPage(btype, bar, grid) {
       $('be_num').value = editInfo.num;
       if (h.mdate) $('be_mdate').value = String(h.mdate).slice(0, 10);
       if (h.wid) $('be_wid').value = h.wid;
+      hints.refresh();
       if (btype === 'scrt') $('ms_plan').value = h.plan_num || '';
       if (h.reason) $('be_reason').value = h.reason;
       if (h.keyman) $('be_keyman').value = h.keyman;
@@ -114,26 +104,25 @@ async function miscPage(btype, bar, grid) {
   function msPick(list, qty) {
     dlgOpen('<h3>选择产品 (' + list.length + ' 个匹配)</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选择</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th><th>进价</th></tr>' +
       list.map(function(p) {
-        var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === parseInt($('be_wid').value); });
         return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
-          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr ? sr.qty : 0) + '</td><td>' + p.price_in + '</td></tr>';
+          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td><td>' + jxcUI.num(p.price_in) + '</td></tr>';
       }).join('') + '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find ? products.find(function(x){ return x.id === parseInt(b.dataset.pid); }) : null;
+        const p = hints.byId.get(Number(b.dataset.pid));
         if (!p) return;
         dlgClose();
-        msAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1));
+        msAddItem(p, pageDecimal('be_qty', 1));
       };
     });
   }
   window.msRender = msRender;
   function msRender() {
     window.MS_ITEMS = MISC_STATE.items;
-    entryForms.lines('ms', MISC_STATE.items, msRender, {memo:true, stock:new Map((window.__JXC_STOCK_CACHE || st).filter(x=>x.wid===Number($('be_wid').value)).map(x=>[x.pid,x.qty])), outgoing:info[2]<0});
+    entryForms.lines('ms', MISC_STATE.items, msRender, {memo:true, stock:hints.stock(), outgoing:info[2]<0});
   }
   function msSave() {
-    const items = MISC_STATE.items.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(MISC_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     const wasEdit = MISC_STATE.editMode;
     const saveApi = wasEdit ? ('/api/misc/' + btype + '/' + encodeURIComponent(MISC_STATE.num)) : ('/api/misc/' + btype);
@@ -149,7 +138,7 @@ async function miscPage(btype, bar, grid) {
       $('be_num').value = r.num || MISC_STATE.num;
       MISC_STATE.num = r.num || MISC_STATE.num;
       MISC_STATE.editMode = wasEdit || btype === 'scrt';
-      alert(wasEdit ? (info[0] + '已修改!\n单号: ' + MISC_STATE.num) : (info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + r.total));
+      alert(wasEdit ? (info[0] + '已修改!\n单号: ' + MISC_STATE.num) : (info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)));
     })
     .catch(function(e) { alert(e.message); }).finally(function(){ save.disabled = false; });
   }

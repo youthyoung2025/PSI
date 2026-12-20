@@ -25,6 +25,42 @@ def body(receiver, dept='3'):
                 items=[dict(pid=1, qty=1)])
 
 
+def test_production_batches_follow_document_visibility(app):
+    client, server = app
+    uid, peer, _ = account(client, server, 'batchviewer')
+    client.post('/api/cost_method', json=dict(method='fifo')).raise_for_status()
+    doc = body('worker')
+    doc['items'] = [dict(pid=2, qty=2, price=7)]
+    nums = []
+    for kind in ('in', 'out'):
+        num = client.post('/api/production/' + kind + '_batch', json=doc).json()['num']
+        client.post(f'/api/production/{num}/audit', json={'status': '已审核'}).raise_for_status()
+        nums.append(num)
+    for url in ('/api/batches', '/api/cost/layers', '/api/batch_moves/' + nums[1]):
+        assert client.get(url).json()
+        assert client.get(url, headers=peer).json() == []
+    grant(client, uid, 'prod_in', dict(scope='all'))
+    assert client.get('/api/batches', headers=peer).json()[0]['billnum'] == nums[0]
+    assert client.get('/api/batch_moves/' + nums[1], headers=peer).json() == []
+
+
+def test_local_production_export_invalidated_on_permission_change(app, monkeypatch, tmp_path):
+    client, server = app
+    monkeypatch.setitem(sys.modules, 'server', server)
+    monkeypatch.setattr(server, '_rq_queue', lambda: None)
+    monkeypatch.setattr(server._backup_tasks, 'EXPORT_DIR', str(tmp_path))
+    uid, headers, _ = account(client, server, 'exporter')
+    grant(client, uid, 'prod_out', dict(scope='all'))
+    client.post('/api/production/out_batch', json=body('B')).raise_for_status()
+    job = client.post('/api/jobs/export', json={'kind':'report2:production_out'}, headers=headers).json()
+    assert job['result']['rows'] == 1
+    url = '/api/jobs/' + job['job_id'] + '/download'
+    assert client.get(url, headers=headers).status_code == 200
+    assert client.get(url).status_code == 404
+    grant(client, uid, 'prod_out', dict(scope='self'))
+    assert client.get(url, headers=headers).status_code == 404
+
+
 @pytest.mark.parametrize('key,kind,title', [('prod_out','out','生产领料'), ('prod_in','in','生产入库')])
 def test_cross_month_mine_review_and_number(app, key, kind, title):
     client, server = app

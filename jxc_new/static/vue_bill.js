@@ -1,4 +1,36 @@
+/* Modified in PSI 2.8.0-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 Element Plus 组件化 (采购入库单/销售出库单) ================= */
+
+// 同一商品可能分多行开单。批次流水属于整张已保存的单据，不能回填到明细行。
+const SaleBatchList = {
+  props: { moves: Array },
+  computed: {
+    groups() {
+      const products = new Map();
+      for (const m of this.moves || []) {
+        if (!products.has(m.pid)) products.set(m.pid, { ...m, batches: [] });
+        products.get(m.pid).batches.push(m);
+      }
+      return [...products.values()];
+    }
+  },
+  template: `
+    <section class="sale-batches" aria-label="实际出库批次">
+      <strong>实际出库批次</strong> <small>按已保存单据显示 · 只读</small>
+      <div v-if="!moves">暂时无法读取批次记录</div>
+      <div v-else-if="!groups.length">该单没有批次流水</div>
+      <div v-for="p in groups" :key="p.pid" class="sale-batch-product">
+        <span>{{p.pname || '商品 '+p.pid}} <small>{{p.pcode}}</small></span>
+        <div>
+          <div v-for="m in p.batches" :key="m.batchno" class="sale-batch-qty">
+            <span>批号 {{m.batchno || '未记录'}}</span>
+            <b>{{$decimal.num(m.qty)}} {{p.unit}}</b>
+          </div>
+        </div>
+      </div>
+    </section>`
+};
 
 const __VUE_BILL_TPL = `
 <div class="vb-wrap" v-loading="loading">
@@ -18,10 +50,15 @@ const __VUE_BILL_TPL = `
     </div>
   </div>
 
+  <el-alert v-if="uncertain" type="warning" show-icon :closable="false" role="alert"
+            title="上次保存结果待核对。请按日期、往来单位和金额查询原单，确认未入账后再保存。"/>
   <div class="vb-head">
     <el-form :model="h" :disabled="locked" label-width="78px" class="vb-form">
-      <el-form-item :label="cfg.partnerLabel"><el-select v-model="h.partner" filterable clearable :placeholder="'选择'+cfg.partnerLabel" @change="onPartner">
-        <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/></el-select></el-form-item>
+      <el-form-item :label="cfg.partnerLabel">
+        <el-select-v2 v-model="h.partner" filterable clearable :placeholder="'选择'+cfg.partnerLabel"
+          :options="partnerOpts" :filter-method="keepOptions" @input="searchPartner($event.target.value)"
+          @visible-change="open => !open && searchPartner('')" @change="onPartner"/>
+      </el-form-item>
       <el-form-item label="业务日期" required><el-date-picker v-model="h.mdate" type="date" :clearable="false" value-format="YYYY-MM-DD"/></el-form-item>
       <el-form-item label="仓库" required><el-select v-model="h.wid" placeholder="选择仓库"><el-option v-for="w in whs" :key="w.id" :label="w.name" :value="w.id"/></el-select></el-form-item>
       <el-form-item label="经手人"><el-input v-model="h.keyman"/></el-form-item>
@@ -39,11 +76,13 @@ const __VUE_BILL_TPL = `
   <div class="vb-quick">
     <strong class="entry-subtitle">商品明细 <small>{{items.length}} 项</small></strong>
     <template v-if="!locked">
-    <el-select ref="picker" class="vb-picker" v-model="pickPid" filterable remote default-first-option clearable placeholder="名称、编号、条码或拼音码" :remote-method="searchProd" :loading="psearch" no-data-text="暂无商品" no-match-text="未找到商品" @change="onPick" @visible-change="openPicker">
+    <el-select-v2 ref="picker" class="vb-picker" v-model="pickPid" filterable default-first-option clearable
+      placeholder="名称、编号、条码或拼音码" :filter-method="keepOptions" :options="prodOpts"
+      @input="searchProd($event.target.value)" @visible-change="open => !open && searchProd('')"
+      :no-data-text="hasProducts ? '未找到商品' : '暂无商品'" no-match-text="未找到商品" @change="onPick">
       <template #prefix><el-icon><Search/></el-icon></template>
-      <el-option v-for="p in prodOpts" :key="p.id" :label="[p.code,p.name,p.spec].filter(Boolean).join(' · ')" :value="p.id"/>
-    </el-select>
-    <label for="pick-qty">数量</label><input id="pick-qty" type="number" v-model.number="pickQty" step="any" @keydown.enter.prevent="$refs.picker.focus()">
+    </el-select-v2>
+    <label for="pick-qty">数量</label><input id="pick-qty" type="number" :value="pickQty" @input="pickQty=$event.target.value" step="any" @keydown.enter.prevent="$refs.picker.focus()">
     </template>
     <span class="vb-sum">数量 <b>{{ sumQty }}</b>商品金额 <b>¥ {{ money(sumAmt) }}</b></span>
   </div>
@@ -56,18 +95,24 @@ const __VUE_BILL_TPL = `
       <el-table-column prop="pname" label="商品名称" min-width="112" class-name="line-name" show-overflow-tooltip/>
       <el-table-column prop="unit" label="单位" width="54" show-overflow-tooltip/>
       <el-table-column prop="spec" label="规格" min-width="60" show-overflow-tooltip/>
-      <el-table-column label="数量" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.qty" type="number" step="any" aria-label="数量" :readonly="locked"/></template></el-table-column>
-      <el-table-column label="单价" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.price" type="number" min="0" step="any" aria-label="单价" :readonly="locked"/></template></el-table-column>
-      <el-table-column label="金额" min-width="94" align="right"><template #default="s"><b>{{ money(lineAmount(s.row)) }}</b></template></el-table-column>
+      <el-table-column label="数量" min-width="132" align="right"><template #default="s"><input :value="$decimal.cell(s.row.qty)" @input="s.row.qty=$event.target.value" type="number" step="any" aria-label="数量" :readonly="locked"/></template></el-table-column>
+      <el-table-column label="单价" min-width="132" align="right"><template #default="s"><input :value="$decimal.cell(s.row.price)" @input="s.row.price=$event.target.value" type="number" min="0" step="any" aria-label="单价" :readonly="locked"/></template></el-table-column>
+      <el-table-column label="金额" min-width="122" align="right"><template #default="s"><b>{{ money(lineAmount(s.row)) }}</b></template></el-table-column>
+      <el-table-column :label="kind==='sale'?'指定批号':'批号'" min-width="126"><template #default="s">
+        <input v-model.trim="s.row.batchno" aria-label="批号" :readonly="locked"
+          :placeholder="kind==='sale'?'留空自动分配':'留空自动生成'"
+          :title="kind==='sale'?'填写后仅扣指定批号，数量不足时请分行出库':'留空时系统自动生成批号'">
+      </template></el-table-column>
       <el-table-column label="备注" min-width="92"><template #default="s"><input v-model="s.row.memo" aria-label="备注" placeholder="选填" :readonly="locked"/></template></el-table-column>
       <el-table-column v-if="!locked" label="操作" width="56" align="center" fixed="right"><template #default="s"><button class="entry-delete" title="删除明细" :aria-label="'删除第'+(s.$index+1)+'行'" @click="items.splice(s.$index,1)"><el-icon><Delete/></el-icon></button></template></el-table-column>
     </el-table>
   </div>
 
+  <sale-batch-list v-if="kind==='sale' && num" :moves="batchMoves"/>
   <div class="vb-foot">
     <span>制单人　{{h.operator}}</span>
     <label v-for="(label,key) in {freight:'运费',misc_fee:'杂费',discount:'优惠',paid:'已'+direction}" :key="key">{{label}}
-      <input type="number" step="any" v-model.number="h[key]" :readonly="locked" @blur="h[key] ||= 0">
+      <input type="number" step="any" :value="$decimal.cell(h[key])" @input="h[key]=$event.target.value" :readonly="locked" @blur="!$event.target.validity.badInput && (h[key] ||= 0)">
     </label>
     <div class="vb-balance">应{{direction}}金额 <b class="entry-money">¥ {{money(payable)}}</b></div>
   </div>
@@ -82,71 +127,110 @@ function mountBillVue(kind, bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-bill-app" style="height:100%"></div>';
   const cfg = __VB_CFG[kind];
+  // 选项只读，避免为整个商品和往来单位档案创建响应式代理。
+  // 每个开单页独立持有索引，不跨用户、权限或页面复用。
+  const products = new Map(), partners = new Map();
+  let productOptions = [], partnerOptions = [];
   const app = Vue.createApp({
     template: __VUE_BILL_TPL,
+    components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, initialHead: {}, num: '', audit: '待保存', partners: [], whs: [], accounts: [],
-        prodOpts: [], psearch: false, pickPid: null, pickQty: 1, allProds: [], bills: [], idx: -1,
+        cfg, kind, loading: true, uncertain: false, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
         h: { mdate: new Date().toISOString().slice(0,10), pay_date: new Date().toISOString().slice(0,10), custom_num: '',
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: []
+        items: [], batchMoves: null
       };
     },
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
       locked() { return !!this.num && this.audit!=='待审核'; },
-      sumQty() { return Number(this.items.reduce((s,r)=>s+(Number(r.qty)||0),0).toFixed(6)); },
-      sumAmt() { return this.items.reduce((s,r)=>s+this.lineAmount(r),0); },
-      payable() { return (this.sumAmt + (Number(this.h.freight)||0) + (Number(this.h.misc_fee)||0) - (Number(this.h.discount)||0)).toFixed(2); },
+      sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
+      sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
+      payable() { try { return jxcAmount.net(this.sumAmt,this.h.freight,this.h.misc_fee,this.h.discount); } catch { return NaN; } },
       auditType() { return this.audit === '已审核' ? 'success' : (this.audit === '待审核' ? 'warning' : 'info'); }
     },
     methods: {
-      money(n) { return Number(n).toLocaleString('zh-CN',{minimumFractionDigits:2, maximumFractionDigits:2}); },
-      openPicker(open) { if (open) this.searchProd(''); },
-      lineAmount(r) { return Number(((Number(r.qty)||0)*(Number(r.price)||0)*(r.discont ?? 100)/100).toFixed(2)); },
-      async searchProd(kw) {
-        if (!kw) { this.prodOpts = this.allProds.slice(0, 50); return; }
-        this.psearch = true;
-        const k = kw.toLowerCase();
-        this.prodOpts = this.allProds.filter(p =>
-          (p.code||'').toLowerCase().includes(k) || (p.name||'').toLowerCase().includes(k) ||
-          (p.pym||'').toLowerCase().includes(k) || (p.barcode||'')===kw
-        ).slice(0, 50);
-        this.psearch = false;
+      money(n) { return Number.isFinite(Number(n)) ? jxcUI.money(n) : '请核对金额'; },
+      lineAmount(r) { try { return jxcAmount.line(jxcAmount.check(r.qty), jxcAmount.check(r.price), r.discont ?? 100); } catch { return NaN; } },
+      // Select V2 在键盘直接输入而展开时会额外请求空串，可能覆盖扫码首个结果。
+      // 仅按真实输入筛选，收起后恢复全量；禁用内置的标签二次过滤。
+      keepOptions() {},
+      searchPartner(kw) {
+        const key = kw.toLowerCase();
+        this.partnerOpts = key ? Vue.markRaw(partnerOptions.filter(p => p.search.includes(key))) : partnerOptions;
+      },
+      searchProd(kw) {
+        const key = kw.toLowerCase();
+        this.prodOpts = key ? Vue.markRaw(productOptions.filter(p => p.search.includes(key) || p.barcode === kw)) : productOptions;
+        // 条码仅全码匹配。由零项变为有结果时，2.8.8 的默认首项会漏选。
+        if (key && this.prodOpts.length) this.$nextTick(() => {
+          const picker = this.$refs.picker;
+          if (picker?.expanded && picker.states?.hoveringIndex === -1) picker.onKeyboardNavigate?.('forward');
+        });
       },
       onPick(pid) {
-        const p = this.allProds.find(x => x.id === pid);
+        const p = products.get(pid);
         if (!p) return;
         this.pickPid = null;
-        if (!(this.pickQty>0)) { ElementPlus.ElMessage.warning('数量必须大于零'); $('pick-qty').focus(); return; }
+        let qty;
+        try { qty = jxcAmount.check(this.pickQty); }
+        catch (e) { ElementPlus.ElMessage.warning(e.message); $('pick-qty').focus(); return; }
+        if (!(qty>0)) { ElementPlus.ElMessage.warning('数量必须大于零'); $('pick-qty').focus(); return; }
         const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit||'', spec: p.spec||'',
-          qty: Number(this.pickQty)||1, price: Number(p[cfg.priceKey])||0, memo: '' };
+          qty, price: p[cfg.priceKey] ?? 0, memo: '' };
         this.items.push(data);
       },
-      onPartner(v) { const p = this.partners.find(x => x.name === v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
-      reset() { this.num=''; this.audit='待保存'; this.items=[]; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
+      onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
+      reset() { this.uncertain=false; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
       async save() {
         if (this.loading || this.locked) return;
+        if (this.uncertain && !window.confirm('请先查原单。已确认上次没有入账，要再次保存吗？')) return;
+        const badFee = this.$el.querySelector('.vb-foot input:invalid');
+        if (badFee) { badFee.reportValidity(); return; }
         const invalid = this.items.findIndex(x=>!(x.qty>0) || x.price==='' || !(x.price>=0));
         if (invalid!==-1) { ElementPlus.ElMessage.warning('请检查第'+(invalid+1)+'行的数量和单价'); return; }
-        const its = this.items.filter(x => x.pid && Number(x.qty) > 0).map(x => ({ pid: x.pid, qty: Number(x.qty), price: Number(x.price), memo: x.memo||'', batchno: x.batchno||'', discont: x.discont ?? 100 }));
-        if (!its.length) { ElementPlus.ElMessage.warning('请先选择商品'); this.$refs.picker.focus(); return; }
-        const body = Object.assign({}, this.h, { items: its });
+        if (!this.items.length) { ElementPlus.ElMessage.warning('请先选择商品'); this.$refs.picker.focus(); return; }
+        let body;
+        try {
+          const items = this.items.map(x => ({ pid:x.pid, qty:jxcAmount.check(x.qty), price:jxcAmount.check(x.price),
+            memo:x.memo||'', batchno:x.batchno||'', discont:jxcAmount.check(x.discont ?? 100) }));
+          body = {...this.h, ...jxcUI.checkedFields(this.h,['freight','misc_fee','discount','paid']), items};
+        } catch (e) { ElementPlus.ElMessage.error(e.message); return; }
+        if (!Number.isFinite(this.payable)) { ElementPlus.ElMessage.error('请核对数量、单价和费用，合计无法无损表示'); return; }
         body[cfg.partnerLabel === '供应商' ? 'supplier' : 'customer'] = this.h.partner;
         try {
           this.loading = true;
           let r;
           if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
           else { r = await api(cfg.api, 'POST', body); }
-          this.num = r.num || this.num; this.audit='待审核';
+          this.uncertain = false; this.num = r.num || this.num; this.audit='待审核';
           ElementPlus.ElMessage.success('保存成功: ' + this.num);
-          await this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败'));
-        } catch(e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        this.loading = false;
+          await Promise.all([
+            this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
+            this.refreshBatchMoves()
+          ]);
+        } catch(e) {
+          if (e.uncertain) {
+            this.uncertain = true;
+            ElementPlus.ElMessage.warning(e.message);
+          } else {
+            ElementPlus.ElMessage.error('未能保存，' + e.message);
+          }
+        } finally {
+          this.loading = false;
+        }
+      },
+      async refreshBatchMoves() {
+        if (kind !== 'sale') return;
+        const num = this.num;
+        this.batchMoves = null;
+        const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
+        if (this.num === num) this.batchMoves = d?.batch_moves || null;
       },
       async setAudit(st) {
         if (!this.num || this.loading) return;
@@ -164,7 +248,7 @@ function mountBillVue(kind, bar, grid) {
         catch(e) { ElementPlus.ElMessage.error('打印失败: '+e.message); }
       },
       goQuery() { nav(cfg.queryPage); },
-      async loadBills() { this.bills = (await api(cfg.api)).map(x => x.num); this.idx=this.bills.indexOf(this.num); },
+      async loadBills() { this.bills = Vue.markRaw((await api(cfg.api + '?for_bill=1')).map(x => x.num)); this.idx=this.bills.indexOf(this.num); },
       async navBill(dir) {
         if (!this.bills.length) return;
         if (!this.num) this.idx = 0; else { this.idx += dir; if (this.idx < 0) this.idx = 0; if (this.idx >= this.bills.length) this.idx = this.bills.length - 1; }
@@ -174,7 +258,8 @@ function mountBillVue(kind, bar, grid) {
         try {
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
-          this.num = num; this.audit = hd.audit || '待审核';
+          this.uncertain = false; this.num = num; this.audit = hd.audit || '待审核';
+          this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
             mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',
             partner: hd.supplier || hd.customer || '', contact: hd.contact||'', mobile: hd.mobile||'',
@@ -187,18 +272,36 @@ function mountBillVue(kind, bar, grid) {
       }
     },
     async mounted() {
-      this.partners = await api('/api/' + cfg.partnerSrc).catch(()=>[]);
-      this.whs = await api('/api/warehouses').catch(()=>[]);
-      this.accounts = await api('/api/bank/accounts').catch(()=>[]);
-      this.allProds = await api('/api/products').catch(()=>[]);
-      this.prodOpts = this.allProds.slice(0, 50);
-      if (this.whs[0]) this.h.wid = this.whs[0].id;
-      this.initialHead = {...this.h};
-      try { await this.loadBills(); }
-      catch(e) { ElementPlus.ElMessage.error(e.message); }
-      finally { this.loading=false; }
+      try {
+        const [rows, contacts, whs, accounts] = await Promise.all([
+          api('/api/products?for_bill=1').catch(()=>[]),
+          api('/api/' + cfg.partnerSrc + '?for_bill=1').catch(()=>[]),
+          api('/api/warehouses').catch(()=>[]),
+          api('/api/bank/accounts').catch(()=>[]),
+          this.loadBills().catch(e=>ElementPlus.ElMessage.error(e.message))
+        ]);
+        productOptions = Vue.markRaw(rows.map(p => {
+          products.set(p.id, p);
+          return Object.freeze({
+            value: p.id, label: [p.code,p.name,p.spec].filter(Boolean).join(' · '),
+            search: [p.code,p.name,p.pym].join('\0').toLowerCase(), barcode: p.barcode
+          });
+        }));
+        partnerOptions = Vue.markRaw(contacts.map(p => {
+          if (!partners.has(p.name)) partners.set(p.name, p);
+          return Object.freeze({value:p.name, label:p.name, search:(p.name || '').toLowerCase()});
+        }));
+        this.hasProducts = productOptions.length > 0;
+        this.prodOpts = productOptions;
+        this.partnerOpts = partnerOptions;
+        this.whs = whs;
+        this.accounts = accounts;
+        if (whs[0]) this.h.wid = whs[0].id;
+        this.initialHead = {...this.h};
+      } finally { this.loading=false; }
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   for (const name of ['Check','ArrowLeft','ArrowRight','Printer','Refresh','Search','Delete','Box']) app.component(name,ElementPlusIconsVue[name]);
   const __vm = app.mount('#vue-bill-app');

@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* printx.js — 统一表格打印(独立打印窗口)
  * 表头 = 公司名称(来自 公司信息设置), 副标题 = 报表名 + 日期区间 + 行数
  * 支持横向A4 / 跨页表头 / 自动合计 / 打印时间
@@ -59,14 +60,13 @@
     var totalRow = '<tr>' + labels.map(function (l, i) {
       if (i === 0) return '<td><b>合计</b></td>';
       if (!numeric(l)) return '<td></td>';
-      var s = 0;
-      for (var r = 0; r < rows.length; r++) { var v = parseFloat(rows[r][keys[i]]); if (!isNaN(v)) s += v; }
-      return '<td style="text-align:right"><b>' + s.toFixed(2) + '</b></td>';
+      var total = jxcUI.preview(() => jxcUI.sumText(rows, row => row[keys[i]], true));
+      return '<td style="text-align:right"><b>' + esc(total) + '</b></td>';
     }).join('') + '</tr>';
 
     var body = rows.map(function (row) {
       return '<tr>' + keys.map(function (k, i) {
-        var v = row[k];
+        var v = jxcUI.cell(row[k]);
         return '<td style="text-align:' + aligns[i] + '">' + esc(v == null ? '' : v) + '</td>';
       }).join('') + '</tr>';
     }).join('');

@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 客户/供应商发票: Vue3 + Element Plus 单行录入 ================= */
 (function () {
   if (!window.Vue || !window.ElementPlus) return;
@@ -11,7 +12,7 @@
     <el-select v-model="form.partner" filterable clearable :placeholder="'选择'+partnerLabel">
       <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/>
     </el-select></el-form-item>
-    <el-form-item label="发票金额"><el-input-number v-model="form.amount" :controls="false" :precision="2"/></el-form-item>
+    <el-form-item label="发票金额"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.amount)" @update:model-value="form.amount=$event"/></el-form-item>
     <el-form-item label="发票号码"><el-input v-model="form.invoicenum" placeholder="选填"/></el-form-item>
     <el-form-item label="关联单号"><el-input v-model="form.billnum" placeholder="选填"/></el-form-item>
     <el-form-item label="备注"><el-input v-model="form.memo" placeholder="选填"/></el-form-item>
@@ -25,7 +26,7 @@
       <el-table-column prop="num" label="单号" width="150"/>
       <el-table-column prop="mdate" label="日期" width="120"/>
       <el-table-column prop="partner" :label="partnerLabel" min-width="180"/>
-      <el-table-column prop="amount" label="金额" width="120" align="right"><template #default="s">{{Number(s.row.amount).toFixed(2)}}</template></el-table-column>
+      <el-table-column prop="amount" label="金额" width="120" align="right"><template #default="s">{{$decimal.money(s.row.amount)}}</template></el-table-column>
       <el-table-column prop="billnum" label="关联单号" width="150"/>
       <el-table-column prop="invoicenum" label="发票号码" width="150"/>
       <el-table-column prop="memo" label="备注" min-width="160"/>
@@ -69,7 +70,7 @@
           try {
             var r = await api('/api/invoices', 'POST', {
               mdate: this.form.mdate, itype: this.itype, partner: this.form.partner,
-              amount: this.form.amount || 0, billnum: this.form.billnum || '',
+              amount: jxcAmount.check(this.form.amount), billnum: this.form.billnum || '',
               invoicenum: this.form.invoicenum || '', memo: this.form.memo || ''
             });
             ElementPlus.ElMessage.success('发票已登记，单号: ' + r.num);
@@ -89,6 +90,7 @@
       },
       async mounted() { await this.loadPartners(); await this.loadRows(); }
     });
+    app.config.globalProperties.$decimal = jxcUI;
     app.use(ElementPlus);
     if (window.ElementPlusIconsVue) Object.keys(ElementPlusIconsVue).forEach(function (k) { app.component(k, ElementPlusIconsVue[k]); });
     app.mount('#vue-inv-app');

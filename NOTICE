@@ -14,3 +14,37 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+
+PSI 2.7.1-local is a modified distribution based on youthyoung2025/PSI v2.7.0,
+commit a60038d62950030e0de24993f9f9bb07ef649c65. Local changes dated 2026-12-16
+cover inventory and finance, reports, authentication, backups, UI, deployment,
+tests and documentation. See CHANGELOG.md. This is an independent local build.
+
+PSI 2.7.2-local extends the 2.7.1-local distribution on 2026-12-16.
+Modifications include request scheduling, database reads and snapshots, local
+startup and backup, arithmetic, UI, tests, release documentation and assets.
+The upstream copyright and license are retained. See CHANGELOG.md.
+
+PSI 2.7.3-local extends 2.7.2-local on 2026-12-16. Changes include connection
+and worker budgets, request processing, static assets, reporting, desktop
+rendering, deployment documentation, tests and performance measurement.
+
+PSI 2.7.4-local extends 2.7.3-local on 2026-12-16. Modified components include
+the arithmetic and database layers, inventory postings, financial reporting,
+web and mobile input, exports, migrations, tests, documentation and utilities.
+See CHANGELOG.md. Original notices are retained.
+
+PSI 2.8.0-Go-local extends 2.7.4-local on 2026-12-16. The release changes
+posting, SQLite transactions, native decimal functions and Excel generation,
+capacity planning, query reuse, indexes, browser interaction, packaging and
+performance tests. The native library uses Go and a small C SQLite adapter.
+See native/notices/ for the Go, GCC and MinGW-w64 notices. The SQLite headers
+carry their own public-domain notices. native/compare is benchmark-only code.
+No upstream endorsement is claimed.
+
+PSI 2.9.1 combines the local build of youthyoung2025/PSI 2.9.0
+(7830a62) and the supplied PSI-2.8.0-source archive. Changes cover posting,
+production, inventory reversals, permissions, database upgrades, web assets,
+tests and deployment documentation. See CHANGELOG.md and docs/upgrade-2.9.1.md.
+The Flutter client and internal Android package retain version 0.3.1+10.

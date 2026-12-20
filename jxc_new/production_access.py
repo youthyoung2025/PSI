@@ -161,9 +161,11 @@ def pending_counts(c, user, include_created=True):
     return counts
 
 
-def movement_condition(user):
+def movement_condition(user, alias='sm'):
+    if alias not in ('sm', 'b', 'l'):
+        raise ValueError('未知库存表别名')
     if user['is_admin']:
         return '1=1', []
     scope, args = condition(user)
-    return ('(NOT EXISTS (SELECT 1 FROM productions pr WHERE pr.num=sm.billnum) OR '
-            'EXISTS (SELECT 1 FROM productions pr WHERE pr.num=sm.billnum AND ' + scope + '))', args)
+    return (f'(NOT EXISTS (SELECT 1 FROM productions pr WHERE pr.num={alias}.billnum) OR '
+            f'EXISTS (SELECT 1 FROM productions pr WHERE pr.num={alias}.billnum AND ' + scope + '))', args)

@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 产品资料 易特化界面 v2(排序设置+表格设置) ================= */
 
 let PROD_SELECTED = null;
@@ -128,7 +129,7 @@ async function productsPage(bar, grid) {
       h += '<tr data-pid="' + r.id + '"' + sel + '><td style="text-align:center;white-space:nowrap">' + ops + '</td>';
       cols.forEach(function(c2) {
         const v = r[c2.field];
-        h += '<td' + (c2.align === 'right' ? ' style="text-align:right"' : '') + (c2.width ? ' style="width:' + c2.width + 'px"' : '') + '>' + esc(v) + '</td>';
+        h += '<td' + (c2.align === 'right' ? ' style="text-align:right"' : '') + (c2.width ? ' style="width:' + c2.width + 'px"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       });
       h += '</tr>';
     });
@@ -254,7 +255,7 @@ function prodDialog(pid) {
     const supOpts = suppliers.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.supplier === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
     const whOpts = whs.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
     const FN = function(label, id, v) {
-      return '<label>' + label + '</label><input id="' + id + '" type="number" step="any" value="' + (v != null ? v : 0) + '">';
+      return '<label>' + label + '</label><input id="' + id + '" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(v)) + '">';
     };
     const FT = function(label, id, v) {
       return '<label>' + label + '</label><input id="' + id + '" value="' + esc(v || '') + '">';
@@ -330,11 +331,11 @@ function prodDialog(pid) {
         color: $('pf_color').value.trim(), brand: $('pf_brand').value.trim(),
         sort: $('pf_sort').value, position: $('pf_position').value.trim(),
         supplier: $('pf_supplier').value,
-        price_in: parseFloat($('pf_price_in').value || 0), price_maxin: parseFloat($('pf_price_maxin').value || 0),
-        price_sale: parseFloat($('pf_price_sale').value || 0), price_sale2: parseFloat($('pf_price_sale2').value || 0),
-        price_sale3: parseFloat($('pf_price_sale3').value || 0), price_sale4: parseFloat($('pf_price_sale4').value || 0),
-        price_min: parseFloat($('pf_price_min').value || 0),
-        lowqty: parseFloat($('pf_lowqty').value || 0), maxqty: parseFloat($('pf_maxqty').value || 0),
+        price_in: pageDecimal('pf_price_in'), price_maxin: pageDecimal('pf_price_maxin'),
+        price_sale: pageDecimal('pf_price_sale'), price_sale2: pageDecimal('pf_price_sale2'),
+        price_sale3: pageDecimal('pf_price_sale3'), price_sale4: pageDecimal('pf_price_sale4'),
+        price_min: pageDecimal('pf_price_min'),
+        lowqty: pageDecimal('pf_lowqty'), maxqty: pageDecimal('pf_maxqty'),
         discont_yn: parseInt($('pf_discont_yn').value || 0), stop: parseInt($('pf_stop').value || 0),
         sortcode: $('pf_sortcode').value.trim(),
         memo: $('pf_memo').value, memo2: $('pf_memo2').value, memo3: $('pf_memo3').value,
@@ -351,15 +352,15 @@ function prodDialog(pid) {
       return true;
     }
     async function save(keepOpen) {
-      const d = collect();
-      if (!validate(d)) return;
       try {
+        const d = collect();
+        if (!validate(d)) return;
         let newId = pid0;
         if (isNew) {
           const r = await api('/api/products', 'POST', Object.assign(d, {
             init_wid: parseInt($('pf_init_wid') ? $('pf_init_wid').value || 0 : 0),
-            init_qty: parseFloat($('pf_init_qty') ? $('pf_init_qty').value || 0 : 0),
-            init_price: parseFloat($('pf_init_price') ? $('pf_init_price').value || 0 : 0)
+            init_qty: pageDecimal('pf_init_qty'),
+            init_price: pageDecimal('pf_init_price')
           }));
           newId = r.id;
         } else {
@@ -408,7 +409,7 @@ function printBarcode() {
     '<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"><\/script></head><body>' +
     '<div style="text-align:center;font-family:SimSun;margin:10px">' +
     '<div style="font-size:15px;font-weight:bold">' + esc(p.name) + '</div>' +
-    '<div>规格: ' + esc(p.spec || '-') + ' | 单位: ' + esc(p.unit || '-') + ' | 预设售价1: ' + p.price_sale + '</div>' +
+    '<div>规格: ' + esc(p.spec || '-') + ' | 单位: ' + esc(p.unit || '-') + ' | 预设售价1: ' + jxcUI.num(p.price_sale) + '</div>' +
     '<svg id="bc"></svg><div style="font-size:12px">' + esc(p.code) + '</div></div>' +
     '<scr' + 'ipt>window.onload=function(){if(typeof JsBarcode==="function"){try{JsBarcode("#bc","' +
     esc(p.barcode || p.code) + '",{format:"CODE128",width:2,height:60,fontSize:14,displayValue:true});}catch(e){' +

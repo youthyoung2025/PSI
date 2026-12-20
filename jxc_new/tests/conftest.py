@@ -1,3 +1,4 @@
+# Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """Production tests use a new database per test, with process locking disabled."""
 import importlib.util
 import os
@@ -6,6 +7,9 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+
+TEST_PASSWORD = "Admin-test-Only-2026"
 
 
 @pytest.fixture(scope="session")
@@ -22,6 +26,7 @@ def pg(tmp_path_factory):
 def app(tmp_path, monkeypatch, pg):
     root = Path(__file__).resolve().parents[1]
     monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setenv("JXC_ADMIN_PASSWORD", TEST_PASSWORD)
     monkeypatch.setenv("JXC_DB_LOCK", "0")
     monkeypatch.setenv("JXC_DB_DSN", "")
     monkeypatch.setenv("REDIS_URL", "")
@@ -48,6 +53,11 @@ def app(tmp_path, monkeypatch, pg):
         c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,1,10)")
         c.commit()
     with TestClient(server.app) as client:
-        token = client.post("/api/login", json={"username": "admin", "password": "admin"}).json()["token"]
+        token = client.post("/api/login", json={"username": "admin", "password": TEST_PASSWORD}).json()["token"]
         client.headers.update({"Authorization": "Bearer " + token})
         yield client, server
+    # Release only this fixture's disposable database before the next case.
+    if pg:
+        with closing(psycopg2.connect(pg.get_uri())) as admin:
+            admin.autocommit = True
+            admin.cursor().execute("DROP DATABASE " + name + " WITH (FORCE)")

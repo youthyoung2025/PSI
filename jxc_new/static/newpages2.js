@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次1: 其它出入库/报损溢/银行 ================= */
 const MISC_TYPES = {
   misc_in: ['其它入库单', '其它入库', 1],
@@ -32,11 +33,11 @@ async function _legacy_miscPage_unused(btype, bar, grid) {
     renderMi();
   }); };
   $('save_bill').onclick = function() {
-    const items = MISC_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(MISC_ITEMS);
     if (!items.length) { alert('无有效明细'); return; }
     api('/api/misc/' + btype, 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value),
       reason: $('b_reason').value, keyman: $('b_keyman').value, items: items })
-    .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav(btype); })
+    .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); nav(btype); })
     .catch(function(e) { alert(e.message); });
   };
   loadMiscList(btype);
@@ -48,18 +49,16 @@ function renderMi() {
   MISC_ITEMS.forEach(function(it, i) {
     h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="MISC_ITEMS[' + i + '].pcode=this.value"></td>' +
       '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="MISC_ITEMS[' + i + '].pname=this.value"></td>' +
-      '<td><input type="number" step="any" value="' + it.qty + '" onchange="MISC_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcMi()"></td>' +
-      '<td><input type="number" step="any" value="' + it.price + '" onchange="MISC_ITEMS[' + i + '].price=parseFloat(this.value||0);calcMi()"></td>' +
-      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,MISC_ITEMS[' + i + '],calcMi)"></td>' +
+      '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,MISC_ITEMS[' + i + '],calcMi)"></td>' +
+      '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
       '<td><input value="' + esc(it.memo || '') + '" onchange="MISC_ITEMS[' + i + '].memo=this.value"></td>' +
       '<td><button class="btn red" style="padding:2px 8px" onclick="MISC_ITEMS.splice(' + i + ',1);renderMi()">删</button></td></tr>';
   });
   box.innerHTML = h + '</table>'; calcMi();
 }
 function calcMi() {
-  let t = 0;
-  MISC_ITEMS.forEach(function(it){ t += it.qty * it.price; });
-  $('b_total').textContent = t.toFixed(2);
+  $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(MISC_ITEMS, pageLineTotal)));
 }
 async function loadMiscList(btype) {
   const rows = await api('/api/misc/' + btype);
@@ -69,7 +68,7 @@ async function loadMiscList(btype) {
   rows.forEach(function(r) {
     h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + r.wid + '</td><td>' + esc(r.reason) + '</td>' +
-      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -83,7 +82,7 @@ async function loadMiscList(btype) {
 /* ---- 银行账户 ---- */
 async function bankAccountsPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">银行账户设置</b> <input id="ba_name" placeholder="账户名称">' +
-    ' <input id="ba_balance" type="number" value="0" style="width:100px" placeholder="期初余额">' +
+    ' <input id="ba_balance" type="number" step="any" value="0" style="width:100px" placeholder="期初余额">' +
     ' <input id="ba_person" placeholder="经手人" style="width:90px">' +
     ' <input id="ba_bankname" placeholder="银行名称" style="width:110px">' +
     ' <input id="ba_accountno" placeholder="银行账号" style="width:130px">' +
@@ -91,19 +90,18 @@ async function bankAccountsPage(bar, grid) {
     ' <button class="btn" onclick="nav(\'bank_accounts\')">刷新</button>';
   $('ba_add').onclick = function() {
     if (!$('ba_name').value.trim()) { alert('请输入账户名称'); return; }
-    api('/api/bank/accounts', 'POST', { name: $('ba_name').value.trim(), balance: parseFloat($('ba_balance').value || 0),
+    api('/api/bank/accounts', 'POST', { name: $('ba_name').value.trim(), balance: pageDecimal('ba_balance'),
       person: $('ba_person').value, bankname: $('ba_bankname').value, accountno: $('ba_accountno').value, isdefault: 0 })
       .then(function(){ nav('bank_accounts'); }).catch(function(e){ alert(e.message); });
   };
   const rows = await api('/api/bank/accounts');
   let h = '<table><tr><th>ID</th><th>账户名称</th><th>经手人</th><th>银行名称</th><th>银行账号</th><th>当前余额</th><th>状态</th></tr>';
-  let tt = 0;
+  const tt = jxcAmount.sumText(rows.map(r => r.balance));
   rows.forEach(function(r) {
-    h += '<tr><td>' + r.id + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.person || '') + '</td><td>' + esc(r.bankname || '') + '</td><td>' + esc(r.accountno || '') + '</td><td style="text-align:right">' + r.balance + '</td><td>' + (r.stop ? '停用' : '正常') + '</td></tr>';
-    tt += r.balance;
+    h += '<tr><td>' + r.id + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.person || '') + '</td><td>' + esc(r.bankname || '') + '</td><td>' + esc(r.accountno || '') + '</td><td style="text-align:right">' + jxcUI.money(r.balance) + '</td><td>' + (r.stop ? '停用' : '正常') + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
-  status('账户合计余额: ' + tt.toFixed(2));
+  status('账户合计余额: ' + jxcUI.money(tt));
 }
 
 /* ---- 银行单据 ---- */
@@ -119,7 +117,7 @@ async function bankBillPage(kind, bar, grid) {
   const info = BANK_BILL_TYPES[kind];
   const today = new Date().toISOString().slice(0, 10);
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + a.balance + ')</option>'; }).join('');
+  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '开单</b> <button class="btn gray" onclick="nav(\'' + kind + '\')">重置</button>';
   let partnerHtml = '';
   if (info[1]) {
@@ -145,7 +143,7 @@ async function bankBillPage(kind, bar, grid) {
   $('bb_save').onclick = function() {
     api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
       account: $('b_account').value, account_to: $('b_ato') ? $('b_ato').value : '',
-      partner: $('b_partner') ? $('b_partner').value : '', amount: parseFloat($('b_amount').value || 0),
+      partner: $('b_partner') ? $('b_partner').value : '', amount: pageDecimal('b_amount'),
       way: $('b_way').value, memo: $('b_memo').value })
     .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num); nav(kind); })
     .catch(function(e) { alert(e.message); });
@@ -160,7 +158,7 @@ async function loadBBList(btype) {
   rows.forEach(function(r) {
     h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.account) + '</td>' +
-      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + r.amount + '</td>' +
+      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td>' +
       '<td>' + esc(r.way) + '</td><td>' + esc(r.memo) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
@@ -180,11 +178,11 @@ async function _legacy_bankFlowPage(bar, grid) {
   const both = await Promise.all([api('/api/bank/bills'), api('/api/bank/accounts')]);
   const bills = both[0], accounts = both[1];
   let h = '<div class="billhead">';
-  accounts.forEach(function(a){ h += '<label>' + esc(a.name) + '</label><span style="font-weight:bold;color:#2b528c">' + a.balance + '</span>'; });
+  accounts.forEach(function(a){ h += '<label>' + esc(a.name) + '</label><span style="font-weight:bold;color:#2b528c">' + jxcUI.money(a.balance) + '</span>'; });
   h += '</div><table><tr><th>单号</th><th>日期</th><th>类型</th><th>账户</th><th>对方</th><th>金额</th><th>方式</th><th>操作员</th></tr>';
   bills.forEach(function(r) {
     h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.btype) + '</td><td>' + esc(r.account) + '</td>' +
-      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + r.amount + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
   status('共 ' + bills.length + ' 笔流水');

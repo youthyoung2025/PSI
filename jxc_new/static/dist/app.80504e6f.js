@@ -268,9 +268,36 @@ async function tplTestPrint() {
   printBill(TPL.btype, rows[0].num);
 }
 
-
 /* ==== /static/newpages.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 第四阶段: 订单/生产/MRP/改密码 ================= */
+
+// Early order screens use inline controls. Keep edited text until it passes
+// the same precision check used by the newer line editor and the API.
+function pageDecimal(id, fallback = 0) {
+  const field = $(id);
+  if (field?.validity?.badInput) throw new jxcAmount.AmountError('请填写有效的十进制数');
+  return jxcAmount.check(field?.value || fallback);
+}
+function pageLineTotal(row) {
+  return jxcAmount.line(jxcAmount.check(row.qty), jxcAmount.check(row.price), row.discont ?? 100);
+}
+function pageDocumentLines(rows) {
+  const items = rows.filter(x => x.pid).map(x => {
+    const qty = jxcAmount.check(x.qty), price = jxcAmount.check(x.price);
+    if (qty <= 0) throw new jxcAmount.AmountError('数量必须大于零');
+    return {...x, qty, price};
+  });
+  jxcUI.sum(items, pageLineTotal);
+  return items;
+}
+function pageLineEdit(input, row, recalc) {
+  row[input.dataset.field] = input.value;
+  input.closest('tr').querySelector('.line-amount').textContent =
+    jxcUI.preview(() => jxcUI.money(pageLineTotal(row)));
+  recalc();
+}
 
 let PO_ITEMS = [];
 async function porderPage(kind, title, bar, grid) {
@@ -299,11 +326,11 @@ async function porderPage(kind, title, bar, grid) {
     renderPo();
   }); };
   $('save_bill').onclick = function() {
-    const items = PO_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(PO_ITEMS);
     if (!items.length) { alert('无有效明细'); return; }
     api('/api/porder/' + kind, 'POST', { mdate: $('b_date').value, partner: $('b_partner').value.trim() || '未指定',
       wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, memo: $('b_memo').value, items: items })
-    .then(function(r) { alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav(kind + '_order'); })
+    .then(function(r) { alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); nav(kind + '_order'); })
     .catch(function(e) { alert(e.message); });
   };
   loadPoList(kind);
@@ -315,17 +342,15 @@ function renderPo() {
   PO_ITEMS.forEach(function(it, i) {
     h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="PO_ITEMS[' + i + '].pcode=this.value"></td>' +
       '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="PO_ITEMS[' + i + '].pname=this.value"></td>' +
-      '<td><input type="number" step="any" value="' + it.qty + '" onchange="PO_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcPo()"></td>' +
-      '<td><input type="number" step="any" value="' + it.price + '" onchange="PO_ITEMS[' + i + '].price=parseFloat(this.value||0);calcPo()"></td>' +
-      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,PO_ITEMS[' + i + '],calcPo)"></td>' +
+      '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,PO_ITEMS[' + i + '],calcPo)"></td>' +
+      '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" onclick="PO_ITEMS.splice(' + i + ',1);renderPo()">删</button></td></tr>';
   });
   box.innerHTML = h + '</table>'; calcPo();
 }
 function calcPo() {
-  let t = 0;
-  PO_ITEMS.forEach(function(it){ t += it.qty * it.price; });
-  $('b_total').textContent = t.toFixed(2);
+  $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(PO_ITEMS, pageLineTotal)));
 }
 async function loadPoList(kind) {
   const rows = await api('/api/porder/' + kind);
@@ -339,7 +364,7 @@ async function loadPoList(kind) {
       (r.status === waitStatus ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转单</button> ' : '') +
       '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td>' +
-      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-to]').forEach(function(b) {
@@ -371,7 +396,7 @@ async function bomPage(bar, grid) {
     '<label></label><button class="btn green" id="bom_add">添加材料</button></div>' +
     '<div id="bom_list" style="margin-top:14px"></div></div>';
   $('bom_add').onclick = function() {
-    api('/api/bom', 'POST', { pid: parseInt($('bom_pid').value), mid: parseInt($('bom_mid').value), qty: parseFloat($('bom_qty').value || 1) })
+    api('/api/bom', 'POST', { pid: parseInt($('bom_pid').value), mid: parseInt($('bom_mid').value), qty: pageDecimal('bom_qty', 1) })
       .then(function(){ loadBomList(); }).catch(function(e){ alert(e.message); });
   };
   $('bom_pid').onchange = loadBomList;
@@ -384,7 +409,7 @@ async function loadBomList() {
   if (!el) return;
   let h = '<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th><th>当前库存</th><th>删除</th></tr>';
   rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td>' + r.qty + '</td><td>' + r.stock_qty + '</td>' +
+    h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td>' + jxcUI.num(r.qty) + '</td><td>' + jxcUI.num(r.stock_qty) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" data-bid="' + r.id + '">删</button></td></tr>';
   });
   el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">该成品暂无BOM</div>');
@@ -405,7 +430,7 @@ async function loadProdList() {
   if (!el) return;
   let h = '<table><tr><th>单号</th><th>日期</th><th>类型</th><th>商品ID</th><th>仓库</th><th>数量</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.ptype) + '</td><td>' + r.pid + '</td><td>' + r.wid + '</td><td>' + r.qty + '</td><td>' + esc(r.operator) + '</td></tr>';
+    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.ptype) + '</td><td>' + r.pid + '</td><td>' + r.wid + '</td><td>' + jxcUI.num(r.qty) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
 }
@@ -427,9 +452,9 @@ async function mrpPage(bar, grid) {
     api('/api/mrp').then(function(rows) {
       let h = '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
       rows.forEach(function(r) {
-        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + r.need + '</td>' +
-          '<td style="text-align:right">' + r.stock + '</td>' +
-          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + r.short + '</td>' +
+        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + jxcUI.num(r.need) + '</td>' +
+          '<td style="text-align:right">' + jxcUI.num(r.stock) + '</td>' +
+          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(r.short) + '</td>' +
           '<td style="font-size:12px">' + esc(r.src) + '</td></tr>';
       });
       grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:20px;color:#888">当前无待出库订单, 也无手动计划</div>');
@@ -444,19 +469,19 @@ async function changepwPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">修改密码</b>';
   grid.innerHTML = '<div style="padding:20px;max-width:440px"><div class="frm">' +
     '<label>原密码</label><input id="pw_old" type="password">' +
-    '<label>新密码</label><input id="pw_new" type="password">' +
+    '<label>新密码</label><input id="pw_new" type="password" autocomplete="new-password" placeholder="6 至 256 个字符">' +
     '<label>确认新密码</label><input id="pw_new2" type="password"></div>' +
     '<div class="dlgbtns"><button class="btn green" id="pw_save">保存</button></div></div>';
   $('pw_save').onclick = function() {
     if (pw_new.value !== pw_new2.value) { alert('两次新密码不一致'); return; }
     api('/api/changepassword', 'POST', { old: pw_old.value, new: pw_new.value })
-      .then(function() { alert('密码已修改!'); nav('products'); })
+      .then(function() { passwordChanged(); })
       .catch(function(e) { alert(e.message); });
   };
 }
 
-
 /* ==== /static/newpages2.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次1: 其它出入库/报损溢/银行 ================= */
 const MISC_TYPES = {
   misc_in: ['其它入库单', '其它入库', 1],
@@ -491,11 +516,11 @@ async function _legacy_miscPage_unused(btype, bar, grid) {
     renderMi();
   }); };
   $('save_bill').onclick = function() {
-    const items = MISC_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(MISC_ITEMS);
     if (!items.length) { alert('无有效明细'); return; }
     api('/api/misc/' + btype, 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value),
       reason: $('b_reason').value, keyman: $('b_keyman').value, items: items })
-    .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav(btype); })
+    .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); nav(btype); })
     .catch(function(e) { alert(e.message); });
   };
   loadMiscList(btype);
@@ -507,18 +532,16 @@ function renderMi() {
   MISC_ITEMS.forEach(function(it, i) {
     h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="MISC_ITEMS[' + i + '].pcode=this.value"></td>' +
       '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="MISC_ITEMS[' + i + '].pname=this.value"></td>' +
-      '<td><input type="number" step="any" value="' + it.qty + '" onchange="MISC_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcMi()"></td>' +
-      '<td><input type="number" step="any" value="' + it.price + '" onchange="MISC_ITEMS[' + i + '].price=parseFloat(this.value||0);calcMi()"></td>' +
-      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,MISC_ITEMS[' + i + '],calcMi)"></td>' +
+      '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,MISC_ITEMS[' + i + '],calcMi)"></td>' +
+      '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
       '<td><input value="' + esc(it.memo || '') + '" onchange="MISC_ITEMS[' + i + '].memo=this.value"></td>' +
       '<td><button class="btn red" style="padding:2px 8px" onclick="MISC_ITEMS.splice(' + i + ',1);renderMi()">删</button></td></tr>';
   });
   box.innerHTML = h + '</table>'; calcMi();
 }
 function calcMi() {
-  let t = 0;
-  MISC_ITEMS.forEach(function(it){ t += it.qty * it.price; });
-  $('b_total').textContent = t.toFixed(2);
+  $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(MISC_ITEMS, pageLineTotal)));
 }
 async function loadMiscList(btype) {
   const rows = await api('/api/misc/' + btype);
@@ -528,7 +551,7 @@ async function loadMiscList(btype) {
   rows.forEach(function(r) {
     h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + r.wid + '</td><td>' + esc(r.reason) + '</td>' +
-      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -542,7 +565,7 @@ async function loadMiscList(btype) {
 /* ---- 银行账户 ---- */
 async function bankAccountsPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">银行账户设置</b> <input id="ba_name" placeholder="账户名称">' +
-    ' <input id="ba_balance" type="number" value="0" style="width:100px" placeholder="期初余额">' +
+    ' <input id="ba_balance" type="number" step="any" value="0" style="width:100px" placeholder="期初余额">' +
     ' <input id="ba_person" placeholder="经手人" style="width:90px">' +
     ' <input id="ba_bankname" placeholder="银行名称" style="width:110px">' +
     ' <input id="ba_accountno" placeholder="银行账号" style="width:130px">' +
@@ -550,19 +573,18 @@ async function bankAccountsPage(bar, grid) {
     ' <button class="btn" onclick="nav(\'bank_accounts\')">刷新</button>';
   $('ba_add').onclick = function() {
     if (!$('ba_name').value.trim()) { alert('请输入账户名称'); return; }
-    api('/api/bank/accounts', 'POST', { name: $('ba_name').value.trim(), balance: parseFloat($('ba_balance').value || 0),
+    api('/api/bank/accounts', 'POST', { name: $('ba_name').value.trim(), balance: pageDecimal('ba_balance'),
       person: $('ba_person').value, bankname: $('ba_bankname').value, accountno: $('ba_accountno').value, isdefault: 0 })
       .then(function(){ nav('bank_accounts'); }).catch(function(e){ alert(e.message); });
   };
   const rows = await api('/api/bank/accounts');
   let h = '<table><tr><th>ID</th><th>账户名称</th><th>经手人</th><th>银行名称</th><th>银行账号</th><th>当前余额</th><th>状态</th></tr>';
-  let tt = 0;
+  const tt = jxcAmount.sumText(rows.map(r => r.balance));
   rows.forEach(function(r) {
-    h += '<tr><td>' + r.id + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.person || '') + '</td><td>' + esc(r.bankname || '') + '</td><td>' + esc(r.accountno || '') + '</td><td style="text-align:right">' + r.balance + '</td><td>' + (r.stop ? '停用' : '正常') + '</td></tr>';
-    tt += r.balance;
+    h += '<tr><td>' + r.id + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.person || '') + '</td><td>' + esc(r.bankname || '') + '</td><td>' + esc(r.accountno || '') + '</td><td style="text-align:right">' + jxcUI.money(r.balance) + '</td><td>' + (r.stop ? '停用' : '正常') + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
-  status('账户合计余额: ' + tt.toFixed(2));
+  status('账户合计余额: ' + jxcUI.money(tt));
 }
 
 /* ---- 银行单据 ---- */
@@ -578,7 +600,7 @@ async function bankBillPage(kind, bar, grid) {
   const info = BANK_BILL_TYPES[kind];
   const today = new Date().toISOString().slice(0, 10);
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + a.balance + ')</option>'; }).join('');
+  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '开单</b> <button class="btn gray" onclick="nav(\'' + kind + '\')">重置</button>';
   let partnerHtml = '';
   if (info[1]) {
@@ -604,7 +626,7 @@ async function bankBillPage(kind, bar, grid) {
   $('bb_save').onclick = function() {
     api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
       account: $('b_account').value, account_to: $('b_ato') ? $('b_ato').value : '',
-      partner: $('b_partner') ? $('b_partner').value : '', amount: parseFloat($('b_amount').value || 0),
+      partner: $('b_partner') ? $('b_partner').value : '', amount: pageDecimal('b_amount'),
       way: $('b_way').value, memo: $('b_memo').value })
     .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num); nav(kind); })
     .catch(function(e) { alert(e.message); });
@@ -619,7 +641,7 @@ async function loadBBList(btype) {
   rows.forEach(function(r) {
     h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.account) + '</td>' +
-      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + r.amount + '</td>' +
+      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td>' +
       '<td>' + esc(r.way) + '</td><td>' + esc(r.memo) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
@@ -639,18 +661,18 @@ async function _legacy_bankFlowPage(bar, grid) {
   const both = await Promise.all([api('/api/bank/bills'), api('/api/bank/accounts')]);
   const bills = both[0], accounts = both[1];
   let h = '<div class="billhead">';
-  accounts.forEach(function(a){ h += '<label>' + esc(a.name) + '</label><span style="font-weight:bold;color:#2b528c">' + a.balance + '</span>'; });
+  accounts.forEach(function(a){ h += '<label>' + esc(a.name) + '</label><span style="font-weight:bold;color:#2b528c">' + jxcUI.money(a.balance) + '</span>'; });
   h += '</div><table><tr><th>单号</th><th>日期</th><th>类型</th><th>账户</th><th>对方</th><th>金额</th><th>方式</th><th>操作员</th></tr>';
   bills.forEach(function(r) {
     h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.btype) + '</td><td>' + esc(r.account) + '</td>' +
-      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + r.amount + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td>' + esc(r.account_to || r.partner || '') + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
   status('共 ' + bills.length + ' 笔流水');
 }
 
-
 /* ==== /static/newpages3.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次2: 报价单/客户协议价/材料领用计划/委外加工 ================= */
 
 /* 委外类型并入 misc 体系 */
@@ -697,11 +719,11 @@ async function quotePage(bar, grid) {
     }
   }); };
   $('save_bill').onclick = function() {
-    const items = QO_ITEMS.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(QO_ITEMS);
     if (!items.length) { alert('无有效明细'); return; }
     api('/api/quote', 'POST', { mdate: $('b_date').value, customer: $('b_customer').value.trim() || '未指定',
       wid: parseInt($('b_wid').value), keyman: $('b_keyman').value, memo: $('b_memo').value, items: items })
-    .then(function(r) { alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); nav('quote'); })
+    .then(function(r) { alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); nav('quote'); })
     .catch(function(e) { alert(e.message); });
   };
   loadQoList();
@@ -713,17 +735,15 @@ function renderQo() {
   QO_ITEMS.forEach(function(it, i) {
     h += '<tr><td><input value="' + esc(it.pcode) + '" onchange="QO_ITEMS[' + i + '].pcode=this.value"></td>' +
       '<td><input value="' + esc(it.pname) + '" style="width:160px" onchange="QO_ITEMS[' + i + '].pname=this.value"></td>' +
-      '<td><input type="number" step="any" value="' + it.qty + '" onchange="QO_ITEMS[' + i + '].qty=parseFloat(this.value||0);calcQo()"></td>' +
-      '<td><input type="number" step="any" value="' + it.price + '" onchange="QO_ITEMS[' + i + '].price=parseFloat(this.value||0);calcQo()"></td>' +
-      '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+      '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,QO_ITEMS[' + i + '],calcQo)"></td>' +
+      '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,QO_ITEMS[' + i + '],calcQo)"></td>' +
+      '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" onclick="QO_ITEMS.splice(' + i + ',1);renderQo()">删</button></td></tr>';
   });
   box.innerHTML = h + '</table>'; calcQo();
 }
 function calcQo() {
-  let t = 0;
-  QO_ITEMS.forEach(function(it){ t += it.qty * it.price; });
-  $('b_total').textContent = t.toFixed(2);
+  $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(QO_ITEMS, pageLineTotal)));
 }
 async function loadQoList() {
   const rows = await api('/api/quote');
@@ -735,7 +755,7 @@ async function loadQoList() {
       (r.status === '待下单' ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转销售订单</button> ' : '') +
       '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td>' +
-      '<td style="text-align:right">' + r.total + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-to]').forEach(function(b) {
@@ -768,11 +788,11 @@ async function custPricePage(bar, grid) {
     '<div style="margin-top:10px"><label style="font-size:13px">查看客户</label><select id="cp_view"><option value="">全部</option>' + custOpts + '</select></div>' +
     '<div id="cp_list" style="margin-top:10px"></div></div>';
   apiGet('/api/products').then(function(rows) {
-    $('cp_pid').innerHTML = rows.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + ' (售价' + r.price_sale + ')</option>'; }).join('');
+    $('cp_pid').innerHTML = rows.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + ' (售价' + jxcUI.num(r.price_sale) + ')</option>'; }).join('');
   });
   $('cp_save').onclick = function() {
     if (!$('cp_cust').value) { alert('请选择客户'); return; }
-    api('/api/custprice', 'POST', { customer: $('cp_cust').value, pid: parseInt($('cp_pid').value), price: parseFloat($('cp_price').value || 0) })
+    api('/api/custprice', 'POST', { customer: $('cp_cust').value, pid: parseInt($('cp_pid').value), price: pageDecimal('cp_price') })
       .then(function(){ loadCpList(); }).catch(function(e){ alert(e.message); });
   };
   $('cp_view').onchange = loadCpList;
@@ -786,7 +806,7 @@ async function loadCpList() {
   let h = '<table><tr><th>客户</th><th>编码</th><th>商品</th><th>协议价</th><th>删除</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' + esc(r.customer) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td>' +
-      '<td style="text-align:right">' + r.price + '</td>' +
+      '<td style="text-align:right">' + jxcUI.num(r.price) + '</td>' +
       '<td><button class="btn red" style="padding:2px 8px" data-cid="' + r.id + '">删</button></td></tr>';
   });
   el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无协议价</div>');
@@ -825,7 +845,7 @@ async function matplanPage(bar, grid) {
     if (!$('b_date').value || !(Number($('mp_qty').value) > 0)) return alert('请核对计划日期和生产数量');
     this.disabled = true;
     api('/api/matplan', 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value),
-      pid: parseInt($('mp_pid').value), qty: parseFloat($('mp_qty').value || 1), memo: $('mp_memo').value })
+      pid: parseInt($('mp_pid').value), qty: pageDecimal('mp_qty', 1), memo: $('mp_memo').value })
     .then(function(r) { alert('领料计划已生成!\n单号: ' + r.num + '\n材料: ' + r.materials + ' 种'); loadMplList(); })
     .catch(function(e) { alert(e.message); }).finally(()=>{this.disabled=false;});
   };
@@ -843,7 +863,7 @@ async function loadMplList() {
       (r.status === '待领料' ? (issue.create ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' : '') +
         '<button class="btn red" data-del="' + esc(r.num) + '">删除</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pname || String(r.pid)) + '</td><td>' + esc(r.warehouse) + '</td>' +
-      '<td style="text-align:right">' + r.plan_qty + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + jxcUI.num(r.plan_qty) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-view]').forEach(function(b) {
@@ -855,14 +875,14 @@ async function showMaterialPlan(num, reload) {
       const url = '/api/matplan/' + encodeURIComponent(num);
       try {
         const d = await api(url);
-        const fmt = n => Number(Number(n || 0).toFixed(6));
+        const fmt = jxcUI.num;
         const lines = d.items.map(it => `<tr><td>${esc(it.pname)} ${esc(it.unit || '')}</td>
-          ${[it.qty,it.stock_qty,Math.max(0,it.qty-it.stock_qty),it.issued,it.returned,it.net,it.expected,it.variance].map(n=>`<td style="text-align:right">${fmt(n)}</td>`).join('')}
-          <td style="text-align:right">${it.amount.toFixed(2)}</td></tr>`).join('');
+          ${[it.qty,it.stock_qty,Math.max(0,jxcAmount.moneySum(it.qty,-it.stock_qty)),it.issued,it.returned,it.net,it.expected,it.variance].map(n=>`<td style="text-align:right">${fmt(n)}</td>`).join('')}
+          <td style="text-align:right">${jxcUI.money(it.amount)}</td></tr>`).join('');
         const docs = d.documents.map(doc=>`<tr><td>${esc(doc.kind)}</td><td>${esc(doc.num)}</td><td>${esc(doc.audit)}</td></tr>`).join('');
         dlgOpen(`<div style="max-width:85vw;overflow:auto">
           <h3>领料计划 ${esc(d.head.num)}</h3>
-          <p style="margin:12px 0">${esc(d.head.status)} · 成品入库 ${fmt(d.received)} / ${fmt(d.head.plan_qty)} · 净领料估算金额 ¥${d.items.reduce((sum,it)=>sum+it.amount,0).toFixed(2)}</p>
+          <p style="margin:12px 0">${esc(d.head.status)} · 成品入库 ${fmt(d.received)} / ${fmt(d.head.plan_qty)} · 净领料估算金额 ¥${jxcUI.money(jxcAmount.sumText(d.items.map(it => it.amount)))}</p>
           <table style="white-space:nowrap"><tr><th>材料</th><th>计划用量</th><th>建单库存</th><th>建单缺口</th><th>已领</th><th>已退</th><th>净领</th><th>理论用量</th><th>差异</th><th>估算金额</th></tr>${lines}</table>
           <p style="margin:12px 0 16px;color:#526275">理论用量按已入库数量折算。差异为净领减理论用量，金额按领料均价估算。</p>
           ${docs ? `<table><tr><th>关联业务</th><th>单号</th><th>状态</th></tr>${docs}</table>` : '<p>暂无关联单据</p>'}
@@ -931,8 +951,8 @@ function bindPlanActions(el) {
   });
 }
 
-
 /* ==== /static/newpages4.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次3: 财务管理补全 ================= */
 
 /* ---- 往来账务(供应商/客户) ---- */
@@ -958,12 +978,12 @@ async function financeFlowPage(kind, bar, grid) {
       let h = '<table><tr><th>日期</th><th>单号</th><th>类型</th><th>' + info[1] + '</th><th>借方(增加)</th><th>贷方(减少)</th><th>余额</th><th>操作员</th></tr>';
       r.rows.forEach(function(x) {
         h += '<tr><td>' + esc(x.mdate) + '</td><td>' + esc(x.num) + '</td><td>' + esc(x.billtype) + '</td><td>' + esc(x.partner) + '</td>' +
-          '<td style="text-align:right">' + (x.debit ? x.debit : '') + '</td>' +
-          '<td style="text-align:right">' + (x.credit ? x.credit : '') + '</td>' +
-          '<td style="text-align:right;font-weight:bold">' + x.balance + '</td><td>' + esc(x.operator) + '</td></tr>';
+          '<td style="text-align:right">' + (x.debit ? jxcUI.money(x.debit) : '') + '</td>' +
+          '<td style="text-align:right">' + (x.credit ? jxcUI.money(x.credit) : '') + '</td>' +
+          '<td style="text-align:right;font-weight:bold">' + jxcUI.money(x.balance) + '</td><td>' + esc(x.operator) + '</td></tr>';
       });
       grid.innerHTML = h + '</table>' + (r.rows.length ? '' : '<div style="padding:10px;color:#888">无往来记录</div>');
-      status('最终余额: ' + r.final_balance);
+      status('最终余额: ' + jxcUI.money(r.final_balance));
     }).catch(function(e) { alert(e.message); });
   }
 }
@@ -975,15 +995,14 @@ async function financeSummaryPage(kind, title, bar, grid) {
     ' <button class="btn" onclick="nav(\'' + kind + (title.indexOf('汇总') >= 0 ? '_sum' : '_bal') + '\')">刷新</button>';
   const rows = await api('/api/finance/summary?kind=' + kind);
   let h = '<table><tr><th>' + info[0] + '</th><th>' + info[1] + '发生额</th><th>已收/付款</th><th>余额(' + info[1] + '欠款为正)</th></tr>';
-  let tb = 0;
+  const tb = jxcAmount.sumText(rows.map(r => r.balance));
   rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + r.total_bills + '</td>' +
-      '<td style="text-align:right">' + r.paid + '</td>' +
-      '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + r.balance + '</td></tr>';
-    tb += r.balance;
+    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + jxcUI.money(r.total_bills) + '</td>' +
+      '<td style="text-align:right">' + jxcUI.money(r.paid) + '</td>' +
+      '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + jxcUI.money(r.balance) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
-  status(info[0] + '余额合计: ' + tb.toFixed(2));
+  status(info[0] + '余额合计: ' + jxcUI.money(tb));
   grid.querySelector('table');
 }
 
@@ -1005,7 +1024,7 @@ async function invoicePage(itype, title, bar, grid) {
     '<div style="margin-top:16px"><b style="color:#2b528c">' + title + '列表</b></div><div id="iv_list"></div></div>';
   $('iv_save').onclick = function() {
     api('/api/invoices', 'POST', { mdate: $('iv_date').value, itype: itype, partner: $('iv_partner').value,
-      amount: parseFloat($('iv_amount').value || 0), billnum: $('iv_billnum').value,
+      amount: pageDecimal('iv_amount'), billnum: $('iv_billnum').value,
       invoicenum: $('iv_invoicenum').value, memo: $('iv_memo').value })
     .then(function(r) { alert('发票已登记! 单号: ' + r.num); loadInvList(); })
     .catch(function(e) { alert(e.message); });
@@ -1019,7 +1038,7 @@ async function invoicePage(itype, title, bar, grid) {
       rows.forEach(function(r) {
         h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
           '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.partner) + '</td>' +
-          '<td style="text-align:right">' + r.amount + '</td><td>' + esc(r.billnum) + '</td><td>' + esc(r.invoicenum) + '</td><td>' + esc(r.memo) + '</td></tr>';
+          '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.billnum) + '</td><td>' + esc(r.invoicenum) + '</td><td>' + esc(r.memo) + '</td></tr>';
       });
       el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无发票记录</div>');
       el.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -1056,7 +1075,7 @@ async function _legacy_iePage(kind, bar, grid) {
   $('ie_save').onclick = function() {
     api('/api/income_expense', 'POST', { mdate: $('ie_date').value, ietype: info[1],
       category: $('ie_cat').value, account: $('ie_account').value,
-      amount: parseFloat($('ie_amount').value || 0), way: $('ie_way').value, memo: $('ie_memo').value })
+      amount: pageDecimal('ie_amount'), way: $('ie_way').value, memo: $('ie_memo').value })
     .then(function(r) { alert(info[1] + '已登记! 单号: ' + r.num); loadIeList(); })
     .catch(function(e) { alert(e.message); });
   };
@@ -1066,15 +1085,14 @@ async function _legacy_iePage(kind, bar, grid) {
       const el = $('ie_list');
       if (!el) return;
       let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>类别</th><th>金额</th><th>账户</th><th>方式</th><th>备注</th></tr>';
-      let t = 0;
+      const t = jxcAmount.sumText(rows.map(r => r.amount));
       rows.forEach(function(r) {
         h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
           '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.category) + '</td>' +
-          '<td style="text-align:right">' + r.amount + '</td><td>' + esc(r.account) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.memo) + '</td></tr>';
-        t += r.amount;
+          '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.account) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.memo) + '</td></tr>';
       });
       el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无记录</div>');
-      status(info[1] + '合计: ' + t.toFixed(2));
+      status(info[1] + '合计: ' + jxcUI.money(t));
       el.querySelectorAll('button[data-del]').forEach(function(b) {
         b.onclick = function() {
           if (!confirm('删除记录 ' + b.dataset.del + ' ?\n账户余额将自动回冲!')) return;
@@ -1095,16 +1113,16 @@ async function prepaidPage(kind, bar, grid) {
   const pre = rows.filter(function(r){ return r.balance < 0; });
   let h = '<table><tr><th>' + (kind === 'supplier' ? '供应商' : '客户') + '</th><th>发生额</th><th>已收/付</th><th>余额</th><th>预付/预收金额</th></tr>';
   pre.forEach(function(r) {
-    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + r.total_bills + '</td>' +
-      '<td style="text-align:right">' + r.paid + '</td><td style="text-align:right">' + r.balance + '</td>' +
-      '<td style="text-align:right;font-weight:bold;color:#27863f">' + (-r.balance) + '</td></tr>';
+    h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + jxcUI.money(r.total_bills) + '</td>' +
+      '<td style="text-align:right">' + jxcUI.money(r.paid) + '</td><td style="text-align:right">' + jxcUI.money(r.balance) + '</td>' +
+      '<td style="text-align:right;font-weight:bold;color:#27863f">' + jxcUI.money(-r.balance) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>' + (pre.length ? '' : '<div style="padding:10px;color:#888">当前无预付/预收</div>');
   status('预付/预收 ' + info[0] + '数: ' + pre.length);
 }
 
-
 /* ==== /static/newpages5.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次4: 统计报表补全 + 老板看板 ================= */
 const REP2_LIST = {
   r2_purchase_order: ['purchase_order', '采购订单报表'],
@@ -1154,24 +1172,17 @@ async function rep2Page(kind, bar, grid) {
     let h = '<table><tr>' + r.cols.map(function(c2){ return '<th>' + c2 + '</th>'; }).join('') + '</tr>';
     r.rows.forEach(function(row) {
       h += '<tr>' + r.cols.map(function(c2) {
-        const v = row[Object.keys(row).find(function(k){ return k === c2 || row[c2] !== undefined; })] || row[c2];
-        return '<td>' + esc(row[c2] !== undefined ? row[c2] : '') + '</td>';
+        return '<td>' + esc(jxcUI.cell(row[c2] ?? '')) + '</td>';
       }).join('') + '</tr>';
     });
-    // 合计行(数值列求和)
-    const numCols = r.cols.filter(function(c2){ return /金额|已付|已收|优惠|数量|金额/.test(c2); });
+    const numCols = r.cols.filter(c => /金额|已付|已收|优惠|数量/.test(c));
     if (numCols.length) {
-      let sumRow = '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (r.cols.length - numCols.length) + '" style="text-align:right">合计:</td>';
-      numCols.forEach(function(c2) {
-        let sum = 0;
-        r.rows.forEach(function(row){ sum += parseFloat(row[c2]) || 0; });
-        sumRow += '<td style="text-align:right;color:#c0392b">' + sum.toFixed(2) + '</td>';
+      const totals = numCols.map(c => {
+        const sum = jxcAmount.sumText(r.rows.map(row => row[c]));
+        return esc(c) + ' ' + (/数量/.test(c) ? jxcUI.num(sum) : jxcUI.money(sum));
       });
-      // 若合计列不在表格末尾则简化: 追加一行显示各数值列合计
-      h = h.replace('</table>', '') + '';
-      grid.innerHTML = h + '</table>';
-      grid.innerHTML += '<div style="text-align:right;padding:6px;font-weight:bold;color:#c0392b">合计: ' +
-        numCols.map(function(c2){ let sum=0; r.rows.forEach(function(row){ sum += parseFloat(row[c2])||0; }); return esc(c2) + ' ' + sum.toFixed(2); }).join(' | ') + '</div>';
+      grid.innerHTML = h + '</table><div style="text-align:right;padding:6px;font-weight:bold;color:#c0392b">' +
+        '合计: ' + totals.join(' | ') + '</div>';
       status(r.title + ': ' + r.rows.length + ' 行');
       return;
     }
@@ -1194,26 +1205,27 @@ async function dashboardPage(bar, grid) {
   cards.forEach(function(cd) {
     h += '<div style="background:' + cd[2] + ';color:#fff;border-radius:6px;padding:16px;text-align:center">' +
       '<div style="font-size:12px;opacity:.85">' + cd[0] + '</div>' +
-      '<div style="font-size:22px;font-weight:bold;margin-top:6px">' + (typeof cd[1] === 'number' ? cd[1].toFixed(2) : cd[1]) + '</div></div>';
+      '<div style="font-size:22px;font-weight:bold;margin-top:6px">' + (typeof cd[1] === 'number' ? jxcUI.money(cd[1]) : cd[1]) + '</div></div>';
   });
   h += '</div>';
   h += '<div style="display:flex;gap:14px;padding:0 14px 14px">';
   h += '<div style="flex:1"><b style="color:#2b528c">低库存预警(<=5)</b><table><tr><th>编码</th><th>商品</th><th>库存</th></tr>';
   d.low_stock.forEach(function(r) {
-    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:' + (r.qty <= 0 ? '#c0392b;font-weight:bold' : '#e67e22') + '">' + r.qty + '</td></tr>';
+    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:' + (r.qty <= 0 ? '#c0392b;font-weight:bold' : '#e67e22') + '">' + jxcUI.num(r.qty) + '</td></tr>';
   });
   h += '</table>' + (d.low_stock.length ? '' : '<div style="padding:8px;color:#27863f">库存充足</div>') + '</div>';
   h += '<div style="flex:1"><b style="color:#2b528c">最近销售单据</b><table><tr><th>单号</th><th>日期</th><th>客户</th><th>金额</th></tr>';
   d.recent_bills.forEach(function(r) {
-    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td><td style="text-align:right">' + r.total + '</td></tr>';
+    h += '<tr><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td><td style="text-align:right">' + jxcUI.money(r.total) + '</td></tr>';
   });
   h += '</table></div></div>';
   grid.innerHTML = h;
   status('数据更新于 ' + new Date().toLocaleString());
 }
 
-
 /* ==== /static/newpages6.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次5: 系统管理补全 ================= */
 
 /* ---- 部门人员设置 ---- */
@@ -1386,10 +1398,11 @@ async function backupPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">数据备份</b>' +
     ' <button class="btn green" id="bk_now">立即全库备份</button>' +
     ' <button class="btn" onclick="nav(\'backup\')">刷新</button>' +
-    ' <span style="font-size:12px;color:#888">PostgreSQL 全库备份，可下载后在新建容器中恢复</span>';
+    ' <span style="font-size:12px;color:#888">请另存异机备份。网页恢复仅支持可信的 PostgreSQL 全库备份。</span>';
   $('bk_now').onclick = function() {
     if (!confirm('确认立即生成全库备份?')) return;
     api('/api/backup', 'POST').then(function(r) {
+      if (r.warning) alert(r.warning);
       alert('全库备份完成!\n文件: ' + r.file + '\n大小: ' + (r.size / 1024).toFixed(0) + ' KB');
       nav('backup');
     }).catch(function(e) { alert(e.message); });
@@ -1404,8 +1417,8 @@ async function backupPage(bar, grid) {
     '<button class="btn green" id="bk_cfg">保存设置</button></div>' +
     '<div style="margin:8px 0;color:#666;font-size:12px">保留天数=3/7/X，0 表示不按天数清理；最大文件数=3/7/X，0 表示不按数量清理。</div>' +
     '<div style="margin:10px 0;padding:8px;background:#f5f8fc;border:1px solid #dbe6f3;border-radius:4px">' +
-    '<input type="file" id="bk_file" accept=".gz,.sql,.db"> <button class="btn" id="bk_restore">导入恢复</button>' +
-    ' <span style="font-size:12px;color:#888">恢复会覆盖当前数据库，确认文本：RESTORE</span></div>' +
+    '<input type="file" id="bk_file" accept=".sql.gz"> <button class="btn" id="bk_restore">导入恢复</button>' +
+    ' <span style="font-size:12px;color:#888">恢复前暂停业务并备份现库。仅支持相同数据库结构版本。文件须与服务器备份目录中同名的 jxc_full_*.sql.gz 完全一致，异机恢复请先由管理员核验并放入。</span></div>' +
     '<table><tr><th>备份文件</th><th>大小</th><th>时间</th><th>格式</th><th>操作</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' + esc(r.name) + '</td><td style="text-align:right">' + (r.size / 1024).toFixed(0) + ' KB</td>' +
@@ -1431,9 +1444,9 @@ async function backupPage(bar, grid) {
     if (!f) { alert('请选择备份文件'); return; }
     if (!confirm('将用备份文件覆盖当前数据库，确认继续?')) return;
     const fd = new FormData(); fd.append('file', f); fd.append('confirm', 'RESTORE');
-    fetch('/api/backup/restore?token=' + encodeURIComponent(TOKEN), { method: 'POST', body: fd })
+    fetch('/api/backup/restore', { method: 'POST', headers: {Authorization: 'Bearer ' + TOKEN}, body: fd })
       .then(function(r) { return r.json().then(function(d) { if (!r.ok) throw new Error(d.detail || '恢复失败'); return d; }); })
-      .then(function(d) { alert('恢复完成\n文件: ' + d.file); nav('backup'); })
+      .then(function(d) { alert('恢复完成，请重新登录。\n' + d.file); location.reload(); })
       .catch(function(e) { alert('恢复失败: ' + e.message); });
   };
   grid.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -1524,6 +1537,16 @@ async function importPage(bar, grid) {
           const f = fields.find(function(x){ return x === hd || FIELD_LABEL[hd] === x; });
           if (f) row[f] = (cells[k2] || '').trim();
         });
+        if (kind === 'products') {
+          for (const key of ['price_in','price_sale']) {
+            if (!row[key]) continue;
+            try { row[key] = jxcUI.num(jxcAmount.check(row[key])); }
+            catch (e) {
+              $('im_result').textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
+              return;
+            }
+          }
+        }
         if (Object.keys(row).length) rows.push(row);
       }
       if (!rows.length) { alert('没有解析到有效数据(检查表头是否匹配)'); return; }
@@ -1577,7 +1600,7 @@ async function mrpLogPage(bar, grid) {
     h += '<tr><td><button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button>' +
       ' <button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + (r.pid || '-') + '</td>' +
-      '<td style="text-align:right">' + (r.plan_qty || '-') + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
+      '<td style="text-align:right">' + (r.plan_qty == null ? '-' : jxcUI.num(r.plan_qty)) + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无保存的运算结果</div>');
   status('共 ' + rows.length + ' 次运算记录');
@@ -1590,9 +1613,9 @@ async function mrpLogPage(bar, grid) {
         '<label>操作员</label><span>' + esc(d.operator) + '</span></div>' +
         '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
       d.result.forEach(function(x) {
-        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + x.need + '</td>' +
-          '<td style="text-align:right">' + x.stock + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + x.short + '</td>' +
+        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
+          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
+          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td>' +
           '<td style="font-size:12px">' + esc(x.src) + '</td></tr>';
       });
       h2 += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
@@ -1607,8 +1630,9 @@ async function mrpLogPage(bar, grid) {
   });
 }
 
-
 /* ==== /static/newpages7.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次7: 单据查询页(易特 开单+查询 配对模式) ================= */
 
 const BQ_CFG = {
@@ -1637,10 +1661,10 @@ const BQ_CFG = {
   q_plan:      { title: '材料领用计划查询', api: '/api/matplan', detail: '/api/matplan/', del: true,
     cols: [['num','单号'],['mdate','日期'],['pname','成品'],['warehouse','领料仓库'],['plan_qty','计划数量'],['status','状态'],['operator','操作员']],
     delApi: '/api/matplan/' , mod: 'stock'},
-  q_prod_in:   { title: '生产入库查询', api: '/api/productions?type=生产入库', ptype: '生产入库',
+  q_prod_in:   { title: '生产入库查询', api: '/api/productions?ptype=生产入库', ptype: '生产入库',
     cols: [['num','单号'],['mdate','日期'],['pid','成品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
-  q_prod_out:  { title: '生产领料查询', api: '/api/productions?type=生产领料', ptype: '生产领料',
-    cols: [['num','单号'],['mdate','日期'],['pid','商品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
+  q_prod_out:  { title: '生产领料查询', api: '/api/productions?ptype=生产领料', ptype: '生产领料',
+    cols: [['num','单号'],['mdate','日期'],['dept','部门'],['pid','商品ID'],['warehouse','仓库'],['qty','数量'],['operator','操作员']] , mod: 'stock'},
   q_sc_ret:    { title: '生产退料查询', api: '/api/misc/scrt', detail: '/api/misc/scrt/', del: true,
     cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','操作员']],
     delApi: '/api/misc/scrt/' , mod: 'stock'},
@@ -1689,7 +1713,7 @@ async function bqPage(key, bar, grid) {
         (cfg.detail ? '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(num) + '">查看</button> ' : '') +
         (cfg.del ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
         '</td>';
-      cfg.cols.forEach(function(c2) { h += '<td>' + esc(r[c2[0]]) + '</td>'; });
+      cfg.cols.forEach(function(c2) { h += '<td>' + esc(jxcUI.cell(r[c2[0]])) + '</td>'; });
       h += '</tr>';
     });
     grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">无单据</div>');
@@ -1702,12 +1726,12 @@ async function bqPage(key, bar, grid) {
         let h2 = '<h3>' + cfg.title.replace('查询', '') + ' ' + esc(b.dataset.view) + '</h3>';
         h2 += '<div class="billhead">' + Object.keys(head).map(function(k2) {
           if (k2 in { id: 1, operator: 1, makedate: 1 }) return '';
-          return '<label>' + k2 + '</label><span>' + esc(head[k2]) + '</span>';
+          return '<label>' + k2 + '</label><span>' + esc(jxcUI.cell(head[k2])) + '</span>';
         }).join('') + '</div>';
         if (d.items) {
           h2 += '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th></tr>';
           d.items.forEach(function(it) {
-            h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td style="text-align:right">' + (it.total || '') + '</td></tr>';
+            h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + jxcUI.num(it.qty) + '</td><td>' + jxcUI.num(it.price) + '</td><td style="text-align:right">' + (it.total == null ? '' : jxcUI.money(it.total)) + '</td></tr>';
           });
           h2 += '</table>';
         }
@@ -1724,8 +1748,9 @@ async function bqPage(key, bar, grid) {
   }
 }
 
-
 /* ==== /static/newpages8.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次8: 查询分析器/锁定系统/帮助手册 + 银行查询BQ ================= */
 
 /* 银行收付款查询页(复用BQ引擎) */
@@ -1779,7 +1804,8 @@ function lockSystem() {
   document.body.appendChild(ov);
   $('lock_pass').focus();
   function tryUnlock() {
-    api('/api/login', 'POST', { username: (ME && ME.username) || localStorage.getItem('jxc_username') || 'admin', password: $('lock_pass').value }).then(function() {
+    api('/api/login', 'POST', { username: ME.username, password: $('lock_pass').value }).then(async function(session) {
+      await fetch('/api/logout', { method: 'POST', headers: {Authorization: 'Bearer ' + session.token} });
       ov.remove();
     }).catch(function() {
       $('lock_err').textContent = '密码错误';
@@ -1826,7 +1852,7 @@ async function bankAccessPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">银行存取款</b> <button class="btn gray" onclick="nav(\'bankaccess\')">重置</button>' +
     ' <button class="btn gray" onclick="doExport(\'bank_bills\',\'银行流水账.xlsx\')">全部流水导出</button>';
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + a.balance + ')</option>'; }).join('');
+  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>类型</label><select id="ba_type"><option>银行存款</option><option>银行取款</option></select>' +
     '<label>日期</label><input id="b_date" type="date" value="' + new Date().toISOString().slice(0, 10) + '">' +
@@ -1838,7 +1864,7 @@ async function bankAccessPage(bar, grid) {
     '<div style="margin-top:14px"><b style="color:#2b528c">存取款记录</b></div><div id="ba_list"></div></div>';
   $('ba_go').onclick = function() {
     api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: $('ba_type').value,
-      account: $('b_account').value, amount: parseFloat($('b_amount').value || 0),
+      account: $('b_account').value, amount: pageDecimal('b_amount'),
       way: $('b_way').value, memo: $('b_memo').value })
     .then(function(r) { alert('已保存! 单号: ' + r.num); loadBA(); })
     .catch(function(e) { alert(e.message); });
@@ -1853,7 +1879,7 @@ async function bankAccessPage(bar, grid) {
     list.forEach(function(r) {
       h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
         '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.btype) + '</td>' +
-        '<td>' + esc(r.account) + '</td><td style="text-align:right">' + r.amount + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
+        '<td>' + esc(r.account) + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
     });
     el.innerHTML = h + '</table>' + (list.length ? '' : '<div style="padding:10px;color:#888">暂无存取款记录</div>');
     el.querySelectorAll('button[data-del]').forEach(function(b) {
@@ -1896,8 +1922,8 @@ async function smsPage(bar, grid) {
   };
 }
 
-
 /* ==== /static/newpages9.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 产品资料 易特化界面 v2(排序设置+表格设置) ================= */
 
 let PROD_SELECTED = null;
@@ -2028,7 +2054,7 @@ async function productsPage(bar, grid) {
       h += '<tr data-pid="' + r.id + '"' + sel + '><td style="text-align:center;white-space:nowrap">' + ops + '</td>';
       cols.forEach(function(c2) {
         const v = r[c2.field];
-        h += '<td' + (c2.align === 'right' ? ' style="text-align:right"' : '') + (c2.width ? ' style="width:' + c2.width + 'px"' : '') + '>' + esc(v) + '</td>';
+        h += '<td' + (c2.align === 'right' ? ' style="text-align:right"' : '') + (c2.width ? ' style="width:' + c2.width + 'px"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       });
       h += '</tr>';
     });
@@ -2154,7 +2180,7 @@ function prodDialog(pid) {
     const supOpts = suppliers.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.supplier === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
     const whOpts = whs.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
     const FN = function(label, id, v) {
-      return '<label>' + label + '</label><input id="' + id + '" type="number" step="any" value="' + (v != null ? v : 0) + '">';
+      return '<label>' + label + '</label><input id="' + id + '" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(v)) + '">';
     };
     const FT = function(label, id, v) {
       return '<label>' + label + '</label><input id="' + id + '" value="' + esc(v || '') + '">';
@@ -2230,11 +2256,11 @@ function prodDialog(pid) {
         color: $('pf_color').value.trim(), brand: $('pf_brand').value.trim(),
         sort: $('pf_sort').value, position: $('pf_position').value.trim(),
         supplier: $('pf_supplier').value,
-        price_in: parseFloat($('pf_price_in').value || 0), price_maxin: parseFloat($('pf_price_maxin').value || 0),
-        price_sale: parseFloat($('pf_price_sale').value || 0), price_sale2: parseFloat($('pf_price_sale2').value || 0),
-        price_sale3: parseFloat($('pf_price_sale3').value || 0), price_sale4: parseFloat($('pf_price_sale4').value || 0),
-        price_min: parseFloat($('pf_price_min').value || 0),
-        lowqty: parseFloat($('pf_lowqty').value || 0), maxqty: parseFloat($('pf_maxqty').value || 0),
+        price_in: pageDecimal('pf_price_in'), price_maxin: pageDecimal('pf_price_maxin'),
+        price_sale: pageDecimal('pf_price_sale'), price_sale2: pageDecimal('pf_price_sale2'),
+        price_sale3: pageDecimal('pf_price_sale3'), price_sale4: pageDecimal('pf_price_sale4'),
+        price_min: pageDecimal('pf_price_min'),
+        lowqty: pageDecimal('pf_lowqty'), maxqty: pageDecimal('pf_maxqty'),
         discont_yn: parseInt($('pf_discont_yn').value || 0), stop: parseInt($('pf_stop').value || 0),
         sortcode: $('pf_sortcode').value.trim(),
         memo: $('pf_memo').value, memo2: $('pf_memo2').value, memo3: $('pf_memo3').value,
@@ -2243,19 +2269,23 @@ function prodDialog(pid) {
     }
     function validate(d) {
       if (!d.code) { alert('产品编号必填'); return false; }
+    if (!d.name) { alert('产品名称必填'); return false; }
+    if (!d.pym) { alert('拼音码必填'); return false; }
+    if (!d.unit) { alert('计量单位必填'); return false; }
+    if (!d.sort) { alert('产品类别必填'); return false; }
       if (!d.name) { alert('产品名称必填'); return false; }
       return true;
     }
     async function save(keepOpen) {
-      const d = collect();
-      if (!validate(d)) return;
       try {
+        const d = collect();
+        if (!validate(d)) return;
         let newId = pid0;
         if (isNew) {
           const r = await api('/api/products', 'POST', Object.assign(d, {
             init_wid: parseInt($('pf_init_wid') ? $('pf_init_wid').value || 0 : 0),
-            init_qty: parseFloat($('pf_init_qty') ? $('pf_init_qty').value || 0 : 0),
-            init_price: parseFloat($('pf_init_price') ? $('pf_init_price').value || 0 : 0)
+            init_qty: pageDecimal('pf_init_qty'),
+            init_price: pageDecimal('pf_init_price')
           }));
           newId = r.id;
         } else {
@@ -2304,7 +2334,7 @@ function printBarcode() {
     '<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"><\/script></head><body>' +
     '<div style="text-align:center;font-family:SimSun;margin:10px">' +
     '<div style="font-size:15px;font-weight:bold">' + esc(p.name) + '</div>' +
-    '<div>规格: ' + esc(p.spec || '-') + ' | 单位: ' + esc(p.unit || '-') + ' | 预设售价1: ' + p.price_sale + '</div>' +
+    '<div>规格: ' + esc(p.spec || '-') + ' | 单位: ' + esc(p.unit || '-') + ' | 预设售价1: ' + jxcUI.num(p.price_sale) + '</div>' +
     '<svg id="bc"></svg><div style="font-size:12px">' + esc(p.code) + '</div></div>' +
     '<scr' + 'ipt>window.onload=function(){if(typeof JsBarcode==="function"){try{JsBarcode("#bc","' +
     esc(p.barcode || p.code) + '",{format:"CODE128",width:2,height:60,fontSize:14,displayValue:true});}catch(e){' +
@@ -2314,8 +2344,8 @@ function printBarcode() {
   w.document.close();
 }
 
-
 /* ==== /static/newpages10.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次9: BOM查询/客户资料授权/客户料号维护 ================= */
 
 /* ---- 产品BOM查询(只读) ---- */
@@ -2335,7 +2365,7 @@ async function _legacy_bomQueryPage_unused(bar, grid) {
     const el = $('grid').querySelector('#bq_list') || grid;
     let h = '<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th><th>当前库存</th></tr>';
     rows.forEach(function(r) {
-      h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.stock_qty + '</td></tr>';
+      h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.stock_qty) + '</td></tr>';
     });
     el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">该成品暂无BOM</div>');
     status('BOM材料: ' + rows.length + ' 种');
@@ -2374,7 +2404,7 @@ async function custAuthPage(bar, grid) {
       authRows.forEach(function(r2){ allowed[r2.customer] = true; });
       $('ca_list').innerHTML = customers.map(function(c2) {
         return '<label style="display:block;padding:4px;font-size:13px"><input type="checkbox" class="ca_chk" data-cust="' + esc(c2.name) + '"' +
-          (allowed[c2.name] ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + c2.money + ')</span>' : '') + '</label>';
+          (allowed[c2.name] ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + jxcUI.money(c2.money) + ')</span>' : '') + '</label>';
       }).join('');
       $('ca_current').innerHTML = '<div style="font-size:12px;color:#2b528c">已授权: ' + authRows.length + ' 个客户</div>';
     });
@@ -2421,36 +2451,37 @@ async function partnoPage(bar, grid) {
   }
 }
 
-
 /* ==== /static/newpages11.js ==== */
+/* Modified in PSI 2.8.0-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 老板看板 图表化(覆盖旧版) ================= */
 
 function _dashCard(label, value, color, sub) {
-  return '<div style="background:' + color + ';color:#fff;border-radius:8px;padding:16px 18px;text-align:center">' +
+  return '<div style="background:' + color + ';color:#fff;border-radius:8px;padding:16px 8px;text-align:center;overflow-wrap:anywhere">' +
     '<div style="font-size:12px;opacity:.85">' + label + '</div>' +
-    '<div style="font-size:24px;font-weight:bold;margin-top:6px">' + value + '</div>' +
+    '<div style="font-size:' + (String(value).length > 9 ? 18 : 23) + 'px;font-weight:bold;margin-top:6px;font-variant-numeric:tabular-nums">' + value + '</div>' +
     (sub ? '<div style="font-size:11px;opacity:.8;margin-top:2px">' + sub + '</div>' : '') + '</div>';
 }
 function _dashDonut(pct, label, color) {
-  const R = 42, C = (2 * Math.PI * R).toFixed(1);
-  const off = (C * (1 - Math.min(100, Math.max(0, pct)) / 100)).toFixed(1);
-  return '<div style="text-align:center">' +
-    '<svg width="110" height="110" viewBox="0 0 110 110">' +
-    '<circle cx="55" cy="55" r="' + R + '" fill="none" stroke="#e3e8ee" stroke-width="12"/>' +
-    '<circle cx="55" cy="55" r="' + R + '" fill="none" stroke="' + color + '" stroke-width="12" ' +
-    'stroke-dasharray="' + C + '" stroke-dashoffset="' + off + '" stroke-linecap="round" transform="rotate(-90 55 55)"/>' +
-    '<text x="55" y="60" text-anchor="middle" font-size="17" font-weight="bold" fill="#333">' + pct + '%</text></svg>' +
-    '<div style="font-size:13px;color:#555">' + label + '</div></div>';
+  const pctText = jxcUI.num(pct) + '%';
+  // 只限制圆弧的绘制范围，完整百分数在圆下显示，避免长小数被压缩成极小字号。
+  const fill = Math.min(100, Math.max(0, pct));
+  return '<div style="text-align:center;min-width:0">' +
+    '<svg role="img" aria-label="' + label + '" width="110" height="110" viewBox="0 0 110 110">' +
+    '<circle cx="55" cy="55" r="42" fill="none" stroke="#e3e8ee" stroke-width="12"/>' +
+    '<circle cx="55" cy="55" r="42" pathLength="100" fill="none" stroke="' + color + '" stroke-width="12" ' +
+    'stroke-dasharray="' + fill + ' 100" transform="rotate(-90 55 55)"/>' +
+    '<text x="55" y="59" text-anchor="middle" font-size="12" fill="#475569">' + label + '</text></svg>' +
+    '<div style="font-size:17px;font-weight:bold;font-variant-numeric:tabular-nums;overflow-wrap:anywhere">' + pctText + '</div></div>';
 }
 function _dashBars(items, color, fmt) {
   const max = Math.max.apply(null, items.map(function(x){ return x.v; }).concat([1]));
   return items.map(function(x) {
-    const w = Math.round(x.v / max * 100);
+    const w = Math.max(0, x.v / max * 100);
     return '<div style="display:flex;align-items:center;margin:5px 0">' +
       '<div style="width:90px;font-size:12px;color:#555;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(x.name) + '">' + esc(x.name) + '</div>' +
       '<div style="flex:1;background:#eef1f5;border-radius:3px;height:18px;margin:0 6px">' +
       '<div style="width:' + w + '%;background:' + color + ';height:18px;border-radius:3px"></div></div>' +
-      '<div style="width:90px;text-align:right;font-size:12px;font-weight:bold">' + (fmt || (function(v){ return v; }))(x.v) + '</div></div>';
+      '<div style="min-width:0;max-width:58%;overflow-wrap:anywhere;text-align:right;font-size:12px;font-weight:bold;font-variant-numeric:tabular-nums">' + (fmt || (function(v){ return v; }))(x.v) + '</div></div>';
   }).join('');
 }
 function _dashTrendSVG(trend) {
@@ -2480,7 +2511,7 @@ function _dashTrendSVG(trend) {
     '<polyline points="' + pts('expense') + '" fill="none" stroke="#c0392b" stroke-width="2"/>' +
     labels + '</svg>' +
     '<div style="text-align:center;font-size:12px"><span style="color:#3a6ea5">■ 销售</span> ' +
-    '<span style="color:#27863f">■ 采购</span> <span style="color:#c0392b">■ 费用</span> <span style="color:#888">(纵轴上限 ' + max.toFixed(0) + ')</span></div>';
+    '<span style="color:#27863f">■ 采购</span> <span style="color:#c0392b">■ 费用</span> <span style="color:#888">(纵轴上限 ' + jxcUI.num(max) + ')</span></div>';
 }
 
 async function dashboardPage(bar, grid) {
@@ -2489,25 +2520,42 @@ async function dashboardPage(bar, grid) {
     ' <button class="btn gray" id="dash_goal_btn">目标设置</button>' +
     ' <span style="font-size:12px;color:#888">数据实时统计</span>';
   const d = await api('/api/dashboard2');
-  const fmt = function(v) { return (typeof v === 'number' ? v.toFixed(2) : v); };
+  const fmt = function(v) { return (typeof v === 'number' ? jxcUI.money(v) : v); };
 
   // 目标设置对话框
   $('dash_goal_btn').onclick = function() {
     dlgOpen('<h3>本月目标设置</h3><div class="frm">' +
-      '<label>销售目标</label><input id="g_sale" type="number" step="any" value="' + (d.goal_sale || 0) + '">' +
-      '<label>利润目标</label><input id="g_profit" type="number" step="any" value="' + (d.goal_profit || 0) + '">' +
-      '<label>采购目标</label><input id="g_purchase" type="number" step="any" value="' + (d.goal_purchase || 0) + '">' +
+      '<label>销售目标</label><input id="g_sale" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(d.goal_sale)) + '">' +
+      '<label>利润目标</label><input id="g_profit" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(d.goal_profit)) + '">' +
+      '<label>采购目标</label><input id="g_purchase" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(d.goal_purchase)) + '">' +
       '</div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button>' +
       '<button class="btn green" id="g_save">保存</button></div>');
     $('g_save').onclick = function() {
-      api('/api/sysconfig', 'POST', { kv: { dash_goal_sale: $('g_sale').value || 0,
-        dash_goal_profit: $('g_profit').value || 0, dash_goal_purchase: $('g_purchase').value || 0 } })
+      api('/api/sysconfig', 'POST', { kv: { dash_goal_sale: jxcUI.num(pageDecimal('g_sale')),
+        dash_goal_profit: jxcUI.num(pageDecimal('g_profit')), dash_goal_purchase: jxcUI.num(pageDecimal('g_purchase')) } })
         .then(function(){ dlgClose(); nav('dashboard'); }).catch(function(e){ alert(e.message); });
     };
   };
 
   // 卡片区
-  let h = '<div style="padding:12px;display:grid;grid-template-columns:repeat(6,1fr);gap:10px">' +
+  const longTotal = [d.month_sale, d.today_sale, d.huikuan, d.purchase_total, d.gross, d.receivable, d.payable]
+    .some(v => String(fmt(v)).length > 9);
+  // 各组保持成行，窄屏按 6→3→2、4→2→1 列切换，避免末尾留下单张卡片。
+  let h = `<style>
+    #grid .dash-totals {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));padding:12px;gap:10px}
+    #grid .dash-totals.long {grid-template-columns:repeat(3,minmax(0,1fr))}
+    #grid .dash-overview {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:0 12px 12px;overflow-wrap:anywhere}
+    @media (max-width:820px) {
+      #grid .dash-totals {grid-template-columns:repeat(3,minmax(0,1fr))}
+      #grid .dash-overview {grid-template-columns:repeat(2,minmax(0,1fr))}
+    }
+    @media (max-width:625px) {
+      #grid .dash-totals,#grid .dash-totals.long {grid-template-columns:repeat(2,minmax(0,1fr))}
+    }
+    @media (max-width:440px) {
+      #grid .dash-overview {grid-template-columns:1fr}
+    }
+  </style><div class="dash-totals${longTotal ? ' long' : ''}">` +
     _dashCard('销售总额(本月)', fmt(d.month_sale), '#3a6ea5', '今日 ' + fmt(d.today_sale)) +
     _dashCard('回款总额', fmt(d.huikuan), '#16a085') +
     _dashCard('采购总额', fmt(d.purchase_total), '#27863f') +
@@ -2516,18 +2564,15 @@ async function dashboardPage(bar, grid) {
     _dashCard('应付款', fmt(d.payable), '#e67e22') + '</div>';
 
   // 目标达成 + 毛利率/回款率 + 库存健康
-  const pctSale = d.goal_sale > 0 ? Math.min(100, Math.round(d.month_sale / d.goal_sale * 100)) : 0;
-  const pctProfit = d.goal_profit > 0 ? Math.min(100, Math.round(d.month_profit / d.goal_profit * 100)) : 0;
-  const pctPur = d.goal_purchase > 0 ? Math.min(100, Math.round(d.purchase_total / d.goal_purchase * 100)) : 0;
   function goalBar(label, actual, goal, color) {
-    const p = goal > 0 ? Math.min(100, Math.round(actual / goal * 100)) : 0;
-    return '<div style="margin:8px 0"><div style="display:flex;justify-content:space-between;font-size:12px">' +
+    const p = goal <= 0 ? 0 : actual >= goal ? 100 : jxcAmount.ratio(jxcUI.num(actual) + 'e2', goal);
+    return '<div style="margin:8px 0"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px;font-size:12px">' +
       '<span>' + label + '</span><span>' + fmt(actual) + ' / 目标 ' + fmt(goal) + '</span></div>' +
       '<div style="background:#eef1f5;border-radius:4px;height:16px;margin-top:3px">' +
-      '<div style="width:' + p + '%;background:' + color + ';height:16px;border-radius:4px"></div></div>' +
-      '<div style="text-align:right;font-size:11px;color:#888">' + p + '% / 目标 100%</div></div>';
+      '<div style="width:' + Math.max(0, p) + '%;background:' + color + ';height:16px;border-radius:4px"></div></div>' +
+      '<div style="text-align:right;font-size:11px;color:#888">' + jxcUI.num(p) + '% / 目标 100%</div></div>';
   }
-  h += '<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:12px;padding:0 12px 12px">' +
+  h += '<div class="dash-overview">' +
     '<div style="background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:12px"><b style="color:#2b528c">📊 目标达成</b>' +
     goalBar('销售目标', d.month_sale, d.goal_sale || 0, '#3a6ea5') +
     goalBar('利润目标', d.month_profit, d.goal_profit || 0, '#27863f') +
@@ -2538,18 +2583,21 @@ async function dashboardPage(bar, grid) {
     '<div style="display:flex;justify-content:center;margin-top:8px">' + _dashDonut(d.huikuan_rate, '回款/销售额', '#16a085') + '</div></div>' +
     '<div style="background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:12px"><b style="color:#2b528c">库存健康</b>' +
     '<div style="font-size:13px;line-height:2.1;margin-top:6px">库存资金占用<br><b style="color:#3a6ea5;font-size:18px">¥' + fmt(d.stock_value) + '</b><br>' +
-    '周转天数 <b>' + d.turnover_days + '</b> 天<br>库存 SKU 数 <b>' + d.sku_count + '</b> 种<br>' +
-    '缺货 SKU 数 <b style="color:#c0392b">' + (d.out_sku || 0) + '</b> 种<br>'
+    '周转天数 <span style="display:inline-block;max-width:100%"><b>' + jxcUI.num(d.turnover_days) + '</b> 天</span><br>库存 SKU 数 <b>' + d.sku_count + '</b> 种<br>' +
+    '缺货 SKU 数 <b style="color:#c0392b">' + (d.out_sku || 0) + '</b> 种<br>' +
     '呆滞金额 <b style="color:' + (d.stale_value > d.stock_value * 0.3 ? '#c0392b' : '#333') + '">¥' + fmt(d.stale_value) + '</b></div></div></div>';
 
   // 销售闭环 + 客户/供应商排行
-  const loopMax = Math.max(d.loop_order, d.loop_out, d.loop_pay, 1);
+  const loopMax = Math.max(d.loop_order, d.loop_out, d.loop_pay, 0) || 1;
   function loopBar(label, v, color) {
-    const w = Math.round(v / loopMax * 100);
-    return '<div style="margin:7px 0;text-align:center"><div style="font-size:12px;color:#555;margin-bottom:3px">' + label + ': ¥' + fmt(v) + '</div>' +
-      '<div style="background:' + color + ';color:#fff;border-radius:4px;height:30px;line-height:30px;width:' + Math.max(8, w) + '%;margin:0 auto">' + label + '</div></div>';
+    // 标签与金额独立于进度条。零值不画色块，极小值也不会压缩文字。
+    const w = Math.max(0, v / loopMax * 100);
+    return '<div style="margin:12px 0"><div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;font-size:13px;margin-bottom:5px">' +
+      '<span>' + label + '</span><b style="font-variant-numeric:tabular-nums">¥' + fmt(v) + '</b></div>' +
+      '<div aria-hidden="true" style="background:#eef1f5;border-radius:4px;height:10px">' +
+      '<div style="background:' + color + ';border-radius:4px;height:100%;width:' + w + '%"></div></div></div>';
   }
-  h += '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;padding:0 12px 12px">' +
+  h += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));overflow-wrap:anywhere;gap:12px;padding:0 12px 12px">' +
     '<div style="background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:12px"><b style="color:#2b528c">销售闭环 (订单→出库→收款)</b><div style="margin-top:8px">' +
     loopBar('销售订单', d.loop_order, '#3a6ea5') + loopBar('销售出库', d.loop_out, '#27863f') + loopBar('销售收款', d.loop_pay, '#16a085') + '</div></div>' +
     '<div style="background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:12px"><b style="color:#2b528c">客户排行</b><div style="margin-top:8px">' +
@@ -2570,7 +2618,7 @@ async function dashboardPage(bar, grid) {
   h += '<div style="padding:0 12px 12px"><div style="background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:12px">' +
     '<b style="color:#2b528c">⚠ 库存预警 (≤5)</b><table style="margin-top:6px"><tr><th>编码</th><th>商品</th><th>库存</th></tr>';
   d.low_stock.forEach(function(r) {
-    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:' + (r.qty <= 0 ? '#c0392b;font-weight:bold' : '#e67e22') + '">' + r.qty + '</td></tr>';
+    h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:' + (r.qty <= 0 ? '#c0392b;font-weight:bold' : '#e67e22') + '">' + jxcUI.num(r.qty) + '</td></tr>';
   });
   h += '</table>' + (d.low_stock.length ? '' : '<div style="color:#27863f;padding:6px">库存充足</div>') + '</div></div>';
 
@@ -2580,9 +2628,57 @@ async function dashboardPage(bar, grid) {
   status('数据更新于 ' + new Date().toLocaleString());
 }
 
-
 /* ==== /static/newpages12.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 易特化 (采购入库单/销售出库单) ================= */
+
+// 每个表单仅索引一次库存，切换仓库直接取对应的商品余额。
+function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = null) {
+  const input = $('be_quick');
+  const warehouse = $(warehouseId);
+  const byId = new Map(products.map(p => [p.id, p]));
+  const byWarehouse = new Map();
+  const empty = new Map();
+  const list = document.createElement('datalist');
+  list.id = 'be_prod_dl';
+  document.getElementById(list.id)?.remove();
+  input.insertAdjacentElement('afterend', list);
+  input.setAttribute('list', list.id);
+  input.dataset.stockHints = '1';
+  let loaded = false;
+
+  function stock() { return byWarehouse.get(Number(warehouse.value)) || empty; }
+  function quantity(pid) { return loaded ? jxcUI.num(stock().get(pid)) : '—'; }
+  function refresh() {
+    if (!input.isConnected) return;
+    const quantities = stock();
+    list.innerHTML = products.map(p => {
+      const hint = loaded ? ' 库存 ' + jxcUI.num(quantities.get(p.id)) : '';
+      return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
+        esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
+    }).join('');
+  }
+  function index(rows) {
+    if (!input.isConnected || !Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!byWarehouse.has(row.wid)) byWarehouse.set(row.wid, new Map());
+      byWarehouse.get(row.wid).set(row.pid, row.qty);
+    }
+    loaded = true;
+    refresh();
+  }
+  warehouse.addEventListener('change', refresh);
+  if (initialRows) index(initialRows);
+  else {
+    refresh();
+    // 无库存权限或查询失败时仍可选品，不把未知库存显示成零。
+    if (ME && (ME.is_admin || ME.perms?.stock !== false)) {
+      apiGet('/api/stock').then(index).catch(() => {});
+    }
+  }
+  return {byId, stock, quantity, refresh};
+}
 
 const BE_CFG = {
   purchase: { title: '采购入库单', api: '/api/purchase', partner: '供应商', partnerSrc: 'suppliers',
@@ -2643,7 +2739,7 @@ async function billEntryPage(kind, bar, grid) {
     '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:8px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<span style="color:#555">可输入产品编号、条码、名称、规格或拼音码查询</span>' +
     '<input id="be_quick" placeholder="编号/条码/名称/拼音码" style="width:200px">' +
-    '<label style="color:#555">数量:</label><input id="be_qty" type="number" value="1" style="width:105px">' +
+    '<label style="color:#555">数量:</label><input id="be_qty" type="number" step="any" value="1" style="width:105px">' +
     '<button class="btn green" id="be_addq">回车添加</button>' +
     '<button class="btn green" id="be_addrow">添加空白行</button>' +
     '<button class="btn" id="be_pick">选择产品明细</button></div>' +
@@ -2661,32 +2757,19 @@ async function billEntryPage(kind, bar, grid) {
     '</div>';
 
   // 供应商选择 → 自动带联系人/手机
+  const partnerByName = new Map(partners.map(p => [p.name, p]));
   $('be_partner').onchange = function() {
-    const p = partners.find(function(x){ return x.name === $('be_partner').value; });
+    const p = partnerByName.get($('be_partner').value);
     if (p) { $('be_contact').value = p.person || ''; $('be_mobile').value = p.mobile || ''; }
   };
 
   // 快速录入: 回车搜索
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1 ||
@@ -2742,19 +2825,20 @@ async function billEntryPage(kind, bar, grid) {
     $('be_mobile').value = head.mobile || '';
     $('be_invtype').value = head.invoice_type || '未开票';
     $('be_wid').value = head.wid;
+    hints.refresh();
     $('be_keyman').value = head.keyman || '';
     $('be_account').value = head.pay_account || '';
     $('be_dealtype').value = head.deal_type || '现结';
-    $('be_paid').value = head.paid || 0;
-    $('be_freight').value = head.freight || 0;
-    $('be_misc').value = head.misc_fee || 0;
-    $('be_disc').value = head.discount || 0;
+    $('be_paid').value = jxcUI.num(jxcAmount.check(head.paid));
+    $('be_freight').value = jxcUI.num(jxcAmount.check(head.freight));
+    $('be_misc').value = jxcUI.num(jxcAmount.check(head.misc_fee));
+    $('be_disc').value = jxcUI.num(jxcAmount.check(head.discount));
     $('be_memo').value = head.memo || '';
     $('be_audit_badge').textContent = head.audit || '待审核';
     BE.items = items.map(function(it) {
       return { pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit || '', spec: it.spec || '',
                color: it.color || '', brand: it.brand || '', qty: it.qty,
-               price: it.price, memo: it.memo || '' };
+               price: it.price, discont: it.discont ?? 100, memo: it.memo || '' };
     });
     updateMode();
     beRender();
@@ -2775,14 +2859,14 @@ async function billEntryPage(kind, bar, grid) {
     d2.innerHTML = '<h3>选择产品 (' + list.length + ' 个匹配)</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选择</th><th>编号</th><th>名称</th><th>规格</th><th>' + cfg.priceLabel + '</th></tr>' +
       list.map(function(p) {
         return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
-          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + p.price_sale + '</td></tr>';
+          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>';
       }).join('') + '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>';
     dlgOpen(d2.innerHTML);
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
-        if (p) { beAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1)); }
+        if (p) { beAddItem(p, pageDecimal('be_qty', 1)); }
       };
     });
   }
@@ -2800,48 +2884,51 @@ async function billEntryPage(kind, bar, grid) {
         '<td><input value="' + esc(it.spec) + '" style="width:60px" onchange="BE.items[' + i + '].spec=this.value"></td>' +
         '<td><input value="' + esc(it.color) + '" style="width:50px" onchange="BE.items[' + i + '].color=this.value"></td>' +
         '<td><input value="' + esc(it.brand) + '" style="width:60px" onchange="BE.items[' + i + '].brand=this.value"></td>' +
-        '<td><input type="number" step="any" value="' + it.qty + '" style="width:105px" onchange="BE.items[' + i + '].qty=parseFloat(this.value||0);beRender()"></td>' +
-        '<td><input type="number" step="any" value="' + it.price + '" style="width:70px" onchange="BE.items[' + i + '].price=parseFloat(this.value||0);beRender()"></td>' +
-        '<td style="text-align:right">' + (it.qty * it.price).toFixed(2) + '</td>' +
+        '<td><input type="text" inputmode="decimal" data-field="qty" value="' + esc(jxcUI.cell(it.qty)) + '" style="width:15ch" oninput="pageLineEdit(this,BE.items[' + i + '],beTotals)"></td>' +
+        '<td><input type="text" inputmode="decimal" data-field="price" value="' + esc(jxcUI.cell(it.price)) + '" style="width:15ch" oninput="pageLineEdit(this,BE.items[' + i + '],beTotals)"></td>' +
+        '<td class="line-amount" style="text-align:right">' + jxcUI.preview(() => jxcUI.money(pageLineTotal(it))) + '</td>' +
         '<td><input value="' + esc(it.memo) + '" style="width:80px" onchange="BE.items[' + i + '].memo=this.value"></td>' +
         '<td><button class="btn red" style="padding:1px 6px" onclick="BE.items.splice(' + i + ',1);beRender()">删</button></td></tr>';
     });
     window.BE = BE;
     box.innerHTML = h + '</table>';
-    let tq = 0, ta = 0;
-    BE.items.forEach(function(it){ tq += it.qty || 0; ta += (it.qty || 0) * (it.price || 0); });
-    $('be_tqty').textContent = tq.toFixed(0);
-    $('be_tamt').textContent = ta.toFixed(2);
-    const payable = ta + parseFloat($('be_freight') ? $('be_freight').value || 0 : 0) + parseFloat($('be_misc') ? $('be_misc').value || 0 : 0) - parseFloat($('be_disc') ? $('be_disc').value || 0 : 0);
-    $('be_payable').value = payable.toFixed(2);
-    ['be_freight', 'be_misc', 'be_disc'].forEach(function(id2) {
-      const e = $(id2);
-      if (e && !e._hook) { e._hook = 1; e.onchange = beRender; }
-    });
+    beTotals();
   }
+
+  window.beTotals = beTotals;
+  function beTotals() {
+    const items = BE.items.filter(x => x.pid);
+    $('be_tqty').textContent = jxcUI.preview(() => jxcUI.num(jxcAmount.sumText(items.map(it => jxcAmount.check(it.qty)))));
+    const total = () => jxcUI.sum(items, pageLineTotal);
+    $('be_tamt').textContent = jxcUI.preview(() => jxcUI.money(total()));
+    $('be_payable').value = jxcUI.preview(() => jxcUI.money(jxcAmount.net(
+      total(), pageDecimal('be_freight'), pageDecimal('be_misc'), pageDecimal('be_disc'))));
+  }
+  for (const id of ['be_freight', 'be_misc', 'be_disc']) $(id).oninput = beTotals;
 
   function beCollect() {
     return {
       mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择', wid: parseInt($('be_wid').value),
       keyman: $('be_keyman').value, paytype: $('be_dealtype').value === '赊账' ? '挂账' : $('be_way') ? '现金' : '现金',
-      paid: parseFloat($('be_paid').value || 0), memo: $('be_memo').value,
+      paid: pageDecimal('be_paid'), memo: $('be_memo').value,
       custom_num: $('be_custom').value, pay_date: $('be_paydate').value,
       invoice_type: $('be_invtype').value, deal_type: $('be_dealtype').value,
       contact: $('be_contact').value, mobile: $('be_mobile').value, pay_account: $('be_account').value,
-      freight: parseFloat($('be_freight').value || 0), misc_fee: parseFloat($('be_misc').value || 0),
-      discount: parseFloat($('be_disc').value || 0),
-      items: BE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x) {
-        return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo };
+      freight: pageDecimal('be_freight'), misc_fee: pageDecimal('be_misc'),
+      discount: pageDecimal('be_disc'),
+      items: pageDocumentLines(BE.items).map(function(x) {
+        return { pid: x.pid, qty: x.qty, price: x.price, discont:x.discont ?? 100, memo: x.memo };
       })
     };
   }
 
   function beSave() {
     const body = beCollect();
+    jxcAmount.net(jxcUI.sum(body.items, pageLineTotal), body.freight, body.misc_fee, body.discount);
     if (!body.items.length) { alert('没有有效明细行'); return; }
     const req = (BE.mode === 'edit') ? api(cfg.api + '/' + BE.num, 'PUT', body) : api(cfg.api, 'POST', body);
     req.then(function(r) {
-      alert('已保存!\n单号: ' + r.num + '\n金额: ' + r.total);
+      alert('已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total));
       if (BE.mode !== 'edit') { BE.num = r.num; $('be_num').value = r.num; }
       BE.mode = 'edit';
       if (BE.bills.indexOf(BE.num) === -1) BE.bills.push(BE.num);
@@ -2872,8 +2959,8 @@ async function billEntryPage(kind, bar, grid) {
 async function purchasePage(bar, grid) { return billEntryPage('purchase', bar, grid); }
 async function salePage(bar, grid) { return billEntryPage('sale', bar, grid); }
 
-
 /* ==== /static/newpages15.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= BOM查询 易特化(覆盖旧bomQueryPage) ================= */
 
 async function bomQueryPage(bar, grid) {
@@ -2891,12 +2978,12 @@ async function bomQueryPage(bar, grid) {
     if (!pid) { alert('请先在表格中点击选择一个有BOM的产品'); return; }
     const qty = prompt('齐套计算: 计划生产数量', '10');
     if (!qty) return;
-    api('/api/mrp?pid=' + pid + '&qty=' + parseFloat(qty)).then(function(rows) {
-      let h = '<h3>齐套计算 (计划生产 ' + qty + ')</h3><table><tr><th>编码</th><th>材料</th><th>需求量</th><th>当前库存</th><th>缺口</th></tr>';
+    api('/api/mrp?pid=' + pid + '&qty=' + jxcUI.num(jxcAmount.check(qty))).then(function(rows) {
+      let h = '<h3>齐套计算 (计划生产 ' + jxcUI.num(qty) + ')</h3><table><tr><th>编码</th><th>材料</th><th>需求量</th><th>当前库存</th><th>缺口</th></tr>';
       rows.forEach(function(x) {
-        h += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + x.need + '</td>' +
-          '<td style="text-align:right">' + x.stock + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + x.short + '</td></tr>';
+        h += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
+          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
+          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td></tr>';
       });
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
       h += '</table><div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">' + (short_n ? '缺料 ' + short_n + ' 项, 不能齐套!' : '材料齐套, 可安排生产') + '</div>';
@@ -2910,7 +2997,7 @@ async function bomQueryPage(bar, grid) {
     api('/api/bom_reverse?kw=' + encodeURIComponent(kw)).then(function(rows) {
       let h = '<h3>逆向查询: 使用 "' + esc(kw) + '" 的产品</h3><table><tr><th>产品编码</th><th>产品名称</th><th>材料编码</th><th>材料名称</th><th>单件用量</th></tr>';
       rows.forEach(function(r) {
-        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td style="text-align:right">' + r.qty + '</td></tr>';
+        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td></tr>';
       });
       h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
@@ -2933,8 +3020,8 @@ async function bomQueryPage(bar, grid) {
       const sel = (window._bq_sel && window._bq_sel.id === r.id) ? ' style="background:#dceafa"' : '';
       h += '<tr data-pid="' + r.id + '" data-code="' + esc(r.code) + '" data-name="' + esc(r.name) + '"' + sel + '><td style="text-align:center">' + ((window._bq_sel && window._bq_sel.id === r.id) ? '▶' : '') + '</td>';
       cols.forEach(function(c2) {
-        const v = (c2[0] === 'bomcost') ? Number(r.bomcost).toFixed(2) : r[c2[0]];
-        h += '<td' + (c2[2] === 'r' || typeof v === 'number' ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        const v = (c2[0] === 'bomcost') ? jxcUI.num(r.bomcost) : r[c2[0]];
+        h += '<td' + (c2[2] === 'r' || typeof v === 'number' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       });
       h += '</tr>';
     });
@@ -2953,17 +3040,15 @@ async function bomQueryPage(bar, grid) {
     const rows = await api('/api/bom_cost/' + pid);
     $('bq_det_title').textContent = 'BOM明细: ' + pname + ' (材料 ' + rows.length + ' 种)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>颜色</th><th>品牌</th><th>数量</th><th>成本单价</th><th>金额</th></tr>';
-    let ta = 0;
+    const ta = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r) {
       h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td>' + esc(r.color) + '</td><td>' + esc(r.brand) + '</td>' +
-        '<td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.costprice + '</td><td style="text-align:right">' + r.amount.toFixed(2) + '</td></tr>';
-      ta += r.amount;
+        '<td style="text-align:right">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.costprice) + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td></tr>';
     });
-    h += '</table><div style="text-align:right;padding:6px;font-weight:bold">合计: ' + ta.toFixed(2) + '</div>';
+    h += '</table><div style="text-align:right;padding:6px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     $('bq_detail').innerHTML = h;
   }
 }
-
 
 /* ==== /static/newpages14.js ==== */
 /* ================= 字典管理 + 类别树形化(覆盖旧 generalPage/catPage) ================= */
@@ -3062,8 +3147,9 @@ async function catPage(bar, grid) {
   });
 }
 
-
 /* ==== /static/newpages16.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次2: 杂项单据 易特式开单引擎(覆盖旧miscPage) + 订单开单页 ================= */
 
 const BE_MISC_CFG = {
@@ -3115,26 +3201,13 @@ async function miscPage(btype, bar, grid) {
 
   const products = await apiGet('/api/products');
   const st = await apiGet('/api/stock');
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'ms_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'ms_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products, 'be_wid', st);
+
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -3164,6 +3237,7 @@ async function miscPage(btype, bar, grid) {
       $('be_num').value = editInfo.num;
       if (h.mdate) $('be_mdate').value = String(h.mdate).slice(0, 10);
       if (h.wid) $('be_wid').value = h.wid;
+      hints.refresh();
       if (btype === 'scrt') $('ms_plan').value = h.plan_num || '';
       if (h.reason) $('be_reason').value = h.reason;
       if (h.keyman) $('be_keyman').value = h.keyman;
@@ -3180,26 +3254,25 @@ async function miscPage(btype, bar, grid) {
   function msPick(list, qty) {
     dlgOpen('<h3>选择产品 (' + list.length + ' 个匹配)</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选择</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th><th>进价</th></tr>' +
       list.map(function(p) {
-        var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === parseInt($('be_wid').value); });
         return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
-          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr ? sr.qty : 0) + '</td><td>' + p.price_in + '</td></tr>';
+          '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td><td>' + jxcUI.num(p.price_in) + '</td></tr>';
       }).join('') + '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find ? products.find(function(x){ return x.id === parseInt(b.dataset.pid); }) : null;
+        const p = hints.byId.get(Number(b.dataset.pid));
         if (!p) return;
         dlgClose();
-        msAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1));
+        msAddItem(p, pageDecimal('be_qty', 1));
       };
     });
   }
   window.msRender = msRender;
   function msRender() {
     window.MS_ITEMS = MISC_STATE.items;
-    entryForms.lines('ms', MISC_STATE.items, msRender, {memo:true, stock:new Map((window.__JXC_STOCK_CACHE || st).filter(x=>x.wid===Number($('be_wid').value)).map(x=>[x.pid,x.qty])), outgoing:info[2]<0});
+    entryForms.lines('ms', MISC_STATE.items, msRender, {memo:true, stock:hints.stock(), outgoing:info[2]<0});
   }
   function msSave() {
-    const items = MISC_STATE.items.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(MISC_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     const wasEdit = MISC_STATE.editMode;
     const saveApi = wasEdit ? ('/api/misc/' + btype + '/' + encodeURIComponent(MISC_STATE.num)) : ('/api/misc/' + btype);
@@ -3215,7 +3288,7 @@ async function miscPage(btype, bar, grid) {
       $('be_num').value = r.num || MISC_STATE.num;
       MISC_STATE.num = r.num || MISC_STATE.num;
       MISC_STATE.editMode = wasEdit || btype === 'scrt';
-      alert(wasEdit ? (info[0] + '已修改!\n单号: ' + MISC_STATE.num) : (info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + r.total));
+      alert(wasEdit ? (info[0] + '已修改!\n单号: ' + MISC_STATE.num) : (info[0] + '已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)));
     })
     .catch(function(e) { alert(e.message); }).finally(function(){ save.disabled = false; });
   }
@@ -3232,8 +3305,8 @@ async function miscPage(btype, bar, grid) {
   status(info[0] + ' — 录入完成后点【保存】');
 }
 
-
 /* ==== /static/newpages17.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次2续: 采购订单/生产入库单 易特式开单页 ================= */
 
 let PO_STATE = null;
@@ -3283,7 +3356,7 @@ async function porderPage(kind, a, b, c) {
       var v = p.pym || p.code;
       var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
       var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + jxcUI.num(stock) + '</option>';
     }).join('');
   }
   document.body.appendChild(prodDl);
@@ -3294,7 +3367,7 @@ async function porderPage(kind, a, b, c) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -3302,7 +3375,7 @@ async function porderPage(kind, a, b, c) {
     if (hits.length === 1) { poAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
-        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr?sr.qty:0) + '</td></tr>'; }).join('') +
+        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
@@ -3316,13 +3389,13 @@ async function porderPage(kind, a, b, c) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>单价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + (isSale ? p.price_sale : p.price_in) + '</td></tr>'; }).join('') +
+      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(isSale ? p.price_sale : p.price_in) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
         const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
-        if (p) poAddItem(p, parseFloat($('be_qty') ? $('be_qty').value || 1 : 1));
+        if (p) poAddItem(p, pageDecimal('be_qty', 1));
       };
     });
   };
@@ -3341,14 +3414,14 @@ async function porderPage(kind, a, b, c) {
   }
 
   $('po_save').onclick = function() {
-    const items = PO_STATE.items.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(PO_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/porder/' + kind, 'POST', { mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择',
       wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('be_memo').value,
       items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; }) })
     .then(function(r) {
       $('po_num').value = r.num;
-      alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + r.total + '\n可在订单查询里【转单】');
+      alert('订单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total) + '\n可在订单查询里【转单】');
     })
     .catch(function(e) { alert(e.message); });
   };
@@ -3418,7 +3491,7 @@ async function prodInPage(bar, grid) {
       var v = p.pym || p.code;
       var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
       var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + jxcUI.num(stock) + '</option>';
     }).join('');
   }
   document.body.appendChild(prodDl);
@@ -3429,7 +3502,7 @@ async function prodInPage(bar, grid) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -3452,13 +3525,13 @@ async function prodInPage(bar, grid) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>单位</th><th>规格</th><th>库存</th></tr>' +
-      products.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.unit || '') + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr?sr.qty:0) + '</td></tr>'; }).join('') +
+      products.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.unit || '') + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
         const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
-        if (p) piAddItem(p, Number($('be_qty').value));
+        if (p) piAddItem(p, pageDecimal('be_qty', 1));
       };
     });
   };
@@ -3507,7 +3580,7 @@ async function prodInPage(bar, grid) {
   }
 
   $('pi_save').onclick = function() {
-    const items = PIN.items.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(PIN.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     const dept = $('pi_dept').value.trim();
     const keyman = $('be_keyman').value.trim();
@@ -3527,7 +3600,7 @@ async function prodInPage(bar, grid) {
       PIN.num = r.num || PIN.num;
       PIN.editMode = true;
       refreshProductionButtons('pi', PIN.num, rule);
-      alert(wasEdit ? ('生产入库单已修改!\n单号: ' + PIN.num) : ('生产入库单已保存!\n单号: ' + r.num + '\n审核后只增加成品库存\n金额: ' + r.total));
+      alert(wasEdit ? ('生产入库单已修改!\n单号: ' + PIN.num) : ('生产入库单已保存!\n单号: ' + r.num + '\n审核后只增加成品库存\n金额: ' + jxcUI.money(r.total)));
     })
     .catch(function(e) { alert(e.message); })
     .finally(function() { saveButton.disabled = false; });
@@ -3564,7 +3637,7 @@ async function showProductionDetail(num) {
     '<label>备注</label><span>' + esc(h.memo || '') + '</span></div>';
   h2 += '<table><tr><th>产品编号</th><th>品名</th><th>数量</th><th>单价</th><th>备注</th></tr>';
   (d.items || []).forEach(function(it) {
-    h2 += '<tr><td>' + esc(it.pcode || '') + '</td><td>' + esc(it.pname || '') + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td>' + esc(it.memo || '') + '</td></tr>';
+    h2 += '<tr><td>' + esc(it.pcode || '') + '</td><td>' + esc(it.pname || '') + '</td><td>' + jxcUI.num(it.qty) + '</td><td>' + jxcUI.num(it.price) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
   });
   h2 += '</table><div class="dlgbtns">';
   if (h.actions?.includes('edit')) h2 += '<button class="btn green" onclick="dlgClose();editProdIssue(' + esc(JSON.stringify(num)) + ')">修改</button>';
@@ -3620,7 +3693,7 @@ async function prodOutPage(bar, grid) {
       var v = p.pym || p.code;
       var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
       var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
+      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + jxcUI.num(stock) + '</option>';
     }).join('');
   }
   document.body.appendChild(prodDl);
@@ -3631,7 +3704,7 @@ async function prodOutPage(bar, grid) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const wid = parseInt($('be_wid').value);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
@@ -3648,7 +3721,7 @@ async function prodOutPage(bar, grid) {
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
-        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr?sr.qty:0) + '</td></tr>'; }).join('') +
+        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
@@ -3662,14 +3735,14 @@ async function prodOutPage(bar, grid) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>单位</th><th>规格</th><th>库存</th></tr>' +
-      products.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.unit || '') + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr?sr.qty:0) + '</td></tr>'; }).join('') +
+      products.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.unit || '') + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
         const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_in || 0, memo: '' };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_in || 0, memo: '' };
           POUT.items.push(data);
           po2Render();
         }
@@ -3723,7 +3796,7 @@ async function prodOutPage(bar, grid) {
 
   $('po2_save').onclick = async function() {
     if (this.disabled) return;
-    const items = POUT.items.filter(function(x){ return x.pid && x.qty > 0; });
+    const items = pageDocumentLines(POUT.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     const dept = $('po2_dept').value.trim();
     const receiver = $('po2_receiver').value.trim();
@@ -3746,7 +3819,7 @@ async function prodOutPage(bar, grid) {
       refreshProductionButtons('po2', POUT.num, rule);
       apiGet('/api/stock').then(s2 => { if (this.isConnected) { st.splice(0, st.length, ...s2); po2Render(); } });
       if (r.replayed) return alert('已保存过本次领料，沿用原单 ' + r.num);
-      alert(wasEdit ? ('生产领料单已修改!\n单号: ' + POUT.num) : ('生产领料单已保存!\n单号: ' + r.num + '\n金额: ' + r.total));
+      alert(wasEdit ? ('生产领料单已修改!\n单号: ' + POUT.num) : ('生产领料单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)));
     } catch (e) { alert(e.message); }
     finally { buttons.forEach(b => b.disabled = false); }
   };
@@ -3772,6 +3845,8 @@ async function prodOutPage(bar, grid) {
 }
 
 /* ==== /static/newpages18.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次3: 销售报价单/销售退货单 易特式开单页 ================= */
 
 async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
@@ -3805,26 +3880,12 @@ async function beQuotePage(bar, grid) {
     '</div>' +
     entryForms.detail('qo');
 
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const cust = $('qo_cust').value;
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
@@ -3849,11 +3910,11 @@ async function beQuotePage(bar, grid) {
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
-        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + (sr?sr.qty:0) + '</td></tr>'; }).join('') +
+        hits.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td></tr>'; }).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -3861,18 +3922,17 @@ async function beQuotePage(bar, grid) {
     } else alert('未找到产品: ' + kw);
   });
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
-  $('be_pick').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: false })); $('be_quick').value = 'force_all'; $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   // 简化: be_pick 直接展示全部
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>售价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + p.price_sale + '</td></tr>'; }).join('') +
+      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_sale };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_sale };
           QO_STATE.items.push(data);
           qoRender();
         }
@@ -3889,11 +3949,11 @@ async function beQuotePage(bar, grid) {
   }
 
   $('qo_save').onclick = function() {
-    const items = QO_STATE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
+    const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: $('qo_cust').value || '未选择',
       wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo') ? $('qo_memo').value : '', items: items })
-    .then(function(r) { $('qo_num').value = r.num; alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + r.total); })
+    .then(function(r) { $('qo_num').value = r.num; alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); })
     .catch(function(e) { alert(e.message); });
   };
   status('销售报价单 — 保存后在 报价查询 里可【转销售订单】');
@@ -3930,26 +3990,12 @@ async function saleReturnPage(bar, grid) {
     '</div>' +
     entryForms.detail('xt');
 
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -3967,7 +4013,7 @@ async function saleReturnPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -3977,14 +4023,14 @@ async function saleReturnPage(bar, grid) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>售价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + p.price_sale + '</td></tr>'; }).join('') +
+      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: Number($('be_qty').value), price: p.price_sale, memo: '' };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_sale, memo: '' };
           XT_STATE.items.push(data);
           xtRender();
         }
@@ -4001,7 +4047,7 @@ async function saleReturnPage(bar, grid) {
   }
 
   $('xt_save').onclick = function() {
-    const items = XT_STATE.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
+    const items = pageDocumentLines(XT_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value || '未选择',
       wid: parseInt($('be_wid').value), items: items })
@@ -4011,8 +4057,9 @@ async function saleReturnPage(bar, grid) {
   status('销售退货单 — 库存自动增加, 客户应收自动减少');
 }
 
-
 /* ==== /static/newpages19.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 出入库明细 易特化(覆盖旧movesPage) ================= */
 
 async function movesPage(bar, grid) {
@@ -4073,34 +4120,33 @@ async function movesPage(bar, grid) {
       ['barcode','条码'],['name','产品名称'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],
       ['qty','数量'],['price','单价'],['amount','金额'],['memo1','备注1'],['memo2','备注2']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tq = 0, ta = 0;
+    const tq = jxcAmount.sumText(rows.map(r => r.direction > 0 ? r.qty : -r.qty));
+    const ta = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r, i) {
       h += '<tr data-i="' + i + '">';
       cols.forEach(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'amount') v = Number(v).toFixed(2);
+        if (c2[0] === 'amount') v = jxcUI.money(v);
         const right = ['qty','price','amount'].indexOf(c2[0]) >= 0;
         const style = right ? 'text-align:right' : '';
         if (c2[0] === 'partner') {
           // 客户/供应商: 根据类型着色
           const isCust = (r.btype||'').indexOf('销售') >= 0;
-          h += '<td style="color:' + (isCust ? '#2b6cb0' : '#8a5a00') + '">' + esc(v) + '</td>';
+          h += '<td style="color:' + (isCust ? '#2b6cb0' : '#8a5a00') + '">' + esc(jxcUI.cell(v)) + '</td>';
         } else if (c2[0] === 'qty') {
-          h += '<td style="text-align:right;color:' + (r.direction > 0 ? '#27863f' : '#c0392b') + '">' + (r.direction > 0 ? '+' : '-') + v + '</td>';
+          h += '<td style="text-align:right;color:' + (r.direction > 0 ? '#27863f' : '#c0392b') + '">' + (r.direction > 0 ? '+' : '-') + jxcUI.num(v) + '</td>';
         } else {
-          h += '<td' + (style ? ' style="' + style + '"' : '') + '>' + esc(v) + '</td>';
+          h += '<td' + (style ? ' style="' + style + '"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
         }
       });
       h += '</tr>';
-      tq += r.direction > 0 ? r.qty : -r.qty;
-      ta += Number(r.amount);
     });
     // 合计行(易特式: 数量/金额)
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="14" style="text-align:right">合计:</td>' +
-      '<td style="text-align:right">' + tq.toFixed(0) + '</td><td></td>' +
-      '<td style="text-align:right;color:#c0392b">' + ta.toFixed(2) + '</td><td></td><td></td></tr>';
+      '<td style="text-align:right">' + jxcUI.num(tq) + '</td><td></td>' +
+      '<td style="text-align:right;color:#c0392b">' + jxcUI.money(ta) + '</td><td></td><td></td></tr>';
     $('mv_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
-    status('出入库明细: ' + rows.length + ' 条 | 数量净额 ' + tq.toFixed(0) + ' | 金额合计 ' + ta.toFixed(2));
+    status('出入库明细: ' + rows.length + ' 条 | 数量净额 ' + jxcUI.num(tq) + ' | 金额合计 ' + jxcUI.money(ta));
   }
 }
 
@@ -4130,26 +4176,12 @@ async function transferPage(bar, grid) {
     '</div>' +
     entryForms.detail('tr');
   const products = await apiGet('/api/products');
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('tr_from').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + stock + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('tr_from').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = parseFloat($('be_qty').value || 1);
+    const qty = pageDecimal('be_qty', 1);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
@@ -4167,7 +4199,7 @@ async function transferPage(bar, grid) {
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
-          const p = hits.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+          const p = hints.byId.get(Number(b.dataset.pid));
           dlgClose();
           if (p) add(p);
         };
@@ -4181,10 +4213,10 @@ async function transferPage(bar, grid) {
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: Number($('be_qty').value), memo: '' };
+          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: pageDecimal('be_qty', 1), memo: '' };
           TRS.items.push(data);
           trRender();
         }
@@ -4202,7 +4234,7 @@ async function transferPage(bar, grid) {
 
   $('tr_save').onclick = function() {
     if ($('tr_from').value === $('tr_to').value) { alert('调出/调入仓库相同'); return; }
-    const items = TRS.items.filter(function(x){ return x.pid && x.qty > 0; }).map(function(x){ return { pid: x.pid, qty: x.qty, memo: x.memo }; });
+    const items = pageDocumentLines(TRS.items).map(({pid, qty, memo}) => ({pid, qty, memo}));
     if (!items.length) { alert('没有有效明细行'); return; }
     api('/api/transfer', 'POST', { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
       wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman') ? $('tr_keyman').value : '', memo: $('tr_memo').value, items: items })
@@ -4212,8 +4244,8 @@ async function transferPage(bar, grid) {
   status('库存调拨 — 保存后可在 库存调拨查询 里查看');
 }
 
-
 /* ==== /static/newpages20.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次5: 财务页易特化(日期筛选/期间参数) 覆盖旧版 ================= */
 
 async function _legacy_financeFlowPage_unused(kind, bar, grid) {
@@ -4240,12 +4272,12 @@ async function _legacy_financeFlowPage_unused(kind, bar, grid) {
       let h = '<table><tr><th>日期</th><th>单号</th><th>类型</th><th>' + info[1] + '</th><th>借方(增加)</th><th>贷方(减少)</th><th>余额</th><th>操作员</th></tr>';
       r.rows.forEach(function(x) {
         h += '<tr><td>' + esc(x.mdate) + '</td><td>' + esc(x.num) + '</td><td>' + esc(x.billtype) + '</td><td>' + esc(x.partner) + '</td>' +
-          '<td style="text-align:right">' + (x.debit ? x.debit : '') + '</td>' +
-          '<td style="text-align:right">' + (x.credit ? x.credit : '') + '</td>' +
-          '<td style="text-align:right;font-weight:bold">' + x.balance + '</td><td>' + esc(x.operator) + '</td></tr>';
+          '<td style="text-align:right">' + (x.debit ? jxcUI.money(x.debit) : '') + '</td>' +
+          '<td style="text-align:right">' + (x.credit ? jxcUI.money(x.credit) : '') + '</td>' +
+          '<td style="text-align:right;font-weight:bold">' + jxcUI.money(x.balance) + '</td><td>' + esc(x.operator) + '</td></tr>';
       });
       grid.innerHTML = h + '</table>' + (r.rows.length ? '' : '<div style="padding:10px;color:#888">该期间无往来记录</div>');
-      status('期间余额: ' + r.final_balance + ' (单据 ' + r.rows.length + ' 笔)');
+      status('期间余额: ' + jxcUI.money(r.final_balance) + ' (单据 ' + r.rows.length + ' 笔)');
     }).catch(function(e) { alert(e.message); });
   }
 }
@@ -4265,17 +4297,17 @@ async function _legacy_financeSummaryPage_unused(kind, title, bar, grid) {
     const rows = await api('/api/finance/summary?kind=' + kind + '&d1=' + d1 + '&d2=' + d2);
     let h = '<table><tr><th>' + info[0] + '</th><th>期间发生额</th><th>期间已收/付</th><th>余额(' + info[1] + '欠款为正)</th></tr>';
     rows.forEach(function(r) {
-      h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + r.total_bills + '</td>' +
-        '<td style="text-align:right">' + r.paid + '</td>' +
-        '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + r.balance + '</td></tr>';
+      h += '<tr><td>' + esc(r.partner) + '</td><td style="text-align:right">' + jxcUI.money(r.total_bills) + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(r.paid) + '</td>' +
+        '<td style="text-align:right;font-weight:bold;color:' + (r.balance > 0 ? '#c0392b' : '#27863f') + '">' + jxcUI.money(r.balance) + '</td></tr>';
     });
     grid.innerHTML = h + '</table>';
     status('共 ' + rows.length + ' 个' + info[0]);
   }
 }
 
-
 /* ==== /static/newpages21.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 产品库存 易特化(覆盖旧stockPage) ================= */
 
 let STK_ROWS = [];
@@ -4329,7 +4361,7 @@ async function stockPage(bar, grid) {
   $('stk_warn').onclick = function() {
     const low = STK_ROWS.filter(function(r){ return r.lowqty > 0 && r.qty < r.lowqty; });
     let h = '<h3>库存预警 (' + low.length + ' 项低于库存下限)</h3><table><tr><th>仓库</th><th>编号</th><th>名称</th><th>库存</th><th>下限</th><th>缺口</th></tr>';
-    low.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:#c0392b">' + r.qty + '</td><td style="text-align:right">' + r.lowqty + '</td><td style="text-align:right">' + (r.lowqty - r.qty) + '</td></tr>'; });
+    low.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right;color:#c0392b">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.lowqty) + '</td><td style="text-align:right">' + jxcUI.num(jxcAmount.moneySum(r.lowqty, -r.qty)) + '</td></tr>'; });
     h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
     dlgOpen(h);
   };
@@ -4343,41 +4375,24 @@ async function stockPage(bar, grid) {
     if (STK_CAT) STK_ROWS = STK_ROWS.filter(function(r){ return r.sort === STK_CAT; });
     const cols = [['warehouse','仓库'],['code','商品编号'],['name','商品名称'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],['sort','类别'],['price_in','预设进价'],['price_maxin','最高进价'],['price_min','最低售价'],['qty','库存数量'],['cost','成本价'],['amount','库存金额'],['lowqty','库存下限'],['maxqty','库存上限'],['last_check','上次盘点时间'],['last_sale','最后销售时间']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tq = 0, ta = 0;
+    const tq = jxcAmount.sumText(STK_ROWS.map(r => r.qty));
+    const ta = jxcAmount.sumText(STK_ROWS.map(r => r.amount));
     STK_ROWS.forEach(function(r, i) {
       const low = r.lowqty > 0 && r.qty < r.lowqty;
       const sel = (STK_SEL && STK_SEL.pid === r.pid && STK_SEL.wid === r.wid) ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>';
       cols.forEach(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'cost' || c2[0] === 'amount') v = Number(v).toFixed(2);
-        if (c2[0] === 'qty' && low) return;
-        h += '<td' + (['qty','cost','amount','price_in','price_maxin','price_min','lowqty','maxqty'].indexOf(c2[0]) >= 0 ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
-      });
-      h += '</tr>';
-      // qty 单元格特殊(低库存标红) — 重新构造该列
-      tq += r.qty; ta += Number(r.amount);
-    });
-    // 用更直接方式重渲染(含qty红色)
-    h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    tq = 0; ta = 0;
-    STK_ROWS.forEach(function(r, i) {
-      const low = r.lowqty > 0 && r.qty < r.lowqty;
-      const sel = (STK_SEL && STK_SEL.pid === r.pid && STK_SEL.wid === r.wid) ? ' style="background:#dceafa"' : '';
-      h += '<tr data-i="' + i + '"' + sel + '>';
-      cols.forEach(function(c2) {
-        let v = r[c2[0]];
-        if (c2[0] === 'cost' || c2[0] === 'amount') v = Number(v).toFixed(2);
+        if (c2[0] === 'amount') v = jxcUI.money(v);
         const right = ['qty','cost','amount','price_in','price_maxin','price_min','lowqty','maxqty'].indexOf(c2[0]) >= 0;
         const style = (right ? 'text-align:right' : '') + (c2[0] === 'qty' && low ? ';color:#c0392b;font-weight:bold' : '');
-        h += '<td' + (style ? ' style="' + style + '"' : '') + '>' + esc(v) + '</td>';
+        h += '<td' + (style ? ' style="' + style + '"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       });
       h += '</tr>';
-      tq += r.qty; ta += Number(r.amount);
     });
     h += '</table>';
     $('stk_body').innerHTML = h;
-    $('stk_hint').textContent = '共 ' + STK_ROWS.length + ' 条 | 数量合计 ' + tq.toFixed(0) + ' | 金额合计 ' + ta.toFixed(2);
+    $('stk_hint').textContent = '共 ' + STK_ROWS.length + ' 条 | 数量合计 ' + jxcUI.num(tq) + ' | 金额合计 ' + jxcUI.money(ta);
     $('stk_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
         STK_SEL = STK_ROWS[parseInt(tr.dataset.i)];
@@ -4395,24 +4410,24 @@ async function stockPage(bar, grid) {
       dlgOpen('<h3>调整库存</h3><div class="frm">' +
         '<label>商品</label><input readonly value="' + esc(r.code + ' ' + r.name) + '">' +
         '<label>仓库</label><input readonly value="' + esc(r.warehouse) + '">' +
-        '<label>当前库存</label><input readonly value="' + r.qty + '">' +
+        '<label>当前库存</label><input readonly value="' + jxcUI.num(r.qty) + '">' +
         '<label>调整方式</label><select id="aj_mode"><option value="add">增减(输入正负)</option><option value="set">设为指定值</option></select>' +
         '<label>数量</label><input id="aj_val" type="number" step="any" value="0"></div>' +
         '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="aj_ok">确定</button></div>');
       $('aj_ok').onclick = function() {
-        api('/api/stock/adjust', 'POST', { wid: r.wid, pid: r.pid, value: parseFloat($('aj_val').value || 0), mode: $('aj_mode').value })
-          .then(function(res){ dlgClose(); loadStk(); status('库存已调整, 现库存 ' + res.qty); })
+        api('/api/stock/adjust', 'POST', { wid: r.wid, pid: r.pid, value: pageDecimal('aj_val'), mode: $('aj_mode').value })
+          .then(function(res){ dlgClose(); loadStk(); status('库存已调整, 现库存 ' + jxcUI.num(res.qty)); })
           .catch(function(e){ alert(e.message); });
       };
     } else if (kind === 'cost') {
       dlgOpen('<h3>调整成本价</h3><div class="frm">' +
         '<label>商品</label><input readonly value="' + esc(r.code + ' ' + r.name) + '">' +
         '<label>仓库</label><input readonly value="' + esc(r.warehouse) + '">' +
-        '<label>当前成本价</label><input readonly value="' + Number(r.cost).toFixed(2) + '">' +
-        '<label>新成本价</label><input id="ac_val" type="number" step="any" value="' + Number(r.cost).toFixed(2) + '"></div>' +
+        '<label>当前成本价</label><input readonly value="' + jxcUI.num(jxcAmount.check(r.cost)) + '">' +
+        '<label>新成本价</label><input id="ac_val" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(r.cost)) + '"></div>' +
         '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="ac_ok">确定</button></div>');
       $('ac_ok').onclick = function() {
-        api('/api/stock/adjcost', 'POST', { wid: r.wid, pid: r.pid, cost: parseFloat($('ac_val').value || 0) })
+        api('/api/stock/adjcost', 'POST', { wid: r.wid, pid: r.pid, cost: pageDecimal('ac_val') })
           .then(function(){ dlgClose(); loadStk(); }).catch(function(e){ alert(e.message); });
       };
     } else {
@@ -4431,7 +4446,30 @@ async function stockPage(bar, grid) {
 }
 
 
+async function stockHistoryPage(bar, grid) {
+  if (!WAREHOUSES.length) await loadWarehouses();
+  const today = new Date().toISOString().slice(0, 10);
+  const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
+  bar.innerHTML = '<b style="color:#2b528c">历史库存</b>' +
+    ' <label style="font-size:13px">日期</label><input id="sh_date" type="date" value="' + today + '" style="width:130px">' +
+    ' <select id="sh_wid" style="width:150px">' + whOpts + '</select>' +
+    ' <button class="btn" id="sh_go">查询</button>' +
+    ' <button class="btn gray" onclick="nav(\'moves\')">返回出入库明细</button>' +
+    ' <span style="font-size:12px;color:#888">按库存流水汇总指定日期库存</span>';
+  $('sh_go').onclick = load;
+  $('sh_wid').onchange = load;
+  await load();
+  async function load() {
+    const rows = await api('/api/stock_history?date=' + encodeURIComponent($('sh_date').value || today) + '&wid=' + parseInt($('sh_wid').value || 0));
+    let h = '<table><tr><th>仓库</th><th>商品编号</th><th>商品名称</th><th>单位</th><th>规格</th><th>历史库存</th></tr>';
+    rows.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td></tr>'; });
+    grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">该日期没有库存流水</div>');
+    status('历史库存: ' + rows.length + ' 条');
+  }
+}
+
 /* ==== /static/newpages22.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 库存单据主从查询(调拨/报损/报溢/盘点) 易特化 ================= */
 
 const MISCQ_CFG = {
@@ -4503,19 +4541,18 @@ async function miscqPage(bname, bar, grid) {
     else qs += '&wid=' + $('mq_w').value;
     const rows = await api('/api/miscq' + qs);
     let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tot = 0;
+    const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
       const sel = (MQ_CUR && MQ_CUR.num === r.num) ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'total') v = Number(v || 0).toFixed(2);
+        if (c2[0] === 'total') v = jxcUI.money(v);
         if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st === '已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
         const right = ['total'].indexOf(c2[0]) >= 0;
-        return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
-      tot += Number(r.total || 0);
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (cfg.cols.length - 2) + '" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + tot.toFixed(2) + '</td><td></td><td></td><td></td></tr>';
+    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (cfg.cols.length - 2) + '" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td></td><td></td><td></td></tr>';
     $('mq_master').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
     $('mq_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
@@ -4533,20 +4570,19 @@ async function miscqPage(bname, bar, grid) {
     const head = d.head, items = d.items || [];
     $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
-    let ta = 0;
+    const ta = jxcAmount.sumText(items.map(it => it.total));
     items.forEach(function(it) {
       h += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + esc(it.unit || '') + '</td>' +
-        '<td style="text-align:right">' + it.qty + '</td><td style="text-align:right">' + it.price + '</td>' +
-        '<td style="text-align:right">' + Number(it.total || 0).toFixed(2) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
-      ta += Number(it.total || 0);
+        '<td style="text-align:right">' + jxcUI.num(it.qty) + '</td><td style="text-align:right">' + jxcUI.num(it.price) + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(it.total) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
     });
-    h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + ta.toFixed(2) + '</div>';
+    h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     $('mq_detail').innerHTML = h;
   }
 }
 
-
 /* ==== /static/newpages23.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 财务往来账务 易特化(单据流水主从, 覆盖financeFlowPage) ================= */
 
 let FF_SEL = null;
@@ -4605,20 +4641,22 @@ async function financeFlowPage(kind, bar, grid) {
       ['mdate','日期'],['bank','银行'],['total',isSup?'应付金额':'应收金额'],['paid',isSup?'实付':'实收'],['discount','优惠'],['owe','欠款变动'],
       ['keyman','经手人'],['auditor','审核人'],['operator','制单人'],['memo','备注']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tT = 0, tP = 0, tD = 0, tO = 0;
+    const tT = jxcAmount.sumText(rows.map(r => r.total));
+    const tP = jxcAmount.sumText(rows.map(r => r.paid));
+    const tD = jxcAmount.sumText(rows.map(r => r.discount));
+    const tO = jxcAmount.sumText(rows.map(r => r.owe));
     rows.forEach(function(r, i) {
       const sel = (FF_SEL && FF_SEL.num === r.num) ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cols.map(function(c2) {
         let v = r[c2[0]];
-        if (['total','paid','discount','owe'].indexOf(c2[0]) >= 0) v = Number(v || 0).toFixed(2);
+        if (['total','paid','discount','owe'].indexOf(c2[0]) >= 0) v = jxcUI.money(v);
         const right = ['total','paid','discount','owe'].indexOf(c2[0]) >= 0;
-        return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
-      tT += Number(r.total||0); tP += Number(r.paid||0); tD += Number(r.discount||0); tO += Number(r.owe||0);
     });
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="7" style="text-align:right">合计:</td>' +
-      '<td style="text-align:right">' + tT.toFixed(2) + '</td><td style="text-align:right">' + tP.toFixed(2) + '</td>' +
-      '<td style="text-align:right">' + tD.toFixed(2) + '</td><td style="text-align:right;color:#c0392b">' + tO.toFixed(2) + '</td>' +
+      '<td style="text-align:right">' + jxcUI.money(tT) + '</td><td style="text-align:right">' + jxcUI.money(tP) + '</td>' +
+      '<td style="text-align:right">' + jxcUI.money(tD) + '</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tO) + '</td>' +
       '<td colspan="4"></td></tr>';
     $('ff_master').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
     $('ff_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
@@ -4629,7 +4667,7 @@ async function financeFlowPage(kind, bar, grid) {
         loadDetail(FF_SEL.num);
       };
     });
-    status(label + '往来账务 ' + rows.length + ' 张单据 | ' + (isSup?'应付 ':'应收 ') + tT.toFixed(2) + ' | 欠款变动 ' + tO.toFixed(2));
+    status(label + '往来账务 ' + rows.length + ' 张单据 | ' + (isSup?'应付 ':'应收 ') + jxcUI.money(tT) + ' | 欠款变动 ' + jxcUI.money(tO));
   }
 
   async function loadDetail(num) {
@@ -4637,14 +4675,13 @@ async function financeFlowPage(kind, bar, grid) {
     const items = d.items || [];
     $('ff_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
-    let ta = 0;
+    const ta = jxcAmount.sumText(items.map(it => it.total));
     items.forEach(function(it) {
       h += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + esc(it.unit||'') + '</td><td>' + esc(it.spec||'') + '</td>' +
-        '<td style="text-align:right">' + it.qty + '</td><td style="text-align:right">' + it.price + '</td>' +
-        '<td style="text-align:right">' + Number(it.total||0).toFixed(2) + '</td><td>' + esc(it.memo||'') + '</td></tr>';
-      ta += Number(it.total||0);
+        '<td style="text-align:right">' + jxcUI.num(it.qty) + '</td><td style="text-align:right">' + jxcUI.num(it.price) + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(it.total) + '</td><td>' + esc(it.memo||'') + '</td></tr>';
     });
-    h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + ta.toFixed(2) + '</div>';
+    h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     $('ff_detail').innerHTML = h;
   }
 }
@@ -4681,20 +4718,20 @@ async function financeSummaryPage(kind, title, bar, grid) {
     if (pf) rows = rows.filter(function(r){ return r.partner === pf; });
     const cols = [['partner',label],['payable',isSup?'应付金额':'应收金额'],['paid',isSup?'实付金额':'实收金额'],['discount','优惠金额'],['owed','期末欠款'],['invoiced','已开票金额'],['uninvoiced','未开票金额'],['prev_owed','期初欠款']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let s = [0,0,0,0,0,0,0];
+    const s = cols.slice(1).map(([key]) => jxcAmount.sumText(rows.map(r => r[key])));
     rows.forEach(function(r) {
       h += '<tr>';
       cols.forEach(function(c2, ci) {
         let v = r[c2[0]];
-        if (ci > 0) { v = Number(v||0).toFixed(2); s[ci-1] += Number(r[c2[0]]||0); }
-        h += '<td' + (ci > 0 ? ' style="text-align:right"' + (c2[0]==='owed' ? ';color:#c0392b' : '') : '') + '>' + esc(v) + '</td>';
+        if (ci > 0) v = jxcUI.money(v);
+        h += '<td' + (ci > 0 ? ' style="text-align:right"' + (c2[0]==='owed' ? ';color:#c0392b' : '') : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       });
       h += '</tr>';
     });
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right">合计:</td>' +
-      s.map(function(x){ return '<td style="text-align:right">' + x.toFixed(2) + '</td>'; }).join('') + '</tr>';
+      s.map(function(x){ return '<td style="text-align:right">' + jxcUI.money(x) + '</td>'; }).join('') + '</tr>';
     $('fs_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无数据</div>');
-    status(title + ' ' + rows.length + ' 个' + label + ' | ' + (isSup?'应付':'应收') + '合计 ' + s[0].toFixed(2) + ' | 期末欠款 ' + s[3].toFixed(2));
+    status(title + ' ' + rows.length + ' 个' + label + ' | ' + (isSup?'应付':'应收') + '合计 ' + jxcUI.money(s[0]) + ' | 期末欠款 ' + jxcUI.money(s[3]));
   }
 }
 
@@ -4734,19 +4771,19 @@ async function statementPage(kind, bar, grid) {
     d.rows.forEach(function(r, i) {
       h += '<tr><td style="text-align:center">' + (i+1) + '</td><td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pcode) + '</td><td>' + esc(r.pname) + '</td>' +
         '<td>' + esc(r.unit || '') + '</td><td>' + esc(r.spec || '') + '</td>' +
-        '<td style="text-align:right">' + r.qty + '</td><td style="text-align:right">' + r.price + '</td><td style="text-align:right">' + Number(r.total||0).toFixed(2) + '</td></tr>';
+        '<td style="text-align:right">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.price) + '</td><td style="text-align:right">' + jxcUI.money(r.total) + '</td></tr>';
     });
     h += '</table>';
     h += '<div style="margin-top:10px;font-size:13px;display:grid;grid-template-columns:repeat(3,1fr);gap:6px">' +
-      '<div>本期' + (isSup?'应付':'应收') + ' <b>' + s.payable.toFixed(2) + '</b></div>' +
-      '<div>优惠: <b>' + s.discount.toFixed(2) + '</b></div>' +
-      '<div>本期' + (isSup?'实付':'实收') + ' <b>' + s.paid.toFixed(2) + '</b></div>' +
-      '<div>上期欠款: <b>' + s.prev_owed.toFixed(2) + '</b></div>' +
-      '<div>本期欠款: <b>' + s.cur_owed.toFixed(2) + '</b></div>' +
-      '<div>总欠款: <b style="color:#c0392b">' + s.total_owed.toFixed(2) + '</b></div></div>';
+      '<div>本期' + (isSup?'应付':'应收') + ' <b>' + jxcUI.money(s.payable) + '</b></div>' +
+      '<div>优惠: <b>' + jxcUI.money(s.discount) + '</b></div>' +
+      '<div>本期' + (isSup?'实付':'实收') + ' <b>' + jxcUI.money(s.paid) + '</b></div>' +
+      '<div>上期欠款: <b>' + jxcUI.money(s.prev_owed) + '</b></div>' +
+      '<div>本期欠款: <b>' + jxcUI.money(s.cur_owed) + '</b></div>' +
+      '<div>总欠款: <b style="color:#c0392b">' + jxcUI.money(s.total_owed) + '</b></div></div>';
     h += '</div>';
     $('st_body').innerHTML = h;
-    status(label + '对账单已生成: ' + d.rows.length + ' 行 | 总欠款 ' + s.total_owed.toFixed(2));
+    status(label + '对账单已生成: ' + d.rows.length + ' 行 | 总欠款 ' + jxcUI.money(s.total_owed));
   }
 }
 
@@ -4791,7 +4828,7 @@ async function iePage(ietype, bar, grid) {
       '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="ie_n_ok">保存</button></div>');
     $('ie_n_ok').onclick = function() {
       api('/api/income_expense', 'POST', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
-        mdate: $('ie_n_date').value, amount: parseFloat($('ie_n_amt').value || 0), keyman: $('ie_n_keyman').value, memo: $('ie_n_memo').value, way: '' })
+        mdate: $('ie_n_date').value, amount: pageDecimal('ie_n_amt'), keyman: $('ie_n_keyman').value, memo: $('ie_n_memo').value, way: '' })
         .then(function(){ dlgClose(); load(); }).catch(function(e){ alert(e.message); });
     };
   };
@@ -4818,18 +4855,17 @@ async function iePage(ietype, bar, grid) {
     const rows = await api('/api/income_expense_q' + qs);
     const cols = [['num','单据编号'],['category',label + '名称'],['account',label + '账户'],['mdate','日期'],['amount','金额'],['operator','制单人'],['keyman','经手人'],['auditor','审核人'],['memo','备注'],['audit','状态']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tot = 0;
+    const tot = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r, i) {
       const sel = (SEL && SEL.num === r.num) ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cols.map(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'amount') v = Number(v||0).toFixed(2);
+        if (c2[0] === 'amount') v = jxcUI.money(v);
         if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st==='已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
-        return '<td' + (c2[0]==='amount' ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        return '<td' + (c2[0]==='amount' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
-      tot += Number(r.amount || 0);
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="4" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + tot.toFixed(2) + '</td><td colspan="5"></td></tr>';
+    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="4" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td colspan="5"></td></tr>';
     $('ie_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     $('ie_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; $('ie_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
@@ -4839,7 +4875,7 @@ async function iePage(ietype, bar, grid) {
         api('/api/income_expense/' + SEL.num + '/audit', 'POST', { status: st }).then(load).catch(function(e){ alert(e.message); });
       };
     });
-    status(label + '管理: ' + rows.length + ' 条 | 金额合计 ' + tot.toFixed(2));
+    status(label + '管理: ' + rows.length + ' 条 | 金额合计 ' + jxcUI.money(tot));
   }
 }
 
@@ -4860,19 +4896,19 @@ async function bankFlowPage(bar, grid) {
   async function load() {
     const rows = await api('/api/bankflow?account=' + encodeURIComponent($('bf_acct').value||'') + '&d1=' + ($('bf_d1').value||'') + '&d2=' + ($('bf_d2').value||''));
     let h = '<table><tr><th>日期</th><th>账户</th><th>类型</th><th>单号</th><th>对方/摘要</th><th>借贷方式</th><th>收入(借方)</th><th>支出(贷方)</th><th>余额</th><th>操作员</th></tr>';
-    let ti = 0, to = 0;
+    const ti = jxcAmount.sumText(rows.map(r => r.inflow));
+    const to = jxcAmount.sumText(rows.map(r => r.outflow));
     rows.forEach(function(r) {
       h += '<tr><td>' + esc(r.mdate) + '</td><td>' + esc(r.account) + '</td><td>' + esc(r.btype) + '</td><td>' + esc(r.num) + '</td>' +
         '<td>' + esc(r.partner) + '</td><td>' + esc(r.way) + '</td>' +
-        '<td style="text-align:right;color:#27863f">' + (r.inflow ? Number(r.inflow).toFixed(2) : '') + '</td>' +
-        '<td style="text-align:right;color:#c0392b">' + (r.outflow ? Number(r.outflow).toFixed(2) : '') + '</td>' +
-        '<td style="text-align:right">' + Number(r.balance).toFixed(2) + '</td><td>' + esc(r.operator) + '</td></tr>';
-      ti += r.inflow || 0; to += r.outflow || 0;
+        '<td style="text-align:right;color:#27863f">' + (r.inflow ? jxcUI.money(r.inflow) : '') + '</td>' +
+        '<td style="text-align:right;color:#c0392b">' + (r.outflow ? jxcUI.money(r.outflow) : '') + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(r.balance) + '</td><td>' + esc(r.operator) + '</td></tr>';
     });
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="6" style="text-align:right">合计:</td>' +
-      '<td style="text-align:right">' + ti.toFixed(2) + '</td><td style="text-align:right">' + to.toFixed(2) + '</td><td colspan="2"></td></tr>';
+      '<td style="text-align:right">' + jxcUI.money(ti) + '</td><td style="text-align:right">' + jxcUI.money(to) + '</td><td colspan="2"></td></tr>';
     $('bf_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
-    status('银行流水账: ' + rows.length + ' 笔 | 收入 ' + ti.toFixed(2) + ' | 支出 ' + to.toFixed(2));
+    status('银行流水账: ' + rows.length + ' 笔 | 收入 ' + jxcUI.money(ti) + ' | 支出 ' + jxcUI.money(to));
   }
 }
 
@@ -4916,7 +4952,7 @@ async function fundBillPage(kind, bar, grid) {
       '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="fb_n_ok">保存</button></div>');
     $('fb_n_ok').onclick = function() {
       api('/api/fundbill', 'POST', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
-        amount: parseFloat($('fb_n_amt').value || 0), account: $('fb_n_acct').value, keyman: $('fb_n_keyman').value, memo: $('fb_n_memo').value, way: '' })
+        amount: pageDecimal('fb_n_amt'), account: $('fb_n_acct').value, keyman: $('fb_n_keyman').value, memo: $('fb_n_memo').value, way: '' })
         .then(function(){ dlgClose(); load(); }).catch(function(e){ alert(e.message); });
     };
   };
@@ -4936,25 +4972,25 @@ async function fundBillPage(kind, bar, grid) {
     let total = 0;
     let h = '<table><tr><th>单据编号</th><th>' + label + '</th><th>' + (isPre?'付款':'收款') + '日期</th><th>金额</th><th>余额</th><th>' + (isPre?'付款':'收款') + '账户</th><th>制单人</th><th>经手人</th><th>审核人</th><th>备注</th><th>状态</th></tr>';
     rows.forEach(function(r, i) {
-      total += Number(r.amount || 0);
+      total = jxcAmount.moneySum(total, r.amount);
       const sel = (SEL && SEL.num === r.num) ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '><td>' + esc(r.num) + '</td><td>' + esc(r.partner) + '</td><td>' + esc(r.mdate) + '</td>' +
-        '<td style="text-align:right">' + Number(r.amount||0).toFixed(2) + '</td><td style="text-align:right">' + total.toFixed(2) + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td style="text-align:right">' + jxcUI.money(total) + '</td>' +
         '<td>' + esc(r.account||'') + '</td><td>' + esc(r.operator||'') + '</td><td>' + esc(r.keyman||'') + '</td><td>' + esc(r.auditor||'') + '</td>' +
         '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + '</td></tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + total.toFixed(2) + '</td><td colspan="7"></td></tr>';
+    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr>';
     $('fb_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     $('fb_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; $('fb_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
       tr.ondblclick = function() { SEL = rows[parseInt(tr.dataset.i)]; const st = SEL.audit === '已审核' ? '待审核' : '已审核'; api('/api/fundbill/' + SEL.num + '/audit', 'POST', { status: st }).then(load); };
     });
-    status(label + btype + '查询: ' + rows.length + ' 张 | 金额合计 ' + total.toFixed(2));
+    status(label + btype + '查询: ' + rows.length + ' 张 | 金额合计 ' + jxcUI.money(total));
   }
 }
 
-
 /* ==== /static/newpages13.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次10: 查询页易特化(筛选区+完整列+合计行) 覆盖旧bqPage ================= */
 
 const Q2_CFG = {
@@ -5078,23 +5114,20 @@ async function q2Page(key, bar, grid) {
       const ops = hasOps ? '<td><button class="btn" style="padding:2px 8px;font-size:12px" data-pview="' + esc(r.num || '') + '">查看</button>' + (cfg.edit ? ' <button class="btn green" style="padding:2px 8px;font-size:12px" data-pedit="' + esc(r.num || '') + '">修改</button>' : '') + '</td>' : '';
       h += '<tr data-num="' + esc(r.num || '') + '">' + ops + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'total' && r.freight !== undefined) v = (r.total + (r.freight || 0) + (r.misc_fee || 0) - (r.discount || 0)).toFixed(2);
-        return '<td' + (c2[2] === 'r' ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        if (c2[0] === 'total' && r.freight !== undefined) v = jxcUI.money(jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount));
+        return '<td' + (c2[2] === 'r' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
     // 合计行(易特式底部)
     if (cfg.totals) {
       h += '<tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right" colspan="' + cfg.cols.length + '">合计:</td></tr>';
       cfg.totals.forEach(function(t2) {
-        let sum = 0;
-        rows.forEach(function(r) {
-          if (t2[0] === 'total' && r.freight !== undefined) sum += (r.total + (r.freight || 0) + (r.misc_fee || 0) - (r.discount || 0));
-          else sum += parseFloat(r[t2[0]] || 0);
-        });
+        const sum = jxcAmount.sumText(rows.map(r => t2[0] === 'total' && r.freight !== undefined
+          ? jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount) : r[t2[0]]));
         const idx = cfg.cols.findIndex(function(c2){ return c2[0] === t2[0]; });
         const rowCells = cfg.cols.map(function(c2, i) {
           if (i === idx - 1) return '<td style="text-align:right">合计:</td>';
-          if (i === idx) return '<td style="text-align:right;color:#c0392b;font-weight:bold">' + sum.toFixed(2) + '</td>';
+          if (i === idx) return '<td style="text-align:right;color:#c0392b;font-weight:bold">' + jxcUI.money(sum) + '</td>';
           return '<td></td>';
         });
         h += '<tr style="background:#f4f6f9">' + rowCells.join('') + '</tr>';
@@ -5118,12 +5151,12 @@ async function q2Page(key, bar, grid) {
           const head = d.head || d;
           let h2 = '<h3>' + esc(cfg.title.replace('查询', '')) + ' ' + esc(num) + '</h3><div class="billhead">' +
             Object.keys(head).filter(function(k2){ return ['id','operator','makedate'].indexOf(k2) === -1; }).map(function(k2) {
-              return '<label>' + k2 + '</label><span>' + esc(head[k2]) + '</span>';
+              return '<label>' + k2 + '</label><span>' + esc(jxcUI.cell(head[k2])) + '</span>';
             }).join('') + '</div>';
           if (d.items) {
             h2 += '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
             d.items.forEach(function(it) {
-              h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + it.qty + '</td><td>' + it.price + '</td><td style="text-align:right">' + (it.total || '') + '</td><td>' + esc(it.memo || '') + '</td></tr>';
+              h2 += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + jxcUI.num(it.qty) + '</td><td>' + jxcUI.num(it.price) + '</td><td style="text-align:right">' + (it.total == null ? '' : jxcUI.money(it.total)) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
             });
             h2 += '</table>';
           }
@@ -5135,8 +5168,8 @@ async function q2Page(key, bar, grid) {
   }
 }
 
-
 /* ==== /static/printx.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* printx.js — 统一表格打印(独立打印窗口)
  * 表头 = 公司名称(来自 公司信息设置), 副标题 = 报表名 + 日期区间 + 行数
  * 支持横向A4 / 跨页表头 / 自动合计 / 打印时间
@@ -5198,14 +5231,13 @@ async function q2Page(key, bar, grid) {
     var totalRow = '<tr>' + labels.map(function (l, i) {
       if (i === 0) return '<td><b>合计</b></td>';
       if (!numeric(l)) return '<td></td>';
-      var s = 0;
-      for (var r = 0; r < rows.length; r++) { var v = parseFloat(rows[r][keys[i]]); if (!isNaN(v)) s += v; }
-      return '<td style="text-align:right"><b>' + s.toFixed(2) + '</b></td>';
+      var total = jxcUI.preview(() => jxcUI.sumText(rows, row => row[keys[i]], true));
+      return '<td style="text-align:right"><b>' + esc(total) + '</b></td>';
     }).join('') + '</tr>';
 
     var body = rows.map(function (row) {
       return '<tr>' + keys.map(function (k, i) {
-        var v = row[k];
+        var v = jxcUI.cell(row[k]);
         return '<td style="text-align:' + aligns[i] + '">' + esc(v == null ? '' : v) + '</td>';
       }).join('') + '</tr>';
     }).join('');
@@ -5219,7 +5251,8 @@ async function q2Page(key, bar, grid) {
       'body{font-family:"Microsoft YaHei",SimSun,Arial;color:#000;margin:0}' +
       'h1{font-size:19px;text-align:center;margin:0 0 3px;font-weight:700;letter-spacing:1px}' +
       '.sub{text-align:center;font-size:12.5px;color:#333;margin-bottom:8px}' +
-      'table{border-collapse:collapse;width:100%;font-size:' + fontPx + 'px;margin-left:auto;margin-right:auto}' +
+      'table{border-collapse:collapse;width:100%;font-size:' + fontPx + 'px}' +
+      'table{margin-left:auto;margin-right:auto}' +
       'th,td{border:1px solid #444;padding:4px 6px;word-break:break-all;text-align:center!important}' +
       'th{background:#eaeaea;font-weight:700}' +
       'tfoot td{background:#f5f5f5}' +
@@ -5239,7 +5272,6 @@ async function q2Page(key, bar, grid) {
     w.document.open(); w.document.write(html); w.document.close();
   };
 })();
-
 
 /* ==== /static/reporttpl.js ==== */
 /* reporttpl.js — 报表/查询 打印模板设计(表单式: 标题/字号/列/合计/页眉页脚 + 预览) */
@@ -5396,15 +5428,16 @@ async function q2Page(key, bar, grid) {
   window.reportTplPage = reportTplPage;
 })();
 
-
 /* ==== /static/vue_prod.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 产品资料 Element Plus 组件化页面 ================= */
 /* 覆盖 productsPage: 用 Vue3 + Element Plus 渲染, 保留 增/改/删/导入/导出/条码打印/搜索/类别/分页 */
 
 const __VUE_PROD_TPL = `
 <div class="vp-wrap">
   <div class="vp-toolbar list-head">
-    <h2>产品资料</h2><span class="list-count">共 {{rows.length}} 个产品</span>
+    <h2>产品资料</h2><span class="list-count">共 {{total}} 个产品</span>
     <div class="list-tools">
     <el-button type="primary" :icon="icons.Plus" @click="openEdit()">新增</el-button>
     <el-button :disabled="!current" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
@@ -5436,13 +5469,13 @@ const __VUE_PROD_TPL = `
       </button>
     </div>
     <div class="vp-table" v-loading="loading">
-      <el-table :data="pageRows" stripe size="small" height="100%" highlight-current-row
+      <el-table :data="rows" @sort-change="changeOrder" stripe size="small" height="100%" highlight-current-row
                 @current-change="r => current = r" @row-dblclick="openEdit" :row-class-name="()=>'vp-row'">
         <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>暂无符合条件的产品</div></template>
         <el-table-column type="index" :index="i=>(page-1)*pageSize+i+1" label="#" width="46" align="center" fixed="left"/>
         <el-table-column v-for="(col,i) in columns" :key="col.field" :prop="col.field" :label="col.label"
           :fixed="i===0 && col.width<=200 ? 'left':false" :align="col.align" :width="col.width"
-          :sortable="['code','name'].includes(col.field)" show-overflow-tooltip>
+          :sortable="['code','name'].includes(col.field)?'custom':false" show-overflow-tooltip>
           <template #default="{row}">
             <span v-if="col.field==='stop'" class="state-label" :class="{complete:!row.stop}">{{row.stop?'停用':'正常'}}</span>
             <span v-else :class="{'ref-no':col.field==='code','numeric-value':col.field==='price_sale'}">{{displayValue(row,col.field)}}</span>
@@ -5453,10 +5486,10 @@ const __VUE_PROD_TPL = `
   </div>
   <div class="vp-foot">
     <span class="vp-sum">{{current ? '已选中　'+current.code+'　'+current.name : '第 '+page+' 页'}}</span>
-    <el-select v-model="pageSize" aria-label="每页条数" @change="page=1">
+    <el-select v-model="pageSize" aria-label="每页条数" @change="firstPage">
       <el-option v-for="n in [50,100,200,500]" :key="n" :value="n" :label="n+' 条 / 页'"/>
     </el-select>
-    <el-pagination background layout="prev,pager,next" :pager-count="5" :total="rows.length" :page-size="pageSize" v-model:current-page="page"/>
+    <el-pagination background layout="prev,pager,next" :pager-count="5" :total="total" :page-size="pageSize" :current-page="page" @current-change="goPage"/>
   </div>
 
   <el-dialog v-model="dlg" :title="form.id ? '修改产品' : '新增产品'" width="930px" class="product-dialog" destroy-on-close>
@@ -5478,15 +5511,15 @@ const __VUE_PROD_TPL = `
       </el-row>
       <h3>库存与价格</h3>
       <el-row :gutter="14">
-        <el-col :span="8"><el-form-item label="库存下限"><el-input-number v-model="form.lowqty" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="库存上限"><el-input-number v-model="form.maxqty" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="预设进价"><el-input-number v-model="form.price_in" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="最高进价"><el-input-number v-model="form.price_maxin" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="最低售价"><el-input-number v-model="form.price_min" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="预设售价1"><el-input-number v-model="form.price_sale" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="预设售价2"><el-input-number v-model="form.price_sale2" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="预设售价3"><el-input-number v-model="form.price_sale3" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="预设售价4"><el-input-number v-model="form.price_sale4" :controls="false" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="库存下限"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.lowqty)" @update:model-value="form.lowqty=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="库存上限"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.maxqty)" @update:model-value="form.maxqty=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="预设进价"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_in)" @update:model-value="form.price_in=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="最高进价"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_maxin)" @update:model-value="form.price_maxin=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="最低售价"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_min)" @update:model-value="form.price_min=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="预设售价1"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_sale)" @update:model-value="form.price_sale=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="预设售价2"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_sale2)" @update:model-value="form.price_sale2=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="预设售价3"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_sale3)" @update:model-value="form.price_sale3=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="预设售价4"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.price_sale4)" @update:model-value="form.price_sale4=$event" style="width:100%"/></el-form-item></el-col>
         <el-col :span="8"><el-form-item label="停用"><el-switch v-model="form.stop" :active-value="1" :inactive-value="0"/></el-form-item></el-col>
       </el-row>
       <details class="extra-memos"><summary>补充备注</summary>
@@ -5498,8 +5531,8 @@ const __VUE_PROD_TPL = `
       <h3 v-if="!form.id">期初信息</h3>
       <el-row :gutter="14" v-if="!form.id">
         <el-col :span="8"><el-form-item label="期初仓库"><el-select v-model="form.init_wid" placeholder="请选择" style="width:100%"><el-option v-for="w in whs" :key="w.id" :label="w.name" :value="w.id"/></el-select></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="期初库存"><el-input-number v-model="form.init_qty" :controls="false" style="width:100%"/></el-form-item></el-col>
-        <el-col :span="8"><el-form-item label="期初成本"><el-input-number v-model="form.init_price" :controls="false" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="期初库存"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.init_qty)" @update:model-value="form.init_qty=$event" style="width:100%"/></el-form-item></el-col>
+        <el-col :span="8"><el-form-item label="期初成本"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.init_price)" @update:model-value="form.init_price=$event" style="width:100%"/></el-form-item></el-col>
       </el-row>
     </el-form>
     <template #footer>
@@ -5510,9 +5543,45 @@ const __VUE_PROD_TPL = `
   </el-dialog>
 </div>`;
 
+// Accept both the eight-column import template and the full product export.
+// Quoted names and notes may contain commas, quotes and line breaks.
+function productCsvRows(text) {
+  const rows = [];
+  let header, indexes, row = [], cell = '', quoted = false;
+  const fields = ['code','name','pym','sort','spec','unit','price_in','price_sale'];
+  for (let i = 0; i <= text.length; i++) {
+    const ch = i === text.length ? '\n' : text[i];
+    if (ch === '"') {
+      if (quoted && text[i+1] === '"') { cell += '"'; i++; }
+      else quoted = !quoted;
+    } else if (!quoted && (ch === ',' || ch === '\r' || ch === '\n')) {
+      row.push(cell);
+      cell = '';
+      if (ch === ',') continue;
+      if (row.some(value => value.trim())) {
+        if (!header) {
+          header = row.map(label => label.trim());
+          const labels = ['产品编号','产品名称','拼音码','类别','规格','单位','预设进价','预设售价1'];
+          indexes = labels.map(label => header.indexOf(label));
+          if (indexes.includes(-1)) indexes = fields.map((_,k) => k);
+        } else {
+          const product = {};
+          fields.forEach((key,k) => {
+            const value = row[indexes[k]] ?? '';
+            product[key] = key.startsWith('price_') ? jxcAmount.check(value) : value;
+          });
+          rows.push(product);
+        }
+      }
+      row = [];
+    } else cell += ch;
+  }
+  if (quoted) throw new Error('CSV 引号未闭合');
+  return rows;
+}
+
 function mountProductsVue(bar, grid) {
-  let request = 0;
-  const price = new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:6});
+  let request = 0, editorData = null;
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-prod-app" style="height:100%"></div>';
   const { createApp } = Vue;
@@ -5522,18 +5591,15 @@ function mountProductsVue(bar, grid) {
       return {
         icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true),
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
-        kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 100,
+        kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
         rules: { code: [{ required: true, message: '产品编号必填', trigger: 'blur' }], name: [{ required: true, message: '产品名称必填', trigger: 'blur' }], pym: [{ required: true, message: '拼音码必填', trigger: 'blur' }], unit: [{ required: true, message: '计量单位必填', trigger: 'change' }], sort: [{ required: true, message: '产品类别必填', trigger: 'change' }] }
       };
     },
-    computed: {
-      pageRows() { const s = (this.page - 1) * this.pageSize; return this.rows.slice(s, s + this.pageSize); }
-    },
     methods: {
       displayValue(row,key) {
         const value = row[key];
-        return key.startsWith('price_') && typeof value==='number' ? price.format(value) : value;
+        return key.startsWith('price_') && typeof value==='number' ? jxcUI.money(value) : jxcUI.cell(value);
       },
       openCategories() {
         const host = document.body.classList.contains('embed') ? window.parent : window;
@@ -5541,31 +5607,69 @@ function mountProductsVue(bar, grid) {
       },
       changeCategory(category) {
         this.cat = category || '';
-        this.page = 1;
+        this.firstPage();
+      },
+      firstPage() { this.page = 1; return this.load(); },
+      goPage(page) {
+        if (page === this.page) return;
+        this.page = page;
         this.load();
+      },
+      changeOrder({prop, order}) {
+        this.orderBy = order ? prop : '';
+        this.descending = order === 'descending';
+        this.firstPage();
+      },
+      listPath(page) {
+        const params = new URLSearchParams({kw:this.kw, category:this.cat, order_by:this.orderBy,
+          descending:this.descending ? '1' : '0'});
+        if (page) {
+          params.set('page',page);
+          params.set('page_size',this.pageSize);
+        }
+        return '/api/products?' + params;
       },
       async load() {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
         try {
-          const q = '/api/products' + (this.kw ? '?kw=' + encodeURIComponent(this.kw) : '');
-          let rows = await api(q);
+          const data = await api(this.listPath(this.page));
           if (id !== request) return;
-          if (this.cat) rows = rows.filter(r => r.sort === this.cat);
-          this.rows = rows;
-          this.page = Math.min(this.page,Math.max(1,Math.ceil(rows.length / this.pageSize)));
+          this.current = null;
+          this.total = data.total;
+          this.page = data.page;
+          this.rows = Vue.markRaw(data.rows);
         } catch (e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
         finally { if (id === request) this.loading = false; }
       },
-      onKw() { clearTimeout(this._t); this._t = setTimeout(() => { this.page = 1; this.load(); }, 300); },
+      onKw() {
+        ++request;
+        clearTimeout(this._t);
+        this._t = setTimeout(() => this.firstPage(), 200);
+      },
       emptyForm() {
         return { id: 0, code: '', name: '', pym: '', barcode: '', cas: '', unit: '', spec: '', color: '', brand: '', sort: this.cat || '',
           supplier: '', position: '', lowqty: 0, maxqty: 0, price_in: 0, price_maxin: 0, price_min: 0,
           price_sale: 0, price_sale2: 0, price_sale3: 0, price_sale4: 0, memo: '', memo2: '', memo3: '', memo4: '', memo5: '', memo6: '',
           stop: 0, init_wid: this.whs[0] ? this.whs[0].id : 1, init_qty: 0, init_price: 0 };
       },
-      openEdit(r) {
+      async openEdit(r) {
+        // 列表和查询不依赖编辑器用的供应商、仓库和四类字典。
+        if (!editorData) {
+          const keys = ['unit','spec','color','brand'];
+          editorData = Promise.all([
+            api('/api/suppliers?for_bill=1').catch(() => []),
+            api('/api/warehouses'),
+            ...keys.map(k => api('/api/dict/' + k).catch(() => []))
+          ]).then(([suppliers,whs,...dicts]) => {
+            this.suppliers = Vue.markRaw(suppliers);
+            this.whs = whs;
+            keys.forEach((k,i) => this.dicts[k] = dicts[i].map(x => x.name));
+          });
+        }
+        try { await editorData; }
+        catch (e) { editorData = null; ElementPlus.ElMessage.error('载入仓库失败，请重试'); return; }
         this.form = r ? Object.assign(this.emptyForm(), r) : this.emptyForm();
         this.dlg = true;
         this.$nextTick(() => this.$refs.fref && this.$refs.fref.clearValidate());
@@ -5574,7 +5678,9 @@ function mountProductsVue(bar, grid) {
         await this.$refs.fref.validate(async ok => {
           if (!ok) return;
           try {
-            const body = Object.assign({}, this.form);
+            const fields = ['lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2',
+              'price_sale3','price_sale4','init_qty','init_price'];
+            const body = {...this.form, ...jxcUI.checkedFields(this.form,fields)};
             if (body.id) { await api('/api/products/' + body.id, 'PUT', body); }
             else { await api('/api/products', 'POST', body); }
             ElementPlus.ElMessage.success('保存成功');
@@ -5592,23 +5698,22 @@ function mountProductsVue(bar, grid) {
           this.current = null; ElementPlus.ElMessage.success('已删除'); this.load();
         } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
       },
-      exportCsv() {
+      async exportCsv() {
+        // 用相同查询条件导出全部匹配结果，避免只导出当前页。
+        let all;
+        try { all = await api(this.listPath(0)); }
+        catch (e) { ElementPlus.ElMessage.error('导出失败: ' + e.message); return; }
         const cols = ['code','name','pym','barcode','unit','spec','color','brand','sort','supplier','lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2','price_sale3','price_sale4','memo'];
         const head = ['产品编号','产品名称','拼音码','条形码','单位','规格','颜色','品牌','类别','默认供应商','库存下限','库存上限','预设进价','最高进价','最低售价','预设售价1','预设售价2','预设售价3','预设售价4','备注1'];
-        const lines = [head.join(',')].concat(this.rows.map(r => cols.map(c => '"' + String(r[c] == null ? '' : r[c]).replace(/"/g,'""') + '"').join(',')));
+        const lines = [head.join(',')].concat(all.map(r => cols.map(c => '"' + String(jxcUI.cell(r[c]) ?? '').replace(/"/g,'""') + '"').join(',')));
         const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
         const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = '产品资料.csv'; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       },
       async doImport(ev) {
         const f = ev.target.files[0]; if (!f) return;
-        const text = await f.text();
-        const rows = text.split(/\r?\n/).filter(x => x.trim()).slice(1).map(line => {
-          const cells = line.split(',');
-          return { code: (cells[0]||'').replace(/"/g,''), name: (cells[1]||'').replace(/"/g,''), pym: (cells[2]||'').replace(/"/g,''),
-                   sort: (cells[3]||'').replace(/"/g,''), spec: (cells[4]||'').replace(/"/g,''), unit: (cells[5]||'').replace(/"/g,''),
-                   price_in: parseFloat(cells[6])||0, price_sale: parseFloat(cells[7])||0 };
-        });
         try {
+          const rows = productCsvRows(await f.text());
           const r = await api('/api/import', 'POST', { kind: 'products', rows: rows });
           ElementPlus.ElMessage.success('导入完成: 新增 ' + (r.added||0) + ' 跳过 ' + (r.skipped||0));
           this.load();
@@ -5625,21 +5730,19 @@ function mountProductsVue(bar, grid) {
       }
     },
     async mounted() {
-      const response = await api('/api/tblcfg?page=products').catch(()=>({}));
+      const [response, cats] = await Promise.all([
+        api('/api/tblcfg?page=products').catch(()=>({})), api('/api/categories').catch(()=>[])
+      ]);
       const allowed = new Set(PROD_DEFAULT_COLS.map(c=>c[0]));
       const custom = Array.isArray(response.cfg) ? response.cfg.filter(c=>c && allowed.has(c.field)) : [];
       PROD_COLS_CFG = custom.some(c=>c.show) ? custom : null;
       this.columns = prodCols().filter(c=>c.show).sort((a,b)=>a.order-b.order)
         .map(c=>({...c,width:Math.max(48,Math.min(600,Number(c.width)||100))}));
-      this.cats = await api('/api/categories');
-      this.suppliers = await api('/api/suppliers').catch(() => []);
-      this.whs = await api('/api/warehouses').catch(() => []);
-      for (const t of ['unit','spec','color','brand']) {
-        this.dicts[t] = (await api('/api/dict/' + t).catch(() => [])).map(x => x.name);
-      }
+      this.cats = cats;
       this.load();
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   if (window.ElementPlusIconsVue) { for (const [k, v] of Object.entries(ElementPlusIconsVue)) app.component(k, v); }
   app.mount('#vue-prod-app');
@@ -5649,9 +5752,40 @@ function mountProductsVue(bar, grid) {
 /* 覆盖原产品资料页 */
 async function productsPage(bar, grid) { return mountProductsVue(bar, grid); }
 
-
 /* ==== /static/vue_bill.js ==== */
+/* Modified in PSI 2.8.0-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 Element Plus 组件化 (采购入库单/销售出库单) ================= */
+
+// 同一商品可能分多行开单。批次流水属于整张已保存的单据，不能回填到明细行。
+const SaleBatchList = {
+  props: { moves: Array },
+  computed: {
+    groups() {
+      const products = new Map();
+      for (const m of this.moves || []) {
+        if (!products.has(m.pid)) products.set(m.pid, { ...m, batches: [] });
+        products.get(m.pid).batches.push(m);
+      }
+      return [...products.values()];
+    }
+  },
+  template: `
+    <section class="sale-batches" aria-label="实际出库批次">
+      <strong>实际出库批次</strong> <small>按已保存单据显示 · 只读</small>
+      <div v-if="!moves">暂时无法读取批次记录</div>
+      <div v-else-if="!groups.length">该单没有批次流水</div>
+      <div v-for="p in groups" :key="p.pid" class="sale-batch-product">
+        <span>{{p.pname || '商品 '+p.pid}} <small>{{p.pcode}}</small></span>
+        <div>
+          <div v-for="m in p.batches" :key="m.batchno" class="sale-batch-qty">
+            <span>批号 {{m.batchno || '未记录'}}</span>
+            <b>{{$decimal.num(m.qty)}} {{p.unit}}</b>
+          </div>
+        </div>
+      </div>
+    </section>`
+};
 
 const __VUE_BILL_TPL = `
 <div class="vb-wrap" v-loading="loading">
@@ -5671,10 +5805,15 @@ const __VUE_BILL_TPL = `
     </div>
   </div>
 
+  <el-alert v-if="uncertain" type="warning" show-icon :closable="false" role="alert"
+            title="上次保存结果待核对。请按日期、往来单位和金额查询原单，确认未入账后再保存。"/>
   <div class="vb-head">
     <el-form :model="h" :disabled="locked" label-width="78px" class="vb-form">
-      <el-form-item :label="cfg.partnerLabel"><el-select v-model="h.partner" filterable clearable :placeholder="'选择'+cfg.partnerLabel" @change="onPartner">
-        <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/></el-select></el-form-item>
+      <el-form-item :label="cfg.partnerLabel">
+        <el-select-v2 v-model="h.partner" filterable clearable :placeholder="'选择'+cfg.partnerLabel"
+          :options="partnerOpts" :filter-method="keepOptions" @input="searchPartner($event.target.value)"
+          @visible-change="open => !open && searchPartner('')" @change="onPartner"/>
+      </el-form-item>
       <el-form-item label="业务日期" required><el-date-picker v-model="h.mdate" type="date" :clearable="false" value-format="YYYY-MM-DD"/></el-form-item>
       <el-form-item label="仓库" required><el-select v-model="h.wid" placeholder="选择仓库"><el-option v-for="w in whs" :key="w.id" :label="w.name" :value="w.id"/></el-select></el-form-item>
       <el-form-item label="经手人"><el-input v-model="h.keyman"/></el-form-item>
@@ -5692,11 +5831,13 @@ const __VUE_BILL_TPL = `
   <div class="vb-quick">
     <strong class="entry-subtitle">商品明细 <small>{{items.length}} 项</small></strong>
     <template v-if="!locked">
-    <el-select ref="picker" class="vb-picker" v-model="pickPid" filterable remote default-first-option clearable placeholder="名称、编号、条码或拼音码" :remote-method="searchProd" :loading="psearch" no-data-text="暂无商品" no-match-text="未找到商品" @change="onPick" @visible-change="openPicker">
+    <el-select-v2 ref="picker" class="vb-picker" v-model="pickPid" filterable default-first-option clearable
+      placeholder="名称、编号、条码或拼音码" :filter-method="keepOptions" :options="prodOpts"
+      @input="searchProd($event.target.value)" @visible-change="open => !open && searchProd('')"
+      :no-data-text="hasProducts ? '未找到商品' : '暂无商品'" no-match-text="未找到商品" @change="onPick">
       <template #prefix><el-icon><Search/></el-icon></template>
-      <el-option v-for="p in prodOpts" :key="p.id" :label="[p.code,p.name,p.spec].filter(Boolean).join(' · ')" :value="p.id"/>
-    </el-select>
-    <label for="pick-qty">数量</label><input id="pick-qty" type="number" v-model.number="pickQty" step="any" @keydown.enter.prevent="$refs.picker.focus()">
+    </el-select-v2>
+    <label for="pick-qty">数量</label><input id="pick-qty" type="number" :value="pickQty" @input="pickQty=$event.target.value" step="any" @keydown.enter.prevent="$refs.picker.focus()">
     </template>
     <span class="vb-sum">数量 <b>{{ sumQty }}</b>商品金额 <b>¥ {{ money(sumAmt) }}</b></span>
   </div>
@@ -5709,18 +5850,24 @@ const __VUE_BILL_TPL = `
       <el-table-column prop="pname" label="商品名称" min-width="112" class-name="line-name" show-overflow-tooltip/>
       <el-table-column prop="unit" label="单位" width="54" show-overflow-tooltip/>
       <el-table-column prop="spec" label="规格" min-width="60" show-overflow-tooltip/>
-      <el-table-column label="数量" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.qty" type="number" step="any" aria-label="数量" :readonly="locked"/></template></el-table-column>
-      <el-table-column label="单价" min-width="92" align="right"><template #default="s"><input v-model.number="s.row.price" type="number" min="0" step="any" aria-label="单价" :readonly="locked"/></template></el-table-column>
-      <el-table-column label="金额" min-width="94" align="right"><template #default="s"><b>{{ money(lineAmount(s.row)) }}</b></template></el-table-column>
+      <el-table-column label="数量" min-width="132" align="right"><template #default="s"><input :value="$decimal.cell(s.row.qty)" @input="s.row.qty=$event.target.value" type="number" step="any" aria-label="数量" :readonly="locked"/></template></el-table-column>
+      <el-table-column label="单价" min-width="132" align="right"><template #default="s"><input :value="$decimal.cell(s.row.price)" @input="s.row.price=$event.target.value" type="number" min="0" step="any" aria-label="单价" :readonly="locked"/></template></el-table-column>
+      <el-table-column label="金额" min-width="122" align="right"><template #default="s"><b>{{ money(lineAmount(s.row)) }}</b></template></el-table-column>
+      <el-table-column :label="kind==='sale'?'指定批号':'批号'" min-width="126"><template #default="s">
+        <input v-model.trim="s.row.batchno" aria-label="批号" :readonly="locked"
+          :placeholder="kind==='sale'?'留空自动分配':'留空自动生成'"
+          :title="kind==='sale'?'填写后仅扣指定批号，数量不足时请分行出库':'留空时系统自动生成批号'">
+      </template></el-table-column>
       <el-table-column label="备注" min-width="92"><template #default="s"><input v-model="s.row.memo" aria-label="备注" placeholder="选填" :readonly="locked"/></template></el-table-column>
       <el-table-column v-if="!locked" label="操作" width="56" align="center" fixed="right"><template #default="s"><button class="entry-delete" title="删除明细" :aria-label="'删除第'+(s.$index+1)+'行'" @click="items.splice(s.$index,1)"><el-icon><Delete/></el-icon></button></template></el-table-column>
     </el-table>
   </div>
 
+  <sale-batch-list v-if="kind==='sale' && num" :moves="batchMoves"/>
   <div class="vb-foot">
     <span>制单人　{{h.operator}}</span>
     <label v-for="(label,key) in {freight:'运费',misc_fee:'杂费',discount:'优惠',paid:'已'+direction}" :key="key">{{label}}
-      <input type="number" step="any" v-model.number="h[key]" :readonly="locked" @blur="h[key] ||= 0">
+      <input type="number" step="any" :value="$decimal.cell(h[key])" @input="h[key]=$event.target.value" :readonly="locked" @blur="!$event.target.validity.badInput && (h[key] ||= 0)">
     </label>
     <div class="vb-balance">应{{direction}}金额 <b class="entry-money">¥ {{money(payable)}}</b></div>
   </div>
@@ -5735,71 +5882,110 @@ function mountBillVue(kind, bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-bill-app" style="height:100%"></div>';
   const cfg = __VB_CFG[kind];
+  // 选项只读，避免为整个商品和往来单位档案创建响应式代理。
+  // 每个开单页独立持有索引，不跨用户、权限或页面复用。
+  const products = new Map(), partners = new Map();
+  let productOptions = [], partnerOptions = [];
   const app = Vue.createApp({
     template: __VUE_BILL_TPL,
+    components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, initialHead: {}, num: '', audit: '待保存', partners: [], whs: [], accounts: [],
-        prodOpts: [], psearch: false, pickPid: null, pickQty: 1, allProds: [], bills: [], idx: -1,
+        cfg, kind, loading: true, uncertain: false, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
         h: { mdate: new Date().toISOString().slice(0,10), pay_date: new Date().toISOString().slice(0,10), custom_num: '',
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: []
+        items: [], batchMoves: null
       };
     },
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
       locked() { return !!this.num && this.audit!=='待审核'; },
-      sumQty() { return Number(this.items.reduce((s,r)=>s+(Number(r.qty)||0),0).toFixed(6)); },
-      sumAmt() { return this.items.reduce((s,r)=>s+this.lineAmount(r),0); },
-      payable() { return (this.sumAmt + (Number(this.h.freight)||0) + (Number(this.h.misc_fee)||0) - (Number(this.h.discount)||0)).toFixed(2); },
+      sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
+      sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
+      payable() { try { return jxcAmount.net(this.sumAmt,this.h.freight,this.h.misc_fee,this.h.discount); } catch { return NaN; } },
       auditType() { return this.audit === '已审核' ? 'success' : (this.audit === '待审核' ? 'warning' : 'info'); }
     },
     methods: {
-      money(n) { return Number(n).toLocaleString('zh-CN',{minimumFractionDigits:2, maximumFractionDigits:2}); },
-      openPicker(open) { if (open) this.searchProd(''); },
-      lineAmount(r) { return Number(((Number(r.qty)||0)*(Number(r.price)||0)*(r.discont ?? 100)/100).toFixed(2)); },
-      async searchProd(kw) {
-        if (!kw) { this.prodOpts = this.allProds.slice(0, 50); return; }
-        this.psearch = true;
-        const k = kw.toLowerCase();
-        this.prodOpts = this.allProds.filter(p =>
-          (p.code||'').toLowerCase().includes(k) || (p.name||'').toLowerCase().includes(k) ||
-          (p.pym||'').toLowerCase().includes(k) || (p.barcode||'')===kw
-        ).slice(0, 50);
-        this.psearch = false;
+      money(n) { return Number.isFinite(Number(n)) ? jxcUI.money(n) : '请核对金额'; },
+      lineAmount(r) { try { return jxcAmount.line(jxcAmount.check(r.qty), jxcAmount.check(r.price), r.discont ?? 100); } catch { return NaN; } },
+      // Select V2 在键盘直接输入而展开时会额外请求空串，可能覆盖扫码首个结果。
+      // 仅按真实输入筛选，收起后恢复全量；禁用内置的标签二次过滤。
+      keepOptions() {},
+      searchPartner(kw) {
+        const key = kw.toLowerCase();
+        this.partnerOpts = key ? Vue.markRaw(partnerOptions.filter(p => p.search.includes(key))) : partnerOptions;
+      },
+      searchProd(kw) {
+        const key = kw.toLowerCase();
+        this.prodOpts = key ? Vue.markRaw(productOptions.filter(p => p.search.includes(key) || p.barcode === kw)) : productOptions;
+        // 条码仅全码匹配。由零项变为有结果时，2.8.8 的默认首项会漏选。
+        if (key && this.prodOpts.length) this.$nextTick(() => {
+          const picker = this.$refs.picker;
+          if (picker?.expanded && picker.states?.hoveringIndex === -1) picker.onKeyboardNavigate?.('forward');
+        });
       },
       onPick(pid) {
-        const p = this.allProds.find(x => x.id === pid);
+        const p = products.get(pid);
         if (!p) return;
         this.pickPid = null;
-        if (!(this.pickQty>0)) { ElementPlus.ElMessage.warning('数量必须大于零'); $('pick-qty').focus(); return; }
+        let qty;
+        try { qty = jxcAmount.check(this.pickQty); }
+        catch (e) { ElementPlus.ElMessage.warning(e.message); $('pick-qty').focus(); return; }
+        if (!(qty>0)) { ElementPlus.ElMessage.warning('数量必须大于零'); $('pick-qty').focus(); return; }
         const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit||'', spec: p.spec||'',
-          qty: Number(this.pickQty)||1, price: Number(p[cfg.priceKey])||0, memo: '' };
+          qty, price: p[cfg.priceKey] ?? 0, memo: '' };
         this.items.push(data);
       },
-      onPartner(v) { const p = this.partners.find(x => x.name === v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
-      reset() { this.num=''; this.audit='待保存'; this.items=[]; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
+      onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
+      reset() { this.uncertain=false; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
       async save() {
         if (this.loading || this.locked) return;
+        if (this.uncertain && !window.confirm('请先查原单。已确认上次没有入账，要再次保存吗？')) return;
+        const badFee = this.$el.querySelector('.vb-foot input:invalid');
+        if (badFee) { badFee.reportValidity(); return; }
         const invalid = this.items.findIndex(x=>!(x.qty>0) || x.price==='' || !(x.price>=0));
         if (invalid!==-1) { ElementPlus.ElMessage.warning('请检查第'+(invalid+1)+'行的数量和单价'); return; }
-        const its = this.items.filter(x => x.pid && Number(x.qty) > 0).map(x => ({ pid: x.pid, qty: Number(x.qty), price: Number(x.price), memo: x.memo||'', batchno: x.batchno||'', discont: x.discont ?? 100 }));
-        if (!its.length) { ElementPlus.ElMessage.warning('请先选择商品'); this.$refs.picker.focus(); return; }
-        const body = Object.assign({}, this.h, { items: its });
+        if (!this.items.length) { ElementPlus.ElMessage.warning('请先选择商品'); this.$refs.picker.focus(); return; }
+        let body;
+        try {
+          const items = this.items.map(x => ({ pid:x.pid, qty:jxcAmount.check(x.qty), price:jxcAmount.check(x.price),
+            memo:x.memo||'', batchno:x.batchno||'', discont:jxcAmount.check(x.discont ?? 100) }));
+          body = {...this.h, ...jxcUI.checkedFields(this.h,['freight','misc_fee','discount','paid']), items};
+        } catch (e) { ElementPlus.ElMessage.error(e.message); return; }
+        if (!Number.isFinite(this.payable)) { ElementPlus.ElMessage.error('请核对数量、单价和费用，合计无法无损表示'); return; }
         body[cfg.partnerLabel === '供应商' ? 'supplier' : 'customer'] = this.h.partner;
         try {
           this.loading = true;
           let r;
           if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
           else { r = await api(cfg.api, 'POST', body); }
-          this.num = r.num || this.num; this.audit='待审核';
+          this.uncertain = false; this.num = r.num || this.num; this.audit='待审核';
           ElementPlus.ElMessage.success('保存成功: ' + this.num);
-          await this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败'));
-        } catch(e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        this.loading = false;
+          await Promise.all([
+            this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
+            this.refreshBatchMoves()
+          ]);
+        } catch(e) {
+          if (e.uncertain) {
+            this.uncertain = true;
+            ElementPlus.ElMessage.warning(e.message);
+          } else {
+            ElementPlus.ElMessage.error('未能保存，' + e.message);
+          }
+        } finally {
+          this.loading = false;
+        }
+      },
+      async refreshBatchMoves() {
+        if (kind !== 'sale') return;
+        const num = this.num;
+        this.batchMoves = null;
+        const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
+        if (this.num === num) this.batchMoves = d?.batch_moves || null;
       },
       async setAudit(st) {
         if (!this.num || this.loading) return;
@@ -5817,7 +6003,7 @@ function mountBillVue(kind, bar, grid) {
         catch(e) { ElementPlus.ElMessage.error('打印失败: '+e.message); }
       },
       goQuery() { nav(cfg.queryPage); },
-      async loadBills() { this.bills = (await api(cfg.api)).map(x => x.num); this.idx=this.bills.indexOf(this.num); },
+      async loadBills() { this.bills = Vue.markRaw((await api(cfg.api + '?for_bill=1')).map(x => x.num)); this.idx=this.bills.indexOf(this.num); },
       async navBill(dir) {
         if (!this.bills.length) return;
         if (!this.num) this.idx = 0; else { this.idx += dir; if (this.idx < 0) this.idx = 0; if (this.idx >= this.bills.length) this.idx = this.bills.length - 1; }
@@ -5827,7 +6013,8 @@ function mountBillVue(kind, bar, grid) {
         try {
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
-          this.num = num; this.audit = hd.audit || '待审核';
+          this.uncertain = false; this.num = num; this.audit = hd.audit || '待审核';
+          this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
             mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',
             partner: hd.supplier || hd.customer || '', contact: hd.contact||'', mobile: hd.mobile||'',
@@ -5840,18 +6027,36 @@ function mountBillVue(kind, bar, grid) {
       }
     },
     async mounted() {
-      this.partners = await api('/api/' + cfg.partnerSrc).catch(()=>[]);
-      this.whs = await api('/api/warehouses').catch(()=>[]);
-      this.accounts = await api('/api/bank/accounts').catch(()=>[]);
-      this.allProds = await api('/api/products').catch(()=>[]);
-      this.prodOpts = this.allProds.slice(0, 50);
-      if (this.whs[0]) this.h.wid = this.whs[0].id;
-      this.initialHead = {...this.h};
-      try { await this.loadBills(); }
-      catch(e) { ElementPlus.ElMessage.error(e.message); }
-      finally { this.loading=false; }
+      try {
+        const [rows, contacts, whs, accounts] = await Promise.all([
+          api('/api/products?for_bill=1').catch(()=>[]),
+          api('/api/' + cfg.partnerSrc + '?for_bill=1').catch(()=>[]),
+          api('/api/warehouses').catch(()=>[]),
+          api('/api/bank/accounts').catch(()=>[]),
+          this.loadBills().catch(e=>ElementPlus.ElMessage.error(e.message))
+        ]);
+        productOptions = Vue.markRaw(rows.map(p => {
+          products.set(p.id, p);
+          return Object.freeze({
+            value: p.id, label: [p.code,p.name,p.spec].filter(Boolean).join(' · '),
+            search: [p.code,p.name,p.pym].join('\0').toLowerCase(), barcode: p.barcode
+          });
+        }));
+        partnerOptions = Vue.markRaw(contacts.map(p => {
+          if (!partners.has(p.name)) partners.set(p.name, p);
+          return Object.freeze({value:p.name, label:p.name, search:(p.name || '').toLowerCase()});
+        }));
+        this.hasProducts = productOptions.length > 0;
+        this.prodOpts = productOptions;
+        this.partnerOpts = partnerOptions;
+        this.whs = whs;
+        this.accounts = accounts;
+        if (whs[0]) this.h.wid = whs[0].id;
+        this.initialHead = {...this.h};
+      } finally { this.loading=false; }
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   for (const name of ['Check','ArrowLeft','ArrowRight','Printer','Refresh','Search','Delete','Box']) app.component(name,ElementPlusIconsVue[name]);
   const __vm = app.mount('#vue-bill-app');
@@ -5862,8 +6067,74 @@ function mountBillVue(kind, bar, grid) {
 async function purchasePage(bar, grid) { return mountBillVue('purchase', bar, grid); }
 async function salePage(bar, grid) { return mountBillVue('sale', bar, grid); }
 
-
 /* ==== /static/vue_stock.js ==== */
+/* Modified in PSI 2.8.0-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local. Loaded before report, query and CRUD in the desktop bundle.
+ * Lists are immutable snapshots. Only the table receives a slice; totals, sorting and exports use every match. */
+const JXC_LIST_FOOT = `
+  <div v-if="orderedRows.length > 50" style="display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:12px;padding:6px 12px">
+    <label>每页 <select aria-label="每页行数" v-model.number="pageSize" style="color:inherit;background:inherit;padding:4px">
+      <option :value="50">50</option><option :value="100">100</option><option :value="200">200</option><option :value="0">全部</option>
+    </select></label>
+    <span v-if="pageSize">{{ pageStart+1 }}–{{ pageStart+pageRows.length }} / {{ orderedRows.length }}</span>
+    <el-pagination :key="orderedRows.length+'-'+pageSize" v-if="pageSize && orderedRows.length>pageSize" size="small" layout="prev, pager, next, jumper"
+      :pager-count="5" :total="orderedRows.length" :page-size="pageSize" v-model:current-page="pageNo"/>
+  </div>`;
+
+function jxcPagedList(source) {
+  return {
+    data() { return { pageNo: 1, pageSize: 50, sortKey: '', sortDirection: 0 }; },
+    computed: {
+      orderedRows() {
+        const rows = this[source], key = this.sortKey, sign = this.sortDirection;
+        if (!key || !sign) return rows;
+        const value = this.sortValue || ((row, field) => row[field]);
+        return Vue.markRaw(rows.slice().sort((a,b) => {
+          const x = value(a,key), y = value(b,key);
+          if (x == null || y == null) return sign * (Number(y == null) - Number(x == null));
+          return (x < y ? -1 : x > y ? 1 : 0) * sign;
+        }));
+      },
+      pageStart() { return (this.pageNo - 1) * this.pageSize; },
+      pageRows() {
+        return this.pageSize ? Vue.markRaw(this.orderedRows.slice(this.pageStart, this.pageStart + this.pageSize)) : this.orderedRows;
+      }
+    },
+    watch: {
+      pageSize() { this.pageNo = 1; },
+      orderedRows(rows) {
+        if (this.pageStart >= rows.length) this.pageNo = 1;
+      },
+      pageNo() { this.$nextTick(() => this.$refs.listTable?.setScrollTop?.(0)); }
+    },
+    methods: {
+      sortList({prop, order}) {
+        this.pageNo = 1;
+        this.sortKey = prop;
+        this.sortDirection = order === 'ascending' ? 1 : order === 'descending' ? -1 : 0;
+      },
+      listIndex(i) { return this.pageStart + i + 1; }
+    }
+  };
+}
+
+// Keep the CSV in bounded chunks instead of retaining both an array of all lines and one huge string.
+function jxcListCsv(title, head, rows, fields, read = (row,k) => row[k]) {
+  const parts = ['\ufeff', head.join(',')];
+  let chunk = '';
+  for (const row of rows) {
+    chunk += '\r\n' + fields.map(k => '"' + String(jxcUI.cell(read(row,k)) ?? '').replace(/"/g,'""') + '"').join(',');
+    if (chunk.length >= 65536) { parts.push(chunk); chunk = ''; }
+  }
+  parts.push(chunk);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(parts, {type:'text/csv;charset=utf-8'}));
+  a.download = title + '.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
 /* ================= 产品库存 Element Plus 组件化 (覆盖 stockPage) ================= */
 const __VUE_STOCK_TPL = `
 <div class="vp-wrap">
@@ -5888,47 +6159,48 @@ const __VUE_STOCK_TPL = `
   <div class="vp-body">
     <div class="vp-tree">
       <div class="vp-tree-head">产品类别</div>
-      <button :class="['vp-node', {on:!cat}]" @click="cat='';load()"><el-icon><component :is="icons.Grid"/></el-icon>所有类别</button>
-      <button v-for="c in cats" :key="c.name" :class="['vp-node', {on:cat===c.name}]" @click="cat=c.name;load()"><el-icon><component :is="icons.Folder"/></el-icon>{{c.name}}</button>
+      <button :class="['vp-node', {on:!cat}]" @click="cat=''"><el-icon><component :is="icons.Grid"/></el-icon>所有类别</button>
+      <button v-for="c in cats" :key="c.name" :class="['vp-node', {on:cat===c.name}]" @click="cat=c.name"><el-icon><component :is="icons.Folder"/></el-icon>{{c.name}}</button>
     </div>
     <div class="vp-table" v-loading="loading">
-      <el-table :data="rows" stripe size="small" height="100%" highlight-current-row show-summary :summary-method="summary"
-                @current-change="r=>cur=r" :row-class-name="({row})=> row.lowqty>0 && row.qty<row.lowqty ? 'row-low':''">
+      <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" highlight-current-row show-summary :summary-method="summary"
+                @current-change="r=>cur=r" :row-class-name="({row})=> (row.lowqty>0 && row.qty<row.lowqty ? 'row-low ' : '') + (cur && cur.pid===row.pid && cur.wid===row.wid ? 'current-row' : '')">
         <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的库存</div></template>
-        <el-table-column type="index" label="#" width="46" align="center" fixed="left"/>
-        <el-table-column prop="code" label="商品编号" width="114" fixed="left" sortable/>
+        <el-table-column type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
+        <el-table-column prop="code" label="商品编号" width="114" fixed="left" sortable="custom"/>
         <el-table-column prop="name" label="商品名称" min-width="150" show-overflow-tooltip/>
         <el-table-column prop="warehouse" label="仓库" width="110"/>
-        <el-table-column prop="qty" label="库存数量" width="110" align="right" sortable>
-          <template #default="s"><b :class="{'below-limit':s.row.lowqty>0 && s.row.qty<s.row.lowqty}">{{ s.row.qty }}</b></template>
+        <el-table-column prop="qty" label="库存数量" width="134" align="right" sortable="custom">
+          <template #default="s"><b :class="{'below-limit':s.row.lowqty>0 && s.row.qty<s.row.lowqty}">{{ $decimal.num(s.row.qty) }}</b></template>
         </el-table-column>
         <el-table-column prop="unit" label="单位" width="60" align="center"/>
-        <el-table-column prop="cost" label="成本价" width="90" align="right"><template #default="s">{{ Number(s.row.cost||0).toFixed(2) }}</template></el-table-column>
-        <el-table-column prop="amount" label="库存金额" width="118" align="right"><template #default="s"><span class="numeric-value">{{ Number(s.row.amount||0).toFixed(2) }}</span></template></el-table-column>
+        <el-table-column prop="cost" label="成本价" width="132" align="right"><template #default="s">{{ $decimal.money(s.row.cost) }}</template></el-table-column>
+        <el-table-column prop="amount" label="库存金额" width="148" align="right"><template #default="s"><span class="numeric-value">{{ $decimal.money(s.row.amount) }}</span></template></el-table-column>
         <el-table-column prop="spec" label="规格" width="112" show-overflow-tooltip/>
         <el-table-column prop="color" label="颜色" width="70"/>
         <el-table-column prop="brand" label="品牌" width="90"/>
         <el-table-column prop="sort" label="类别" width="90"/>
-        <el-table-column prop="price_in" label="预设进价" width="90" align="right"/>
-        <el-table-column prop="price_maxin" label="最高进价" width="90" align="right"/>
-        <el-table-column prop="price_min" label="最低售价" width="90" align="right"/>
-        <el-table-column prop="lowqty" label="库存下限" width="90" align="right"/>
-        <el-table-column prop="maxqty" label="库存上限" width="90" align="right"/>
+        <el-table-column prop="price_in" label="预设进价" width="90" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="price_maxin" label="最高进价" width="90" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="price_min" label="最低售价" width="90" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="lowqty" label="库存下限" width="90" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="maxqty" label="库存上限" width="90" align="right" :formatter="$decimal.column"/>
         <el-table-column prop="last_check" label="上次盘点" width="105"/>
         <el-table-column prop="last_sale" label="最后销售" width="105"/>
       </el-table>
     </div>
   </div>
+  ${JXC_LIST_FOOT}
 
   <el-dialog v-model="dlg" :title="adjTitle" width="420px">
     <el-form label-width="90px">
       <el-form-item label="商品"><el-input :model-value="cur ? cur.code+' '+cur.name : ''" readonly/></el-form-item>
       <el-form-item label="仓库"><el-input :model-value="cur ? cur.warehouse : ''" readonly/></el-form-item>
-      <el-form-item v-if="adjKind==='qty'" label="当前库存"><el-input :model-value="cur ? cur.qty : ''" readonly/></el-form-item>
+      <el-form-item v-if="adjKind==='qty'" label="当前库存"><el-input :model-value="cur ? $decimal.num(cur.qty) : ''" readonly/></el-form-item>
       <el-form-item v-if="adjKind==='qty'" label="调整方式"><el-radio-group v-model="adjMode"><el-radio value="add">增减</el-radio><el-radio value="set">设为</el-radio></el-radio-group></el-form-item>
-      <el-form-item v-if="adjKind==='qty'" label="数量"><el-input-number v-model="adjVal" :controls="false"/></el-form-item>
-      <el-form-item v-if="adjKind==='cost'" label="当前成本"><el-input :model-value="cur ? Number(cur.cost).toFixed(2) : ''" readonly/></el-form-item>
-      <el-form-item v-if="adjKind==='cost'" label="新成本价"><el-input-number v-model="adjVal" :controls="false"/></el-form-item>
+      <el-form-item v-if="adjKind==='qty'" label="数量"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(adjVal)" @update:model-value="adjVal=$event"/></el-form-item>
+      <el-form-item v-if="adjKind==='cost'" label="当前成本"><el-input :model-value="cur ? $decimal.money(cur.cost) : ''" readonly/></el-form-item>
+      <el-form-item v-if="adjKind==='cost'" label="新成本价"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(adjVal)" @update:model-value="adjVal=$event"/></el-form-item>
       <el-form-item v-if="adjKind==='pos'" label="当前库位"><el-input :model-value="cur ? (cur.pos||'') : ''" readonly/></el-form-item>
       <el-form-item v-if="adjKind==='pos'" label="新库位"><el-input v-model="adjPos"/></el-form-item>
     </el-form>
@@ -5936,14 +6208,15 @@ const __VUE_STOCK_TPL = `
   </el-dialog>
 
   <el-dialog v-model="warnDlg" title="库存预警 (低于下限)" width="640px">
-    <el-table :data="warnRows" size="small" border max-height="420">
+    <el-table :data="warnRows.slice((warnPage-1)*50,warnPage*50)" size="small" border max-height="420">
       <el-table-column prop="warehouse" label="仓库" width="100"/>
       <el-table-column prop="code" label="编号" width="110"/>
       <el-table-column prop="name" label="名称" min-width="140"/>
-      <el-table-column prop="qty" label="库存" width="80" align="right"><template #default="s"><span style="color:#d9534f">{{s.row.qty}}</span></template></el-table-column>
-      <el-table-column prop="lowqty" label="下限" width="80" align="right"/>
-      <el-table-column label="缺口" width="80" align="right"><template #default="s">{{ (s.row.lowqty - s.row.qty).toFixed(0) }}</template></el-table-column>
+      <el-table-column prop="qty" label="库存" width="80" align="right"><template #default="s"><span style="color:#d9534f">{{$decimal.num(s.row.qty)}}</span></template></el-table-column>
+      <el-table-column prop="lowqty" label="下限" width="80" align="right" :formatter="$decimal.column"/>
+      <el-table-column label="缺口" width="80" align="right"><template #default="s">{{ shortage(s.row) }}</template></el-table-column>
     </el-table>
+    <el-pagination v-if="warnRows.length>50" :total="warnRows.length" :page-size="50" v-model:current-page="warnPage" layout="total, prev, pager, next"/>
   </el-dialog>
 </div>`;
 
@@ -5952,12 +6225,24 @@ function mountStockVue(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-stock-app" style="height:100%"></div>';
   const app = Vue.createApp({
+    mixins: [jxcPagedList('rows')],
     template: __VUE_STOCK_TPL,
-    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), rows: [], cats: [], whs: [], cat: '', wid: 0, kw: '', hide0: true, loading: false, cur: null,
-      dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnRows: [] }; },
+    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), allRows: [], cats: [], whs: [], cat: '', wid: 0, kw: '', hide0: true, loading: false, cur: null,
+      dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnPage: 1, warnRows: [] }; },
+    watch: {
+      cat() { this.pageNo = 1; },
+      wid() { this.pageNo = 1; },
+      kw() { this.pageNo = 1; },
+      hide0() { this.pageNo = 1; }
+    },
+    beforeUnmount() { clearTimeout(this._t); request++; },
     computed: {
-      tq() { return Number(this.rows.reduce((s,r)=>s+(Number(r.qty)||0),0).toFixed(6)); },
-      ta() { return this.rows.reduce((s,r)=>s+(Number(r.amount)||0),0).toFixed(2); },
+      rows() {
+        const cat = this.cat;
+        return cat ? Vue.markRaw(this.allRows.filter(r => r.sort === cat)) : this.allRows;
+      },
+      tq() { return jxcUI.preview(() => jxcUI.sumText(this.rows,r=>r.qty)); },
+      ta() { return jxcUI.preview(() => jxcUI.sumText(this.rows,r=>r.amount, true)); },
       adjTitle() { return this.adjKind === 'qty' ? '调整库存' : this.adjKind === 'cost' ? '调整成本价' : '调整库位'; }
     },
     methods: {
@@ -5968,8 +6253,7 @@ function mountStockVue(bar, grid) {
         try {
           let rows = await api('/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0));
           if (id !== request) return;
-          if (this.cat) rows = rows.filter(r => r.sort === this.cat);
-          this.rows = rows;
+          this.allRows = Vue.markRaw(rows);
         } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
         finally { if (id === request) this.loading = false; }
       },
@@ -5978,31 +6262,34 @@ function mountStockVue(bar, grid) {
         const totals = {code:'合计',qty:this.tq,amount:this.ta};
         return columns.map(c=>totals[c.property] ?? '');
       },
-      openAdj(kind) { if (!this.cur) { ElementPlus.ElMessage.warning('请先点击选择一行'); return; } this.adjKind = kind; this.adjMode='add'; this.adjVal = kind==='cost' ? Number(this.cur.cost||0) : (kind==='pos' ? 0 : 0); this.adjPos = this.cur.pos||''; this.dlg = true; },
+      shortage(row) { return jxcUI.preview(() => jxcUI.num(jxcAmount.net(row.lowqty, 0, 0, row.qty))); },
+      openAdj(kind) { if (!this.cur) { ElementPlus.ElMessage.warning('请先点击选择一行'); return; } this.adjKind = kind; this.adjMode='add'; this.adjVal = kind==='cost' ? this.cur.cost ?? 0 : (kind==='pos' ? 0 : 0); this.adjPos = this.cur.pos||''; this.dlg = true; },
       async doAdj() {
         const r = this.cur;
+        if (this.adjKind !== 'pos' && !String(this.adjVal ?? '').trim()) return ElementPlus.ElMessage.warning('请输入调整值');
         try {
-          if (this.adjKind === 'qty') { await api('/api/stock/adjust','POST',{ wid:r.wid, pid:r.pid, value:Number(this.adjVal), mode:this.adjMode }); }
-          else if (this.adjKind === 'cost') { await api('/api/stock/adjcost','POST',{ wid:r.wid, pid:r.pid, cost:Number(this.adjVal) }); }
+          if (this.adjKind === 'qty') { await api('/api/stock/adjust','POST',{ wid:r.wid, pid:r.pid, value:jxcAmount.check(this.adjVal), mode:this.adjMode }); }
+          else if (this.adjKind === 'cost') { await api('/api/stock/adjcost','POST',{ wid:r.wid, pid:r.pid, cost:jxcAmount.check(this.adjVal) }); }
           else { await api('/api/stock/adjpos','POST',{ wid:r.wid, pid:r.pid, pos:this.adjPos }); }
           this.dlg=false; ElementPlus.ElMessage.success('已保存'); await this.load();
         } catch(e) { ElementPlus.ElMessage.error('失败: ' + e.message); }
       },
-      showWarn() { this.warnRows = this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty); this.warnDlg = true; },
+      showWarn() { this.warnPage = 1; this.warnRows = Vue.markRaw(this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty)); this.warnDlg = true; },
       exportCsv() {
         const cols=['warehouse','code','name','unit','spec','color','brand','sort','price_in','qty','cost','amount','lowqty','maxqty'];
         const head=['仓库','商品编号','商品名称','单位','规格','颜色','品牌','类别','预设进价','库存数量','成本价','库存金额','库存下限','库存上限'];
-        const lines=[head.join(',')].concat(this.rows.map(r=>cols.map(c=>'"'+String(r[c]==null?'':r[c]).replace(/"/g,'""')+'"').join(',')));
-        const blob=new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'});
-        const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='产品库存.csv'; a.click();
+        jxcListCsv('产品库存',head,this.orderedRows,cols);
       }
     },
     async mounted() {
-      this.cats = await api('/api/categories').catch(()=>[]);
-      this.whs = await api('/api/warehouses').catch(()=>[]);
-      await this.load();
+      await Promise.all([
+        api('/api/categories').then(rows => { this.cats = Vue.markRaw(rows); }).catch(()=>{}),
+        api('/api/warehouses').then(rows => { this.whs = Vue.markRaw(rows); }).catch(()=>{}),
+        this.load()
+      ]);
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-stock-app');
   window.__STOCK_VM = vm;
@@ -6010,8 +6297,9 @@ function mountStockVue(bar, grid) {
 }
 async function stockPage(bar, grid) { return mountStockVue(bar, grid); }
 
-
 /* ==== /static/vue_report.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local. Shared desktop paging in vue_stock.js. */
 /* ================= 统计报表 Element Plus 组件化 (覆盖 rep2Page, 覆盖全部 r2_* 报表) ================= */
 const __VUE_REP_TPL = `
 <div class="vp-wrap">
@@ -6031,11 +6319,12 @@ const __VUE_REP_TPL = `
     <el-button type="primary" :icon="icons.Search" aria-label="查询(Q)" :loading="loading" @click="load">查询</el-button>
   </div>
   <div class="vp-table" v-loading="loading">
-    <el-table :data="rows" stripe size="small" height="100%" show-summary :summary-method="summary">
+    <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" show-summary :summary-method="summary">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>所选日期内暂无数据</div></template>
-      <el-table-column v-for="(c,i) in cols" :key="c" :prop="c" :label="c" :min-width="colWidth(c)" :align="isNum(c)?'right':'left'" :sortable="true"/>
+      <el-table-column v-for="(c,i) in cols" :key="c" :prop="c" :label="c" :min-width="colWidth(c)" :align="isNum(c)?'right':'left'" sortable="custom" :formatter="$decimal.column"/>
     </el-table>
   </div>
+  ${JXC_LIST_FOOT}
 </div>`;
 
 function mountReportVue(kind, bar, grid) {
@@ -6045,45 +6334,59 @@ function mountReportVue(kind, bar, grid) {
   grid.innerHTML = '<div id="vue-rep-app" style="height:100%"></div>';
   const now = new Date();
   const today = new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  let request = 0;
   const app = Vue.createApp({
+    mixins: [jxcPagedList('rows')],
     template: __VUE_REP_TPL,
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), kind, apiKind, title, rows: [], cols: [], loading: false, d1: today.slice(0,8)+'01', d2: today }; },
+    computed: {
+      fullSummary() {
+        return this.cols.map((c,i) => {
+          if (!i) return '合计';
+          if (!this.isNum(c)) return '';
+          return jxcUI.preview(() => jxcUI.sumText(this.rows,r => r[c], true));
+        });
+      }
+    },
     methods: {
-      isNum(c) { return /金额|已付|已收|优惠|数量|单价|库存/.test(c); },
-      colWidth(c) { return /单号|单据编号/.test(c) ? 158 : this.isNum(c) ? 100 : 110; },
+      isNum(c) { return /金额|已付|已收|优惠|数量|单价|库存|期初|本期收入|本期发出|期末结存/.test(c); },
+      colWidth(c) { return /单号|单据编号/.test(c) ? 158 : this.isNum(c) ? 142 : 110; },
       async load() {
         if (this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+        const id = ++request;
         this.loading = true;
         try {
           const r = await api('/api/report2/' + this.apiKind + '?d1=' + (this.d1||'') + '&d2=' + (this.d2||''));
-          this.cols = r.cols; this.rows = r.rows;
-        } catch(e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
-        this.loading = false;
+          if (id !== request) return;
+          this.pageNo = 1;
+          this.cols = Vue.markRaw(r.cols);
+          // 部分统计接口返回英文键，列标题为中文。依照接口列序映射，保留原始数值。
+          const keys = r.rows.length ? Object.keys(r.rows[0]) : [];
+          const map = r.cols.map((label,i) => keys.includes(label) ? label : keys[i]);
+          const remap = map.some((k,i) => k !== r.cols[i]);
+          this.rows = Vue.markRaw(remap ? r.rows.map(row => {
+            const out = {};
+            r.cols.forEach((label,i) => { out[label] = row[map[i]]; });
+            return out;
+          }) : r.rows);
+        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
+        finally { if (id === request) this.loading = false; }
       },
-      summary() {
-        const out = this.cols.map((c, i) => {
-          if (i === 0) return '合计';
-          if (!this.isNum(c)) return '';
-          const s = this.rows.reduce((a, r) => a + (parseFloat(r[c]) || 0), 0);
-          return s.toFixed(2);
-        });
-        return out;
-      },
+      summary() { return this.fullSummary; },
       exportCsv() {
         if (!this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
-        const lines = [this.cols.join(',')].concat(this.rows.map(r => this.cols.map(c => '"' + String(r[c]==null?'':r[c]).replace(/"/g,'""') + '"').join(',')));
-        const blob = new Blob(['\ufeff'+lines.join('\r\n')], { type:'text/csv;charset=utf-8' });
-        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = this.title + '.csv'; a.click();
+        jxcListCsv(this.title,this.cols,this.orderedRows,this.cols);
       },
       async doPrint() {
         if (!this.rows || !this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         let tpl = {};
         try { tpl = await api('/api/report_tpl/report:' + this.apiKind) || {}; } catch (e) {}
-        printGrid({ title: this.title, subtitle: '从 ' + this.d1 + ' 至 ' + this.d2, cols: this.cols, rows: this.rows, numeric: (l) => this.isNum(l), tpl: tpl });
+        printGrid({ title: this.title, subtitle: '从 ' + this.d1 + ' 至 ' + this.d2, cols: this.cols, rows: this.orderedRows, numeric: (l) => this.isNum(l), tpl: tpl });
       }
     },
     async mounted() { await this.load(); }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-rep-app');
   window.__REP_VM = vm;
@@ -6091,8 +6394,10 @@ function mountReportVue(kind, bar, grid) {
 }
 async function rep2Page(kind, bar, grid) { return mountReportVue(kind, bar, grid); }
 
-
 /* ==== /static/vue_query.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local. Shared desktop paging in vue_stock.js. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 单据查询通用 Element Plus 组件 (覆盖 q2Page, 覆盖全部 q_* 查询页) ================= */
 const __VUE_Q_TPL = `
 <div class="vp-wrap query-page">
@@ -6111,10 +6416,8 @@ const __VUE_Q_TPL = `
   <div class="vp-toolbar list-filters">
     <el-input v-model="keyword" clearable :prefix-icon="icons.Search" @keyup.enter="load"
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
-    <el-select v-if="cfg.partnerField" v-model="partner" filterable clearable class="filter-party"
-      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load">
-        <el-option v-for="p in partners" :key="p.name" :label="p.name" :value="p.name"/>
-    </el-select>
+    <el-select-v2 v-if="cfg.partnerField" v-model="partner" filterable clearable class="filter-party" :options="partners"
+      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load"/>
     <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号 · 不限日期':'待审核 · 不限日期'}}</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
@@ -6129,11 +6432,11 @@ const __VUE_Q_TPL = `
     </div>
   </div>
   <div class="vp-table" :class="{'issue-table':cfgKey==='q_prod_out'}" v-loading="loading">
-    <el-table :data="filtered" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
+    <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的单据</div></template>
-      <el-table-column v-if="cfgKey!=='q_prod_out'" type="index" label="#" width="48" align="center" fixed="left"/>
+      <el-table-column v-if="cfgKey!=='q_prod_out'" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
       <el-table-column v-for="c in cfg.cols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
-        :align="c[2]==='r'?'right':'left'" sortable :fixed="c[0]==='num'?'left':false">
+        :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num'?'left':false">
         <template #default="{row}">
           <span v-if="(c[0]==='audit'||c[0]==='status') && row[c[0]]" class="state-label" :class="{complete:String(row[c[0]]).startsWith('已'),progress:row[c[0]]==='审批中'}">{{row[c[0]]}}</span>
           <span v-else :class="{'numeric-value':c[0]==='total'||c[0]==='amount','ref-no':c[0]==='num'}">{{fmt(row,c[0])}}</span>
@@ -6160,6 +6463,7 @@ const __VUE_Q_TPL = `
       </el-table-column>
     </el-table>
   </div>
+  ${JXC_LIST_FOOT}
 </div>
 
 <el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" width="720px">
@@ -6169,11 +6473,12 @@ const __VUE_Q_TPL = `
   <el-table v-if="curItems.length" :data="curItems" size="small" border style="margin-top:10px" max-height="320">
     <el-table-column prop="pcode" label="编码" width="110"/>
     <el-table-column prop="pname" label="名称" min-width="140"/>
-    <el-table-column prop="qty" label="数量" width="80" align="right"/>
-    <el-table-column prop="price" label="单价" width="90" align="right"/>
-    <el-table-column prop="total" label="金额" width="100" align="right"/>
+    <el-table-column prop="qty" label="数量" width="135" align="right" :formatter="$decimal.column"/>
+    <el-table-column prop="price" label="单价" width="135" align="right" :formatter="$decimal.column"/>
+    <el-table-column prop="total" label="金额" width="135" align="right" :formatter="$decimal.column"/>
     <el-table-column prop="memo" label="备注" min-width="100"/>
   </el-table>
+  <sale-batch-list v-if="cfgKey==='q_xs_out'" :moves="batchMoves"/>
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
     <el-table :data="curLogs" size="small" border max-height="220">
@@ -6194,18 +6499,35 @@ const __Q_DETAIL_API = {
 };
 
 function mountQueryVue(key, bar, grid) {
-  const cfg = Q2_CFG[key];
+  const cfg = {...Q2_CFG[key]};
+  // 这里的总额包含运杂费并扣减优惠，不改动传统页面的商品金额列。
+  if ((key === 'q_cg_in' || key === 'q_xs_out') && cfg.cols.some(([field]) => field === 'freight')) {
+    const label = key === 'q_cg_in' ? '应付金额' : '应收金额';
+    const relabel = col => col[0] === 'total' ? ['total', label, ...col.slice(2)] : col;
+    cfg.cols = cfg.cols.map(relabel);
+    cfg.totals = cfg.totals?.map(relabel);
+  }
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-q-app" style="height:100%"></div>';
   const now = new Date();
   const today = new Date(now.getTime() - now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  const searchFields = [...new Set([...cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
   let request = 0;
   const app = Vue.createApp({
+    mixins: [jxcPagedList('filtered')],
     template: __VUE_Q_TPL,
+    components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{},
-      dlg: false, curNum: '', curHead: null, curItems: [], curLogs: [] }; },
-    watch: { exactNum() { this.load(); } },
+      dlg: false, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
+    watch: {
+      exactNum() { this.load(); },
+      keyword() { this.pageNo = 1; },
+      partner() { this.pageNo = 1; },
+      audit() { this.pageNo = 1; },
+      d1() { this.pageNo = 1; },
+      d2() { this.pageNo = 1; }
+    },
     computed: {
       exactNum() {
         const num = this.keyword.trim().toUpperCase();
@@ -6219,18 +6541,23 @@ function mountQueryVue(key, bar, grid) {
         return key === 'q_qt_out' ? 142 : 74;
       },
       filtered() {
-        let r = this.rows.slice();
-        if (this.cfg.ptype) r = r.filter(x => (x.ptype||'') === this.cfg.ptype);
-        if (this.keyword) {
-          const kw = this.keyword.trim().toLowerCase();
-          const fields = [...new Set([...this.cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
-          r = r.filter(x => fields.some(k => String(x[k] ?? '').toLowerCase().includes(kw)));
+        const {keyword, partner, audit, d1, d2} = this;
+        const kw = keyword.trim().toLowerCase();
+        return Vue.markRaw(this.rows.filter(row => {
+          if (cfg.ptype && row.ptype !== cfg.ptype) return false;
+          if (cfg.partnerField && partner && row[cfg.partnerField] !== partner) return false;
+          if (cfg.audit && audit && (row.audit || '待审核') !== audit) return false;
+          const day = String(row[cfg.dateKey] || '').slice(0,10);
+          if (!this.acrossDates && ((d1 && day < d1) || (d2 && day > d2))) return false;
+          return !kw || searchFields.some(k => String(row[k] ?? '').toLowerCase().includes(kw));
+        }));
+      },
+      listTotals() {
+        const out = {num:'合计'};
+        for (const [key] of (cfg.totals || [])) {
+          out[key] = jxcUI.preview(() => jxcUI.sumText(this.filtered,row=>perNum(row,key,cfg), true));
         }
-        if (this.cfg.partnerField && this.partner) r = r.filter(x => (x[this.cfg.partnerField]||'') === this.partner);
-        if (!this.acrossDates && this.d1) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) >= this.d1);
-        if (!this.acrossDates && this.d2) r = r.filter(x => String(x[this.cfg.dateKey]||'').slice(0,10) <= this.d2);
-        if (this.cfg.audit && this.audit) r = r.filter(x => (x.audit||'待审核') === this.audit);
-        return r;
+        return out;
       }
     },
     methods: {
@@ -6240,9 +6567,10 @@ function mountQueryVue(key, bar, grid) {
           return { num:150, mdate:112, audit:98, dept:78, receiver:84, pcode:104, pname:110, warehouse:80, qty:76, operator:84 }[c[0]] || 110;
         }
         if (c[0] === 'num') return 165;
-        return c[2] === 'r' ? 100 : 115;
+        return c[2] === 'r' ? 142 : 115;
       },
       changeView() {
+        this.pageNo = 1;
         this.keyword = this.audit = '';
         this.rows = [];
         this.load();
@@ -6256,9 +6584,9 @@ function mountQueryVue(key, bar, grid) {
       fmt(row, k) {
         if (k === 'wid') return row.warehouse || row.wid;
         if (k === 'pid') return row.pcode || row.pid;
-        if (k === 'total' && row.freight !== undefined) return (Number(row.total||0)+Number(row.freight||0)+Number(row.misc_fee||0)-Number(row.discount||0)).toFixed(2);
-        if (/(total|amount|paid|freight|discount|misc_fee)$/.test(k) && row[k] !== undefined && row[k] !== null && row[k] !== '') return Number(row[k]).toFixed(2);
-        return row[k];
+        if (k === 'total' && row.freight !== undefined) return jxcUI.preview(() => jxcUI.money(perNum(row,k,cfg)));
+        if (/(total|amount|paid|freight|discount|misc_fee)$/.test(k) && row[k] !== undefined && row[k] !== null && row[k] !== '') return jxcUI.money(row[k]);
+        return jxcUI.cell(row[k]);
       },
       async load() {
         if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
@@ -6277,36 +6605,37 @@ function mountQueryVue(key, bar, grid) {
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
           const [rows, counts] = await Promise.all([api(url), this.production ? api('/api/production_pending') : null]);
           if (id === request) {
-            this.rows = rows;
+            this.rows = Vue.markRaw(rows);
             this.counts = counts?.[key.slice(2)] || {};
             if (this.view==='review' && this.counts.review==null) this.view='list';
           }
-        } catch(e) { if (id === request) { this.rows=[]; this.counts={}; ElementPlus.ElMessage.error('加载失败: '+e.message); } }
+        } catch(e) {
+          if (id === request) {
+            this.rows=[]; this.counts={};
+            ElementPlus.ElMessage.error('加载失败: '+e.message);
+          }
+        }
         finally { if (id === request) this.loading = false; }
       },
       summary({columns}) {
-        const numKeys = (this.cfg.totals || []).map(t => t[0]);
-        return columns.map(({property}) => {
-          if (property === 'num') return '合计';
-          if (!numKeys.includes(property)) return '';
-          const s = this.filtered.reduce((a, r) => a + (perNum(r, property, this.cfg) || 0), 0);
-          return s.toFixed(2);
-        });
+        const totals = this.listTotals;
+        return columns.map(({property}) => totals[property] ?? '');
+      },
+      sortValue(row, key) {
+        return key === 'total' ? perNum(row,key,cfg) : row[key];
       },
       async doPrint() {
-        const rows = this.filtered || [];
+        const rows = this.orderedRows;
         if (!rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows, tpl: tpl });
+        printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
       exportCsv() {
         if (!this.filtered.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const head = this.cfg.cols.map(c => c[1]), keys = this.cfg.cols.map(c => c[0]);
-        const lines = [head.join(',')].concat(this.filtered.map(r => keys.map(k => '"' + String(this.fmt(r,k)==null?'':this.fmt(r,k)).replace(/"/g,'""') + '"').join(',')));
-        const blob = new Blob(['\ufeff'+lines.join('\r\n')], {type:'text/csv;charset=utf-8'});
-        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = this.cfg.title + '.csv'; a.click();
+        jxcListCsv(this.cfg.title, head, this.orderedRows, keys, this.fmt);
       },
       headLabel(k) {
         if (k === 'plan_num') return '材料领用计划';
@@ -6315,11 +6644,11 @@ function mountQueryVue(key, bar, grid) {
       },
       headValue(k, v) {
         if (k === 'wid' && this.curHead && this.curHead.wid_name) return this.curHead.wid_name;
-        return v;
+        return jxcUI.cell(v);
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked'].indexOf(k) < 0; });
       },
       editRow(row) {
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
@@ -6345,6 +6674,7 @@ function mountQueryVue(key, bar, grid) {
       async showDetail(row) {
         const apiBase = __Q_DETAIL_API[this.cfgKey];
         this.curNum = row.num;
+        this.batchMoves = null;
         if (!apiBase || !row.num) {
           this.curHead = row;
           this.curItems = [];
@@ -6356,6 +6686,7 @@ function mountQueryVue(key, bar, grid) {
           const d = await api(apiBase + encodeURIComponent(row.num));
           this.curHead = d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
+          this.batchMoves = d.batch_moves || null;
           this.curLogs = d.logs || [];
         } catch(e) {
           if (['q_prod_in','q_prod_out'].includes(this.cfgKey)) {
@@ -6369,23 +6700,26 @@ function mountQueryVue(key, bar, grid) {
       }
     },
     async mounted() {
-      if (this.cfg.partnerSrc) this.partners = await api('/api/' + this.cfg.partnerSrc).catch(()=>[]);
-      await this.load();
+      const loading = this.load();
+      if (cfg.partnerSrc) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc).catch(()=>[])).map(p => ({label:p.name,value:p.name})));
+      await loading;
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-q-app');
   window.__Q_VM = vm;
   status(cfg.title + ' (Element Plus 版)');
 }
 function perNum(r, k, cfg) {
-  if (k === 'total' && r.freight !== undefined) return Number(r.total||0)+Number(r.freight||0)+Number(r.misc_fee||0)-Number(r.discount||0);
-  return Number(r[k] || 0);
+  if (k === 'total' && r.freight !== undefined) return jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount);
+  return r[k] ?? 0;
 }
 async function q2Page(key, bar, grid) { return mountQueryVue(key, bar, grid); }
 
-
 /* ==== /static/vue_biz.js ==== */
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.3-local. See CHANGELOG.md. */
 /* ================= 业务增强中心 (审批/成本/信用 一体化管理页) ================= */
 const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
@@ -6395,9 +6729,9 @@ const __VUE_BIZ_TPL = `
   </div>
   <el-tabs v-model="tab" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
-    <el-tab-pane label="审批待办" name="pending">
+    <el-tab-pane lazy label="审批待办" name="pending">
       <el-alert :title="'当前待审批 ' + pending.length + ' 张单据'" type="info" :closable="false" style="margin-bottom:8px"/>
-      <el-table :data="pending" border size="small" style="width:100%">
+      <biz-list :rows="pending" style="width:100%">
         <el-table-column prop="billnum" label="单据编号" width="170"/>
         <el-table-column prop="btype" label="单据类型" width="110"/>
         <el-table-column prop="level" label="当前级别" width="90" align="center"/>
@@ -6405,10 +6739,10 @@ const __VUE_BIZ_TPL = `
         <el-table-column label="操作" width="110" align="center">
           <template #default="s"><el-button type="primary" size="small" @click="approve(s.row)">审批通过</el-button></template>
         </el-table-column>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- 流程配置 -->
-    <el-tab-pane label="审批流程配置" name="flow">
+    <el-tab-pane lazy label="审批流程配置" name="flow">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
         <span>单据类型</span>
         <el-select v-model="flowType" style="width:140px" @change="loadFlow">
@@ -6429,41 +6763,41 @@ const __VUE_BIZ_TPL = `
       </el-table>
     </el-tab-pane>
     <!-- 成本核算 -->
-    <el-tab-pane label="成本核算" name="cost">
+    <el-tab-pane lazy label="成本核算" name="cost">
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>核算方法</span>
         <el-radio-group v-model="costMethod" @change="saveCost">
           <el-radio-button value="moving">移动加权</el-radio-button>
           <el-radio-button value="fifo">先进先出(FIFO)</el-radio-button>
         </el-radio-group>
-        <span class="vb-tip">库存估值合计: <b class="vb-amt">{{ valuation.total }}</b></span>
+        <span class="vb-tip">库存估值合计: <b class="vb-amt">{{ $decimal.num(valuation.total) }}</b></span>
       </div>
       <el-row :gutter="12">
         <el-col :span="12">
           <div style="font-weight:600;margin-bottom:6px">库存成本估值</div>
-          <el-table :data="valuation.rows" border size="small" max-height="380">
+          <biz-list :rows="valuation.rows" max-height="380">
             <el-table-column prop="code" label="编码" width="100"/>
             <el-table-column prop="name" label="名称" min-width="130"/>
             <el-table-column prop="warehouse" label="仓库" width="90"/>
-            <el-table-column prop="qty" label="数量" width="80" align="right"/>
-            <el-table-column prop="cost" label="成本价" width="90" align="right"><template #default="s">{{ Number(s.row.cost||0).toFixed(2) }}</template></el-table-column>
-            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{ Number(s.row.amount||0).toFixed(2) }}</template></el-table-column>
-          </el-table>
+            <el-table-column prop="qty" label="数量" width="80" align="right" :formatter="$decimal.column"/>
+            <el-table-column prop="cost" label="成本价" width="90" align="right"><template #default="s">{{ $decimal.money(s.row.cost) }}</template></el-table-column>
+            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{ $decimal.money(s.row.amount) }}</template></el-table-column>
+          </biz-list>
         </el-col>
         <el-col :span="12">
           <div style="font-weight:600;margin-bottom:6px">FIFO 批次层</div>
-          <el-table :data="layers" border size="small" max-height="380">
+          <biz-list :rows="layers" max-height="380">
             <el-table-column prop="code" label="编码" width="100"/>
             <el-table-column prop="name" label="名称" min-width="120"/>
-            <el-table-column prop="qty_remain" label="剩余" width="80" align="right"/>
-            <el-table-column prop="unit_cost" label="单价" width="90" align="right"/>
+            <el-table-column prop="qty_remain" label="剩余" width="80" align="right" :formatter="$decimal.column"/>
+            <el-table-column prop="unit_cost" label="单价" width="90" align="right" :formatter="$decimal.column"/>
             <el-table-column prop="mdate" label="批次日期" width="105"/>
-          </el-table>
+          </biz-list>
         </el-col>
       </el-row>
     </el-tab-pane>
     <!-- 信用看板 -->
-    <el-tab-pane label="信用看板" name="credit">
+    <el-tab-pane lazy label="信用看板" name="credit">
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>管控模式</span>
         <el-select v-model="creditMode" style="width:150px" @change="saveCreditMode">
@@ -6471,67 +6805,63 @@ const __VUE_BIZ_TPL = `
         </el-select>
         <span class="vb-tip">超额客户: <b style="color:#d9534f">{{ credit.filter(c=>c.over).length }}</b> / {{ credit.length }}</span>
       </div>
-      <el-table :data="credit" border size="small">
+      <biz-list :rows="credit">
         <el-table-column prop="name" label="客户" min-width="160"/>
-        <el-table-column prop="receivable" label="应收(欠款)" width="130" align="right"><template #default="s">{{ Number(s.row.receivable||0).toFixed(2) }}</template></el-table-column>
-        <el-table-column prop="credit_limit" label="信用额度" width="130" align="right"><template #default="s">{{ Number(s.row.credit_limit||0).toFixed(2) }}</template></el-table-column>
+        <el-table-column prop="receivable" label="应收(欠款)" width="130" align="right"><template #default="s">{{ $decimal.money(s.row.receivable) }}</template></el-table-column>
+        <el-table-column prop="credit_limit" label="信用额度" width="130" align="right"><template #default="s">{{ $decimal.money(s.row.credit_limit) }}</template></el-table-column>
         <el-table-column label="状态" width="100" align="center">
           <template #default="s"><el-tag :type="s.row.over?'danger':'success'" size="small">{{ s.row.over?'超额':'正常' }}</el-tag></template>
         </el-table-column>
         <el-table-column label="操作" width="120" align="center">
           <template #default="s"><el-button size="small" @click="editCredit(s.row)">设额度</el-button></template>
         </el-table-column>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- 阶梯价 -->
-    <el-tab-pane label="阶梯价" name="tier">
+    <el-tab-pane lazy label="阶梯价" name="tier">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
         <span>产品</span>
-        <el-select v-model="tierPid" filterable clearable placeholder="选择产品" style="width:260px" @change="loadTiers">
-          <el-option v-for="p in prods" :key="p.id" :label="p.code + ' ' + p.name" :value="p.id"/>
-        </el-select>
-        <span>起始数量</span><el-input-number v-model="tierQty" :min="1" :controls="false" style="width:100px"/>
-        <span>单价</span><el-input-number v-model="tierPrice" :min="0" :controls="false" style="width:110px"/>
+        <el-select-v2 v-model="tierPid" filterable clearable placeholder="选择产品" style="width:260px" @change="loadTiers" :options="prods"/>
+        <span>起始数量</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(tierQty)" @update:model-value="tierQty=$event" style="width:100px"/>
+        <span>单价</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(tierPrice)" @update:model-value="tierPrice=$event" style="width:110px"/>
         <el-button type="primary" @click="addTier">保存阶梯</el-button>
         <span class="vb-tip">开单单价留空时按数量自动取最优档</span>
       </div>
       <el-table :data="tiers" border size="small" style="width:720px">
         <el-table-column prop="code" label="产品编码" width="110"/>
         <el-table-column prop="name" label="产品名称" min-width="150"/>
-        <el-table-column prop="min_qty" label="起始数量" width="100" align="right"/>
-        <el-table-column prop="price" label="单价" width="100" align="right"><template #default="s">{{ Number(s.row.price).toFixed(2) }}</template></el-table-column>
+        <el-table-column prop="min_qty" label="起始数量" width="100" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="price" label="单价" width="100" align="right"><template #default="s">{{ $decimal.money(s.row.price) }}</template></el-table-column>
         <el-table-column label="操作" width="90" align="center">
           <template #default="s"><el-button type="danger" link @click="delTier(s.row)">删除</el-button></template>
         </el-table-column>
       </el-table>
     </el-tab-pane>
     <!-- 批次台账 -->
-    <el-tab-pane label="批次台账" name="batch">
+    <el-tab-pane lazy label="批次台账" name="batch">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>仅看有剩余</span><el-switch v-model="batchOnlyRemain" @change="loadBatches"/>
         <el-button :icon="Refresh" @click="loadBatches">刷新</el-button>
         <span class="vb-tip">共 {{batches.length}} 批</span>
       </div>
-      <el-table :data="batches" border size="small" max-height="440">
+      <biz-list :rows="batches" max-height="440">
         <el-table-column prop="batchno" label="批次号" width="200"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
         <el-table-column prop="warehouse" label="仓库" width="90"/>
-        <el-table-column prop="qty_in" label="入库量" width="90" align="right"/>
+        <el-table-column prop="qty_in" label="入库量" width="90" align="right" :formatter="$decimal.column"/>
         <el-table-column prop="qty_remain" label="剩余量" width="90" align="right"><template #default="s"><span :style="{color: s.row.qty_remain>0?'#2fa353':'#909399'}">{{s.row.qty_remain}}</span></template></el-table-column>
-        <el-table-column prop="price" label="单价" width="90" align="right"><template #default="s">{{Number(s.row.price||0).toFixed(2)}}</template></el-table-column>
+        <el-table-column prop="price" label="单价" width="90" align="right"><template #default="s">{{$decimal.money(s.row.price)}}</template></el-table-column>
         <el-table-column prop="mdate" label="批次日期" width="105"/>
         <el-table-column prop="billnum" label="来源单号" width="150"/>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- BOM树 -->
-    <el-tab-pane label="BOM树/齐套" name="bom">
+    <el-tab-pane lazy label="BOM树/齐套" name="bom">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>成品</span>
-        <el-select v-model="bomPid" filterable placeholder="选择产品" style="width:240px">
-          <el-option v-for="p in prods" :key="p.id" :label="p.code+' '+p.name" :value="p.id"/>
-        </el-select>
-        <span>数量</span><el-input-number v-model="bomQty" :min="1" :controls="false" style="width:90px"/>
+        <el-select-v2 v-model="bomPid" filterable placeholder="选择产品" style="width:240px" :options="prods"/>
+        <span>数量</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(bomQty)" @update:model-value="bomQty=$event" style="width:90px"/>
         <el-button type="primary" @click="loadBom">展开/齐套分析</el-button>
       </div>
       <div v-if="bomTree" class="vb-tip" style="margin-bottom:6px">根: {{bomTree.root}} × {{bomTree.qty}}</div>
@@ -6539,64 +6869,62 @@ const __VUE_BIZ_TPL = `
         <el-table-column prop="level" label="层级" width="70" align="center"><template #default="s"><span :style="{paddingLeft:(s.row.level-1)*14+'px'}">L{{s.row.level}}</span></template></el-table-column>
         <el-table-column prop="code" label="编码" width="105"/>
         <el-table-column prop="name" label="名称" min-width="130"/>
-        <el-table-column prop="qty_per" label="单耗" width="80" align="right"/>
-        <el-table-column prop="total_qty" label="总需求" width="95" align="right"/>
-        <el-table-column prop="stock" label="库存" width="80" align="right"/>
-        <el-table-column label="缺口" width="85" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#d9534f':'#2fa353',fontWeight:600}">{{s.row.short}}</span></template></el-table-column>
+        <el-table-column prop="qty_per" label="单耗" width="80" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="total_qty" label="总需求" width="95" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="stock" label="库存" width="80" align="right" :formatter="$decimal.column"/>
+        <el-table-column label="缺口" width="85" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#d9534f':'#2fa353',fontWeight:600}">{{$decimal.num(s.row.short)}}</span></template></el-table-column>
         <el-table-column prop="substitute" label="替代料" width="100"/>
       </el-table>
     </el-tab-pane>
     <!-- 月结凭证 -->
-    <el-tab-pane label="月结凭证" name="gl">
+    <el-tab-pane lazy label="月结凭证" name="gl">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>期间</span><el-input v-model="glPeriod" placeholder="2026-11" style="width:120px"/>
         <el-button type="success" @click="doClose">期末结账(生成凭证)</el-button>
         <el-button type="warning" plain @click="doReopen">反结账</el-button>
         <el-button @click="loadGl">查询</el-button>
-        <span v-if="ledger" class="vb-tip">试算: 借 {{ledger.total_debit}} / 贷 {{ledger.total_credit}} →
+        <span v-if="ledger" class="vb-tip">试算: 借 {{$decimal.num(ledger.total_debit)}} / 贷 {{$decimal.num(ledger.total_credit)}} →
           <b :style="{color: ledger.balanced?'#2fa353':'#d9534f'}">{{ledger.balanced?'平衡':'不平衡'}}</b></span>
       </div>
       <el-row :gutter="10">
         <el-col :span="14">
-          <el-table :data="vouchers" border size="small" max-height="400">
+          <biz-list :rows="vouchers" max-height="400">
             <el-table-column prop="vno" label="凭证号" width="130"/>
             <el-table-column prop="vdate" label="日期" width="100"/>
             <el-table-column prop="summary" label="摘要" min-width="150"/>
             <el-table-column prop="debit_acct" label="借方科目" width="110"/>
             <el-table-column prop="credit_acct" label="贷方科目" width="110"/>
-            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{Number(s.row.amount||0).toFixed(2)}}</template></el-table-column>
-          </el-table>
+            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{$decimal.money(s.row.amount)}}</template></el-table-column>
+          </biz-list>
         </el-col>
         <el-col :span="10">
           <div style="font-weight:600;margin-bottom:6px">科目试算平衡</div>
-          <el-table :data="ledger?ledger.rows:[]" border size="small" max-height="400">
+          <biz-list :rows="ledger?ledger.rows:[]" max-height="400">
             <el-table-column prop="acct" label="科目" min-width="110"/>
-            <el-table-column prop="debit" label="借方" width="100" align="right"><template #default="s">{{Number(s.row.debit||0).toFixed(2)}}</template></el-table-column>
-            <el-table-column prop="credit" label="贷方" width="100" align="right"><template #default="s">{{Number(s.row.credit||0).toFixed(2)}}</template></el-table-column>
-          </el-table>
+            <el-table-column prop="debit" label="借方" width="100" align="right"><template #default="s">{{$decimal.money(s.row.debit)}}</template></el-table-column>
+            <el-table-column prop="credit" label="贷方" width="100" align="right"><template #default="s">{{$decimal.money(s.row.credit)}}</template></el-table-column>
+          </biz-list>
         </el-col>
       </el-row>
     </el-tab-pane>
     <!-- 序列号 -->
-    <el-tab-pane label="序列号" name="serial">
+    <el-tab-pane lazy label="序列号" name="serial">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
         <span>产品</span>
-        <el-select v-model="snPid" filterable placeholder="选择产品" style="width:220px">
-          <el-option v-for="p in prods" :key="p.id" :label="p.code+' '+p.name" :value="p.id"/>
-        </el-select>
+        <el-select-v2 v-model="snPid" filterable placeholder="选择产品" style="width:220px" :options="prods"/>
         <el-input v-model="snList" placeholder="序列号, 逗号分隔 如 SN001,SN002" style="width:280px"/>
         <el-button type="primary" @click="snIn">入库登记</el-button>
         <el-button type="warning" plain @click="snOut">出库核销</el-button>
         <el-button @click="loadSerials">刷新</el-button>
       </div>
-      <el-table :data="serials" border size="small" max-height="380">
+      <biz-list :rows="serials" max-height="380">
         <el-table-column prop="sn" label="序列号" width="170"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
         <el-table-column label="状态" width="90" align="center"><template #default="s"><el-tag :type="s.row.status==='在库'?'success':'info'" size="small">{{s.row.status}}</el-tag></template></el-table-column>
         <el-table-column prop="billnum_in" label="入库单" width="150"/>
         <el-table-column prop="billnum_out" label="出库单" width="150"/>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
   </el-tabs>
 </div>`;
@@ -6606,6 +6934,16 @@ function mountBizCenter(bar, grid) {
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
+    components: {
+      // 各表独立翻页，仅切分渲染数据。库存估值、试算等仍展示服务端全量合计。
+      BizList: {
+        inheritAttrs: false,
+        props: { rows: { type: Array, default: () => [] } },
+        mixins: [jxcPagedList('rows')],
+        template: `<el-table ref="listTable" :data="pageRows" v-bind="$attrs" border size="small"><slot/></el-table>
+          ${JXC_LIST_FOOT}`
+      }
+    },
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null, glPeriod: '', vouchers: [], ledger: null, snPid: null, snList: '', serials: [] }; },
     methods: {
       async loadAll() {
@@ -6642,7 +6980,7 @@ function mountBizCenter(bar, grid) {
       },
       async addTier() {
         if (!this.tierPid) { ElementPlus.ElMessage.warning('请选择产品'); return; }
-        try { await api('/api/price_tiers','POST',{ pid:this.tierPid, min_qty:this.tierQty, price:this.tierPrice });
+        try { await api('/api/price_tiers','POST',{ pid:this.tierPid, min_qty:jxcUI.atLeast(this.tierQty,1), price:jxcUI.atLeast(this.tierPrice,0) });
           ElementPlus.ElMessage.success('阶梯价已保存'); this.loadTiers(); }
         catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
@@ -6650,7 +6988,10 @@ function mountBizCenter(bar, grid) {
       async loadBatches() { this.batches = await api('/api/batches?only_remain=' + (this.batchOnlyRemain?1:0)).catch(()=>[]); },
       async loadBom() {
         if (!this.bomPid) { ElementPlus.ElMessage.warning('请选择成品'); return; }
-        this.bomTree = await api('/api/bom_tree/' + this.bomPid + '?qty=' + this.bomQty).catch(()=>null);
+        try {
+          const qty = jxcUI.atLeast(this.bomQty,1);
+          this.bomTree = await api('/api/bom_tree/' + this.bomPid + '?qty=' + jxcUI.num(qty));
+        } catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
       async loadGl() {
         if (!this.glPeriod) this.glPeriod = (new Date()).toISOString().slice(0,7);
@@ -6684,48 +7025,24 @@ function mountBizCenter(bar, grid) {
       async editCredit(row) {
         try {
           const { value } = await ElementPlus.ElMessageBox.prompt('设置 [' + row.name + '] 信用额度 (0=不限)', '信用额度', { inputValue: String(row.credit_limit||0) });
-          await api('/api/customer_credit/' + row.id, 'POST', { credit_limit: parseFloat(value||0) });
+          await api('/api/customer_credit/' + row.id, 'POST', { credit_limit: jxcAmount.check(value) });
           ElementPlus.ElMessage.success('已保存'); this.loadAll();
-        } catch(e) { /* cancel */ }
+        } catch(e) { if (e instanceof Error) ElementPlus.ElMessage.error(e.message); }
       }
     },
     async mounted() {
-      this.prods = await api('/api/products').catch(()=>[]);
+      const products = await api('/api/products?for_bill=1').catch(()=>[]);
+      this.prods = Vue.markRaw(products.map(p => Object.freeze({ value: p.id, label: p.code+' '+p.name })));
       this.glPeriod = (new Date()).toISOString().slice(0,7);
       await this.loadAll();
       await this.loadBatches();
       await this.loadGl();
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-biz-app');
   window.__BIZ_VM = vm;
   status('业务增强中心 (审批/成本/信用)');
 }
 async function bizCenterPage(bar, grid) { return mountBizCenter(bar, grid); }
-
-
-
-async function stockHistoryPage(bar, grid) {
-  if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
-  const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  bar.innerHTML = '<b style="color:#2b528c">历史库存</b>' +
-    ' <label style="font-size:13px">日期</label><input id="sh_date" type="date" value="' + today + '" style="width:130px">' +
-    ' <select id="sh_wid" style="width:150px">' + whOpts + '</select>' +
-    ' <button class="btn" id="sh_go">查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'moves\')">返回出入库明细</button>' +
-    ' <span style="font-size:12px;color:#888">按库存流水汇总指定日期库存</span>';
-  $('sh_go').onclick = load;
-  $('sh_wid').onchange = load;
-  await load();
-  async function load() {
-    const rows = await api('/api/stock_history?date=' + encodeURIComponent($('sh_date').value || today) + '&wid=' + parseInt($('sh_wid').value || 0));
-    let h = '<table><tr><th>仓库</th><th>商品编号</th><th>商品名称</th><th>单位</th><th>规格</th><th>历史库存</th></tr>';
-    rows.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td style="text-align:right">' + r.qty + '</td></tr>'; });
-    grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">该日期没有库存流水</div>');
-    status('历史库存: ' + rows.length + ' 条');
-  }
-}
-
-

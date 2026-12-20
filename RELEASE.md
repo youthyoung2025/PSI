@@ -10,34 +10,18 @@
 
 **唯一版本源**：`jxc_new/VERSION`（一行，如 `2.4.0`）。代码通过 `/api/version` 与页面标题 `v2.4.0` 展示；镜像 tag 用同一版本号。
 
-## 二、发版流程（5 步）
-```bash
-# 1) 改版本号（唯一改动点）
-echo 2.5.0 > jxc_new/VERSION
+## 二、发版流程
+1. 按[版本号约定](VERSION_POLICY.md)同步版本、镜像配置与更新日志。修改网页后运行 `python tools/build_assets.py`。
+2. 在独立测试环境中验证服务端和客户端。记录数据库类型、可选原生模块状态和跳过的用例。
+3. 核对公开文件，排除本地配置、密钥、数据库、备份及业务记录。更新 `SHA256SUMS.txt`，核对 Android 安装包的 SHA-256。
 
-# 2) 本地自检（必须全绿）
-cd jxc_new && ruff check . && pytest -q
-cd ../e2e && node smoke2.js        # 期望 121/121
-
-# 3) 构建带版本镜像（同时打 latest）
-APP_VERSION=2.5.0 docker compose build
-docker tag jxc-new:2.5.0 jxc-new:latest
-
-# 4) 部署
-APP_VERSION=2.5.0 docker compose up -d
-
-# 5) 验证版本已生效
-curl -s http://<host>:8899/api/version     # version 应为 2.5.0
-```
-
-## 三、部署到 192.168.76.50（当前流程）
-1. 上传：`VERSION` / 变更的 `*.py` / `static/index.html` / `static/index.src.html` / `static/dist/app.<hash>.js`
-2. 服务器：`cd /opt/jxc && APP_VERSION=<ver> docker compose up -d --build`
-3. 校验：`docker ps` 镜像 tag = 版本号；`/api/version` 一致；前端标题 `v<ver>`
+## 三、部署核对
+1. 在独立数据库副本完成[升级演练与库存核对](docs/upgrade-2.9.1.md)，验证备份可恢复。
+2. 按[容器部署说明](DOCKER.md)切换完整版本，保留原配置和数据卷。
+3. 核实应用镜像、`/api/version` 与页面版本一致，并对比升级前后的库存、流水和单据。
 
 ## 四、回滚
-- 镜像：`APP_VERSION=<旧版本> docker compose up -d`（旧镜像仍在本地）
-- 数据：`docker compose exec db pg_restore ...`（见 DOCKER.md）
+先停写并保留现场，按[升级与核对](docs/upgrade-2.9.1.md)恢复匹配的旧版代码、配置和升级前备份。切换后如已有新业务，先核对并妥善保留新增数据。
 
 ## 五、约定
 - 前端 bundle 文件名带内容 hash（`app.<hash>.js`），无需改版本号也能防缓存；但**发布记录仍以 VERSION 为准**

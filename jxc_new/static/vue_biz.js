@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.3-local. See CHANGELOG.md. */
 /* ================= 业务增强中心 (审批/成本/信用 一体化管理页) ================= */
 const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
@@ -7,9 +9,9 @@ const __VUE_BIZ_TPL = `
   </div>
   <el-tabs v-model="tab" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
-    <el-tab-pane label="审批待办" name="pending">
+    <el-tab-pane lazy label="审批待办" name="pending">
       <el-alert :title="'当前待审批 ' + pending.length + ' 张单据'" type="info" :closable="false" style="margin-bottom:8px"/>
-      <el-table :data="pending" border size="small" style="width:100%">
+      <biz-list :rows="pending" style="width:100%">
         <el-table-column prop="billnum" label="单据编号" width="170"/>
         <el-table-column prop="btype" label="单据类型" width="110"/>
         <el-table-column prop="level" label="当前级别" width="90" align="center"/>
@@ -17,10 +19,10 @@ const __VUE_BIZ_TPL = `
         <el-table-column label="操作" width="110" align="center">
           <template #default="s"><el-button type="primary" size="small" @click="approve(s.row)">审批通过</el-button></template>
         </el-table-column>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- 流程配置 -->
-    <el-tab-pane label="审批流程配置" name="flow">
+    <el-tab-pane lazy label="审批流程配置" name="flow">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
         <span>单据类型</span>
         <el-select v-model="flowType" style="width:140px" @change="loadFlow">
@@ -41,41 +43,41 @@ const __VUE_BIZ_TPL = `
       </el-table>
     </el-tab-pane>
     <!-- 成本核算 -->
-    <el-tab-pane label="成本核算" name="cost">
+    <el-tab-pane lazy label="成本核算" name="cost">
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>核算方法</span>
         <el-radio-group v-model="costMethod" @change="saveCost">
           <el-radio-button value="moving">移动加权</el-radio-button>
           <el-radio-button value="fifo">先进先出(FIFO)</el-radio-button>
         </el-radio-group>
-        <span class="vb-tip">库存估值合计: <b class="vb-amt">{{ valuation.total }}</b></span>
+        <span class="vb-tip">库存估值合计: <b class="vb-amt">{{ $decimal.num(valuation.total) }}</b></span>
       </div>
       <el-row :gutter="12">
         <el-col :span="12">
           <div style="font-weight:600;margin-bottom:6px">库存成本估值</div>
-          <el-table :data="valuation.rows" border size="small" max-height="380">
+          <biz-list :rows="valuation.rows" max-height="380">
             <el-table-column prop="code" label="编码" width="100"/>
             <el-table-column prop="name" label="名称" min-width="130"/>
             <el-table-column prop="warehouse" label="仓库" width="90"/>
-            <el-table-column prop="qty" label="数量" width="80" align="right"/>
-            <el-table-column prop="cost" label="成本价" width="90" align="right"><template #default="s">{{ Number(s.row.cost||0).toFixed(2) }}</template></el-table-column>
-            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{ Number(s.row.amount||0).toFixed(2) }}</template></el-table-column>
-          </el-table>
+            <el-table-column prop="qty" label="数量" width="80" align="right" :formatter="$decimal.column"/>
+            <el-table-column prop="cost" label="成本价" width="90" align="right"><template #default="s">{{ $decimal.money(s.row.cost) }}</template></el-table-column>
+            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{ $decimal.money(s.row.amount) }}</template></el-table-column>
+          </biz-list>
         </el-col>
         <el-col :span="12">
           <div style="font-weight:600;margin-bottom:6px">FIFO 批次层</div>
-          <el-table :data="layers" border size="small" max-height="380">
+          <biz-list :rows="layers" max-height="380">
             <el-table-column prop="code" label="编码" width="100"/>
             <el-table-column prop="name" label="名称" min-width="120"/>
-            <el-table-column prop="qty_remain" label="剩余" width="80" align="right"/>
-            <el-table-column prop="unit_cost" label="单价" width="90" align="right"/>
+            <el-table-column prop="qty_remain" label="剩余" width="80" align="right" :formatter="$decimal.column"/>
+            <el-table-column prop="unit_cost" label="单价" width="90" align="right" :formatter="$decimal.column"/>
             <el-table-column prop="mdate" label="批次日期" width="105"/>
-          </el-table>
+          </biz-list>
         </el-col>
       </el-row>
     </el-tab-pane>
     <!-- 信用看板 -->
-    <el-tab-pane label="信用看板" name="credit">
+    <el-tab-pane lazy label="信用看板" name="credit">
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>管控模式</span>
         <el-select v-model="creditMode" style="width:150px" @change="saveCreditMode">
@@ -83,67 +85,63 @@ const __VUE_BIZ_TPL = `
         </el-select>
         <span class="vb-tip">超额客户: <b style="color:#d9534f">{{ credit.filter(c=>c.over).length }}</b> / {{ credit.length }}</span>
       </div>
-      <el-table :data="credit" border size="small">
+      <biz-list :rows="credit">
         <el-table-column prop="name" label="客户" min-width="160"/>
-        <el-table-column prop="receivable" label="应收(欠款)" width="130" align="right"><template #default="s">{{ Number(s.row.receivable||0).toFixed(2) }}</template></el-table-column>
-        <el-table-column prop="credit_limit" label="信用额度" width="130" align="right"><template #default="s">{{ Number(s.row.credit_limit||0).toFixed(2) }}</template></el-table-column>
+        <el-table-column prop="receivable" label="应收(欠款)" width="130" align="right"><template #default="s">{{ $decimal.money(s.row.receivable) }}</template></el-table-column>
+        <el-table-column prop="credit_limit" label="信用额度" width="130" align="right"><template #default="s">{{ $decimal.money(s.row.credit_limit) }}</template></el-table-column>
         <el-table-column label="状态" width="100" align="center">
           <template #default="s"><el-tag :type="s.row.over?'danger':'success'" size="small">{{ s.row.over?'超额':'正常' }}</el-tag></template>
         </el-table-column>
         <el-table-column label="操作" width="120" align="center">
           <template #default="s"><el-button size="small" @click="editCredit(s.row)">设额度</el-button></template>
         </el-table-column>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- 阶梯价 -->
-    <el-tab-pane label="阶梯价" name="tier">
+    <el-tab-pane lazy label="阶梯价" name="tier">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
         <span>产品</span>
-        <el-select v-model="tierPid" filterable clearable placeholder="选择产品" style="width:260px" @change="loadTiers">
-          <el-option v-for="p in prods" :key="p.id" :label="p.code + ' ' + p.name" :value="p.id"/>
-        </el-select>
-        <span>起始数量</span><el-input-number v-model="tierQty" :min="1" :controls="false" style="width:100px"/>
-        <span>单价</span><el-input-number v-model="tierPrice" :min="0" :controls="false" style="width:110px"/>
+        <el-select-v2 v-model="tierPid" filterable clearable placeholder="选择产品" style="width:260px" @change="loadTiers" :options="prods"/>
+        <span>起始数量</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(tierQty)" @update:model-value="tierQty=$event" style="width:100px"/>
+        <span>单价</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(tierPrice)" @update:model-value="tierPrice=$event" style="width:110px"/>
         <el-button type="primary" @click="addTier">保存阶梯</el-button>
         <span class="vb-tip">开单单价留空时按数量自动取最优档</span>
       </div>
       <el-table :data="tiers" border size="small" style="width:720px">
         <el-table-column prop="code" label="产品编码" width="110"/>
         <el-table-column prop="name" label="产品名称" min-width="150"/>
-        <el-table-column prop="min_qty" label="起始数量" width="100" align="right"/>
-        <el-table-column prop="price" label="单价" width="100" align="right"><template #default="s">{{ Number(s.row.price).toFixed(2) }}</template></el-table-column>
+        <el-table-column prop="min_qty" label="起始数量" width="100" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="price" label="单价" width="100" align="right"><template #default="s">{{ $decimal.money(s.row.price) }}</template></el-table-column>
         <el-table-column label="操作" width="90" align="center">
           <template #default="s"><el-button type="danger" link @click="delTier(s.row)">删除</el-button></template>
         </el-table-column>
       </el-table>
     </el-tab-pane>
     <!-- 批次台账 -->
-    <el-tab-pane label="批次台账" name="batch">
+    <el-tab-pane lazy label="批次台账" name="batch">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>仅看有剩余</span><el-switch v-model="batchOnlyRemain" @change="loadBatches"/>
         <el-button :icon="Refresh" @click="loadBatches">刷新</el-button>
         <span class="vb-tip">共 {{batches.length}} 批</span>
       </div>
-      <el-table :data="batches" border size="small" max-height="440">
+      <biz-list :rows="batches" max-height="440">
         <el-table-column prop="batchno" label="批次号" width="200"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
         <el-table-column prop="warehouse" label="仓库" width="90"/>
-        <el-table-column prop="qty_in" label="入库量" width="90" align="right"/>
+        <el-table-column prop="qty_in" label="入库量" width="90" align="right" :formatter="$decimal.column"/>
         <el-table-column prop="qty_remain" label="剩余量" width="90" align="right"><template #default="s"><span :style="{color: s.row.qty_remain>0?'#2fa353':'#909399'}">{{s.row.qty_remain}}</span></template></el-table-column>
-        <el-table-column prop="price" label="单价" width="90" align="right"><template #default="s">{{Number(s.row.price||0).toFixed(2)}}</template></el-table-column>
+        <el-table-column prop="price" label="单价" width="90" align="right"><template #default="s">{{$decimal.money(s.row.price)}}</template></el-table-column>
         <el-table-column prop="mdate" label="批次日期" width="105"/>
         <el-table-column prop="billnum" label="来源单号" width="150"/>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- BOM树 -->
-    <el-tab-pane label="BOM树/齐套" name="bom">
+    <el-tab-pane lazy label="BOM树/齐套" name="bom">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>成品</span>
-        <el-select v-model="bomPid" filterable placeholder="选择产品" style="width:240px">
-          <el-option v-for="p in prods" :key="p.id" :label="p.code+' '+p.name" :value="p.id"/>
-        </el-select>
-        <span>数量</span><el-input-number v-model="bomQty" :min="1" :controls="false" style="width:90px"/>
+        <el-select-v2 v-model="bomPid" filterable placeholder="选择产品" style="width:240px" :options="prods"/>
+        <span>数量</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(bomQty)" @update:model-value="bomQty=$event" style="width:90px"/>
         <el-button type="primary" @click="loadBom">展开/齐套分析</el-button>
       </div>
       <div v-if="bomTree" class="vb-tip" style="margin-bottom:6px">根: {{bomTree.root}} × {{bomTree.qty}}</div>
@@ -151,64 +149,62 @@ const __VUE_BIZ_TPL = `
         <el-table-column prop="level" label="层级" width="70" align="center"><template #default="s"><span :style="{paddingLeft:(s.row.level-1)*14+'px'}">L{{s.row.level}}</span></template></el-table-column>
         <el-table-column prop="code" label="编码" width="105"/>
         <el-table-column prop="name" label="名称" min-width="130"/>
-        <el-table-column prop="qty_per" label="单耗" width="80" align="right"/>
-        <el-table-column prop="total_qty" label="总需求" width="95" align="right"/>
-        <el-table-column prop="stock" label="库存" width="80" align="right"/>
-        <el-table-column label="缺口" width="85" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#d9534f':'#2fa353',fontWeight:600}">{{s.row.short}}</span></template></el-table-column>
+        <el-table-column prop="qty_per" label="单耗" width="80" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="total_qty" label="总需求" width="95" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="stock" label="库存" width="80" align="right" :formatter="$decimal.column"/>
+        <el-table-column label="缺口" width="85" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#d9534f':'#2fa353',fontWeight:600}">{{$decimal.num(s.row.short)}}</span></template></el-table-column>
         <el-table-column prop="substitute" label="替代料" width="100"/>
       </el-table>
     </el-tab-pane>
     <!-- 月结凭证 -->
-    <el-tab-pane label="月结凭证" name="gl">
+    <el-tab-pane lazy label="月结凭证" name="gl">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>期间</span><el-input v-model="glPeriod" placeholder="2026-11" style="width:120px"/>
         <el-button type="success" @click="doClose">期末结账(生成凭证)</el-button>
         <el-button type="warning" plain @click="doReopen">反结账</el-button>
         <el-button @click="loadGl">查询</el-button>
-        <span v-if="ledger" class="vb-tip">试算: 借 {{ledger.total_debit}} / 贷 {{ledger.total_credit}} →
+        <span v-if="ledger" class="vb-tip">试算: 借 {{$decimal.num(ledger.total_debit)}} / 贷 {{$decimal.num(ledger.total_credit)}} →
           <b :style="{color: ledger.balanced?'#2fa353':'#d9534f'}">{{ledger.balanced?'平衡':'不平衡'}}</b></span>
       </div>
       <el-row :gutter="10">
         <el-col :span="14">
-          <el-table :data="vouchers" border size="small" max-height="400">
+          <biz-list :rows="vouchers" max-height="400">
             <el-table-column prop="vno" label="凭证号" width="130"/>
             <el-table-column prop="vdate" label="日期" width="100"/>
             <el-table-column prop="summary" label="摘要" min-width="150"/>
             <el-table-column prop="debit_acct" label="借方科目" width="110"/>
             <el-table-column prop="credit_acct" label="贷方科目" width="110"/>
-            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{Number(s.row.amount||0).toFixed(2)}}</template></el-table-column>
-          </el-table>
+            <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{$decimal.money(s.row.amount)}}</template></el-table-column>
+          </biz-list>
         </el-col>
         <el-col :span="10">
           <div style="font-weight:600;margin-bottom:6px">科目试算平衡</div>
-          <el-table :data="ledger?ledger.rows:[]" border size="small" max-height="400">
+          <biz-list :rows="ledger?ledger.rows:[]" max-height="400">
             <el-table-column prop="acct" label="科目" min-width="110"/>
-            <el-table-column prop="debit" label="借方" width="100" align="right"><template #default="s">{{Number(s.row.debit||0).toFixed(2)}}</template></el-table-column>
-            <el-table-column prop="credit" label="贷方" width="100" align="right"><template #default="s">{{Number(s.row.credit||0).toFixed(2)}}</template></el-table-column>
-          </el-table>
+            <el-table-column prop="debit" label="借方" width="100" align="right"><template #default="s">{{$decimal.money(s.row.debit)}}</template></el-table-column>
+            <el-table-column prop="credit" label="贷方" width="100" align="right"><template #default="s">{{$decimal.money(s.row.credit)}}</template></el-table-column>
+          </biz-list>
         </el-col>
       </el-row>
     </el-tab-pane>
     <!-- 序列号 -->
-    <el-tab-pane label="序列号" name="serial">
+    <el-tab-pane lazy label="序列号" name="serial">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
         <span>产品</span>
-        <el-select v-model="snPid" filterable placeholder="选择产品" style="width:220px">
-          <el-option v-for="p in prods" :key="p.id" :label="p.code+' '+p.name" :value="p.id"/>
-        </el-select>
+        <el-select-v2 v-model="snPid" filterable placeholder="选择产品" style="width:220px" :options="prods"/>
         <el-input v-model="snList" placeholder="序列号, 逗号分隔 如 SN001,SN002" style="width:280px"/>
         <el-button type="primary" @click="snIn">入库登记</el-button>
         <el-button type="warning" plain @click="snOut">出库核销</el-button>
         <el-button @click="loadSerials">刷新</el-button>
       </div>
-      <el-table :data="serials" border size="small" max-height="380">
+      <biz-list :rows="serials" max-height="380">
         <el-table-column prop="sn" label="序列号" width="170"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
         <el-table-column label="状态" width="90" align="center"><template #default="s"><el-tag :type="s.row.status==='在库'?'success':'info'" size="small">{{s.row.status}}</el-tag></template></el-table-column>
         <el-table-column prop="billnum_in" label="入库单" width="150"/>
         <el-table-column prop="billnum_out" label="出库单" width="150"/>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
   </el-tabs>
 </div>`;
@@ -218,6 +214,16 @@ function mountBizCenter(bar, grid) {
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
+    components: {
+      // 各表独立翻页，仅切分渲染数据。库存估值、试算等仍展示服务端全量合计。
+      BizList: {
+        inheritAttrs: false,
+        props: { rows: { type: Array, default: () => [] } },
+        mixins: [jxcPagedList('rows')],
+        template: `<el-table ref="listTable" :data="pageRows" v-bind="$attrs" border size="small"><slot/></el-table>
+          ${JXC_LIST_FOOT}`
+      }
+    },
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null, glPeriod: '', vouchers: [], ledger: null, snPid: null, snList: '', serials: [] }; },
     methods: {
       async loadAll() {
@@ -254,7 +260,7 @@ function mountBizCenter(bar, grid) {
       },
       async addTier() {
         if (!this.tierPid) { ElementPlus.ElMessage.warning('请选择产品'); return; }
-        try { await api('/api/price_tiers','POST',{ pid:this.tierPid, min_qty:this.tierQty, price:this.tierPrice });
+        try { await api('/api/price_tiers','POST',{ pid:this.tierPid, min_qty:jxcUI.atLeast(this.tierQty,1), price:jxcUI.atLeast(this.tierPrice,0) });
           ElementPlus.ElMessage.success('阶梯价已保存'); this.loadTiers(); }
         catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
@@ -262,7 +268,10 @@ function mountBizCenter(bar, grid) {
       async loadBatches() { this.batches = await api('/api/batches?only_remain=' + (this.batchOnlyRemain?1:0)).catch(()=>[]); },
       async loadBom() {
         if (!this.bomPid) { ElementPlus.ElMessage.warning('请选择成品'); return; }
-        this.bomTree = await api('/api/bom_tree/' + this.bomPid + '?qty=' + this.bomQty).catch(()=>null);
+        try {
+          const qty = jxcUI.atLeast(this.bomQty,1);
+          this.bomTree = await api('/api/bom_tree/' + this.bomPid + '?qty=' + jxcUI.num(qty));
+        } catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
       async loadGl() {
         if (!this.glPeriod) this.glPeriod = (new Date()).toISOString().slice(0,7);
@@ -296,19 +305,21 @@ function mountBizCenter(bar, grid) {
       async editCredit(row) {
         try {
           const { value } = await ElementPlus.ElMessageBox.prompt('设置 [' + row.name + '] 信用额度 (0=不限)', '信用额度', { inputValue: String(row.credit_limit||0) });
-          await api('/api/customer_credit/' + row.id, 'POST', { credit_limit: parseFloat(value||0) });
+          await api('/api/customer_credit/' + row.id, 'POST', { credit_limit: jxcAmount.check(value) });
           ElementPlus.ElMessage.success('已保存'); this.loadAll();
-        } catch(e) { /* cancel */ }
+        } catch(e) { if (e instanceof Error) ElementPlus.ElMessage.error(e.message); }
       }
     },
     async mounted() {
-      this.prods = await api('/api/products').catch(()=>[]);
+      const products = await api('/api/products?for_bill=1').catch(()=>[]);
+      this.prods = Vue.markRaw(products.map(p => Object.freeze({ value: p.id, label: p.code+' '+p.name })));
       this.glPeriod = (new Date()).toISOString().slice(0,7);
       await this.loadAll();
       await this.loadBatches();
       await this.loadGl();
     }
   });
+  app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-biz-app');
   window.__BIZ_VM = vm;

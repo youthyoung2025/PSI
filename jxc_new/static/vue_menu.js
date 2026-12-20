@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 左侧导航: Vue3 + Element Plus 菜单 ================= */
 /* 读取现有 #menu 的分组与菜单项, 用 el-menu / el-sub-menu 重新渲染,
    保留原有 nav(pg) / lockSystem() / location.reload() 行为. */
@@ -41,6 +42,9 @@
   });
 
   if (!groups.length) return;
+  // 子标签不渲染侧栏，但操作员授权仍需完整菜单，不能依赖已渲染的导航节点。
+  window.jxcMenuGroups = groups;
+  if (window.EMBED) return;
 
   var flat = {};
   groups.forEach(function (g, gi) {

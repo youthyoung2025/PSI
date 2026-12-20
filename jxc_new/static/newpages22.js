@@ -1,3 +1,4 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 库存单据主从查询(调拨/报损/报溢/盘点) 易特化 ================= */
 
 const MISCQ_CFG = {
@@ -69,19 +70,18 @@ async function miscqPage(bname, bar, grid) {
     else qs += '&wid=' + $('mq_w').value;
     const rows = await api('/api/miscq' + qs);
     let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    let tot = 0;
+    const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
       const sel = (MQ_CUR && MQ_CUR.num === r.num) ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
-        if (c2[0] === 'total') v = Number(v || 0).toFixed(2);
+        if (c2[0] === 'total') v = jxcUI.money(v);
         if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st === '已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
         const right = ['total'].indexOf(c2[0]) >= 0;
-        return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(v) + '</td>';
+        return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
-      tot += Number(r.total || 0);
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (cfg.cols.length - 2) + '" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + tot.toFixed(2) + '</td><td></td><td></td><td></td></tr>';
+    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (cfg.cols.length - 2) + '" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td></td><td></td><td></td></tr>';
     $('mq_master').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
     $('mq_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
@@ -99,14 +99,13 @@ async function miscqPage(bname, bar, grid) {
     const head = d.head, items = d.items || [];
     $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
-    let ta = 0;
+    const ta = jxcAmount.sumText(items.map(it => it.total));
     items.forEach(function(it) {
       h += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + esc(it.unit || '') + '</td>' +
-        '<td style="text-align:right">' + it.qty + '</td><td style="text-align:right">' + it.price + '</td>' +
-        '<td style="text-align:right">' + Number(it.total || 0).toFixed(2) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
-      ta += Number(it.total || 0);
+        '<td style="text-align:right">' + jxcUI.num(it.qty) + '</td><td style="text-align:right">' + jxcUI.num(it.price) + '</td>' +
+        '<td style="text-align:right">' + jxcUI.money(it.total) + '</td><td>' + esc(it.memo || '') + '</td></tr>';
     });
-    h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + ta.toFixed(2) + '</div>';
+    h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     $('mq_detail').innerHTML = h;
   }
 }

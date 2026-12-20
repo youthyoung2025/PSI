@@ -1,7 +1,9 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 const {createApp,h} = Vue
 const app = createApp({
   data:()=>({
-    groups,docs,money,qty,amount,dateOf,partner,actionLabels,lineTotal,
+    groups,docs,money,qty,amount,dateOf,partner,actionLabels,lineTotal,sumRows,
     tabs:[['home','工作台','Grid'],['tasks','待办','Checked'],['new','开单','CirclePlus'],['me','我的','User']],
     username:'',password:'',showPassword:false,token:sessionStorage.getItem('jxc.mobile') || '',
     user:null, route:{view:'home'}, trail:[], rows:[], queue:[], detail:null, opts:{}, f:{}, filters:{},
@@ -10,6 +12,14 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
+    saleBatchGroups(){
+      const products = new Map()
+      for(const m of this.detail?.batch_moves || []){
+        if(!products.has(m.pid)) products.set(m.pid,{...m,batches:[]})
+        products.get(m.pid).batches.push(m)
+      }
+      return [...products.values()]
+    },
     d(){return docs[this.route.key] || {}},
     title(){
       return ({home:'进销存',tasks:'我的待办',me:'我的',new:'新建单据',list:this.d.label,
@@ -51,7 +61,7 @@ const app = createApp({
       })
     },
     visibleRows(){return this.results.slice(0,this.limit).map(r=>({r,text:rowText(this.d,r),status:stateOf(this.d,r)}))},
-    total(){return amount({...this.f,total:(this.f.items || []).reduce((n,x)=>n+lineTotal(x),0)})},
+    total(){try {return amount({...this.f,total:sumRows(this.f.items || [])})} catch {return NaN}},
     head(){return this.detail?.head || {}},
     state(){return stateOf(this.d,this.head)},
     actions(){
@@ -124,12 +134,12 @@ const app = createApp({
           cache:'no-store',signal:controller.signal})
         data=await res.json()
       } catch {
-        if (method!=='GET' && !['login','logout'].includes(path)) this.uncertain=true
+        if (method!=='GET' && !['login','logout','changepassword'].includes(path)) this.uncertain=true
         throw new Error(this.uncertain?'未收到提交结果，请先查询原单或流水，避免重复提交。':'连接失败，请检查网络后重试')
       } finally {clearTimeout(timeout)}
       if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
       if (!res.ok) {
-        if(res.status>=500 && method!=='GET' && !['login','logout'].includes(path))this.uncertain=true
+        if(res.status>=500 && method!=='GET' && !['login','logout','changepassword'].includes(path))this.uncertain=true
         const error=new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
         if(res.status===409)error.duplicate=res.headers.get('X-JXC-Duplicate')
         throw error
@@ -144,6 +154,16 @@ const app = createApp({
         this.password='';this.showPassword=false;this.token=token;sessionStorage.setItem('jxc.mobile',token)
         await this.load()
       }catch(e){this.error=e.message}finally{this.busy=false}
+    },
+    async changePassword(event){
+      if (this.busy) return
+      const form=event.currentTarget, values=new FormData(form)
+      if(values.get('next')!==values.get('confirm')) {this.flash('两次新密码不一致');return}
+      this.busy=true
+      try{
+        await this.api('changepassword','POST',{old:values.get('old'),new:values.get('next')})
+        form.reset();this.clear();this.flash('密码已修改，请重新登录')
+      }catch(e){this.flash(e.message)}finally{this.busy=false}
     },
     async logout(){
       this.busy=true
@@ -216,6 +236,7 @@ const app = createApp({
             plan_num:'',dept:'',keyman:user.realname||user.username,receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
             way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
           }
+          if (d.funds && this.f.amount !== '') this.f.amount=jxcAmount.fmt(jxcAmount.check(this.f.amount))
           if(user.production?.[key]?.scope==='department' && opts.departments?.length===1)
             this.f.dept=key==='prod_out'?opts.departments[0].id:opts.departments[0].name
           if(route.edit){
@@ -307,8 +328,10 @@ const app = createApp({
       if(this.modal.pick==='partners')f.partner=p.name
       else{
         if(f.items.some(r=>r.pid===p.id) && this.d.type!=='bill')return this.flash('已添加此商品，请直接修改数量')
+        let price
+        try { price=jxcAmount.fmt(jxcAmount.check(p.price)) } catch(e) {return this.flash(e.message)}
         f.items.push({pid:p.id,pname:p.name,pcode:p.code,spec:p.spec,unit:p.unit,available:p.available,
-          qty:this.d.key==='check'?'':1,price:p.price || 0,discont:100,batchno:'',memo:''})
+          qty:this.d.key==='check'?'':1,price,discont:100,batchno:'',memo:''})
       }
       this.close()
       this.$nextTick(()=>this.$refs.add?.scrollIntoView({block:'nearest'}))

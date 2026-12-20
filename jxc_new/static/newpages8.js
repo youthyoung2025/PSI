@@ -1,3 +1,5 @@
+/* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
+/* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 批次8: 查询分析器/锁定系统/帮助手册 + 银行查询BQ ================= */
 
 /* 银行收付款查询页(复用BQ引擎) */
@@ -51,7 +53,8 @@ function lockSystem() {
   document.body.appendChild(ov);
   $('lock_pass').focus();
   function tryUnlock() {
-    api('/api/login', 'POST', { username: ME.username, password: $('lock_pass').value }).then(function() {
+    api('/api/login', 'POST', { username: ME.username, password: $('lock_pass').value }).then(async function(session) {
+      await fetch('/api/logout', { method: 'POST', headers: {Authorization: 'Bearer ' + session.token} });
       ov.remove();
     }).catch(function() {
       $('lock_err').textContent = '密码错误';
@@ -98,7 +101,7 @@ async function bankAccessPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">银行存取款</b> <button class="btn gray" onclick="nav(\'bankaccess\')">重置</button>' +
     ' <button class="btn gray" onclick="doExport(\'bank_bills\',\'银行流水账.xlsx\')">全部流水导出</button>';
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + a.balance + ')</option>'; }).join('');
+  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>类型</label><select id="ba_type"><option>银行存款</option><option>银行取款</option></select>' +
     '<label>日期</label><input id="b_date" type="date" value="' + new Date().toISOString().slice(0, 10) + '">' +
@@ -110,7 +113,7 @@ async function bankAccessPage(bar, grid) {
     '<div style="margin-top:14px"><b style="color:#2b528c">存取款记录</b></div><div id="ba_list"></div></div>';
   $('ba_go').onclick = function() {
     api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: $('ba_type').value,
-      account: $('b_account').value, amount: parseFloat($('b_amount').value || 0),
+      account: $('b_account').value, amount: pageDecimal('b_amount'),
       way: $('b_way').value, memo: $('b_memo').value })
     .then(function(r) { alert('已保存! 单号: ' + r.num); loadBA(); })
     .catch(function(e) { alert(e.message); });
@@ -125,7 +128,7 @@ async function bankAccessPage(bar, grid) {
     list.forEach(function(r) {
       h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
         '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.btype) + '</td>' +
-        '<td>' + esc(r.account) + '</td><td style="text-align:right">' + r.amount + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
+        '<td>' + esc(r.account) + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td>' + esc(r.way) + '</td><td>' + esc(r.operator) + '</td></tr>';
     });
     el.innerHTML = h + '</table>' + (list.length ? '' : '<div style="padding:10px;color:#888">暂无存取款记录</div>');
     el.querySelectorAll('button[data-del]').forEach(function(b) {

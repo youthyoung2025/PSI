@@ -1,0 +1,136 @@
+/* Desktop 2.8 — shared by the tab host and the individual business documents. */
+@media screen {
+  body:not([class*="theme-"]) {
+    --c-primary:#225cd6;--c-primary-dark:#1847b0;--accent-text:#154fbc;
+    --entry-ink:#1b2a40;--entry-label:#374b64;--entry-muted:#5b6d83;
+    --entry-soft:#f4f7fb;--entry-line:#e1e7f0;--entry-edge:#c4cfde;
+    --entry-money:#047359;--table-head:#edf2f8;
+    --nav-bg:#edf2f8;--active-bg:#e6efff;--hover-bg:#edf5ff;--row-bg:#f9fbfe;
+  }
+  body {
+    --el-border-radius-base:7px;
+    --ring:color-mix(in srgb,var(--accent-text) 17%,transparent);
+    --desk-font:"Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;
+    font-family:var(--desk-font);
+  }
+  body :is(button,input,select,textarea,.el-table,.el-button) {font-family:var(--desk-font)}
+  #topbar button,#menu .el-menu-item,#grid :is(.el-button,.el-input__wrapper,.el-select__wrapper),
+  #grid .el-pagination li,.vp-node,.entry-delete,.btn {transition:none!important}
+  :is(#grid,#topbar,#login,#tab-strip,#menu,#bar,.el-dialog) :is(button,[tabindex],select):focus-visible {
+    outline:2px solid var(--accent-text)!important;outline-offset:2px
+  }
+  #grid :is(.el-input__wrapper,.el-select__wrapper):focus-within,#login .frm input:focus {
+    box-shadow:inset 0 0 0 1px var(--accent-text),0 0 0 3px var(--ring)!important
+  }
+  #grid :is(.el-input__wrapper,.el-select__wrapper):focus-within input {outline:none}
+  #grid :is(button,.el-button):not(:disabled,.is-disabled):active,
+  #topbar button:active {box-shadow:inset 0 0 0 2px var(--ring)!important;transform:none}
+  /* Workspace chrome: a lighter tab rail and dark navigation, without blur. */
+  body:not([class*="theme-"]) #menu {
+    --nav-bg:#13263e;--nav-ink:#f1f6ff;--entry-label:#d1dff1;
+    --entry-line:#354b67;--entry-muted:#9db1cc;--accent-text:#98ccff;--active-bg:#243e60;
+  }
+  body #menu {overflow-anchor:none;scroll-padding-block:10px}
+  body #menu .el-sub-menu>.el-sub-menu__title {margin:2px 9px!important}
+  body #menu .el-sub-menu .el-menu-item.item {border-radius:7px!important;margin-inline:9px!important;font-size:14px!important}
+  body #menu .el-sub-menu .el-menu-item.item:is(.is-active,.act)::before {border-radius:2px}
+  body:not([class*="theme-"]) #menu .el-sub-menu .el-menu-item.item:is(.is-active,.act) {background:#2463df!important}
+  body #topbar #app-logo,#login-logo {border-radius:9px}
+  body #topbar #verTag {padding:3px 6px;border-radius:5px;background:var(--entry-soft);font-variant-numeric:tabular-nums}
+  #topbar .menu-finder {border-radius:9px;gap:9px}
+  .menu-finder kbd {flex:none;font:12px "Segoe UI",sans-serif;padding:1px 6px;border-radius:4px;color:var(--entry-muted);
+    border:1px solid var(--entry-line);background:var(--c-white)}
+  #menu-results [role=option] {font-size:14px;line-height:1.5}
+  #tab-strip #tabs {padding:5px 8px 0!important;gap:3px}
+  #tab-strip #tabs .jxc-tab {border-radius:8px 8px 0 0;border-right:none;box-shadow:none}
+  #tab-strip #tabs .jxc-tab[aria-current=true] {box-shadow:inset 0 -3px var(--c-primary);color:var(--accent-text)}
+  #tab-strip #tabs [data-tab-go] {font-size:14px;padding-inline:12px 9px!important}
+  #tab-strip #tabs [data-tab-close] {width:21px;height:21px}
+  #tab-strip #tabs button:focus-visible,#menu [tabindex]:focus-visible {outline-offset:-2px}
+  /* Toolbar priority is carried by the title, primary action and active filter. */
+  #grid :is(.list-head h2,.vb-toolbar strong,.vcrud-title) {display:flex;align-items:center;gap:9px;font-size:19px}
+  #grid :is(.list-head h2,.vb-toolbar strong,.vcrud-title)::before {
+    content:"";display:block;flex:none;width:4px;height:18px;border-radius:3px;background:var(--c-primary)
+  }
+  #grid .list-head .list-count,.entry-subtitle small {
+    color:var(--entry-label);background:var(--entry-soft);border-radius:6px;padding:3px 8px;
+    font-weight:500;font-size:13px;line-height:18px
+  }
+  #grid :is(.list-tools,.filter-actions,.entry-actions) .el-button {
+    border-radius:7px;font-weight:500;font-size:14px;min-height:33px
+  }
+  #grid :is(.list-tools,.entry-actions) .el-button[aria-label] {font-size:16px}
+  #grid :is(.list-tools,.entry-actions) .el-button.is-disabled {
+    color:var(--entry-muted)!important;background:var(--entry-soft)!important;
+    border:1px solid var(--entry-line)!important;box-shadow:none!important
+  }
+  #grid :is(.list-tools,.entry-actions,.list-filters) .el-button:not(.is-disabled):hover {
+    border-color:currentColor
+  }
+  #grid :is(.entry-actions,.list-tools,.list-filters) .el-button--primary:not(.is-disabled) {
+    border-color:transparent;color:white;font-weight:600
+  }
+  #grid .list-filters .el-input__inner,#grid .list-filters .el-select__wrapper {font-size:14px}
+  #grid .vp-tree {background:color-mix(in srgb,var(--entry-soft) 60%,var(--c-white))}
+  #grid .vp-tree-head {font-size:14px;color:var(--entry-ink)}
+  #grid .vp-node {font-size:14px;border-radius:6px}
+  #grid .vp-node.on {color:var(--accent-text);background:var(--active-bg)}
+  /* Row states remain distinct from stock warnings and locked documents. */
+  #grid :is(.vp-table,.vcrud-table,.vb-table) .el-table .cell {
+    font-size:14px;font-variant-numeric:tabular-nums;line-height:23px
+  }
+  #grid :is(.vp-table,.vcrud-table,.vb-table) .el-table th .cell,
+  #grid #be_items th {font-size:13px;font-weight:600}
+  #grid :is(.vp-table,.vcrud-table,.vb-table) .el-table th.el-table__cell,
+  #grid #be_items thead th {background:var(--table-head)!important}
+  #grid .el-table .el-table__body tr.el-table__row--striped:not(.row-low,.current-row,:hover) td.el-table__cell {
+    background:var(--row-bg)!important
+  }
+  #grid .el-table .el-table__body tr.current-row td.el-table__cell,
+  #grid .vb-table .el-table tbody tr:focus-within td.el-table__cell,
+  #grid #be_items tr:focus-within td {background:var(--active-bg)!important}
+  #grid .el-table tbody tr.current-row td:first-child .cell {font-weight:700;color:var(--accent-text)}
+  #grid .el-table .el-table__body tr.current-row td.el-table__cell:first-child,
+  #grid .vb-table tr:focus-within td:first-child {box-shadow:inset 3px 0 var(--c-primary)!important}
+  #grid .el-table .el-table__footer-wrapper .el-table__footer td.el-table__cell {
+    background:var(--active-bg)!important;border-top:1px solid var(--entry-edge)
+  }
+  #grid .el-table .el-table__footer-wrapper td.is-right .cell {color:var(--accent-text);font-size:15px}
+  #grid .vp-table .state-label {padding:0 7px;border-radius:6px}
+  #grid .vp-table .state-label::before {content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+  #grid .el-pagination .el-pagination__goto {font-size:0}
+  #grid .el-pagination .el-pagination__goto::before {content:"前往";font-size:13px}
+  #grid .el-pagination .el-pagination__classifier:empty::after {content:"页"}
+  #grid .el-pagination :is(.el-pager li,button) {border-radius:6px;font-weight:500;font-variant-numeric:tabular-nums}
+  #grid .el-pagination .el-pager li:not(.is-active):hover {background:var(--active-bg)}
+  body:is(.theme-dark,.theme-glass-dark) #grid .el-table .el-table__body tr.current-row td.el-table__cell {background:#29415c!important}
+  body:is(.theme-dark,.theme-glass-dark) #grid .el-switch__label.is-active {color:var(--accent-text)}
+  body.theme-dark {--c-primary:#306acb}
+  /* Bill entry: emphasize the active line and keep all decimal digits visible. */
+  #grid .vb-head {background:color-mix(in srgb,var(--entry-soft) 55%,var(--c-white))}
+  #grid .vb-form .el-form-item__label {font-size:14px;color:var(--entry-label)}
+  #grid .vb-form .el-form-item:focus-within .el-form-item__label {color:var(--accent-text);font-weight:600}
+  #grid .vb-table input,#grid .vb-foot input,#grid #be_items input {border-radius:6px!important}
+  #grid .vb-table input[type=number]:focus,#grid .vb-foot input[type=number]:focus,
+  #grid #be_items input:focus {box-shadow:0 0 0 2px var(--ring)!important}
+  #grid .vb-table .is-right b,#grid .vb-sum b:last-child {color:var(--entry-money)}
+  #grid :is(.vb-foot,.entry-total) {background:var(--entry-soft);border-top-color:var(--entry-edge)}
+  #grid .vb-balance {color:var(--entry-ink);font-size:14px}
+  #grid .vb-balance .entry-money {font-size:21px;letter-spacing:0}
+  @media (max-width:1050px) {
+    #grid :is(.list-tools,.filter-actions,.entry-actions) .el-button {font-size:13px}
+    #grid .vb-form .el-form-item__label {font-size:13px}
+    #grid .vp-table .el-table .cell {padding-inline:8px}
+    .menu-finder kbd {display:none}
+  }
+  @media (max-width:800px) {
+    #grid .list-head .list-tools {margin-left:0;flex-wrap:wrap}
+    #grid .list-filters {gap:8px}
+    #grid .list-filters .filter-key {max-width:100%}
+    #grid .vp-tree {width:116px}
+    #grid .vp-node {font-size:13px;padding-inline:5px}
+    #grid .el-pagination {flex-wrap:wrap}
+    #topbar .menu-finder:focus-within {position:absolute;left:5px;right:5px;width:auto;z-index:1;background:var(--c-white)}
+    #menu-results {max-width:100%}
+  }
+}

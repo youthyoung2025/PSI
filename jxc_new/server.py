@@ -1,27 +1,45 @@
 # -*- coding: utf-8 -*-
+# Modified in PSI 2.8.0-local (2026-12-16). See CHANGELOG.md.
+# Modified in PSI 2.7.3-local (2026-12-16). See CHANGELOG.md.
 """易特进销存克隆 — 服务端 (FastAPI + SQLite + Excel导出)
 局域网多用户: uvicorn 监听 0.0.0.0:8899, 任何电脑浏览器访问 http://服务器IP:8899
 """
-import sqlite3, os, time, threading, json, string, random
+import sqlite3, os, time, threading, json
+import credential_store as credentials
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import secrets
 import math
 from collections import Counter, defaultdict
+from copy import deepcopy
 from contextlib import closing
 from datetime import datetime, date, timedelta
 from decimal import Decimal
+from functools import wraps
 from io import BytesIO
 from urllib.parse import quote
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from asset_cache import AssetCacheMiddleware
 from pydantic import BaseModel
-import openpyxl
 import dbcompat
+from admission import Admission
+from capacity import detect, plan
+import native_core
+import fast_sheet
+from posting import PostingService, local_writer
+from snapshot_cache import SnapshotCache
 import redisx as RX
 import migrations
 import trade_ledger
+import transfer_cost
+from quantities import qadd, qsum
+import amounts as bill_amount
+from precision_input import Number, validate_json, excel_cell
+import inventory_reports
+import profit_reports
 import mobile_access
 import production_access as access
 import production_plan as plans
@@ -40,48 +58,83 @@ DB_LOCK = threading.RLock() if os.environ.get('JXC_DB_LOCK', '1') != '0' else _N
 def db():
     return dbcompat.get_db()
 
+
+def _begin_snapshot(c):
+    # 一张看板或报表只读同一时点的数据，不阻塞其他事务提交。
+    c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' if c._is_pg else 'BEGIN')
+
 # ==================== 持久化令牌(支持多worker/重启保持) ====================
 TOKEN_TTL_HOURS = 24 * 7
 
 def _ensure_auth_tokens():
-    with DB_LOCK:
-        cc = db()
+    with DB_LOCK, closing(db()) as cc:
         cc.execute('CREATE TABLE IF NOT EXISTS auth_tokens(token TEXT PRIMARY KEY, username TEXT, realname TEXT, is_admin INTEGER DEFAULT 0, perms TEXT, created_at TEXT, expires_at TEXT)')
-        try:
-            cc.execute('DELETE FROM auth_tokens WHERE expires_at < ?', (datetime.now().strftime('%Y-%m-%d %H:%M:%S'),))
-        except Exception:
-            pass
-        cc.commit(); cc.close()
+        cc.execute("DELETE FROM auth_tokens WHERE token NOT LIKE 'sha256:%' OR expires_at < ?", (datetime.now().strftime('%Y-%m-%d %H:%M:%S'),))
+        cc.execute('CREATE INDEX IF NOT EXISTS idx_auth_tokens_account ON auth_tokens(username)')
+        cc.commit()
 
-def _token_put(token, username, realname, is_admin, perms):
+
+def _token_put(token, username, realname, is_admin, perms, *, verified=None, replacement=None):
     now = datetime.now()
-    exp = (now + __import__('datetime').timedelta(hours=TOKEN_TTL_HOURS)).strftime('%Y-%m-%d %H:%M:%S')
-    with DB_LOCK:
-        c0 = db()
-        c0.execute('DELETE FROM auth_tokens WHERE token=?', (token,))
-        c0.execute('INSERT INTO auth_tokens(token,username,realname,is_admin,perms,created_at,expires_at) VALUES(?,?,?,?,?,?,?)',
-                   (token, username, realname, 1 if is_admin else 0, json.dumps(perms or {}, ensure_ascii=False), now.strftime('%Y-%m-%d %H:%M:%S'), exp))
-        c0.commit(); c0.close()
+    exp = now + timedelta(hours=TOKEN_TTL_HOURS)
+    with DB_LOCK, closing(db()) as conn:
+        # Do the expensive verification outside the lock, then rule out a concurrent password reset.
+        if verified is not None:
+            current = _locked_row(conn, 'SELECT password FROM users WHERE id=? AND username=? AND stop=0',
+                                  (verified['id'], username))
+            if not current or current['password'] != verified['password']:
+                raise HTTPException(400, '账号已变更，请重新登录')
+            if replacement:
+                conn.execute('UPDATE users SET password=? WHERE id=?', (replacement, verified['id']))
+        conn.execute('INSERT INTO auth_tokens(token,username,realname,is_admin,perms,created_at,expires_at) VALUES(?,?,?,?,?,?,?)',
+                     (credentials.token_key(token), username, realname, 1 if is_admin else 0,
+                      json.dumps(perms or {}, ensure_ascii=False), now.strftime('%Y-%m-%d %H:%M:%S'), exp.strftime('%Y-%m-%d %H:%M:%S')))
+        if verified is not None:
+            # 登录会话和审计记录必须同时提交。内部任务的临时令牌不记作人工登录。
+            conn.execute('INSERT INTO system_log(username,action,detail) VALUES(?,?,?)', (username, '登录', 'IP登录'))
+        conn.commit()
+
 
 def _token_get(token):
-    if not token: return None
-    c0 = db()
+    if not token:
+        return None
+    with closing(db()) as conn:
+        row = conn.execute(
+            'SELECT u.username,u.realname,u.is_admin,u.perms FROM auth_tokens t JOIN users u ON u.username=t.username '
+            'WHERE t.token=? AND t.expires_at>=? AND u.stop=0',
+            (credentials.token_key(token), datetime.now().strftime('%Y-%m-%d %H:%M:%S'))).fetchone()
+        return _configure_account(conn, row) if row else None
+
+
+def _configure_account(conn, row):
+    user = dict(row)
     try:
-        r = c0.execute('SELECT * FROM auth_tokens WHERE token=?', (token,)).fetchone()
-        if not r: return None
-        if r['expires_at'] and r['expires_at'] < datetime.now().strftime('%Y-%m-%d %H:%M:%S'):
+        user['perms'] = json.loads(user.get('perms') or '{}')
+        if not isinstance(user['perms'], dict):
             return None
-        perms = {}
-        try: perms = json.loads(r['perms'] or '{}')
-        except Exception: pass
-        return {'username': r['username'], 'realname': r['realname'], 'is_admin': r['is_admin'], 'perms': perms}
-    finally:
-        try: c0.close()
-        except Exception: pass
+        user['rights'] = mobile_access.rights(user['is_admin'], user['perms'])
+        access.configure(conn, user)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return user
+
+
+def _web_account(username):
+    with closing(db()) as c:
+        row = c.execute('SELECT username,realname,is_admin,perms FROM users WHERE username=? AND stop=0',
+                        (username,)).fetchone()
+        if not row:
+            raise HTTPException(401, '账号已停用，请重新登录')
+        account = _configure_account(c, row)
+        if not account:
+            raise HTTPException(403, '权限配置有误，请联系管理员')
+        return account
+
 
 def _token_del(token):
-    with DB_LOCK:
-        c0 = db(); c0.execute('DELETE FROM auth_tokens WHERE token=?', (token,)); c0.commit(); c0.close()
+    with DB_LOCK, closing(db()) as conn:
+        conn.execute('DELETE FROM auth_tokens WHERE token=?', (credentials.token_key(token),))
+        conn.commit()
 
 
 def init_db():
@@ -135,8 +188,12 @@ def init_db():
             direction INTEGER, operator TEXT);
         ''')
         # 默认数据
-        if not c.execute('SELECT 1 FROM users').fetchone():
-            c.execute("INSERT INTO users(username,password,realname,is_admin) VALUES('admin','admin','系统管理员',1)")
+        try:
+            credentials.upgrade_accounts(c)
+        except Exception:
+            c.rollback()
+            c.close()
+            raise
         if not c.execute('SELECT 1 FROM warehouses').fetchone():
             c.execute("INSERT INTO warehouses(name) VALUES('总仓库')")
         if not c.execute('SELECT 1 FROM categories').fetchone():
@@ -144,9 +201,13 @@ def init_db():
                 c.execute('INSERT INTO categories(name) VALUES(?)', (nm,))
         c.commit(); c.close()
 
-init_db()
 
-app = FastAPI(title='进销存克隆 v2.3')
+app = FastAPI(title='JXC 进销存系统', version='2.9.1')
+
+@app.exception_handler(bill_amount.AmountError)
+async def _amount_error(request, exc):
+    return JSONResponse({'detail': str(exc)}, status_code=422)
+
 
 @app.get('/api/engine')
 def engine_info(token: str = ''):
@@ -154,30 +215,31 @@ def engine_info(token: str = ''):
 
 @app.post('/api/logout')
 def api_logout(token: str = ''):
-    _token_del(token or _ctx_token.get())
+    _token_del(_ctx_token.get() or token)
     return {'ok': 1}
+app.add_middleware(AssetCacheMiddleware, directory=STATIC, minimum_size=1400, compresslevel=4)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
-_ensure_auth_tokens()
 
 import contextvars
 _ctx_token = contextvars.ContextVar('ctx_token', default='')
+_ctx_user = contextvars.ContextVar('ctx_user', default=None)
 _ctx_web_user = contextvars.ContextVar('ctx_web_user', default=None)
-_ctx_account = contextvars.ContextVar('ctx_account', default=None)
 
-@app.middleware('http')
 async def _ratelimit_mw(request, call_next):
     path = request.url.path
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics'):
         ip = request.client.host if request.client else 'x'
-        if not RX.rate_hit('jxc:rl:qps:' + ip, int(os.environ.get('JXC_QPS_LIMIT', '600')), 60):
+        if RX.available() and not await run_in_threadpool(RX.rate_hit, 'jxc:rl:qps:' + ip, int(os.environ.get('JXC_QPS_LIMIT', '600')), 60):
             from fastapi.responses import JSONResponse
             return JSONResponse({'detail': '请求过于频繁, 请稍后再试'}, status_code=429)
     return await call_next(request)
 
 import time as _time_mod, uuid as _uuid
-@app.middleware('http')
 async def _access_log_mw(request, call_next):
     t0 = _time_mod.time()
+    if os.getenv('JXC_LOCAL_MODE') == '1' and request.url.path.startswith('/api/') and request.url.path != '/api/health':
+        import local_maintenance
+        local_maintenance.touch()
     rid = _uuid.uuid4().hex[:12]
     try:
         resp = await call_next(request)
@@ -187,11 +249,14 @@ async def _access_log_mw(request, call_next):
     ms = (_time_mod.time() - t0) * 1000
     STATS['requests'] += 1; STATS['total_ms'] += ms
     # 写操作清空结果缓存(保证报表/看板即时性)
-    if request.method in ('POST', 'PUT', 'DELETE') and request.url.path.startswith('/api/'):
-        RX.cache_clear()
+    if (RX.available() and request.method in ('POST', 'PUT', 'DELETE', 'PATCH') and resp.status_code < 400
+            and request.url.path.startswith('/api/') and request.url.path not in ('/api/login', '/api/logout', '/api/userprefs')):
+        await run_in_threadpool(RX.cache_clear)
     if resp.status_code >= 400: STATS['errors'] += 1
     if ms > 1000: STATS['slow'] += 1
-    if request.url.path.startswith('/api/'):
+    if (request.url.path.startswith('/api/') and
+            (resp.status_code >= 400 or ms > 1000 or request.method not in ('GET', 'HEAD') or
+             os.environ.get('JXC_LOG_READS', '0' if os.getenv('JXC_LOCAL_MODE') == '1' else '1') != '0')):
         import json as _j, sys as _sys
         _sys.stderr.write(_j.dumps({'ts': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'rid': rid,
             'method': request.method, 'path': request.url.path, 'status': resp.status_code, 'ms': round(ms, 1)}, ensure_ascii=False) + '\n')
@@ -216,25 +281,25 @@ async def _token_mw(request, call_next):
     if not tok2:
         tok2 = request.query_params.get('token', '')
     _ctx_token.set(tok2)
+    _ctx_user.set(None)
     _ctx_web_user.set(None)
-    _ctx_account.set(None)
     path = request.url.path
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
-        u = _token_get(tok)
+        u = await run_in_threadpool(_token_get, tok)
         if not u:
-            from fastapi.responses import JSONResponse
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
-        from fastapi.responses import JSONResponse
+        # The JOIN already loaded current permissions. Reuse only within this request.
         try:
-            account = _web_account(u['username'])
-        except HTTPException as exc:
-            return JSONResponse({'detail': exc.detail}, status_code=exc.status_code)
-        _ctx_account.set(account)
-        is_admin = account['is_admin']
-        perms = account['perms']
+            await validate_json(request)
+        except bill_amount.AmountError as exc:
+            return JSONResponse({'detail': str(exc)}, status_code=400)
+        _ctx_user.set(u)
+        is_admin = u.get('is_admin')
+        perms = u.get('perms') or {}
         if tok.startswith('mw.'):
             try:
+                account = u
                 payload = {}
                 if request.method == 'POST' and (path in mobile_access.TYPED_POSTS or path.startswith('/api/approve/')):
                     payload = await request.json()
@@ -256,24 +321,33 @@ async def _token_mw(request, call_next):
             for prefix, module in PERM_ROUTES:
                 if path.startswith(prefix):
                     if perms.get(module) is False:
-                        from fastapi.responses import JSONResponse
                         return JSONResponse({'detail': '没有该模块权限: ' + module}, status_code=403)
                     break
     return await _web_response(request, call_next)
 
 async def _web_response(request, call_next):
-    response = await call_next(request)
+    # 只穿过一次 Starlette HTTP 边界。保留鉴权、请求日志、限流和路由的原顺序。
+    async def limited(req):
+        return await _ratelimit_mw(req, call_next)
+    response = await _access_log_mw(request, limited)
+    path = request.url.path
+    if path.startswith('/static/') and response.status_code in (200, 304) and path.endswith(('.js', '.css')):
+        if path.startswith('/static/dist/'):
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        else:
+            response.headers['Cache-Control'] = 'public, max-age=86400' if request.query_params.get('v') else 'no-cache'
+        return response
     response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     return response
 
 def auth(token: str):
-    if _ctx_account.get():
-        return _ctx_account.get()
-    u = _token_get(token or _ctx_token.get())
+    # Prefer the account bound by middleware. In-process task calls supply their own token.
+    u = _ctx_web_user.get() or _ctx_user.get() or _token_get(token or _ctx_token.get())
     if not u:
         raise HTTPException(401, '未登录或登录超时')
-    return _web_account(u['username'])
+    return u
+
 
 _NUMBER_TABLES = {
     'XS': 'sale_orders', 'CT': 'sale_orders', 'CG': 'purchase_orders', 'XT': 'purchase_orders',
@@ -347,15 +421,25 @@ def _next_production_num(c, prefix):
     c.execute('UPDATE production_sequences SET last_seq=? WHERE series=?', (seq, series))
     return num
 
-def stock_add(cur, pid, wid, qty, price, direction):
-    """direction: +1 入库, -1 出库"""
-    row = cur.execute('SELECT qty,price FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
-    if row:
-        cur.execute('UPDATE stock SET qty=qty+?, price=? WHERE pid=? AND wid=?',
-                    (qty * direction, price, pid, wid))
-    else:
-        cur.execute('INSERT INTO stock(pid,wid,qty,price) VALUES(?,?,?,?)',
-                    (pid, wid, qty * direction, price))
+def stock_add(c, pid, wid, qty, price, direction, *, tracked=False):
+    """持有行锁到业务事务提交。首次入库时其他事务可能同时建行。"""
+    if not math.isfinite(qty) or qty < 0 or direction not in (-1, 1):
+        raise HTTPException(400, '库存增减数量或方向无效')
+    sql = 'SELECT qty FROM stock WHERE pid=? AND wid=?'
+    row = _locked_row(c, sql, (pid, wid))
+    if row is None and direction > 0:
+        created = c.execute('INSERT INTO stock(pid,wid,qty,price) VALUES(?,?,?,?) ON CONFLICT(pid,wid) DO NOTHING',
+                            (pid, wid, qty, price))
+        if created.rowcount:
+            return
+        row = _locked_row(c, sql, (pid, wid))
+    if not row or (direction < 0 and row['qty'] < qty):
+        raise HTTPException(400, '库存不足 (商品ID %s)' % pid)
+    # 购销行独立维护成本总额。未提供估值的旧业务按新数量和原单价重算。
+    invalidate = '' if tracked else ',cost_amount=NULL'
+    c.execute('UPDATE stock SET qty=?,price=?' + invalidate + ' WHERE pid=? AND wid=?',
+              (qadd(row['qty'], qty * direction), price, pid, wid))
+
 
 # ---------- 登录 ----------
 class LoginReq(BaseModel):
@@ -368,20 +452,20 @@ def login(req: LoginReq, request: Request = None):
     rl_key = 'jxc:rl:login:%s:%s' % (ip, req.username)
     if not RX.rate_hit(rl_key, int(os.environ.get('JXC_LOGIN_LIMIT', '5')), 900):
         raise HTTPException(429, '登录失败次数过多, 请15分钟后再试')
-    c = db()
-    row = c.execute('SELECT * FROM users WHERE username=? AND password=? AND stop=0',
-                    (req.username, req.password)).fetchone()
-    c.close()
-    if not row:
+    with closing(db()) as conn:
+        row = conn.execute('SELECT * FROM users WHERE username=? AND stop=0', (req.username,)).fetchone()
+    valid, replacement = credentials.verify(req.username, row['password'] if row else None, req.password)
+    if not valid:
         raise HTTPException(400, '用户名或密码错误')
-    token = ('mw.' + secrets.token_urlsafe(24) if request and request.headers.get('X-JXC-Client') == 'mobile-web'
-             else ''.join(random.choice(string.ascii_letters + string.digits) for _ in range(24)))
-    perms = {}
-    try: perms = json.loads(row['perms'] or '{}')
-    except Exception: pass
-    _slog(row['username'], '登录', 'IP登录')
+    token = ('mw.' if request and request.headers.get('X-JXC-Client') == 'mobile-web' else '') + secrets.token_urlsafe(32)
+    try:
+        perms = json.loads(row['perms'] or '{}')
+        if not isinstance(perms, dict):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(403, '权限配置有误，请联系管理员')
+    _token_put(token, row['username'], row['realname'], row['is_admin'], perms, verified=row, replacement=replacement)
     RX.rate_reset(rl_key)
-    _token_put(token, row['username'], row['realname'], row['is_admin'], perms)
     return {'token': token, 'username': row['username'], 'realname': row['realname'], 'is_admin': row['is_admin'], 'perms': perms}
 
 # ---------- 通用 CRUD 基类 ----------
@@ -419,44 +503,111 @@ def _check_unique(cur, table, col, val, exclude_id=None):
 class ProductReq(BaseModel):
     code: str; name: str; pym: str = ''; barcode: str = ''; cas: str = ''; sort: str = ''; spec: str = ''
     color: str = ''; brand: str = ''; unit: str = ''; position: str = ''
-    price_in: float = 0; price_maxin: float = 0; price_sale: float = 0
-    price_sale2: float = 0; price_sale3: float = 0; price_sale4: float = 0
-    price_min: float = 0; price_member: float = 0
-    lowqty: float = 0; maxqty: float = 0; safeqty: float = 0
+    price_in: Number = 0; price_maxin: Number = 0; price_sale: Number = 0
+    price_sale2: Number = 0; price_sale3: Number = 0; price_sale4: Number = 0
+    price_min: Number = 0; price_member: Number = 0
+    lowqty: Number = 0; maxqty: Number = 0; safeqty: Number = 0
     supplier: str = ''; stop: int = 0; sortcode: str = ''; discont_yn: int = 0
-    init_wid: int = 0; init_qty: float = 0; init_price: float = 0
+    init_wid: int = 0; init_qty: Number = 0; init_price: Number = 0
     memo: str = ''; memo2: str = ''; memo3: str = ''; memo4: str = ''; memo5: str = ''; memo6: str = ''
 
-@app.get('/api/products')
-def products_list(kw: str = '', token: str = ''):
-    c = db()
-    sql = "SELECT * FROM products WHERE 1=1"
-    args = []
+_PRODUCT_ORDER = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, "
+                  "CAST(COALESCE(NULLIF(sortcode,''),'0') AS INTEGER), id")
+
+
+_snapshots = SnapshotCache()
+_snapshots.MAX_BYTES = plan(os.environ, detect()).cache_mib * 1024 * 1024
+_public_rows = frozenset(('/api/stock', '/api/stock2', '/api/products', '/api/sale',
+                          '/api/report/profit', '/api/report/inventory_summary',
+                          '/api/report/sales_summary', '/api/report/product_rank'))
+
+
+def _rows_api(path):
+    """Only share identity-independent JSON after live login and permission checks."""
+    def register(fn):
+        @wraps(fn)
+        def http(*args, **kwargs):
+            def render():
+                value = fn(*args, **kwargs)
+                return value if isinstance(value, Response) else JSONResponse(value)
+
+            # Direct calls keep their original return types. Desktop pagination,
+            # stock lists and summary reports may share committed snapshots.
+            if path in ('/api/products', '/api/sale') and not (kwargs.get('for_bill') or kwargs.get('page')):
+                return fn(*args, **kwargs)
+            allowed = path in _public_rows or (path == '/api/report2/{rtype}' and
+                                               kwargs.get('rtype') in ('shoufacun', 'inout_summary'))
+            if (not allowed or dbcompat._PG or args or not _ctx_user.get() or _ctx_web_user.get()
+                    or os.getenv('JXC_SNAPSHOT_REUSE', '1') != '1' or os.getenv('JXC_SQLITE_REUSE') != '1'
+                    or any(isinstance(v, str) and len(v) > 256 for v in kwargs.values())):
+                return render()
+            auth(kwargs.get('token', ''))
+            key = (path, date.today(), tuple(sorted((k, v) for k, v in kwargs.items() if k != 'token')))
+            body = _snapshots.get(key, lambda: render().body)
+            return Response(body, media_type='application/json')
+
+        app.get(path)(http)
+        return fn
+    return register
+
+
+@_rows_api('/api/products')
+def products_list(kw: str = '', token: str = '', for_bill: bool = False, category: str = '',
+                  page: int = 0, page_size: int = 50, order_by: str = '', descending: bool = False):
+    """旧接口默认返回完整列表。开单只读选品字段，产品资料页按需查询。"""
+    if page < 0 or (page and not 1 <= page_size <= 500) or order_by not in ('', 'name', 'code'):
+        raise HTTPException(400, '无效的分页或排序参数')
+    columns = 'id,code,name,pym,barcode,spec,unit,price_in,price_sale' if for_bill else '*'
+    base, args = ' FROM products WHERE 1=1', []
     if kw:
-        p = '%' + kw + '%'
-        sql += " AND (LOWER(code) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?) OR LOWER(pym) LIKE LOWER(?) OR LOWER(barcode) LIKE LOWER(?) OR LOWER(spec) LIKE LOWER(?))"
-        args = [p, p, p, p, p]
-    sql += (" ORDER BY CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, "
-            "CAST(COALESCE(NULLIF(sortcode,''),'0') AS INTEGER), id")
-    rows = [dict(r) for r in c.execute(sql, args)]
-    c.close()
-    return rows
+        base += " AND (LOWER(code) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?) OR LOWER(pym) LIKE LOWER(?) OR LOWER(barcode) LIKE LOWER(?) OR LOWER(spec) LIKE LOWER(?))"
+        args += ['%' + kw + '%'] * 5
+    if category:
+        base += ' AND sort=?'
+        args.append(category)
+    order = (order_by + (' DESC' if descending else ' ASC') + ',id') if order_by else _PRODUCT_ORDER
+    with closing(db()) as c:
+        if c._is_pg and not order_by:
+            # SQLite 允许编码以字母开头，PostgreSQL 只转换前导数字，防止旧编码导致整页失败。
+            order = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, "
+                     "COALESCE(CAST(substring(left(trim(sortcode),32) FROM '^[+-]{0,1}[0-9]+') AS NUMERIC),0),id")
+        sql = 'SELECT ' + columns + base + ' ORDER BY ' + order
+        if page:
+            # 总数与明细在同一快照中读取。删除最后一条后自动回退至有效页。
+            _begin_snapshot(c)
+            count = c.execute('SELECT count(*)' + base, args).fetchone()[0]
+            page = min(page, max(1, (count + page_size - 1) // page_size))
+            sql += ' LIMIT ? OFFSET ?'
+            args += [page_size, (page - 1) * page_size]
+        rows = [dict(r) for r in c.execute(sql, args)]
+    if page:
+        return JSONResponse({'rows': rows, 'total': count, 'page': page})
+    return JSONResponse(rows) if for_bill else rows
+
 
 @app.post('/api/products')
 def products_add(req: ProductReq, token: str = ''):
     auth(token)
     for _v, _label in [(req.code, '产品编号'), (req.name, '产品名称'), (req.pym, '拼音码'), (req.unit, '计量单位'), (req.sort, '产品类别')]:
         if not str(_v or '').strip(): raise HTTPException(400, _label + '必填')
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
         if _check_unique(c, 'products', 'code', req.code):
             c.close(); raise HTTPException(400, f'商品编码 {req.code} 已存在')
-        d = req.dict()
+        d = req.model_dump()
         init_wid, init_qty, init_price = d.pop('init_wid', 0), d.pop('init_qty', 0), d.pop('init_price', 0)
         _dyn_insert(c, 'products', d)
         pid = c.execute('SELECT last_insert_rowid()').fetchone()[0]
         if init_wid and init_qty:
-            stock_add(c.cursor(), pid, init_wid, init_qty, init_price or 0, +1)
+            _open_periods(c, date.today().isoformat())
+            if not math.isfinite(init_qty) or init_qty <= 0 or not math.isfinite(init_price) or init_price < 0 or not c.execute(
+                    'SELECT 1 FROM warehouses WHERE id=?', (init_wid,)).fetchone():
+                c.rollback()
+                c.close()
+                raise HTTPException(400, '请检查期初仓库、数量和单价')
+            bill, day = 'QC' + str(pid), date.today().isoformat()
+            stock_add(c, pid, init_wid, init_qty, init_price, +1, tracked=True)
+            cost_in(c.cursor(), c, pid, init_wid, init_qty, init_price, bill, day)
+            batch_in(c.cursor(), c, pid, init_wid, init_qty, init_price, bill, day, bill)
             c.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
                       ('QC' + str(pid), '期初库存', pid, init_wid, init_qty, init_price or 0, +1, '系统'))
         c.commit(); c.close()
@@ -471,7 +622,7 @@ def products_upd(pid: int, req: ProductReq, token: str = ''):
         c = db()
         if _check_unique(c, 'products', 'code', req.code, pid):
             c.close(); raise HTTPException(400, f'商品编码 {req.code} 已存在')
-        d2 = req.dict()
+        d2 = req.model_dump()
         for k2 in ('init_wid', 'init_qty', 'init_price'):
             d2.pop(k2, None)
         _dyn_update(c, 'products', d2, pid)
@@ -528,20 +679,21 @@ def wh_upd(wid: int, req: WHReq, token: str = ''):
 class PartnerReq(BaseModel):
     name: str; allname: str = ''; pym: str = ''; sort: str = ''; area: str = ''
     person: str = ''; phone: str = ''; fax: str = ''; mobile: str = ''; email: str = ''
-    web: str = ''; address: str = ''; money: float = 0; rank: str = ''; pricerank: str = ''
+    web: str = ''; address: str = ''; money: Number = 0; rank: str = ''; pricerank: str = ''
     bankname: str = ''; banknum: str = ''; taxnum: str = ''; paytype: str = ''
-    credit: float = 0; payday: str = ''; stmtmonth: str = ''; stop: int = 0
+    credit: Number = 0; payday: str = ''; stmtmonth: str = ''; stop: int = 0
     memo: str = ''; memo2: str = ''; memo3: str = ''; memo4: str = ''; memo5: str = ''; memo6: str = ''
 
 def partner_routes(table, prefix):
     @app.get(f'/api/{prefix}')
-    def _list(token: str = ''):
-        rows = make_crud(table)(token)
-        if table == 'customers':
-            u = auth(token)
-            if not u.get('is_admin'):
-                rows = _auth_filter_customers(u['username'], rows)
-        return rows
+    def _list(token: str = '', for_bill: bool = False):
+        u = auth(token)
+        fields = 'name,person,mobile' if for_bill else '*'
+        with closing(db()) as c:
+            rows = [dict(r) for r in c.execute(f'SELECT {fields} FROM {table} ORDER BY id')]
+        if table == 'customers' and not u.get('is_admin'):
+            rows = _auth_filter_customers(u['username'], rows)
+        return JSONResponse(rows) if for_bill else rows
     @app.post(f'/api/{prefix}')
     def _add(req: PartnerReq, token: str = ''):
         auth(token)
@@ -549,7 +701,7 @@ def partner_routes(table, prefix):
             c = db()
             if _check_unique(c, table, 'name', req.name):
                 c.close(); raise HTTPException(400, '名称已存在')
-            _dyn_insert(c, table, req.dict())
+            _dyn_insert(c, table, req.model_dump())
             c.commit(); c.close()
         return {'ok': 1}
     @app.put(f'/api/{prefix}/{{pid}}')
@@ -559,7 +711,7 @@ def partner_routes(table, prefix):
             c = db()
             if _check_unique(c, table, 'name', req.name, pid):
                 c.close(); raise HTTPException(400, '名称已存在')
-            _dyn_update(c, table, req.dict(), pid)
+            _dyn_update(c, table, req.model_dump(), pid)
             c.commit(); c.close()
         return {'ok': 1}
     @app.delete(f'/api/{prefix}/{{pid}}')
@@ -589,7 +741,7 @@ def stock_history(date: str = '', wid: int = 0, token: str = ''):
         rows = [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
     else:
         sql = """SELECT p.code,p.name,p.unit,p.spec,w.name AS warehouse,
-                        COALESCE(SUM(sm.qty*sm.direction),0) AS qty
+                        COALESCE(jxc_sum(sm.qty*sm.direction),0) AS qty
                  FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id
                  WHERE substr(COALESCE(sm.mdate,''),1,10) <= ?"""
         args = [d]
@@ -598,13 +750,20 @@ def stock_history(date: str = '', wid: int = 0, token: str = ''):
     c.close()
     return rows
 
-@app.get('/api/stock')
-def stock_list(token: str = '', kw: str = '', wid: int = 0):
+
+@_rows_api('/api/stock')
+def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = False):
     auth(token)
     c = db()
-    sql = '''SELECT s.pid, s.wid, p.code, p.name, p.spec, p.unit, w.name AS warehouse,
-             s.qty, s.price, s.qty*s.price AS total, p.price_in, p.price_sale
-             FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id WHERE 1=1'''
+    method = cost_method_get(c)
+    amount, join = transfer_cost.valuation_sql(method)
+    sql = f'''SELECT s.pid, s.wid, p.code, p.name, p.spec, p.unit, w.name AS warehouse,
+             s.qty, {transfer_cost.unit_sql(method, amount)} AS price,
+             CASE WHEN s.qty=0 THEN 0 ELSE {amount} END AS total, p.price_in, p.price_sale
+             FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id {join} WHERE 1=1'''
+    if for_bill:
+        sql = ('SELECT s.pid,s.wid,s.qty FROM stock s JOIN products p ON s.pid=p.id '
+               'JOIN warehouses w ON s.wid=w.id WHERE 1=1')
     args = []
     if kw:
         sql += ' AND (p.name LIKE ? OR p.code LIKE ? OR p.pym LIKE ?)'
@@ -614,106 +773,62 @@ def stock_list(token: str = '', kw: str = '', wid: int = 0):
         args.append(wid)
     rows = [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
     c.close()
-    return rows
+    return JSONResponse(rows) if for_bill else rows
 
 # ---------- 销售出库 ----------
 class SaleItem(BaseModel):
-    pid: int; qty: float; price: float; discont: float = 100; memo: str = ''; batchno: str = ''
+    pid: int; qty: Number; price: Number; discont: Number = 100; memo: str = ''; batchno: str = ''
 class SaleReq(BaseModel):
     mdate: str; customer: str; wid: int; keyman: str = ''; paytype: str = '现金'
-    paid: float = 0; memo: str = ''; items: list[SaleItem]
+    paid: Number = 0; memo: str = ''; items: list[SaleItem]
     custom_num: str = ''; pay_date: str = ''; invoice_type: str = '未开票'
     deal_type: str = '现结'; contact: str = ''; mobile: str = ''
-    pay_account: str = ''; freight: float = 0; misc_fee: float = 0; discount: float = 0
+    pay_account: str = ''; freight: Number = 0; misc_fee: Number = 0; discount: Number = 0
 
-@app.get('/api/sale')
-def sale_list(token: str = ''):
+@_rows_api('/api/sale')
+def sale_list(token: str = '', for_bill: bool = False):
     auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute(
-        "SELECT * FROM sale_orders WHERE num NOT LIKE 'CT%' ORDER BY makedate DESC, num DESC")]
-    c.close()
-    return rows
+    fields = 'num' if for_bill else '*'
+    with closing(db()) as c:
+        rows = [dict(r) for r in c.execute(
+            f"SELECT {fields} FROM sale_orders WHERE num NOT LIKE 'CT%' ORDER BY makedate DESC, num DESC")]
+    return JSONResponse(rows) if for_bill else rows
 
 @app.get('/api/sale/{num}')
 def sale_detail(num: str, token: str = ''):
     auth(token)
-    c = db()
-    head = c.execute("SELECT * FROM sale_orders WHERE num=? AND num NOT LIKE 'CT%'", (num,)).fetchone()
-    if not head: c.close(); raise HTTPException(404, '单据不存在')
-    items = [dict(r) for r in c.execute(
-        'SELECT si.*, p.unit FROM sale_items si LEFT JOIN products p ON si.pid=p.id WHERE si.num=? ORDER BY si.id', (num,))]
-    c.close()
-    return {'head': dict(head), 'items': items}
-
-def _add_bill(req, user, prefix, insert):
-    if not req.items:
-        raise HTTPException(400, '明细为空')
-    num = new_num(prefix)
-    with DB_LOCK, closing(db()) as c:
-        total = insert(c, req, user, num)
-        c.commit()
-    return {'num': num, 'total': total}
+    with closing(db()) as c:
+        head = c.execute("SELECT * FROM sale_orders WHERE num=? AND num NOT LIKE 'CT%'", (num,)).fetchone()
+        if not head:
+            raise HTTPException(404, '单据不存在')
+        items = [dict(r) for r in c.execute(
+            'SELECT si.*, p.unit FROM sale_items si LEFT JOIN products p ON si.pid=p.id WHERE si.num=? ORDER BY si.id', (num,))]
+        # 扣减流水按商品和实际批号汇总，不把自动扣减错误关联到同品多行中的某一行。
+        moves = [dict(r) for r in c.execute("""
+            SELECT m.pid,p.code AS pcode,p.name AS pname,p.unit,b.batchno,jxc_sum(m.qty) AS qty
+            FROM batch_moves m LEFT JOIN inv_batches b ON b.id=m.batch_id
+            LEFT JOIN products p ON p.id=m.pid WHERE m.billnum=?
+            GROUP BY m.pid,p.code,p.name,p.unit,b.batchno ORDER BY MIN(m.id)""", (num,))]
+    return {'head': dict(head), 'items': items, 'batch_moves': moves}
 
 
 @app.post('/api/sale')
 def sale_add(req: SaleReq, token: str = ''):
-    return _add_bill(req, auth(token), 'XS', _insert_sale)
+    return _posting.add(req, auth(token), 'XS', _insert_sale)
 
-
-def _insert_sale(c, req, user, num):
-    _open_periods(c, req.mdate)
-    _check_outgoing(c, req.wid, req.items)
-    total = 0
-    for it in req.items:
-        p = c.execute('SELECT price_sale FROM products WHERE id=?', (it.pid,)).fetchone()
-        if not p: raise HTTPException(400, f'商品 {it.pid} 不存在')
-        if not it.price:
-            t = c.execute('SELECT price FROM price_tiers WHERE pid=? AND min_qty<=? ORDER BY min_qty DESC LIMIT 1', (it.pid, it.qty)).fetchone()
-            it.price = (t['price'] if t else (p['price_sale'] or 0))
-        itotal = round(it.qty * it.price * it.discont / 100, 2)
-        total += itotal
-    # 信用额度校验
-    cust = c.execute('SELECT money, credit_limit FROM customers WHERE name=?', (req.customer,)).fetchone()
-    if cust:
-        mode = _setting_get(c, 'credit_mode', 'warn')
-        limit = cust['credit_limit'] or 0
-        payable_now = round(total + (req.freight or 0) + (req.misc_fee or 0) - (req.discount or 0), 2)
-        debt_after = round((cust['money'] or 0) + payable_now - (req.paid or 0), 2)
-        if mode != 'off' and limit > 0 and debt_after > limit:
-            msg = '客户[%s]信用超额: 额度 %.2f, 现应收 %.2f, 本单后应收 %.2f' % (req.customer, limit, cust['money'] or 0, debt_after)
-            if mode == 'block':
-                raise HTTPException(400, msg)
-    cur = c.cursor()
-    cur.execute('INSERT INTO sale_orders(num,mdate,customer,wid,keyman,total,paid,paytype,memo,operator,custom_num,pay_date,invoice_type,deal_type,contact,mobile,pay_account,freight,misc_fee,discount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (num, req.mdate, req.customer, req.wid, req.keyman, round(total,2), req.paid, req.paytype, req.memo, user['username'],
-                 req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount))
-    for it in req.items:
-        itotal = round(it.qty * it.price * it.discont / 100, 2)
-        _sale_line(c, num, req, it, itotal)
-        stock_add(cur, it.pid, req.wid, it.qty, it.price, -1)
-        cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                    (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username']))
-    # 回填商品编码名称
-    cur.execute('''UPDATE sale_items SET
-        pcode=(SELECT code FROM products WHERE id=sale_items.pid),
-        pname=(SELECT name FROM products WHERE id=sale_items.pid)
-        WHERE num=?''', (num,))
-    cur.execute('UPDATE customers SET money=money+? WHERE name=?', (_payable(total, req.freight, req.misc_fee, req.discount) - req.paid, req.customer))
-    return round(total, 2)
 
 # ---------- 采购入库 ----------
 class PurchaseItem(BaseModel):
-    pid: int; qty: float; price: float; memo: str = ''; batchno: str = ''
+    pid: int; qty: Number; price: Number; memo: str = ''; batchno: str = ''
 class PurchaseReq(BaseModel):
     mdate: str; supplier: str; wid: int; keyman: str = ''; paytype: str = '现金'
-    paid: float = 0; memo: str = ''; items: list[PurchaseItem]
+    paid: Number = 0; memo: str = ''; items: list[PurchaseItem]
     custom_num: str = ''; pay_date: str = ''; invoice_type: str = '未开票'
     deal_type: str = '现结'; contact: str = ''; mobile: str = ''
-    pay_account: str = ''; freight: float = 0; misc_fee: float = 0; discount: float = 0
+    pay_account: str = ''; freight: Number = 0; misc_fee: Number = 0; discount: Number = 0
 
 @app.get('/api/purchase')
-def purchase_list(token: str = '', numfilter: str = '', kw: str = ''):
+def purchase_list(token: str = '', numfilter: str = '', kw: str = '', for_bill: bool = False):
     auth(token)
     c = db()
     sql = "SELECT * FROM purchase_orders WHERE num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
@@ -725,8 +840,12 @@ def purchase_list(token: str = '', numfilter: str = '', kw: str = ''):
     if kw:
         sql += ' AND (num LIKE ? OR supplier LIKE ? OR memo LIKE ?)'
         args += ['%' + kw + '%'] * 3
-    rows = [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)]
-    c.close()
+    if for_bill:
+        sql = sql.replace('SELECT * FROM', 'SELECT num FROM', 1)
+    with closing(c):
+        rows = [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)]
+    if for_bill:
+        return JSONResponse(rows)
     for row in rows:
         if numfilter == 'CT':
             row['total'] = -row['total']
@@ -754,32 +873,8 @@ def purchase_detail(num: str, token: str = ''):
 
 @app.post('/api/purchase')
 def purchase_add(req: PurchaseReq, token: str = ''):
-    return _add_bill(req, auth(token), 'CG', _insert_purchase)
+    return _posting.add(req, auth(token), 'CG', _insert_purchase)
 
-
-def _insert_purchase(c, req, user, num):
-    _open_periods(c, req.mdate)
-    total = 0
-    for it in req.items:
-        total += round(it.qty * it.price, 2)
-    cur = c.cursor()
-    cur.execute('INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator,custom_num,pay_date,invoice_type,deal_type,contact,mobile,pay_account,freight,misc_fee,discount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (num, req.mdate, req.supplier, req.wid, req.keyman, round(total,2), req.paid, req.paytype, req.memo, user['username'],
-                 req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount))
-    for it in req.items:
-        itotal = round(it.qty * it.price, 2)
-        _purchase_line(c, num, req, it, itotal)
-        cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                    (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username']))
-    cur.execute('''UPDATE purchase_items SET
-        pcode=(SELECT code FROM products WHERE id=purchase_items.pid),
-        pname=(SELECT name FROM products WHERE id=purchase_items.pid)
-        WHERE num=?''', (num,))
-    # 采购同步更新商品进价
-    for it in req.items:
-        cur.execute('UPDATE products SET price_in=? WHERE id=?', (it.price, it.pid))
-    cur.execute('UPDATE suppliers SET money=money+? WHERE name=?', (_payable(total, req.freight, req.misc_fee, req.discount) - req.paid, req.supplier))
-    return round(total, 2)
 
 # ---------- 单据删除(反审) ----------
 @app.delete('/api/sale/{num}')
@@ -790,13 +885,13 @@ def sale_del(num: str, token: str = ''):
         if _ctx_web_user.get():
             _check_pending_delete(head)
         _restore_order(c, 'sale', num)
-        items = c.execute('SELECT pid,qty,price,batchno FROM sale_items WHERE num=?', (num,)).fetchall()
+        items = c.execute('SELECT pid,qty,price,batchno,cost,cost_amount FROM sale_items WHERE num=?', (num,)).fetchall()
         _restore_sale(c, num, head['wid'], items)
         cur = c.cursor()
         for it in items:
-            stock_add(cur, it['pid'], head['wid'], it['qty'], it['price'], +1)  # 回冲
+            stock_add(c, it['pid'], head['wid'], it['qty'], it['price'], +1, tracked=True)  # 回冲
         cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-        cur.execute('UPDATE customers SET money=money-? WHERE name=?', (_payable(head['total'], head['freight'], head['misc_fee'], head['discount']) - head['paid'], head['customer']))
+        cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(_payable(head['total'], head['freight'], head['misc_fee'], head['discount']), -head['paid']), head['customer']))
         cur.execute('DELETE FROM sale_items WHERE num=?', (num,))
         cur.execute('DELETE FROM sale_orders WHERE num=?', (num,))
         c.commit(); c.close()
@@ -818,31 +913,63 @@ def purchase_del(num: str, token: str = ''):
         cur = c.cursor()
         _reverse_purchase(c, num, head['wid'], items)
         cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-        cur.execute('UPDATE suppliers SET money=money-? WHERE name=?', (_payable(head['total'], head['freight'], head['misc_fee'], head['discount']) - head['paid'], head['supplier']))
+        cur.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(_payable(head['total'], head['freight'], head['misc_fee'], head['discount']), -head['paid']), head['supplier']))
         cur.execute('DELETE FROM purchase_items WHERE num=?', (num,))
         cur.execute('DELETE FROM purchase_orders WHERE num=?', (num,))
         c.commit(); c.close()
     return {'ok': 1}
 
 # ---------- Excel 导出 ----------
-def excel_response(rows, filename):
-    if not rows:
-        raise HTTPException(400, '无数据')
-    wb = openpyxl.Workbook(); ws = wb.active; ws.title = '数据'
+_last_inventory_excel = None
+
+
+def _excel_key(rows, headers, filename):
+    # 只有两种库存汇总会到达这里。每次都先重新鉴权和查库。
+    # 分块编码，保留列序、行序、数字精度与类型，不保留业务对象。
+    digest = hashlib.sha256(json.dumps([headers, filename, len(rows)], ensure_ascii=False).encode())
+    for i in range(0, len(rows), 128):
+        digest.update(json.dumps(rows[i:i + 128], ensure_ascii=False, separators=(',', ':')).encode())
+    return digest.digest()
+
+
+def _excel_bytes(rows, headers):
+    body = fast_sheet.xlsx(native_core.library(), rows, headers)
+    if body is not None:
+        return body
+    import openpyxl
+    wb = openpyxl.Workbook(write_only=True); ws = wb.create_sheet(title='数据')
     cols = list(rows[0].keys())
-    ws.append(cols)
+    ws.append([excel_cell(ws, v) for v in (headers if headers is not None else cols)])
     for r in rows:
-        ws.append([r[c] for c in cols])
+        ws.append([excel_cell(ws, r[c]) for c in cols])
     buf = BytesIO()
     wb.save(buf)
-    return Response(buf.getvalue(), media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    return buf.getvalue()
+
+
+def excel_response(rows, filename, headers=None, *, inventory=False):
+    if not rows:
+        raise HTTPException(400, '无数据')
+    global _last_inventory_excel
+    key = None
+    if inventory and 100 <= len(rows) <= 20000 and os.getenv('JXC_XLSX_REUSE', '1') == '1':
+        key = _excel_key(rows, headers, filename)
+    previous = _last_inventory_excel
+    if key is not None and previous and previous[0] == key and time.monotonic() < previous[1]:
+        body = previous[2]
+    else:
+        body = _excel_bytes(rows, headers)
+        if key is not None and len(body) <= 1024 * 1024:
+            # 仅复用一个成品，保留 30 秒的命中窗口。请求头和下载响应始终单独构建。
+            _last_inventory_excel = (key, time.monotonic() + 30, body)
+    return Response(body, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(filename)})
 
 @app.get('/api/export/{table}')
 def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = '', d2: str = '', customer: str = '', partner: str = ''):
     auth(token)
     if table == 'products':
-        rows = products_list(token)
+        rows = products_list(kw=kw, token=token)
         fn = '商品资料.xlsx'
     elif table == 'stock':
         rows = stock_list(token, kw, wid)
@@ -890,7 +1017,7 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
     elif table == 'categories':
         rows = cat_list(token); fn = '商品分类.xlsx'
     elif table in ('misc_in', 'misc_out', 'baoyi', 'baosun'):
-        info = MISC_TYPES.get(table); rows = misc_list(table, token)
+        info = MISC_TYPES.get(table); rows = misc_list(table, token, d1, d2)
         fn = info[0] + '.xlsx'
     elif table == 'bank_bills':
         rows = bank_bills('', token); fn = '银行流水账.xlsx'
@@ -898,15 +1025,9 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
         rows = bank_accounts(token); fn = '银行账户.xlsx'
     elif table in BILL_REPORTS or table in MISC_REPORTS or table in ('diaobo', 'pandian', 'sale_out', 'inout_summary', 'shoufacun', 'jingying', 'matplan'):
         d = report2(table, token, d1, d2)
-        rows = d['rows']
-        new_rows = []
-        for r in rows:
-            nr = {}
-            for k2, col in zip(r.keys(), d['cols']):
-                nr[col] = r[k2]
-            new_rows.append(nr)
-        rows = new_rows
-        fn = d['title'] + '.xlsx'
+        # 中文列名只写入首行，避免为每条记录复制一份完整字典。
+        return excel_response(d['rows'], d['title'] + '.xlsx', headers=d['cols'],
+                              inventory=table in ('shoufacun', 'inout_summary'))
     else:
         raise HTTPException(400, '未知导出类型')
     return excel_response(rows, fn)
@@ -918,113 +1039,135 @@ class UserReq(BaseModel):
     username: str; password: str = ''; realname: str = ''
     is_admin: int = 0; stop: int = 0
 
+
+def _new_hash(password):
+    if not credentials.valid_new(password):
+        raise HTTPException(400, f'密码要求 {credentials.LENGTH_HINT}，首尾空白不计入最小长度')
+    return credentials.hash_password(password)
+
+
+def _account_admin(token):
+    if not auth(token).get('is_admin'):
+        raise HTTPException(403, '仅管理员可管理操作员')
+
+
 @app.get('/api/users')
 def users_list(token: str = ''):
-    auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute('SELECT id,username,realname,is_admin,stop,perms FROM users ORDER BY id')]
-    c.close()
-    return rows
+    _account_admin(token)
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute('SELECT id,username,realname,is_admin,stop,perms FROM users ORDER BY id')]
+
 
 @app.post('/api/users')
 def users_add(req: UserReq, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db()
-        if c.execute('SELECT 1 FROM users WHERE username=?', (req.username,)).fetchone():
-            c.close(); raise HTTPException(400, '用户名已存在')
-        if c.execute('SELECT 1 FROM productions WHERE operator=? LIMIT 1', (req.username,)).fetchone():
-            c.close(); raise HTTPException(409, '该账号已有历史生产单据，请使用其他用户名')
-        c.execute('INSERT INTO users(username,password,realname,is_admin,stop) VALUES(?,?,?,?,?)',
-                  (req.username, req.password or '123456', req.realname, req.is_admin, req.stop))
-        c.commit(); c.close()
+    _account_admin(token)
+    if not req.username.strip():
+        raise HTTPException(400, '用户名必填')
+    password = _new_hash(req.password)
+    with DB_LOCK, closing(db()) as c:
+        result = c.execute('INSERT INTO users(username,password,realname,is_admin,stop) VALUES(?,?,?,?,?) ON CONFLICT(username) DO NOTHING',
+                           (req.username.strip(), password, req.realname, int(bool(req.is_admin)), int(bool(req.stop))))
+        if result.rowcount == 0:
+            raise HTTPException(400, '用户名已存在')
+        c.commit()
     return {'ok': 1}
+
+
+def _protect_last_admin(c, old):
+    if old['is_admin'] and not old['stop']:
+        if not c.execute('SELECT 1 FROM users WHERE is_admin=1 AND stop=0 AND id<>?', (old['id'],)).fetchone():
+            raise HTTPException(400, '至少保留一个在用管理员')
+
+
+def _account_for_update(c, uid):
+    if c._is_pg:
+        c.execute('SELECT pg_advisory_xact_lock(72872,3)')
+    row = _locked_row(c, 'SELECT id,username,is_admin,stop FROM users WHERE id=?', (uid,))
+    if not row:
+        raise HTTPException(404, '操作员不存在')
+    return row
+
 
 @app.put('/api/users/{uid}')
 def users_upd(uid: int, req: UserReq, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db()
-        previous = c.execute('SELECT username FROM users WHERE id=?', (uid,)).fetchone()
-        if not previous or previous[0] != req.username:
-            c.close(); raise HTTPException(400, '操作员账号不能更改')
-        if req.stop or req.password:
-            c.execute('DELETE FROM auth_tokens WHERE username=?', (req.username,))
-        if req.password:
-            c.execute('UPDATE users SET username=?,password=?,realname=?,is_admin=?,stop=? WHERE id=?',
-                      (req.username, req.password, req.realname, req.is_admin, req.stop, uid))
-        else:
-            c.execute('UPDATE users SET username=?,realname=?,is_admin=?,stop=? WHERE id=?',
-                      (req.username, req.realname, req.is_admin, req.stop, uid))
-        c.commit(); c.close()
+    _account_admin(token)
+    name = req.username.strip()
+    if not name:
+        raise HTTPException(400, '用户名必填')
+    password = _new_hash(req.password) if req.password else None
+    with DB_LOCK, closing(db()) as c:
+        old = _account_for_update(c, uid)
+        if not req.is_admin or req.stop:
+            _protect_last_admin(c, old)
+        if name != old['username'] and c.execute('SELECT 1 FROM users WHERE username=?', (name,)).fetchone():
+            raise HTTPException(400, '用户名已存在')
+        c.execute('UPDATE users SET username=?,password=COALESCE(?,password),realname=?,is_admin=?,stop=? WHERE id=?',
+                  (name, password, req.realname, int(bool(req.is_admin)), int(bool(req.stop)), uid))
+        if password or name != old['username'] or req.stop or bool(req.is_admin) != bool(old['is_admin']):
+            c.execute('DELETE FROM auth_tokens WHERE username IN (?,?)', (old['username'], name))
+        c.commit()
     return {'ok': 1}
+
 
 @app.delete('/api/users/{uid}')
 def users_del(uid: int, token: str = ''):
-    user = auth(token)
-    if not user.get('is_admin'): raise HTTPException(400, '仅管理员可删除操作员')
-    with DB_LOCK:
-        c = db()
-        if c.execute('SELECT COUNT(*) FROM users').fetchone()[0] <= 1:
-            c.close(); raise HTTPException(400, '至少保留一个操作员')
-        if c.execute('SELECT 1 FROM productions WHERE operator IN (SELECT username FROM users WHERE id=?) LIMIT 1',
-                     (uid,)).fetchone():
-            c.close(); raise HTTPException(409, '该账号已有生产单据，请改为停用')
-        c.execute('DELETE FROM auth_tokens WHERE username IN (SELECT username FROM users WHERE id=?)', (uid,))
+    _account_admin(token)
+    with DB_LOCK, closing(db()) as c:
+        old = _account_for_update(c, uid)
+        _protect_last_admin(c, old)
+        c.execute('DELETE FROM auth_tokens WHERE username=?', (old['username'],))
         c.execute('DELETE FROM users WHERE id=?', (uid,))
-        c.commit(); c.close()
+        c.commit()
     return {'ok': 1}
+
 
 # ---------- 盘点单 ----------
 class CheckItem(BaseModel):
-    pid: int; qty: float
+    pid: int; qty: Number
 class CheckReq(BaseModel):
     mdate: str; wid: int; memo: str = ''; items: list[CheckItem]
+
+def _inventory(c, num, wid, day, user, pids):
+    from inventory_sync import Inventory
+    return Inventory(c, num, wid, day, user['username'], pids, cost_method_get(c),
+                     stock_add, cost_in, cost_out, batch_in, batch_out)
+
 
 @app.post('/api/check')
 def check_add(req: CheckReq, token: str = ''):
     user = auth(token)
-    if not req.items: raise HTTPException(400, '明细为空')
+    if not req.items:
+        raise HTTPException(400, '明细为空')
     if len({i.pid for i in req.items}) != len(req.items) or any(
             not math.isfinite(i.qty) or i.qty < 0 for i in req.items):
         raise HTTPException(400, '盘点物料不能重复，实盘数量不能为负数')
-    num = new_num('PD')
-    with DB_LOCK:
-        c = db()
-        try:
-            _open_periods(c, req.mdate)
-            cur = c.cursor()
-            cur.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (num, req.mdate, '库存盘点', req.wid, user['realname'], 0, 0, '-', req.memo, user['username']))
-            for it in sorted(req.items, key=lambda i: i.pid):
-                if not c.execute('SELECT 1 FROM products WHERE id=?', (it.pid,)).fetchone():
-                    raise HTTPException(400, '盘点商品不存在')
-                cur.execute('INSERT INTO stock(pid,wid,qty,price) VALUES(?,?,0,0) ON CONFLICT(pid,wid) DO NOTHING',
-                            (it.pid, req.wid))
-                row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (it.pid, req.wid))
-                old = row['qty'] if row else 0
-                diff = it.qty - old
-                if diff == 0: continue
-                cur.execute("INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo) SELECT ?,?,p.code,p.name,?,?,?,? FROM products p WHERE p.id=?",
-                    (num, it.pid, abs(diff), 0, abs(diff), '账面%s -> 实盘%s' % (old, it.qty), it.pid))
-                cur.execute('UPDATE stock SET qty=? WHERE pid=? AND wid=?', (it.qty, it.pid, req.wid))
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '库存盘点', it.pid, req.wid, abs(diff), 0, 1 if diff > 0 else -1, user['username']))
-            cur.execute("INSERT INTO misc_stock(num,mdate,btype,wid,reason,keyman,total,operator,audit) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (num, req.mdate, '盘点', req.wid, req.memo or '', user['realname'], 0, user['username'], '待审核'))
-            c.execute("INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) SELECT num,pid,pcode,pname,qty,price,total,memo FROM purchase_items WHERE num=?", (num,))
-            cur.execute("UPDATE purchase_items SET pcode=(SELECT code FROM products WHERE id=purchase_items.pid), pname=(SELECT name FROM products WHERE id=purchase_items.pid) WHERE num=?", (num,))
-            c.commit()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
+    with DB_LOCK, closing(db()) as c:
+        _open_periods(c, req.mdate)
+        num = _reserve_number(c, 'PD')
+        book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+        c.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (num, req.mdate, '库存盘点', req.wid, user['realname'], 0, 0, '-', req.memo, user['username']))
+        for it in req.items:
+            old = book.before[it.pid]['qty']
+            diff = qadd(bill_amount.check(it.qty), -old)
+            if not diff:
+                continue
+            unit, amount, batch = book.move(it.pid, diff, '库存盘点')
+            c.execute("INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo,batchno,cost_amount) "
+                      "SELECT ?,id,code,name,?,0,?,?,?,? FROM products WHERE id=?",
+                      (num, abs(diff), abs(diff), '账面%s -> 实盘%s' % (old, it.qty), batch, amount, it.pid))
+        c.execute("INSERT INTO misc_stock(num,mdate,btype,wid,reason,keyman,total,operator,audit) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (num, req.mdate, '盘点', req.wid, req.memo or '', user['realname'], 0, user['username'], '待审核'))
+        c.execute("INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) "
+                  "SELECT num,pid,pcode,pname,qty,price,total,memo FROM purchase_items WHERE num=?", (num,))
+        book.save()
+        c.commit()
     return {'num': num}
 
 # ---------- 调拨单 ----------
 class TransferItem(BaseModel):
-    pid: int; qty: float
+    pid: int; qty: Number
     memo: str = ''
 class TransferReq(BaseModel):
     mdate: str; wid_from: int; wid_to: int; memo: str = ''; items: list[TransferItem]
@@ -1035,40 +1178,15 @@ def transfer_add(req: TransferReq, token: str = ''):
     if req.wid_from == req.wid_to: raise HTTPException(400, '调出/调入仓库相同')
     if not req.items: raise HTTPException(400, '明细为空')
     num = new_num('DB')
-    with DB_LOCK:
-        c = db()
-        try:
-            _check_outgoing(c, req.wid_from, req.items)
-            cur = c.cursor()
-            for it in req.items:
-                row = cur.execute('SELECT qty FROM stock WHERE pid=? AND wid=?', (it.pid, req.wid_from)).fetchone()
-                if not row or row['qty'] < it.qty:
-                    raise HTTPException(400, '调出仓库库存不足 (商品ID %s)' % it.pid)
-                cur.execute('UPDATE stock SET qty=qty-? WHERE pid=? AND wid=?', (it.qty, it.pid, req.wid_from))
-                pr = cur.execute('SELECT price FROM stock WHERE pid=? AND wid=?', (it.pid, req.wid_from)).fetchone()
-                price = pr['price'] if pr and pr['price'] else 0
-                cur.execute('INSERT INTO stock(pid,wid,qty,price) VALUES(?,?,?,?) ON CONFLICT(pid,wid) DO UPDATE SET qty=stock.qty+?',
-                    (it.pid, req.wid_to, it.qty, price, it.qty))
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '库存调拨', it.pid, req.wid_from, it.qty, price, -1, user['username']))
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '库存调拨', it.pid, req.wid_to, it.qty, price, +1, user['username']))
-                cur.execute('INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) SELECT ?,?,p.code,p.name,?,?,?,? FROM products p WHERE p.id=?',
-                            (num, it.pid, it.qty, price, round(it.qty * price, 2), it.memo, it.pid))
-            tot_tr = sum(round((it.qty or 0) * ((c.execute('SELECT price FROM stock WHERE pid=? AND wid=?', (it.pid, req.wid_from)).fetchone() or {'price': 0})['price'] or 0), 2) for it in req.items)
-            cur.execute('INSERT INTO misc_stock(num,mdate,btype,wid,wid_from,wid_to,reason,keyman,total,operator,audit) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                        (num, req.mdate, '调拨', req.wid_from, req.wid_from, req.wid_to, '', getattr(req, 'keyman', '') or '', round(tot_tr, 2), user['username'], '待审核'))
-            c.commit()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
+    with DB_LOCK, closing(db()) as c:
+        _open_periods(c, req.mdate)
+        transfer_cost.post(c, num, req, cost_method_get(c), user['username'])
+        c.commit()
     return {'num': num}
 
 # ---------- 退货 ----------
 class ReturnItem(BaseModel):
-    pid: int; qty: float; price: float; memo: str = ''
+    pid: int; qty: Number; price: Number; memo: str = ''
 class ReturnReq(BaseModel):
     mdate: str; partner: str; wid: int; memo: str = ''; items: list[ReturnItem]
 
@@ -1076,67 +1194,47 @@ class ReturnReq(BaseModel):
 def sale_return(req: ReturnReq, token: str = ''):
     user = auth(token)
     _validate_return(req)
-    num = new_num('XT')
-    with DB_LOCK:
-        c = db()
-        try:
-            _open_periods(c, req.mdate)
-            cur = c.cursor()
-            total = 0
-            for it in req.items:
-                total += round(it.qty * it.price, 2)
-            cur.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (num, req.mdate, '销售退货:' + req.partner, req.wid, user['realname'], round(total,2), 0, '-', req.memo, user['username']))
-            for it in req.items:
-                cur.execute("INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo) SELECT ?,?,p.code,p.name,?,?,?,? FROM products p WHERE p.id=?",
-                    (num, it.pid, it.qty, it.price, round(it.qty*it.price,2), it.memo, it.pid))
-                if cur.rowcount != 1:
-                    raise HTTPException(400, '退货商品不存在')
-                stock_add(cur, it.pid, req.wid, it.qty, it.price, +1)
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '销售退货', it.pid, req.wid, it.qty, it.price, +1, user['username']))
-            cur.execute("UPDATE purchase_items SET pcode=(SELECT code FROM products WHERE id=purchase_items.pid), pname=(SELECT name FROM products WHERE id=purchase_items.pid) WHERE num=?", (num,))
-            cur.execute('UPDATE customers SET money=money-? WHERE name=?', (round(total, 2), req.partner))
-            c.commit()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
+    amounts = [bill_amount.line(bill_amount.check(i.qty), bill_amount.check(i.price)) for i in req.items]
+    total = bill_amount.money_sum(*amounts)
+    with DB_LOCK, closing(db()) as c:
+        _open_periods(c, req.mdate)
+        num = _reserve_number(c, 'XT')
+        book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+        c.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (num, req.mdate, '销售退货:' + req.partner, req.wid, user['realname'], total, 0, '-', req.memo, user['username']))
+        for it, amount in zip(req.items, amounts):
+            unit, cost, batch = book.move(it.pid, it.qty, '销售退货', it.price)
+            c.execute("INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo,batchno,cost_amount) "
+                      "SELECT ?,id,code,name,?,?,?,?,?,? FROM products WHERE id=?",
+                      (num, it.qty, it.price, amount, it.memo, batch, cost, it.pid))
+        c.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (total, req.partner))
+        book.save()
+        c.commit()
     return {'num': num}
 
 @app.post('/api/purchase_return')
 def purchase_return(req: ReturnReq, token: str = ''):
     user = auth(token)
     _validate_return(req)
-    num = new_num('CT')
-    with DB_LOCK:
-        c = db()
-        try:
-            _open_periods(c, req.mdate)
-            cur = c.cursor()
-            _check_outgoing(c, req.wid, req.items)
-            total = 0
-            for it in req.items:
-                total += round(it.qty * it.price, 2)
-            cur.execute("INSERT INTO sale_orders(num,mdate,customer,wid,keyman,total,paid,paytype,memo,operator) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (num, req.mdate, '采购退货:' + req.partner, req.wid, user['realname'], round(total,2), 0, '-', req.memo, user['username']))
-            for it in req.items:
-                cur.execute("INSERT INTO sale_items(num,pid,pcode,pname,qty,price,discont,total,memo) SELECT ?,?,p.code,p.name,?,?,100,?,? FROM products p WHERE p.id=?",
-                    (num, it.pid, it.qty, it.price, round(it.qty*it.price,2), it.memo, it.pid))
-                if cur.rowcount != 1:
-                    raise HTTPException(400, '退货商品不存在')
-                stock_add(cur, it.pid, req.wid, it.qty, it.price, -1)
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '采购退货', it.pid, req.wid, it.qty, it.price, -1, user['username']))
-            cur.execute("UPDATE sale_items SET pcode=(SELECT code FROM products WHERE id=sale_items.pid), pname=(SELECT name FROM products WHERE id=sale_items.pid) WHERE num=?", (num,))
-            cur.execute('UPDATE suppliers SET money=money-? WHERE name=?', (round(total, 2), req.partner))
-            c.commit()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
+    amounts = [bill_amount.line(bill_amount.check(i.qty), bill_amount.check(i.price)) for i in req.items]
+    total = bill_amount.money_sum(*amounts)
+    with DB_LOCK, closing(db()) as c:
+        _open_periods(c, req.mdate)
+        num = _reserve_number(c, 'CT')
+        book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+        _check_outgoing(c, req.wid, req.items)
+        c.execute("INSERT INTO sale_orders(num,mdate,customer,wid,keyman,total,paid,paytype,memo,operator) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (num, req.mdate, '采购退货:' + req.partner, req.wid, user['realname'], total, 0, '-', req.memo, user['username']))
+        for it, amount in zip(req.items, amounts):
+            unit, cost, batch = book.move(it.pid, -it.qty, '采购退货', it.price)
+            c.execute("INSERT INTO sale_items(num,pid,pcode,pname,qty,price,total,memo,discont,cost,cost_amount) "
+                      "SELECT ?,id,code,name,?,?,?,?,100,?,? FROM products WHERE id=?",
+                      (num, it.qty, it.price, amount, it.memo, unit, cost, it.pid))
+        c.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (total, req.partner))
+        book.save()
+        c.commit()
     return {'num': num}
 
 def _validate_return(req):
@@ -1149,18 +1247,19 @@ def _check_outgoing(c, wid, items):
         raise HTTPException(400, '明细为空')
     amounts = defaultdict(list)
     for it in items:
-        pid, qty = (int(it['pid']), float(it.get('qty') or 0)) if isinstance(it, dict) else (it.pid, it.qty)
+        pid, qty = (int(it['pid']), bill_amount.check(it.get('qty') or 0)) if isinstance(it, dict) else (it.pid, it.qty)
         if not math.isfinite(qty) or qty <= 0:
             raise HTTPException(400, '出库数量必须大于零')
         amounts[pid].append(qty)
     for pid, quantities in sorted(amounts.items()):
         row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (pid, wid))
-        if not row or not math.isfinite(row['qty']) or row['qty'] < math.fsum(quantities):
+        if not row or not math.isfinite(row['qty']) or row['qty'] < qsum(quantities):
             raise HTTPException(400, '库存不足 (商品ID %s)' % pid)
 
 
 @app.delete('/api/purchase_return/{num}')
 def purchase_return_del(num: str, token: str = ''):
+    from inventory_sync import reverse
     auth(token)
     if not num.startswith('CT'):
         raise HTTPException(400, '不是采购退货单')
@@ -1169,10 +1268,9 @@ def purchase_return_del(num: str, token: str = ''):
         if not head:
             raise HTTPException(404, '退货单不存在')
         _open_periods(c, head['mdate'])
-        for it in c.execute('SELECT pid,qty,price FROM sale_items WHERE num=?', (num,)):
-            stock_add(c.cursor(), it['pid'], head['wid'], it['qty'], it['price'], 1)
-        c.execute('UPDATE suppliers SET money=money+? WHERE name=?', (head['total'], head['customer'].removeprefix('采购退货:')))
-        c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
+        reverse(c, head, cost_method_get(c))
+        c.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?',
+                  (head['total'], head['customer'].removeprefix('采购退货:')))
         c.execute('DELETE FROM sale_items WHERE num=?', (num,))
         c.execute('DELETE FROM sale_orders WHERE num=?', (num,))
         c.commit()
@@ -1181,7 +1279,7 @@ def purchase_return_del(num: str, token: str = ''):
 
 # ---------- 收付款 ----------
 class PayReq(BaseModel):
-    mdate: str; partner: str; amount: float; way: str = '现金'; memo: str = ''
+    mdate: str; partner: str; amount: Number; way: str = '现金'; memo: str = ''
 
 @app.post('/api/payment')
 def payment_add(req: PayReq, token: str = ''):
@@ -1199,7 +1297,7 @@ def _partner_payment(req, user, btype):
     with DB_LOCK, closing(db()) as c:
         num = new_num(BANK_PREFIX[btype])
         _open_periods(c, req.mdate)
-        if not c.execute('UPDATE ' + table + ' SET money=money-? WHERE name=?', (req.amount, req.partner)).rowcount:
+        if not c.execute('UPDATE ' + table + ' SET money=jxc_sub(money,?) WHERE name=?', (req.amount, req.partner)).rowcount:
             raise HTTPException(400, '往来单位不存在')
         c.execute("INSERT INTO bank_bills(num,mdate,btype,account,partner,amount,way,memo,operator) VALUES(?,?,?,'',?,?,?,?,?)",
                   (num, req.mdate, btype, req.partner, req.amount, req.way, req.memo, user['username']))
@@ -1237,7 +1335,7 @@ def migrate(req: MigReq, token: str = ''):
             n = 0
             for row in cur.fetchall():
                 code = row[0] or ('SP%03d' % (n + 1))
-                vals = [code, row[1], row[2], row[3], row[4], float(row[5] or 0), float(row[6] or 0), float(row[7] or 0), row[8], 0, '']
+                vals = [code, row[1], row[2], row[3], row[4], bill_amount.check(row[5] or 0), bill_amount.check(row[6] or 0), bill_amount.check(row[7] or 0), row[8], 0, '']
                 n += upsert('products', 'code', ['code','name','pym','sort','spec','price_in','price_sale','price_min','supplier','stop','memo'], vals)
             stats['商品'] = n
         if 'customers' in req.what:
@@ -1245,7 +1343,7 @@ def migrate(req: MigReq, token: str = ''):
             n = 0
             for row in cur.fetchall():
                 if not row[0]: continue
-                vals = [row[0], row[1], row[2], row[3], row[4], row[5], float(row[6] or 0), 0, '']
+                vals = [row[0], row[1], row[2], row[3], row[4], row[5], bill_amount.check(row[6] or 0), 0, '']
                 n += upsert('customers', 'name', ['name','allname','person','phone','mobile','address','money','stop','memo'], vals)
             stats['客户'] = n
         if 'suppliers' in req.what:
@@ -1253,7 +1351,7 @@ def migrate(req: MigReq, token: str = ''):
             n = 0
             for row in cur.fetchall():
                 if not row[0]: continue
-                vals = [row[0], row[1], row[2], row[3], row[4], row[5], float(row[6] or 0), 0, '']
+                vals = [row[0], row[1], row[2], row[3], row[4], row[5], bill_amount.check(row[6] or 0), 0, '']
                 n += upsert('suppliers', 'name', ['name','allname','person','phone','mobile','address','money','stop','memo'], vals)
             stats['供应商'] = n
         dst.commit()
@@ -1337,7 +1435,6 @@ def _default_purchase_tpl():
             {'type': 'text', 'text': '备注: {memo}', 'x': 40, 'y': 510, 'size': 12, 'w': 500},
             {'type': 'text', 'text': '操作员:{operator}        供应商签名:______________', 'x': 40, 'y': 560, 'size': 12, 'w': 500}]}
 
-_ensure_print_templates()
 
 class TplReq(BaseModel):
     btype: str; name: str; layout: str; is_default: int = 0
@@ -1409,7 +1506,6 @@ def _ensure_phase3():
             c.execute("ALTER TABLE users ADD COLUMN perms TEXT DEFAULT '{}'")
         c.commit(); c.close()
 
-_ensure_phase3()
 
 class CompanyReq(BaseModel):
     name: str = ''; address: str = ''; phone: str = ''
@@ -1490,12 +1586,12 @@ def users_perms(uid: int, req: PermsReq, token: str = ''):
         c.commit()
     return {'ok': 1}
 
-@app.get('/api/report/sales_summary')
+@_rows_api('/api/report/sales_summary')
 def report_sales(token: str = '', d1: str = '', d2: str = ''):
     auth(token)
     c = db()
-    sql = """SELECT mdate, COUNT(*) AS bills, SUM(total) AS amount, SUM(paid) AS paid,
-             SUM(total+COALESCE(freight,0)+COALESCE(misc_fee,0)-COALESCE(discount,0)-paid) AS owe
+    sql = """SELECT mdate, COUNT(*) AS bills, jxc_sum(total) AS amount, jxc_sum(paid) AS paid,
+             jxc_sum(jxc_sub(jxc_sub(jxc_add(jxc_add(total,COALESCE(freight,0)),COALESCE(misc_fee,0)),COALESCE(discount,0)),paid)) AS owe
              FROM trade_sales WHERE 1=1"""
     args = []
     if d1: sql += ' AND mdate>=?'; args.append(d1)
@@ -1504,11 +1600,11 @@ def report_sales(token: str = '', d1: str = '', d2: str = ''):
     c.close()
     return rows
 
-@app.get('/api/report/product_rank')
+@_rows_api('/api/report/product_rank')
 def report_rank(token: str = '', d1: str = '', d2: str = ''):
     auth(token)
     c = db()
-    sql = "SELECT si.pcode, si.pname, SUM(si.qty) AS qty, SUM(si.total) AS amount FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num WHERE 1=1"
+    sql = "SELECT si.pcode, si.pname, jxc_sum(si.qty) AS qty, jxc_sum(si.total) AS amount FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num WHERE 1=1"
     args = []
     if d1: sql += ' AND so.mdate>=?'; args.append(d1)
     if d2: sql += ' AND so.mdate<=?'; args.append(d2)
@@ -1516,43 +1612,28 @@ def report_rank(token: str = '', d1: str = '', d2: str = ''):
     c.close()
     return rows
 
-@app.get('/api/report/profit')
+@_rows_api('/api/report/profit')
 def report_profit(token: str = '', d1: str = '', d2: str = ''):
     auth(token)
-    c = db()
-    sql = "SELECT so.mdate, si.pname, si.qty, si.price, si.total, COALESCE(p.price_in,0) AS price_in, si.qty*COALESCE(p.price_in,0) AS cost, si.total - si.qty*COALESCE(p.price_in,0) AS profit FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num LEFT JOIN products p ON si.pid=p.id WHERE 1=1"
-    args = []
-    if d1: sql += ' AND so.mdate>=?'; args.append(d1)
-    if d2: sql += ' AND so.mdate<=?'; args.append(d2)
-    rows = [dict(r) for r in c.execute(sql + ' ORDER BY so.mdate DESC', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        return profit_reports.detail(c, d1, d2)
 
-@app.get('/api/report/customer_account')
+
+@_rows_api('/api/report/customer_account')
 def report_customer(token: str = '', customer: str = ''):
     auth(token)
     with closing(db()) as c:
         rows, opening = trade_ledger.window(c, 'customer', customer)
         for r in rows:
             r['customer'] = r['partner']
-        s = trade_ledger.totals(rows, sum(opening.values()))
+        s = trade_ledger.totals(rows, bill_amount.money_sum(*opening.values()))
         return {'rows': rows, 'total': s['payable'], 'paid': s['paid'], 'owe': s['total_owed']}
 
-@app.get('/api/report/inventory_summary')
+@_rows_api('/api/report/inventory_summary')
 def report_inventory(token: str = ''):
     auth(token)
-    c = db()
-    sql = """SELECT p.code,p.name,p.sort,p.unit,COALESCE(SUM(s.qty),0) AS qty,
-             COALESCE(SUM(s.qty*s.price),0) AS amount,
-             COALESCE((SELECT SUM(i.qty) FROM trade_sale_items i JOIN trade_sales o ON i.num=o.num WHERE i.pid=p.id),0) AS sold,
-             COALESCE((SELECT SUM(i.qty) FROM purchase_items i JOIN trade_purchases o ON i.num=o.num WHERE i.pid=p.id),0)
-             - COALESCE((SELECT SUM(i.qty) FROM sale_items i JOIN trade_purchases o ON i.num=o.num
-                         WHERE i.pid=p.id AND o.num LIKE 'CT%'),0) AS bought
-             FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id ORDER BY p.code"""
-    rows = [dict(r) for r in c.execute(sql)]
-    c.close()
-    return rows
-
+    with closing(db()) as c:
+        return inventory_reports.summary(c, cost_method_get(c))
 
 
 # ==================== 第四阶段: 订单流/生产/MRP/改密码 ====================
@@ -1585,7 +1666,6 @@ def _ensure_phase4():
         ''')
         c.commit(); c.close()
 
-_ensure_phase4()
 
 # ---------- 修改自己的密码 ----------
 class PwdReq(BaseModel):
@@ -1593,21 +1673,27 @@ class PwdReq(BaseModel):
 
 @app.post('/api/changepassword')
 def changepassword(req: PwdReq, token: str = ''):
-    user = auth(token)
-    c = db()
-    row = c.execute('SELECT password FROM users WHERE username=?', (user['username'],)).fetchone()
-    if not row or row['password'] != req.old:
-        c.close(); raise HTTPException(400, '原密码错误')
-    if len(req.new) < 3:
-        c.close(); raise HTTPException(400, '新密码太短')
-    c.execute('UPDATE users SET password=? WHERE username=?', (req.new, user['username']))
-    c.execute('DELETE FROM auth_tokens WHERE username=? AND token<>?', (user['username'], _ctx_token.get()))
-    c.commit(); c.close()
+    username = auth(token)['username']
+    with closing(db()) as conn:
+        row = conn.execute('SELECT id,password FROM users WHERE username=? AND stop=0', (username,)).fetchone()
+    if not row or not credentials.verify(username, row['password'], req.old)[0]:
+        raise HTTPException(400, '原密码错误')
+    if req.old == req.new:
+        raise HTTPException(400, '新密码不能与原密码相同')
+    new_hash = _new_hash(req.new)
+    with DB_LOCK, closing(db()) as conn:
+        current = _locked_row(conn, 'SELECT password FROM users WHERE id=? AND username=? AND stop=0', (row['id'], username))
+        if not current or current['password'] != row['password']:
+            raise HTTPException(409, '账号已变更，请重新登录')
+        conn.execute('UPDATE users SET password=? WHERE id=?', (new_hash, row['id']))
+        conn.execute('DELETE FROM auth_tokens WHERE username=?', (username,))
+        conn.commit()
     return {'ok': 1}
+
 
 # ---------- 订单通用 ----------
 class POrderItem(BaseModel):
-    pid: int; qty: float; price: float
+    pid: int; qty: Number; price: Number
 class POrderReq(BaseModel):
     mdate: str; partner: str; wid: int; keyman: str = ''; memo: str = ''; items: list[POrderItem]
 
@@ -1619,15 +1705,13 @@ def _porder_add(table, itable, prefix, partner_col, req, user, status):
     with DB_LOCK:
         c = db()
         try:
-            total = 0
-            for it in req.items:
-                total += round(it.qty * it.price, 2)
+            total = bill_amount.money_sum(*(bill_amount.line(it.qty, it.price) for it in req.items))
             cur = c.cursor()
             cur.execute("INSERT INTO %s(num,mdate,%s,wid,keyman,total,memo,operator,status) VALUES(?,?,?,?,?,?,?,?,?)" % (table, partner_col),
-                        (num, req.mdate, req.partner, req.wid, req.keyman, round(total, 2), req.memo, user['username'], status))
+                        (num, req.mdate, req.partner, req.wid, req.keyman, total, req.memo, user['username'], status))
             for it in req.items:
                 cur.execute("INSERT INTO %s(num,pid,pcode,pname,qty,price,total) SELECT ?,?,p.code,p.name,?,?,? FROM products p WHERE p.id=?" % itable,
-                            (num, it.pid, it.qty, it.price, round(it.qty * it.price, 2), it.pid))
+                            (num, it.pid, it.qty, it.price, bill_amount.line(it.qty, it.price), it.pid))
                 if cur.rowcount != 1:
                     raise HTTPException(400, '订单商品不存在')
             cur.execute("UPDATE %s SET pcode=(SELECT code FROM products WHERE id=%s.pid), pname=(SELECT name FROM products WHERE id=%s.pid) WHERE num=?" % (itable, itable, itable), (num,))
@@ -1635,7 +1719,7 @@ def _porder_add(table, itable, prefix, partner_col, req, user, status):
         except Exception as e:
             c.rollback(); c.close(); raise HTTPException(400, str(e))
         c.close()
-    return {'num': num, 'total': round(total, 2)}
+    return {'num': num, 'total': total}
 
 def _porder_list(table, partner_col, token):
     auth(token)
@@ -1727,8 +1811,7 @@ def _convert_order(kind, req, user):
             raise HTTPException(409, '该订单已转单')
         items = [dict(i) for i in c.execute(
             f'SELECT pid,qty,price FROM {kind}_porder_items WHERE num=? ORDER BY id', (req.num,))]
-        if not items or not math.isclose(sum(round(i['qty'] * i['price'], 2) for i in items),
-                                          head['total'], abs_tol=0.001):
+        if not items or bill_amount.money_sum(*(bill_amount.line(i['qty'], i['price']) for i in items)) != head['total']:
             raise HTTPException(409, '订单明细不完整，请核对原单')
         data = dict(mdate=req.mdate, wid=head['wid'], keyman=head['keyman'] or '',
                     memo=f'由订单 {req.num} 转入 | 订单{req.num}', items=items)
@@ -1755,7 +1838,7 @@ def porder_sale_tobill(req: ToBillReq, token: str = ''):
 
 # ---------- BOM ----------
 class BomReq(BaseModel):
-    pid: int; mid: int; qty: float = 1
+    pid: int; mid: int; qty: Number = 1
 
 @app.get('/api/bom/{pid}')
 def bom_list(pid: int, token: str = ''):
@@ -1793,7 +1876,7 @@ def bom_del(bid: int, token: str = ''):
 
 # ---------- 生产入库/领料 ----------
 class ProdReq(BaseModel):
-    mdate: str; wid: int; pid: int; qty: float; memo: str = ''
+    mdate: str; wid: int; pid: int; qty: Number; memo: str = ''
     plan_num: str = ''
     dept: str = ''
     receiver: str = ''
@@ -1865,39 +1948,11 @@ def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '
 
 # ---------- MRP 运算 ----------
 def _mrp_rows(c, pid, qty):
-    # MRP: 成品需求 -> 按BOM展开材料需求 -> 对比库存 -> 缺料表
-    demands = []
-    if pid and qty:
-        demands.append({'pid': pid, 'qty': qty, 'src': '手动计划'})
-    else:
-        rows = c.execute("SELECT i.pid, SUM(i.qty) AS qty, i.num AS src FROM sale_porder_items i JOIN sale_porders o ON i.num=o.num WHERE o.status='待出库' GROUP BY i.pid, i.num")
-        for r in rows:
-            demands.append({'pid': r['pid'], 'qty': r['qty'], 'src': '销售订单 ' + r['src']})
-    result = {}
-    for d in demands:
-        bom = c.execute('SELECT mid, qty FROM boms WHERE pid=?', (d['pid'],)).fetchall()
-        if not bom:
-            result.setdefault(d['pid'], {'need': 0, 'src': []})
-            result[d['pid']]['need'] += d['qty']
-            result[d['pid']]['src'].append(d['src'] + '(无BOM,按成品计)')
-        else:
-            for b in bom:
-                result.setdefault(b['mid'], {'need': 0, 'src': []})
-                result[b['mid']]['need'] += b['qty'] * d['qty']
-                result[b['mid']]['src'].append(d['src'])
-    out = []
-    for mid, v in result.items():
-        p = c.execute('SELECT code, name, unit FROM products WHERE id=?', (mid,)).fetchone()
-        stock_row = c.execute('SELECT COALESCE(SUM(qty),0) AS q FROM stock WHERE pid=?', (mid,)).fetchone()
-        stock = stock_row['q']
-        out.append({'pid': mid, 'code': p['code'] if p else '', 'name': p['name'] if p else '',
-                    'unit': p['unit'] if p else '', 'need': v['need'], 'stock': stock,
-                    'short': max(0, v['need'] - stock), 'src': '; '.join(v['src'])[:120]})
-    out.sort(key=lambda x: -x['short'])
-    return out
+    return inventory_reports.requirements(c, pid, qty)
+
 
 @app.get('/api/mrp')
-def mrp_run(token: str = '', pid: int = 0, qty: float = 0):
+def mrp_run(token: str = '', pid: int = 0, qty: Number = 0):
     auth(token)
     c = db()
     out = _mrp_rows(c, pid, qty)
@@ -1914,10 +1969,9 @@ def _ensure_mrp_runs():
             makedate TEXT DEFAULT (datetime('now','localtime')))''')
         c.commit(); c.close()
 
-_ensure_mrp_runs()
 
 class MrpSaveReq(BaseModel):
-    pid: int = 0; qty: float = 0; note: str = ''
+    pid: int = 0; qty: Number = 0; note: str = ''
 
 @app.post('/api/mrp/run')
 def mrp_save(req: MrpSaveReq, token: str = ''):
@@ -1991,7 +2045,7 @@ def selftest(token: str = ''):
     else:
         checks.append({'item': '当前账号', 'ok': False, 'msg': '账号不存在'})
     c.close()
-    return {'checks': checks, 'version': 'v2.3', 'you_are_admin': bool(u.get('is_admin'))}
+    return {'checks': checks, 'version': 'v' + APP_VERSION, 'you_are_admin': bool(u.get('is_admin'))}
 
 
 # ==================== 批次1: 其它出入库/报损溢/银行账户体系 ====================
@@ -2017,22 +2071,19 @@ def _ensure_batch1():
             way TEXT DEFAULT '现金', memo TEXT DEFAULT '', operator TEXT,
             makedate TEXT DEFAULT (datetime('now','localtime')));
         ''')
-        try:
-            c.execute('SELECT memo FROM misc_stock_items LIMIT 1')
-        except Exception:
+        if 'memo' not in {r[1] for r in c.execute('PRAGMA table_info(misc_stock_items)')}:
             c.execute('ALTER TABLE misc_stock_items ADD COLUMN memo TEXT DEFAULT \'\'')
         if not c.execute('SELECT 1 FROM bank_accounts').fetchone():
             c.execute("INSERT INTO bank_accounts(name,balance) VALUES('现金账户',0)")
             c.execute("INSERT INTO bank_accounts(name,balance) VALUES('银行账户',0)")
         c.commit(); c.close()
 
-_ensure_batch1()
 
 MISC_TYPES = {'misc_in': ('其它入库', +1), 'misc_out': ('其它出库', -1),
               'baoyi': ('报溢', +1), 'baosun': ('报损', -1), 'scrt': ('生产退料', +1)}
 
 class MiscItem(BaseModel):
-    pid: int; qty: float; price: float = 0; memo: str = ''
+    pid: int; qty: Number; price: Number = 0; memo: str = ''
 class MiscReq(BaseModel):
     mdate: str; wid: int; reason: str = ''; keyman: str = ''; partner: str = ''; items: list[MiscItem]
     plan_num: Optional[str] = None
@@ -2080,118 +2131,172 @@ def misc_detail(btype: str, num: str, token: str = ''):
     c.close()
     return {'head': dict(head), 'items': items}
 
+def _assert_clear(c, num):
+    for table in ('stock_moves', 'inventory_reversals', 'batch_moves', 'cost_moves', 'inv_batches', 'cost_layers'):
+        if c.execute(f'SELECT 1 FROM {table} WHERE billnum=? LIMIT 1', (num,)).fetchone():
+            raise HTTPException(409, '待审核单据已有库存或成本记录，请核对原单')
+
+
+def _verify_posted(c, num, kind, wid, items, direction):
+    expected = Counter((kind, i['pid'], wid, i['qty'], direction) for i in items)
+    if not expected or expected != Counter(_receipt_moves(c, num)):
+        raise HTTPException(409, '原库存流水缺失或与明细不符，请核对原单')
+
+
+def _return_costs(c, plan):
+    # 同一计划多次领料时，按已过账的实际领用成本加权退回。
+    if not plan:
+        return {}
+    rows = c.execute("""
+        SELECT sm.pid,jxc_sum(sm.qty) AS qty,jxc_sum(jxc_mul(sm.qty,sm.price)) AS amount
+        FROM stock_moves sm WHERE sm.direction=-1 AND sm.btype='生产领料'
+        AND sm.billnum IN (SELECT num FROM productions WHERE plan_num=? AND ptype='生产领料'
+                           AND audit='已审核' AND stock_applied=1 AND inventory_tracked=1)
+        GROUP BY sm.pid""", (plan['num'],))
+    return {r['pid']: bill_amount.ratio(r['amount'], r['qty']) for r in rows if r['qty']}
+
+
+def _post_document(c, num, kind, wid, day, items, direction, user, plan=None):
+    _assert_clear(c, num)
+    if direction < 0:
+        _check_outgoing(c, wid, items)
+    book = _inventory(c, num, wid, day, user, (i['pid'] for i in items))
+    costs = _return_costs(c, plan) if kind == '生产退料' else {}
+    for item in items:
+        pid, qty = item['pid'], bill_amount.check(item['qty'])
+        price = bill_amount.check(item.get('price') or 0)
+        if qty <= 0 or price < 0:
+            raise HTTPException(400, '数量须大于零，单价不能为负数')
+        unit = costs.get(pid, price or None)
+        book.move(pid, direction * qty, kind, unit_cost=unit)
+    book.save()
+
+
+def _undo_document(c, head, kind, items, direction):
+    from inventory_sync import reverse_posting
+    num, wid = head['num'], head['wid']
+    _verify_posted(c, num, kind, wid, items, direction)
+    if direction > 0:
+        _check_outgoing(c, wid, items)
+    if head['inventory_tracked']:
+        reverse_posting(c, num, wid, cost_method_get(c))
+        return
+    # 旧版只记实存，不能用该路径撤销有成本或批次凭据的单据。
+    for table in ('inventory_reversals', 'batch_moves', 'cost_moves', 'inv_batches', 'cost_layers'):
+        if c.execute(f'SELECT 1 FROM {table} WHERE billnum=? LIMIT 1', (num,)).fetchone():
+            raise HTTPException(409, '旧单据存在额外成本或批次记录，请先核对')
+    for item in sorted(items, key=lambda i: i['pid']):
+        pid = item['pid']
+        row = _locked_row(c, 'SELECT qty,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid))
+        if not row or row['cost_amount'] is not None or item['qty'] <= 0:
+            raise HTTPException(409, '旧单缺少成本回冲记录，请先核对库存')
+        c.execute('UPDATE stock SET qty=? WHERE pid=? AND wid=?',
+                  (qadd(row['qty'], -direction * item['qty']), pid, wid))
+    c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
+
+
+def _misc_items(c, num):
+    return [dict(r) for r in c.execute('SELECT pid,qty,price FROM misc_stock_items WHERE num=? ORDER BY id', (num,))]
+
+
+def _save_misc(c, btype, num, req, user, head=None):
+    kind, direction = MISC_TYPES[btype]
+    pending = btype in ('misc_in', 'misc_out')
+    if head and pending and (head['audit'] or '已审核') != '待审核':
+        raise HTTPException(400, '已审核单据请先反审后再修改')
+    if head:
+        _open_periods(c, req.mdate, head['mdate'])
+    plan = None
+    if btype == 'scrt':
+        old_plan = (head['plan_num'] or '') if head else ''
+        plan_num = old_plan if req.plan_num is None else req.plan_num.strip()
+        if old_plan and old_plan != plan_num:
+            raise HTTPException(409, '已关联的退料单不能改换计划，请先撤销原退料')
+        plan = plans.lock(c, plan_num)
+    items = [it.model_dump() for it in req.items]
+    plans.validate(c, plan, kind, req.wid, items)
+    if any(i['price'] < 0 for i in items):
+        raise HTTPException(400, '单价不能为负数')
+    if head:
+        if head['stock_applied']:
+            if pending:
+                raise HTTPException(409, '待审单据已过账，请核对库存')
+            _undo_document(c, head, kind, _misc_items(c, num), direction)
+        else:
+            _assert_clear(c, num)
+        c.execute('DELETE FROM misc_stock_items WHERE num=?', (num,))
+    total = bill_amount.money_sum(*(bill_amount.line(i['qty'], i['price']) for i in items))
+    audit = '待审核' if pending else '已审核'
+    values = (req.mdate, req.wid, req.reason, req.keyman, total, req.partner or req.reason, audit,
+              int(not pending), int(not pending), plan['num'] if plan else '', num)
+    if head:
+        c.execute("UPDATE misc_stock SET mdate=?,wid=?,reason=?,keyman=?,total=?,partner=?,audit=?,"
+                  "stock_applied=?,inventory_tracked=?,plan_num=?,auditor='' WHERE num=?", values)
+    else:
+        c.execute('INSERT INTO misc_stock(mdate,wid,reason,keyman,total,partner,audit,stock_applied,'
+                  'inventory_tracked,plan_num,num,btype,operator) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                  (*values, kind, user['username']))
+    for it in req.items:
+        c.execute('INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) '
+                  'SELECT ?,?,p.code,p.name,?,?,?,? FROM products p WHERE p.id=?',
+                  (num, it.pid, it.qty, it.price, bill_amount.line(it.qty, it.price), it.memo, it.pid))
+    if not pending:
+        _post_document(c, num, kind, req.wid, req.mdate, items, direction, user, plan)
+    elif direction < 0:
+        _check_outgoing(c, req.wid, items)
+    plans.refresh(c, plan)
+    c.commit()
+    return {'ok': 1, 'num': num, 'total': total, 'audit': audit}
+
+
 @app.post('/api/misc/{btype}')
 def misc_add(btype: str, req: MiscReq, token: str = ''):
     user = auth(token)
-    info = MISC_TYPES.get(btype)
-    if not info: raise HTTPException(400, '未知类型')
-    bname, direction = info
-    if not req.items: raise HTTPException(400, '明细为空')
-    num = new_num({'misc_in': 'QTR', 'misc_out': 'QTC', 'baoyi': 'BY', 'baosun': 'BS', 'wailiao': 'WL', 'watui': 'WT', 'wairu': 'WR', 'scrt': 'TL'}[btype])
-    pending = btype in ('misc_in', 'misc_out')
-    audit = '待审核' if pending else '已审核'
-    applied = 0 if pending else 1
-    with DB_LOCK:
-        c = db()
-        try:
-            plan = None
-            if btype == 'scrt':
-                plan = plans.lock(c, req.plan_num)
-                plans.validate(c, plan, bname, req.wid, [dict(pid=i.pid, qty=i.qty) for i in req.items])
-            cur = c.cursor()
-            for it in req.items:
-                if direction < 0:
-                    row = cur.execute('SELECT qty FROM stock WHERE pid=? AND wid=?', (it.pid, req.wid)).fetchone()
-                    if not row or row['qty'] < it.qty:
-                        raise HTTPException(400, '库存不足 (商品ID %s)' % it.pid)
-            total = 0
-            for it in req.items:
-                total += round(it.qty * it.price, 2)
-            cur.execute('INSERT INTO misc_stock(num,mdate,btype,wid,reason,keyman,total,operator,partner,audit,stock_applied) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                        (num, req.mdate, bname, req.wid, req.reason, req.keyman, round(total, 2), user['username'], req.reason, audit, applied))
-            for it in req.items:
-                cur.execute('INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) SELECT ?,?,p.code,p.name,?,?,?,? FROM products p WHERE p.id=?',
-                            (num, it.pid, it.qty, it.price, round(it.qty * it.price, 2), it.memo, it.pid))
-                if not pending:
-                    stock_add(cur, it.pid, req.wid, it.qty, it.price, direction)
-                    cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                                (num, bname, it.pid, req.wid, it.qty, it.price, direction, user['username']))
-            cur.execute('UPDATE misc_stock_items SET pcode=(SELECT code FROM products WHERE id=misc_stock_items.pid), pname=(SELECT name FROM products WHERE id=misc_stock_items.pid) WHERE num=?', (num,))
-            if plan:
-                c.execute('UPDATE misc_stock SET plan_num=? WHERE num=?', (plan['num'], num))
-                plans.refresh(c, plan)
-            c.commit()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
-    return {'num': num, 'total': round(total, 2), 'audit': audit}
+    if btype not in MISC_TYPES:
+        raise HTTPException(400, '未知类型')
+    prefixes = {'misc_in': 'QTR', 'misc_out': 'QTC', 'baoyi': 'BY', 'baosun': 'BS', 'scrt': 'TL', **MISC_PREFIX}
+    with DB_LOCK, closing(db()) as c:
+        _open_periods(c, req.mdate)
+        return _save_misc(c, btype, _reserve_number(c, prefixes[btype]), req, user)
 
 @app.put('/api/misc/{btype}/{num}')
 def misc_upd(btype: str, num: str, req: MiscReq, token: str = ''):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
-    bname, direction = info
-    if not req.items: raise HTTPException(400, '明细为空')
-    with DB_LOCK:
-        c = db(); cur = c.cursor()
+    with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
-            c.close(); raise HTTPException(404, '单据不存在')
-        old_audit = head['audit'] or '已审核'
-        old_applied = int(head['stock_applied'] or 0) == 1
-        if btype in ('misc_in', 'misc_out') and old_audit == '已审核':
-            c.close(); raise HTTPException(400, '已审核单据请先反审后再修改')
-        old_wid = int(head['wid'])
-        old_items = [dict(r) for r in c.execute('SELECT pid,qty,price FROM misc_stock_items WHERE num=?', (num,))]
-        try:
-            if btype == 'scrt':
-                plan_num = head['plan_num'] if req.plan_num is None else req.plan_num.strip()
-                if head['plan_num'] and plan_num != head['plan_num']:
-                    raise HTTPException(409, '已关联的退料单不能改换计划，请先撤销原退料')
-                plan = plans.lock(c, plan_num)
-                plans.validate(c, plan, bname, req.wid, [dict(pid=i.pid, qty=i.qty) for i in req.items])
-                if old_applied:
-                    _check_outgoing(c, old_wid, old_items)
-            # 只有已实际影响库存的旧单才回冲
-            if old_applied:
-                for it in old_items:
-                    stock_add(cur, int(it['pid']), old_wid, float(it['qty']), float(it.get('price') or 0), -direction)
-            if direction < 0 and not (btype == 'misc_in'):
-                for it in req.items:
-                    row = c.execute('SELECT qty FROM stock WHERE pid=? AND wid=?', (int(it.pid), int(req.wid))).fetchone()
-                    have = float(row['qty']) if row else 0
-                    if have < float(it.qty):
-                        pm = c.execute('SELECT name FROM products WHERE id=?', (int(it.pid),)).fetchone()
-                        raise HTTPException(400, '库存不足: ' + (pm['name'] if pm else str(it.pid)) + ' (现有 ' + str(have) + ', 需 ' + str(it.qty) + ')')
-            total = 0
-            for it in req.items:
-                total += float(it.qty) * float(it.price or 0)
-            new_pending = btype in ('misc_in', 'misc_out')
-            new_audit = '待审核' if new_pending else (old_audit or '已审核')
-            new_applied = 0 if new_pending else 1
-            cur.execute('UPDATE misc_stock SET mdate=?,wid=?,reason=?,keyman=?,total=?,partner=?,audit=?,stock_applied=? WHERE num=?',
-                        (req.mdate, int(req.wid), req.reason, req.keyman, round(total, 2), req.reason, new_audit, new_applied, num))
-            cur.execute('DELETE FROM misc_stock_items WHERE num=?', (num,))
-            cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-            for it in req.items:
-                cur.execute('INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) SELECT ?,?,p.code,p.name,?,?,?,? FROM products p WHERE p.id=?',
-                            (num, int(it.pid), float(it.qty), float(it.price or 0), round(float(it.qty)*float(it.price or 0), 2), it.memo, int(it.pid)))
-                if not new_pending:
-                    stock_add(cur, int(it.pid), int(req.wid), float(it.qty), float(it.price or 0), direction)
-                    cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                                (num, bname, int(it.pid), int(req.wid), float(it.qty), float(it.price or 0), direction, user['username']))
-            if btype == 'scrt' and plan:
-                c.execute('UPDATE misc_stock SET plan_num=? WHERE num=?', (plan['num'], num))
-                plans.refresh(c, plan)
-            c.commit(); c.close()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-    return {'ok': 1, 'num': num, 'total': round(total, 2), 'audit': new_audit}
+            raise HTTPException(404, '单据不存在')
+        return _save_misc(c, btype, num, req, user, head)
+
+
+def _audit_misc(c, head, status, user):
+    if status not in ('已审核', '待审核'):
+        raise HTTPException(400, '审核状态无效')
+    num, kind = head['num'], head['btype']
+    direction = 1 if kind == '其它入库' else -1
+    old = head['audit'] or '待审核'
+    if old not in ('已审核', '待审核') or head['stock_applied'] != int(old == '已审核'):
+        raise HTTPException(409, '审核与库存状态不一致，请先核对原单')
+    items = _misc_items(c, num)
+    if old == '待审核':
+        _assert_clear(c, num)
+    else:
+        _verify_posted(c, num, kind, head['wid'], items, direction)
+    if old == status:
+        return {'ok': 1}
+    _open_periods(c, head['mdate'])
+    if status == '已审核':
+        plans.validate(c, None, kind, head['wid'], items)
+        _post_document(c, num, kind, head['wid'], head['mdate'], items, direction, user)
+    else:
+        _undo_document(c, head, kind, items, direction)
+    posted = int(status == '已审核')
+    c.execute('UPDATE misc_stock SET stock_applied=?,inventory_tracked=?,audit=?,auditor=? WHERE num=?',
+              (posted, posted, status, user['realname'] or user['username'], num))
+    c.commit()
+    return {'ok': 1}
 
 @app.post('/api/misc/{btype}/{num}/audit')
 def misc_audit(btype: str, num: str, req: dict, token: str = ''):
@@ -2200,52 +2305,11 @@ def misc_audit(btype: str, num: str, req: dict, token: str = ''):
     if not info: raise HTTPException(400, '未知类型')
     if btype not in ('misc_in', 'misc_out'):
         raise HTTPException(400, '仅其它入库/其它出库使用审核库存')
-    bname, direction = info
-    status = (req or {}).get('status') or '已审核'
-    with DB_LOCK:
-        c = db(); cur = c.cursor()
+    with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
-            c.close(); raise HTTPException(404, '单据不存在')
-        items = [dict(r) for r in c.execute('SELECT pid,qty,price FROM misc_stock_items WHERE num=?', (num,))]
-        old_audit = head['audit'] or '待审核'
-        applied = int(head['stock_applied'] or 0) == 1
-        try:
-            if old_audit == '已审核' and status != '已审核':
-                # 反审：按原方向反向回冲
-                if applied:
-                    if direction > 0:
-                        for it in items:
-                            srow = c.execute('SELECT qty FROM stock WHERE pid=? AND wid=?', (int(it['pid']), int(head['wid']))).fetchone()
-                            have = float(srow['qty']) if srow else 0
-                            if have < float(it['qty']):
-                                pm = c.execute('SELECT name FROM products WHERE id=?', (int(it['pid']),)).fetchone()
-                                raise HTTPException(400, '库存不足，无法反审: ' + (pm['name'] if pm else str(it['pid'])) + ' (现有 ' + str(have) + ', 需 ' + str(it['qty']) + ')')
-                    for it in items:
-                        stock_add(cur, int(it['pid']), int(head['wid']), float(it['qty']), float(it.get('price') or 0), -direction)
-                cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-                cur.execute('UPDATE misc_stock SET stock_applied=0 WHERE num=?', (num,))
-            elif old_audit != '已审核' and status == '已审核':
-                # 审核：出库先校验可用库存
-                if direction < 0:
-                    for it in items:
-                        srow = c.execute('SELECT qty FROM stock WHERE pid=? AND wid=?', (int(it['pid']), int(head['wid']))).fetchone()
-                        have = float(srow['qty']) if srow else 0
-                        if have < float(it['qty']):
-                            pm = c.execute('SELECT name FROM products WHERE id=?', (int(it['pid']),)).fetchone()
-                            raise HTTPException(400, '库存不足，无法审核: ' + (pm['name'] if pm else str(it['pid'])) + ' (现有 ' + str(have) + ', 需 ' + str(it['qty']) + ')')
-                for it in items:
-                    stock_add(cur, int(it['pid']), int(head['wid']), float(it['qty']), float(it.get('price') or 0), direction)
-                    cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                                (num, bname, int(it['pid']), int(head['wid']), float(it['qty']), float(it.get('price') or 0), direction, user['username']))
-                cur.execute('UPDATE misc_stock SET stock_applied=1 WHERE num=?', (num,))
-            cur.execute('UPDATE misc_stock SET audit=?, auditor=? WHERE num=?', (status, user['realname'], num))
-            c.commit(); c.close()
-        except HTTPException:
-            c.rollback(); c.close(); raise
-        except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-    return {'ok': 1}
+            raise HTTPException(404, '单据不存在')
+        return _audit_misc(c, head, req.get('status', '已审核'), user)
 
 @app.delete('/api/misc/{btype}/{num}')
 def misc_del(btype: str, num: str, token: str = ''):
@@ -2254,7 +2318,7 @@ def misc_del(btype: str, num: str, token: str = ''):
     if not info: raise HTTPException(400, '未知类型')
     direction = info[1]
     with DB_LOCK, closing(db()) as c:
-        head = _locked_row(c, 'SELECT wid, audit, plan_num, COALESCE(stock_applied,1) AS stock_applied FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
+        head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
             c.close(); raise HTTPException(404, '不存在')
         if _ctx_web_user.get():
@@ -2262,15 +2326,16 @@ def misc_del(btype: str, num: str, token: str = ''):
             _check_unposted(c, num, head['stock_applied'])
         if btype in ('misc_in', 'misc_out') and (head['audit'] or '已审核') == '已审核':
             c.close(); raise HTTPException(400, '已审核单据请先反审后再删除')
-        items = c.execute('SELECT pid,qty,price FROM misc_stock_items WHERE num=?', (num,)).fetchall()
+        _open_periods(c, head['mdate'])
         plan = plans.lock(c, head['plan_num'])
         cur = c.cursor()
-        if int(head['stock_applied'] or 0) == 1:
-            if btype == 'scrt':
-                _check_outgoing(c, head['wid'], [dict(it) for it in items])
-            for it in items:
-                stock_add(cur, it['pid'], head['wid'], it['qty'], it['price'], -direction)
-        cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
+        if btype in ('misc_in', 'misc_out'):
+            _check_unposted(c, num, head['stock_applied'])
+            _assert_clear(c, num)
+        elif head['stock_applied'] == 1:
+            _undo_document(c, head, info[0], _misc_items(c, num), direction)
+        else:
+            raise HTTPException(409, '单据库存状态异常，请核对原单')
         cur.execute('DELETE FROM misc_stock_items WHERE num=?', (num,))
         cur.execute('DELETE FROM misc_stock WHERE num=?', (num,))
         plans.refresh(c, plan)
@@ -2278,7 +2343,7 @@ def misc_del(btype: str, num: str, token: str = ''):
     return {'ok': 1}
 
 class BankAcctReq(BaseModel):
-    name: str; balance: float = 0; stop: int = 0
+    name: str; balance: Number = 0; stop: int = 0
     person: str = ''; bankname: str = ''; accountno: str = ''; isdefault: int = 0
 
 @app.get('/api/bank/accounts')
@@ -2296,7 +2361,7 @@ def bank_accounts_add(req: BankAcctReq, token: str = ''):
         c = db()
         if c.execute('SELECT 1 FROM bank_accounts WHERE name=?', (req.name,)).fetchone():
             c.close(); raise HTTPException(400, '账户名已存在')
-        _dyn_insert(c, 'bank_accounts', req.dict())
+        _dyn_insert(c, 'bank_accounts', req.model_dump())
         c.commit(); c.close()
     return {'ok': 1}
 
@@ -2305,13 +2370,13 @@ def bank_accounts_upd(bid: int, req: BankAcctReq, token: str = ''):
     auth(token)
     with DB_LOCK:
         c = db()
-        _dyn_update(c, 'bank_accounts', req.dict(), bid)
+        _dyn_update(c, 'bank_accounts', req.model_dump(), bid)
         c.commit(); c.close()
     return {'ok': 1}
 
 class BankBillReq(BaseModel):
     mdate: str; btype: str; account: str; account_to: str = ''
-    partner: str = ''; amount: float; way: str = '现金'; memo: str = ''
+    partner: str = ''; amount: Number; way: str = '现金'; memo: str = ''
 
 BANK_PREFIX = {'收款单': 'SK', '付款单': 'FK', '银行存款': 'CK', '银行取款': 'QK', '银行转账': 'ZZ'}
 
@@ -2328,17 +2393,17 @@ def bank_bill_add(req: BankBillReq, token: str = ''):
             def bal(name, delta):
                 r = c.execute('SELECT id,balance FROM bank_accounts WHERE name=?', (name,)).fetchone()
                 if not r: raise HTTPException(400, '账户 %s 不存在' % name)
-                if r['balance'] + delta < 0: raise HTTPException(400, '账户 %s 余额不足' % name)
-                c.execute('UPDATE bank_accounts SET balance=balance+? WHERE id=?', (delta, r['id']))
+                if bill_amount.money_sum(r['balance'], delta) < 0: raise HTTPException(400, '账户 %s 余额不足' % name)
+                c.execute('UPDATE bank_accounts SET balance=jxc_add(balance,?) WHERE id=?', (delta, r['id']))
             cur = c.cursor()
             if req.btype == '收款单':
                 bal(req.account, +req.amount)
                 r2 = c.execute('SELECT id,money FROM customers WHERE name=?', (req.partner,)).fetchone()
-                if r2: c.execute('UPDATE customers SET money=money-? WHERE id=?', (req.amount, r2['id']))
+                if r2: c.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE id=?', (req.amount, r2['id']))
             elif req.btype == '付款单':
                 bal(req.account, -req.amount)
                 r2 = c.execute('SELECT id,money FROM suppliers WHERE name=?', (req.partner,)).fetchone()
-                if r2: c.execute('UPDATE suppliers SET money=money-? WHERE id=?', (req.amount, r2['id']))
+                if r2: c.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE id=?', (req.amount, r2['id']))
             elif req.btype == '银行存款':
                 bal(req.account, +req.amount)
             elif req.btype == '银行取款':
@@ -2379,15 +2444,15 @@ def bank_bill_del(num: str, token: str = ''):
             raise HTTPException(409, '请从原业务单据删除此流水')
         def bal(name, delta):
             r2 = c.execute('SELECT id FROM bank_accounts WHERE name=?', (name,)).fetchone()
-            if r2: c.execute('UPDATE bank_accounts SET balance=balance+? WHERE id=?', (delta, r2['id']))
+            if r2: c.execute('UPDATE bank_accounts SET balance=jxc_add(balance,?) WHERE id=?', (delta, r2['id']))
         if row['btype'] == '收款单':
             bal(row['account'], -row['amount'])
             r2 = c.execute('SELECT id FROM customers WHERE name=?', (row['partner'],)).fetchone()
-            if r2: c.execute('UPDATE customers SET money=money+? WHERE id=?', (row['amount'], r2['id']))
+            if r2: c.execute('UPDATE customers SET money=jxc_add(money,?) WHERE id=?', (row['amount'], r2['id']))
         elif row['btype'] == '付款单':
             bal(row['account'], +row['amount'])
             r2 = c.execute('SELECT id FROM suppliers WHERE name=?', (row['partner'],)).fetchone()
-            if r2: c.execute('UPDATE suppliers SET money=money+? WHERE id=?', (row['amount'], r2['id']))
+            if r2: c.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE id=?', (row['amount'], r2['id']))
         elif row['btype'] == '银行存款':
             bal(row['account'], -row['amount'])
         elif row['btype'] == '银行取款':
@@ -2425,17 +2490,14 @@ def _ensure_batch2():
             id INTEGER PRIMARY KEY AUTOINCREMENT, num TEXT, pid INTEGER,
             pcode TEXT, pname TEXT, qty REAL, stock_qty REAL, sort INTEGER DEFAULT 0);
         ''')
-        try:
-            c.execute('SELECT partner FROM misc_stock LIMIT 1')
-        except Exception:
+        if 'partner' not in {r[1] for r in c.execute('PRAGMA table_info(misc_stock)')}:
             c.execute("ALTER TABLE misc_stock ADD COLUMN partner TEXT DEFAULT ''")
         c.commit(); c.close()
 
-_ensure_batch2()
 
 # ---------- 销售报价单 ----------
 class QuoteItem(BaseModel):
-    pid: int; qty: float; price: float
+    pid: int; qty: Number; price: Number
 class QuoteReq(BaseModel):
     mdate: str; customer: str; wid: int; keyman: str = ''; memo: str = ''; items: list[QuoteItem]
 
@@ -2466,18 +2528,18 @@ def quote_add(req: QuoteReq, token: str = ''):
         c = db()
         try:
             cur = c.cursor()
-            total = sum(round(it.qty * it.price, 2) for it in req.items)
+            total = bill_amount.money_sum(*(bill_amount.line(it.qty, it.price) for it in req.items))
             cur.execute('INSERT INTO quote_orders(num,mdate,customer,wid,keyman,total,memo,operator) VALUES(?,?,?,?,?,?,?,?)',
-                        (num, req.mdate, req.customer, req.wid, req.keyman, round(total, 2), req.memo, user['username']))
+                        (num, req.mdate, req.customer, req.wid, req.keyman, total, req.memo, user['username']))
             for it in req.items:
                 cur.execute('INSERT INTO quote_order_items(num,pid,pcode,pname,qty,price,total) SELECT ?,?,p.code,p.name,?,?,? FROM products p WHERE p.id=?',
-                            (num, it.pid, it.qty, it.price, round(it.qty * it.price, 2), it.pid))
+                            (num, it.pid, it.qty, it.price, bill_amount.line(it.qty, it.price), it.pid))
             cur.execute('UPDATE quote_order_items SET pcode=(SELECT code FROM products WHERE id=quote_order_items.pid), pname=(SELECT name FROM products WHERE id=quote_order_items.pid) WHERE num=?', (num,))
             c.commit()
         except Exception as e:
             c.rollback(); c.close(); raise HTTPException(400, str(e))
         c.close()
-    return {'num': num, 'total': round(total, 2)}
+    return {'num': num, 'total': total}
 
 @app.delete('/api/quote/{num}')
 def quote_del(num: str, token: str = ''):
@@ -2502,8 +2564,7 @@ def quote_tosale(req: ToSaleReq, token: str = ''):
         if head['status'] != '待下单':
             raise HTTPException(409, '该报价单已下单')
         items = [dict(r) for r in c.execute('SELECT pid,qty,price FROM quote_order_items WHERE num=? ORDER BY id', (req.num,))]
-        if not items or not math.isclose(sum(round(i['qty']*i['price'], 2) for i in items),
-                                          head['total'], abs_tol=0.001):
+        if not items or bill_amount.money_sum(*(bill_amount.line(i['qty'], i['price']) for i in items)) != head['total']:
             raise HTTPException(409, '报价明细不完整，请核对原单')
         sale = SaleReq(mdate=req.mdate, customer=head['customer'], wid=head['wid'],
                        keyman=head['keyman'] or '', memo='由报价单 ' + req.num + ' 转入', items=items)
@@ -2515,7 +2576,7 @@ def quote_tosale(req: ToSaleReq, token: str = ''):
 
 # ---------- 客户协议价 ----------
 class CustPriceReq(BaseModel):
-    customer: str; pid: int; price: float
+    customer: str; pid: int; price: Number
 
 @app.get('/api/custprice')
 def custprice_list(customer: str = '', token: str = ''):
@@ -2560,7 +2621,7 @@ def custprice_get(customer: str, pid: int, token: str = ''):
 
 # ---------- 材料领用计划 ----------
 class MatPlanReq(BaseModel):
-    mdate: str; wid: int; pid: int; qty: float; memo: str = ''
+    mdate: str; wid: int; pid: int; qty: Number; memo: str = ''
 
 @app.post('/api/matplan')
 def matplan_add(req: MatPlanReq, token: str = ''):
@@ -2580,10 +2641,10 @@ def matplan_add(req: MatPlanReq, token: str = ''):
             cur.execute('INSERT INTO material_plans(num,mdate,wid,pid,plan_qty,memo,operator) VALUES(?,?,?,?,?,?,?)',
                         (num, req.mdate, req.wid, req.pid, req.qty, req.memo, user['username']))
             for b in bom:
-                need = b['qty'] * req.qty
+                need = bill_amount.line(b['qty'], req.qty)
                 if not math.isfinite(need) or need <= 0:
                     raise HTTPException(400, '请核对 BOM 用量')
-                srow = cur.execute('SELECT COALESCE(SUM(qty),0) AS q FROM stock WHERE pid=? AND wid=?', (b['mid'],req.wid)).fetchone()
+                srow = cur.execute('SELECT COALESCE(jxc_sum(qty),0) AS q FROM stock WHERE pid=? AND wid=?', (b['mid'],req.wid)).fetchone()
                 cur.execute('INSERT INTO material_plan_items(num,pid,qty,stock_qty) VALUES(?,?,?,?)',
                             (num, b['mid'], need, srow['q']))
             cur.execute('UPDATE material_plan_items SET pcode=(SELECT code FROM products WHERE id=material_plan_items.pid), pname=(SELECT name FROM products WHERE id=material_plan_items.pid) WHERE num=?', (num,))
@@ -2700,7 +2761,6 @@ def _ensure_batch3():
         ''')
         c.commit(); c.close()
 
-_ensure_batch3()
 
 # ---------- 往来账务(单据流水+滚动余额) ----------
 @app.get('/api/finance/flow')
@@ -2718,7 +2778,7 @@ def finance_summary(kind: str, token: str = '', d1: str = '', d2: str = ''):
 
 # ---------- 发票管理 ----------
 class InvoiceReq(BaseModel):
-    mdate: str; itype: str; partner: str; amount: float
+    mdate: str; itype: str; partner: str; amount: Number
     billnum: str = ''; invoicenum: str = ''; memo: str = ''
 
 INVOICE_PREFIX = {'客户发票': 'KP', '供应商发票': 'GP'}
@@ -2764,7 +2824,7 @@ def invoice_del(num: str, token: str = ''):
 # ---------- 收入/支出管理 ----------
 class IEItem(BaseModel):
     mdate: str; ietype: str; category: str = ''; account: str = '';
-    amount: float; way: str = '现金'; memo: str = ''
+    amount: Number; way: str = '现金'; memo: str = ''
 
 IE_PREFIX = {'收入': 'SR', '支出': 'ZC'}
 IE_TABLES = {'收入': None, '支出': None}
@@ -2796,7 +2856,7 @@ def ie_add(req: IEItem, token: str = ''):
                 r2 = c.execute('SELECT id,balance FROM bank_accounts WHERE name=?', (req.account,)).fetchone()
                 if r2:
                     delta = req.amount if req.ietype == '收入' else -req.amount
-                    c.execute('UPDATE bank_accounts SET balance=balance+? WHERE id=?', (delta, r2['id']))
+                    c.execute('UPDATE bank_accounts SET balance=jxc_add(balance,?) WHERE id=?', (delta, r2['id']))
                     cur.execute('INSERT INTO bank_bills(num,mdate,btype,account,partner,amount,way,memo,operator) VALUES(?,?,?,?,?,?,?,?,?)',
                                 (num, req.mdate, '银行' + req.ietype, req.account, req.category, req.amount, req.way, req.ietype + ':' + req.memo, user['username']))
             c.commit()
@@ -2825,7 +2885,7 @@ def _delete_income_expense(num, mobile_key=None):
             r2 = c.execute('SELECT id,balance FROM bank_accounts WHERE name=?', (row['account'],)).fetchone()
             if r2:
                 delta = -row['amount'] if row['ietype'] == '收入' else row['amount']
-                c.execute('UPDATE bank_accounts SET balance=balance+? WHERE id=?', (delta, r2['id']))
+                c.execute('UPDATE bank_accounts SET balance=jxc_add(balance,?) WHERE id=?', (delta, r2['id']))
         c.execute('DELETE FROM bank_bills WHERE num=?', (num,))
         c.execute('DELETE FROM income_expense WHERE num=?', (num,))
         c.commit(); c.close()
@@ -2862,83 +2922,73 @@ MISC_REPORTS = {'misc_in': '其它入库报表', 'misc_out': '其它出库报表
                 'wailiao': '委外加工领料报表', 'watui': '委外加工退料报表', 'wairu': '委外加工入库报表'}
 
 def _production_report_key(user, rtype):
-    prod_key = {'production_out': 'prod_out', 'production_in': 'prod_in'}.get(rtype)
-    if prod_key and (not user['production'][prod_key]['read'] or
-                     (not user['is_admin'] and (user['perms'].get('reports') is False or
-                                                user['perms'].get('menu:r2_' + rtype) is False))):
+    key = {'production_out': 'prod_out', 'production_in': 'prod_in'}.get(rtype)
+    if key and (not user['production'][key]['read'] or
+                (not user['is_admin'] and (user['perms'].get('reports') is False or
+                                           user['perms'].get('menu:r2_' + rtype) is False))):
         raise HTTPException(403, '没有该生产报表的查看权限')
-    return prod_key
+    return key
 
 
-@app.get('/api/report2/{rtype}')
+@_rows_api('/api/report2/{rtype}')
 def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
     user = auth(token)
-    prod_key = _production_report_key(user, rtype)
-    c = db()
+    if d1 and d2 and d1 > d2:
+        raise HTTPException(400, '开始日期不能晚于结束日期')
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        return _report_rows(c, rtype, d1, d2, user)
+
+
+def _report_rows(c, rtype, d1, d2, user):
+    def dated(sql, field='mdate', args=()):
+        # 仅使用下方固定的单据 SQL 与日期字段，筛选值单独绑定。
+        head, sep, order = sql.rpartition(' ORDER BY ')
+        if not sep:
+            raise ValueError('报表缺少排序规则')
+        params = list(args)
+        for op, day in (('>=', d1), ('<=', d2)):
+            if day:
+                head += (' AND ' if ' WHERE ' in head else ' WHERE ') + f'substr({field},1,10){op}?'
+                params.append(day)
+        return [dict(r) for r in c.execute(head + sep + order, params)]
+
     rows, cols, title = [], [], rtype
     if rtype in BILL_REPORTS:
         title, sql, cols = BILL_REPORTS[rtype]
-        args = []
-        if prod_key:
-            scope, args = access.condition(user, prod_key)
-            sql += ' WHERE ' + scope + ' ORDER BY pr.makedate DESC'
-        rows = [dict(r) for r in c.execute(sql, args)]
+        key = _production_report_key(user, rtype)
+        if key:
+            scope, args = access.condition(user, key)
+            rows = dated(sql + ' WHERE ' + scope + ' ORDER BY pr.makedate DESC, pr.id', 'pr.mdate', args)
+        else:
+            rows = dated(sql, 'o.mdate')
     elif rtype in MISC_REPORTS:
-        info = MISC_TYPES.get(rtype)
         title = MISC_REPORTS[rtype]
-        bname = info[0]
-        rows = [dict(r) for r in c.execute('SELECT num AS \"单号\", mdate AS \"日期\", w.name AS \"仓库\", reason AS \"事由\", total AS \"金额\", operator AS \"操作员\" FROM misc_stock ms LEFT JOIN warehouses w ON ms.wid=w.id WHERE btype=? ORDER BY makedate DESC', (bname,))]
+        rows = dated("""SELECT ms.num AS "单号", ms.mdate AS "日期", w.name AS "仓库",
+                       ms.reason AS "事由", ms.total AS "金额", ms.operator AS "操作员"
+                       FROM misc_stock ms LEFT JOIN warehouses w ON ms.wid=w.id WHERE ms.btype=? ORDER BY ms.makedate DESC""",
+                     'ms.mdate', (MISC_TYPES[rtype][0],))
         cols = ['单号', '日期', '仓库', '事由', '金额', '操作员']
     elif rtype == 'diaobo':
         title = '调拨报表'
-        rows = [dict(r) for r in c.execute("SELECT billnum AS num, mdate, pid, wid, qty, operator FROM stock_moves WHERE btype='库存调拨' ORDER BY mdate DESC")]
-        cols = ['单号', '日期', '商品ID', '调入仓库', '数量', '操作员']
+        rows = dated("""SELECT m.billnum AS num, m.mdate, m.pid, COALESCE(src.name,'') AS from_warehouse,
+                       COALESCE(dst.name,'') AS to_warehouse, m.qty, m.operator
+                       FROM stock_moves m LEFT JOIN misc_stock ms ON ms.num=m.billnum
+                       LEFT JOIN warehouses src ON src.id=ms.wid_from LEFT JOIN warehouses dst ON dst.id=m.wid
+                       WHERE m.btype='库存调拨' AND m.direction>0 ORDER BY m.mdate DESC,m.id DESC""", 'm.mdate')
+        cols = ['单号', '日期', '商品ID', '调出仓库', '调入仓库', '数量', '操作员']
     elif rtype == 'pandian':
         title = '盘点报表'
-        rows = [dict(r) for r in c.execute("SELECT num, mdate, supplier AS partner, total, operator FROM purchase_orders WHERE num LIKE 'PD%' ORDER BY makedate DESC")]
-        cols = ['单号', '日期', '仓库/说明', '金额', '操作员']
-    elif rtype == 'sale_out':
-        title = '销售出库分析'
-        rows = report_sales(token, d1, d2)
-        cols = ['日期', '单据数', '销售额', '已收', '欠款']
+        rows = dated("""SELECT o.num, o.mdate, COALESCE(w.name,'') AS warehouse, o.total, o.operator
+                       FROM purchase_orders o LEFT JOIN warehouses w ON w.id=o.wid WHERE o.num LIKE 'PD%' ORDER BY o.makedate DESC""", 'o.mdate')
+        cols = ['单号', '日期', '仓库', '金额', '操作员']
     elif rtype == 'inout_summary':
         title = '出入库汇总'
-        if d1 or d2:
-            _refresh_stock_daily(c, d1, d2)
-            conds, args = [], []
-            if d1: conds.append('d.mdate>=?'); args.append(d1)
-            if d2: conds.append('d.mdate<=?'); args.append(d2)
-            w = ' AND ' + ' AND '.join(conds) if conds else ''
-            sql = ('SELECT p.code, p.name, p.unit, '
-                   'COALESCE(SUM(CASE WHEN d.direction>0 THEN d.qty END),0) AS in_qty, '
-                   'COALESCE(SUM(CASE WHEN d.direction<0 THEN d.qty END),0) AS out_qty '
-                   'FROM stock_moves_daily d JOIN products p ON d.pid=p.id WHERE 1=1' + w +
-                   ' GROUP BY d.pid, p.code, p.name, p.unit ORDER BY p.code')
-            rows = [dict(r) for r in c.execute(sql, args)]
-        else:
-            rows = [dict(r) for r in c.execute(
-                'SELECT p.code, p.name, p.unit, '
-                'COALESCE(SUM(CASE WHEN sm.direction>0 THEN sm.qty END),0) AS in_qty, '
-                'COALESCE(SUM(CASE WHEN sm.direction<0 THEN sm.qty END),0) AS out_qty '
-                'FROM stock_moves sm JOIN products p ON sm.pid=p.id '
-                'GROUP BY sm.pid, p.code, p.name, p.unit ORDER BY p.code')]
+        rows = inventory_reports.inout(c, d1, d2)
         cols = ['编码', '商品', '单位', '入库数量', '出库数量']
     elif rtype == 'shoufacun':
         title = '收发存报表'
-        conds, args = [], []
-        if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
-        if d2: conds.append('substr(mdate,1,10)<=?'); args.append(d2)
-        w = (' AND ' + ' AND '.join(conds)) if conds else ''
-        begin_w = (' AND substr(mdate,1,10)<?') if d1 else ''
-        rows = []
-        prods = c.execute('SELECT id, code, name, unit FROM products WHERE stop=0 ORDER BY code').fetchall()
-        for p in prods:
-            begin = c.execute('SELECT COALESCE(SUM(qty*direction),0) FROM stock_moves WHERE pid=?' + begin_w, (p['id'],) + ((d1,) if d1 else ())).fetchone()[0]
-            inq = c.execute('SELECT COALESCE(SUM(qty),0) FROM stock_moves WHERE pid=? AND direction>0' + w, (p['id'],) + tuple(args)).fetchone()[0]
-            outq = c.execute('SELECT COALESCE(SUM(qty),0) FROM stock_moves WHERE pid=? AND direction<0' + w, (p['id'],) + tuple(args)).fetchone()[0]
-            endq = c.execute('SELECT COALESCE(SUM(qty),0) FROM stock WHERE pid=?', (p['id'],)).fetchone()[0]
-            rows.append({'code': p['code'], 'name': p['name'], 'unit': p['unit'],
-                         'begin': begin, 'inq': inq, 'outq': outq, 'end': endq})
+        rows = inventory_reports.period(c, d1, d2)
         cols = ['编码', '商品', '单位', '期初', '本期收入', '本期发出', '期末结存']
     elif rtype == 'jingying':
         title = '经营分析'
@@ -2946,19 +2996,19 @@ def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
         if d1: conds.append('mdate>=?'); args.append(d1)
         if d2: conds.append('mdate<=?'); args.append(d2)
         w = ' AND '.join(conds)
-        sale = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_sales WHERE ' + w, args).fetchone()[0]
-        purchase = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_purchases WHERE ' + w, args).fetchone()[0]
-        income = c.execute("SELECT COALESCE(SUM(amount),0) FROM income_expense WHERE ietype='收入' AND " + w, args).fetchone()[0]
-        expense = c.execute("SELECT COALESCE(SUM(amount),0) FROM income_expense WHERE ietype='支出' AND " + w, args).fetchone()[0]
-        profit = c.execute('SELECT COALESCE(SUM(si.total-si.qty*COALESCE(p.price_in,0)),0) FROM trade_sale_items si JOIN products p ON si.pid=p.id JOIN trade_sales so ON si.num=so.num WHERE ' + w.replace('mdate', 'so.mdate'), args).fetchone()[0]
-        rows = [{'item': '销售额', 'amount': sale}, {'item': '销售毛利', 'amount': round(profit, 2)},
+        sale = c.execute('SELECT COALESCE(jxc_sum(total),0) FROM trade_sales WHERE ' + w, args).fetchone()[0]
+        purchase = c.execute('SELECT COALESCE(jxc_sum(total),0) FROM trade_purchases WHERE ' + w, args).fetchone()[0]
+        income = c.execute("SELECT COALESCE(jxc_sum(amount),0) FROM income_expense WHERE ietype='收入' AND " + w, args).fetchone()[0]
+        expense = c.execute("SELECT COALESCE(jxc_sum(amount),0) FROM income_expense WHERE ietype='支出' AND " + w, args).fetchone()[0]
+        profit = profit_reports.gross(c, d1, d2)
+        rows = [{'item': '销售额', 'amount': sale}, {'item': '销售毛利', 'amount': profit},
                 {'item': '采购额', 'amount': purchase}, {'item': '其它收入', 'amount': income},
                 {'item': '费用支出', 'amount': expense},
-                {'item': '净利(毛利+收入-费用)', 'amount': round(profit + income - expense, 2)}]
+                {'item': '净利(毛利+收入-费用)', 'amount': bill_amount.money_sum(profit, income, -expense)}]
         cols = ['项目', '金额']
     elif rtype == 'matplan':
         title = '材料领用计划报表'
-        rows = [dict(r) for r in c.execute('SELECT num, mdate, pid, plan_qty, status, memo, operator FROM material_plans ORDER BY makedate DESC')]
+        rows = dated('SELECT num, mdate, pid, plan_qty, status, memo, operator FROM material_plans ORDER BY makedate DESC')
         cols = ['计划单号', '日期', '成品ID', '计划数量', '状态', '备注', '操作员']
     if rtype == 'production_out':
         dept_map = {int(r['id']): r['name'] for r in c.execute('SELECT id,name FROM departments')}
@@ -2966,7 +3016,6 @@ def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
             dv = r.get('部门')
             if dv is not None and str(dv).strip().isdigit() and int(dv) in dept_map:
                 r['部门'] = dept_map[int(dv)]
-    c.close()
     return {'rows': rows, 'cols': cols, 'title': title}
 
 @app.post('/api/reports/refresh_summaries')
@@ -2985,21 +3034,24 @@ def refresh_summaries(d1: str = '', d2: str = '', token: str = ''):
 @app.get('/api/dashboard')
 def dashboard(token: str = ''):
     auth(token)
-    c = db()
-    today = datetime.now().strftime('%Y-%m-%d')
-    month = today[:8] + '01'
-    d = {}
-    d['today_sale'] = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_sales WHERE mdate=?', (today,)).fetchone()[0]
-    d['month_sale'] = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_sales WHERE mdate>=?', (month,)).fetchone()[0]
-    d['today_bills'] = c.execute('SELECT COUNT(*) FROM trade_sales WHERE mdate=?', (today,)).fetchone()[0]
-    d['month_profit'] = c.execute('SELECT COALESCE(SUM(si.total-si.qty*COALESCE(p.price_in,0)),0) FROM trade_sale_items si JOIN products p ON si.pid=p.id JOIN trade_sales so ON si.num=so.num WHERE so.mdate>=?', (month,)).fetchone()[0]
-    d['receivable'] = c.execute('SELECT COALESCE(SUM(money),0) FROM customers').fetchone()[0]
-    d['payable'] = c.execute('SELECT COALESCE(SUM(money),0) FROM suppliers').fetchone()[0]
-    d['stock_value'] = c.execute('SELECT COALESCE(SUM(qty*price),0) FROM stock').fetchone()[0]
-    d['cash_total'] = c.execute('SELECT COALESCE(SUM(balance),0) FROM bank_accounts').fetchone()[0]
-    d['low_stock'] = [dict(r) for r in c.execute('SELECT p.code, p.name, COALESCE(SUM(s.qty),0) AS qty FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id HAVING COALESCE(SUM(s.qty),0) <= 5 ORDER BY COALESCE(SUM(s.qty),0) LIMIT 10')]
-    d['recent_bills'] = [dict(r) for r in c.execute('SELECT num, mdate, customer, total, operator FROM trade_sales ORDER BY makedate DESC LIMIT 8')]
-    c.close()
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        today = datetime.now().strftime('%Y-%m-%d')
+        month = today[:8] + '01'
+        d = {}
+        month_end = profit_reports.month_after(today[:7])
+        sales = c.execute("""SELECT COALESCE(jxc_sum(CASE WHEN substr(mdate,1,10)=? THEN total END),0) AS today_sale,
+                                    COALESCE(jxc_sum(total),0) AS month_sale,
+                                    COUNT(CASE WHEN substr(mdate,1,10)=? THEN 1 END) AS today_bills
+                               FROM trade_sales WHERE mdate>=? AND mdate<?""", (today, today, month, month_end)).fetchone()
+        d.update(dict(sales))
+        d['month_profit'] = profit_reports.gross(c, month, month_end, exclusive_end=True)
+        d['receivable'] = c.execute('SELECT COALESCE(jxc_sum(money),0) FROM customers').fetchone()[0]
+        d['payable'] = c.execute('SELECT COALESCE(jxc_sum(money),0) FROM suppliers').fetchone()[0]
+        d['stock_value'] = transfer_cost.total(c, cost_method_get(c))
+        d['cash_total'] = c.execute('SELECT COALESCE(jxc_sum(balance),0) FROM bank_accounts').fetchone()[0]
+        d['low_stock'] = [dict(r) for r in c.execute('SELECT p.code, p.name, COALESCE(jxc_sum(s.qty),0) AS qty FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id HAVING COALESCE(jxc_sum(s.qty),0) <= 5 ORDER BY COALESCE(jxc_sum(s.qty),0) LIMIT 10')]
+        d['recent_bills'] = [dict(r) for r in c.execute('SELECT num, mdate, customer, total, operator FROM trade_sales ORDER BY makedate DESC LIMIT 8')]
     return d
 
 # ==================== 批次5: 系统管理补全 ====================
@@ -3022,7 +3074,6 @@ def _ensure_batch5():
                 c.execute('INSERT INTO departments(name) VALUES(?)', (nm,))
         c.commit(); c.close()
 
-_ensure_batch5()
 
 def _slog(username, action, detail=''):
     try:
@@ -3038,7 +3089,7 @@ class DeptReq(BaseModel):
 class StaffReq(BaseModel):
     name: str; dept_id: int = 0; position: str = ''; phone: str = ''; stop: int = 0
     sex: str = ''; born: str = ''; qq: str = ''; email: str = ''; addr: str = ''
-    idcard: str = ''; ticheng: float = 0; inservice: int = 1
+    idcard: str = ''; ticheng: Number = 0; inservice: int = 1
 
 @app.get('/api/departments')
 def dept_list(token: str = ''):
@@ -3100,7 +3151,7 @@ def staff_add(req: StaffReq, token: str = ''):
     auth(token)
     with DB_LOCK:
         c = db()
-        _dyn_insert(c, 'staff', req.dict())
+        _dyn_insert(c, 'staff', req.model_dump())
         c.commit(); c.close()
     return {'ok': 1}
 
@@ -3109,7 +3160,7 @@ def staff_upd(sid: int, req: StaffReq, token: str = ''):
     auth(token)
     with DB_LOCK:
         c = db()
-        _dyn_update(c, 'staff', req.dict(), sid)
+        _dyn_update(c, 'staff', req.model_dump(), sid)
         c.commit(); c.close()
     return {'ok': 1}
 
@@ -3141,9 +3192,12 @@ def sysconfig_get(token: str = ''):
 @app.post('/api/sysconfig')
 def sysconfig_set(req: SysConfigReq, token: str = ''):
     user = auth(token)
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
         for k, v in req.kv.items():
+            if k == 'cost_method':
+                if str(v) != cost_method_get(c):
+                    raise HTTPException(409, '请通过成本核算设置变更计价方式')
+                continue
             c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=?', (k, str(v), str(v)))
         c.commit(); c.close()
     _slog(user['username'], '系统设置', ','.join(req.kv.keys()))
@@ -3188,13 +3242,9 @@ def syslog_list(username: str = '', action: str = '', token: str = ''):
     return rows
 
 # ---------- 数据备份（全库） ----------
-import subprocess
-import gzip
-import tempfile
 import tasks as _backup_tasks
-BACKUP_DIR = (os.environ.get('BACKUP_DIR') or
-              ('/app/backups' if os.path.isdir('/app/backups') else os.path.join(BASE, 'backups')))
-os.makedirs(BACKUP_DIR, exist_ok=True)
+BACKUP_DIR = _backup_tasks.BACKUP_DIR
+os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
 
 class BackupConfigReq(BaseModel):
     hour: int = 2
@@ -3203,19 +3253,19 @@ class BackupConfigReq(BaseModel):
 
 def _backup_admin(user):
     if not user.get('is_admin'):
-        raise HTTPException(400, '仅管理员可操作备份')
+        raise HTTPException(403, '仅管理员可操作备份')
 
 def _backup_path(name: str):
     if '/' in name or '\\' in name or '..' in name:
         raise HTTPException(400, '非法文件名')
-    p = os.path.join(BACKUP_DIR, name)
-    if not os.path.isfile(p):
-        raise HTTPException(404, '备份文件不存在')
-    return p
+    for path, filename, _, _ in _backup_tasks._backup_files():
+        if name == filename:
+            return path
+    raise HTTPException(404, '备份文件不存在')
 
 @app.get('/api/backup/config')
 def backup_config_get(token: str = ''):
-    auth(token)
+    _backup_admin(auth(token))
     return _backup_tasks.get_backup_config()
 
 @app.post('/api/backup/config')
@@ -3234,58 +3284,48 @@ def backup_config_set(req: BackupConfigReq, token: str = ''):
 
 @app.get('/api/backups')
 def backup_list(token: str = ''):
-    auth(token)
-    files = []
-    for f in sorted(os.listdir(BACKUP_DIR), reverse=True):
-        p = os.path.join(BACKUP_DIR, f)
-        if os.path.isfile(p):
-            st = os.stat(p)
-            files.append({'name': f, 'size': st.st_size, 'mtime': st.st_mtime,
-                          'format': 'sql.gz' if f.endswith('.sql.gz') else ('sqlite' if f.endswith('.db') else 'legacy')})
-    return files
+    _backup_admin(auth(token))
+    entries = sorted(_backup_tasks._backup_files(), key=lambda item: item[2], reverse=True)
+    return [{'name': name, 'size': size, 'mtime': mtime,
+             'format': 'sql.gz' if name.endswith('.sql.gz') else ('sqlite' if name.endswith('.db') else 'legacy')}
+            for _, name, mtime, size in entries]
 
 @app.post('/api/backup')
 def backup_create(token: str = ''):
     user = auth(token); _backup_admin(user)
     try:
         r = _backup_tasks.create_full_backup('manual')
-    except Exception as e:
-        raise HTTPException(500, '全库备份失败: ' + str(e))
+    except Exception:
+        raise HTTPException(500, '备份未完成，请核对数据库、磁盘空间和备份目录权限') from None
     _slog(user['username'], '全库备份', r['file'])
     return r
 
 @app.get('/api/backup/{name}/download')
 def backup_download(name: str, token: str = ''):
-    auth(token)
+    _backup_admin(auth(token))
     p = _backup_path(name)
     media = 'application/gzip' if name.endswith('.gz') else 'application/octet-stream'
     return FileResponse(p, filename=name, media_type=media)
 
 @app.post('/api/backup/restore')
-async def backup_restore(file: UploadFile = File(...), confirm: str = Form(''), token: str = ''):
+def backup_restore(file: UploadFile = File(...), confirm: str = Form(''), token: str = ''):
     user = auth(token); _backup_admin(user)
     if confirm != 'RESTORE':
         raise HTTPException(400, '请输入确认文本 RESTORE')
-    data = await file.read()
-    if len(data) > 1024 * 1024 * 1024:
-        raise HTTPException(400, '备份文件过大')
-    name = file.filename or 'upload.sql.gz'
     dsn = (os.environ.get('JXC_DB_DSN') or '').strip()
     if not dsn:
-        raise HTTPException(400, '当前为 SQLite 环境，请直接替换 jxc_new.db 文件')
+        raise HTTPException(400, 'SQLite 请停服并保留原始库、WAL 和 SHM 后离线恢复')
+    if file.size and file.size > _backup_tasks._MAX_UPLOAD:
+        raise HTTPException(413, '备份超过网页恢复上限 1 GiB')
+    name = file.filename or ''
     try:
-        raw = gzip.decompress(data) if name.endswith('.gz') else data
-    except Exception as e:
-        raise HTTPException(400, '备份文件解压失败: ' + str(e))
-    try:
-        p = subprocess.run(['psql', '--dbname=' + dsn, '--set', 'ON_ERROR_STOP=1', '--quiet'],
-                           input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
-    except Exception as e:
-        raise HTTPException(500, 'psql 执行失败: ' + str(e))
-    if p.returncode != 0:
-        raise HTTPException(400, '恢复失败: ' + p.stderr.decode('utf-8', 'replace')[-1200:])
+        size = _backup_tasks.restore_postgres(file.file, name, dsn)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except Exception:
+        raise HTTPException(500, '恢复未完成，请核对备份的数据库结构版本、磁盘空间、数据库状态与客户端版本') from None
     _slog(user['username'], '恢复全库备份', name)
-    return {'ok': 1, 'file': name, 'bytes': len(raw)}
+    return {'ok': 1, 'file': name, 'bytes': size}
 
 @app.delete('/api/backup/{name}')
 def backup_del(name: str, token: str = ''):
@@ -3314,12 +3354,12 @@ def init_data(req: InitReq, token: str = ''):
                       'purchase_items', 'purchase_orders', 'purchase_porder_items', 'purchase_porders',
                       'quote_order_items', 'quote_orders', 'material_plan_items', 'material_plans',
                       'misc_stock_items', 'misc_stock', 'bank_bills', 'invoices',
-                      'income_expense', 'productions', 'customer_prices', 'order_links', 'cost_moves']:
+                      'income_expense', 'productions', 'customer_prices', 'order_links', 'cost_moves', 'batch_moves', 'inventory_reversals']:
                 cur.execute('DELETE FROM ' + t)
             cleared.append('全部单据')
         if req.clear_stock:
-            cur.execute('DELETE FROM stock_moves')
-            cur.execute('DELETE FROM stock')
+            for table in ('inventory_reversals','batch_moves','cost_moves','inv_batches','cost_layers','stock_moves','stock'):
+                cur.execute('DELETE FROM ' + table)
             cleared.append('库存')
         if req.clear_products:
             cur.execute('DELETE FROM boms')
@@ -3361,7 +3401,7 @@ def import_data(req: ImportReq, token: str = ''):
                 for f in fields:
                     v = row.get(f, '')
                     if f in numf and v != '':
-                        v = float(v)
+                        v = bill_amount.check(v)
                     vals.append(v)
                 if req.kind == 'products':
                     if not vals[0] or cur.execute('SELECT 1 FROM products WHERE code=?', (vals[0],)).fetchone():
@@ -3377,14 +3417,17 @@ def import_data(req: ImportReq, token: str = ''):
                     if not pc or not mc or pc['id'] == mc['id']:
                         skipped += 1; continue
                     if c.execute('SELECT 1 FROM boms WHERE pid=? AND mid=?', (pc['id'], mc['id'])).fetchone():
-                        cur.execute('UPDATE boms SET qty=? WHERE pid=? AND mid=?', (float(vals[2] or 1), pc['id'], mc['id']))
+                        cur.execute('UPDATE boms SET qty=? WHERE pid=? AND mid=?', (bill_amount.check(vals[2] or 1), pc['id'], mc['id']))
                     else:
-                        cur.execute('INSERT INTO boms(pid,mid,qty) VALUES(?,?,?)', (pc['id'], mc['id'], float(vals[2] or 1)))
+                        cur.execute('INSERT INTO boms(pid,mid,qty) VALUES(?,?,?)', (pc['id'], mc['id'], bill_amount.check(vals[2] or 1)))
                 else:
                     if not vals[0] or cur.execute('SELECT 1 FROM ' + req.kind + ' WHERE name=?', (vals[0],)).fetchone():
                         skipped += 1; continue
                     cur.execute('INSERT INTO ' + req.kind + '(name,allname,person,phone,mobile,address) VALUES(?,?,?,?,?,?)', vals)
                 added += 1
+            except bill_amount.AmountError:
+                c.rollback(); c.close()
+                raise
             except Exception:
                 skipped += 1
         c.commit(); c.close()
@@ -3439,7 +3482,6 @@ def _ensure_batch6():
                     c.execute('ALTER TABLE ' + t + ' ADD COLUMN ' + col)
         c.commit(); c.close()
 
-_ensure_batch6()
 
 class SortReq(BaseModel):
     name: str
@@ -3514,7 +3556,6 @@ def _ensure_pimg():
         c.execute("CREATE TABLE IF NOT EXISTS product_images(pid INTEGER PRIMARY KEY, img TEXT)")
         c.commit(); c.close()
 
-_ensure_pimg()
 
 @app.get('/api/product_img/{pid}')
 def product_img_get(pid: int, token: str = ''):
@@ -3551,7 +3592,6 @@ def _ensure_batch9():
         """)
         c.commit(); c.close()
 
-_ensure_batch9()
 
 # ---------- 客户资料授权(接洽权) ----------
 class CustAuthReq(BaseModel):
@@ -3583,16 +3623,9 @@ def custauth_set(req: CustAuthReq, token: str = ''):
 
 # 接洽权执行: 非管理员操作员若被配置了授权客户, 只能看到授权名单内的客户
 def _auth_filter_customers(username, rows):
-    try:
-        c = db()
-        n = c.execute('SELECT COUNT(*) FROM customer_auth WHERE username=?', (username,)).fetchone()[0]
-        if n == 0:
-            c.close(); return rows
-        allowed = set(r[0] for r in c.execute('SELECT customer FROM customer_auth WHERE username=?', (username,)))
-        c.close()
-        return [r for r in rows if r['name'] in allowed]
-    except Exception:
-        return rows
+    with closing(db()) as c:
+        allowed = {r[0] for r in c.execute('SELECT customer FROM customer_auth WHERE username=?', (username,))}
+    return [r for r in rows if r['name'] in allowed] if allowed else rows
 
 # ---------- 客户料号维护 ----------
 class PartNoReq(BaseModel):
@@ -3634,63 +3667,87 @@ def partno_del(pid2: int, token: str = ''):
 
 
 # ==================== 老板看板图表数据 ====================
+_dashboard_lock = threading.Lock()
+_dashboard_cache = None
+
+
 @app.get('/api/dashboard2')
 def dashboard2(token: str = ''):
     auth(token)
-    _ck = 'dashboard2'
+    if not dbcompat._PG:
+        if os.getenv('JXC_SQLITE_REUSE') != '1' or os.getenv('JXC_DASHBOARD_REUSE', '1') == '0':
+            return _dashboard_snapshot()
+        # 限于所有获准用户共享的经营汇总。每次都先鉴权，其他业务表单不使用它。
+        global _dashboard_cache
+        with _dashboard_lock:
+            today = date.today()
+            revision = dbcompat.local_revision()
+            if revision is not None and _dashboard_cache and _dashboard_cache[:2] == (today, revision):
+                return deepcopy(_dashboard_cache[2])
+            result = _dashboard_snapshot()
+            # 在读取过程中有提交时，只将一致性快照返回给当前读者，不发布给后续请求。
+            if revision is not None and today == date.today() and revision == dbcompat.local_revision():
+                _dashboard_cache = (today, revision, deepcopy(result))
+            return result
+    generation = RX.cache_generation()
+    _ck = f'dashboard2:v3:{date.today().isoformat()}:{generation}' if generation else None
     _hit = RX.cache_get(_ck)
     if _hit is not None:
         return _hit
-    c = db()
-    today = datetime.now().strftime('%Y-%m-%d')
-    month = today[:7]
-    d = {}
-    d['today_sale'] = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_sales WHERE substr(mdate,1,10)=?', (today,)).fetchone()[0]
-    d['month_sale'] = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_sales WHERE substr(mdate,1,7)=?', (month,)).fetchone()[0]
-    d['huikuan'] = c.execute("SELECT COALESCE(SUM(amount),0) FROM bank_bills WHERE btype='收款单'").fetchone()[0]
-    d['purchase_total'] = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_purchases').fetchone()[0]
-    d['gross'] = c.execute('SELECT COALESCE(SUM(si.total-si.qty*COALESCE(p.price_in,0)),0) FROM trade_sale_items si JOIN products p ON si.pid=p.id').fetchone()[0]
-    d['receivable'] = c.execute('SELECT COALESCE(SUM(money),0) FROM customers').fetchone()[0]
-    d['payable'] = c.execute('SELECT COALESCE(SUM(money),0) FROM suppliers').fetchone()[0]
-    trend = []
-    y, mth = int(month[:4]), int(month[5:7])
-    for k in range(11, -1, -1):
-        mm = mth - k
-        yy = y
-        while mm <= 0:
-            mm += 12
-            yy -= 1
-        months = '%04d-%02d' % (yy, mm)
-        sale = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_sales WHERE substr(mdate,1,7)=?', (months,)).fetchone()[0]
-        pur = c.execute('SELECT COALESCE(SUM(total),0) FROM trade_purchases WHERE substr(mdate,1,7)=?', (months,)).fetchone()[0]
-        exp = c.execute("SELECT COALESCE(SUM(amount),0) FROM income_expense WHERE ietype='支出' AND substr(mdate,1,7)=?", (months,)).fetchone()[0]
-        trend.append({'month': months[5:] + '月', 'sale': sale, 'purchase': pur, 'expense': exp})
-    d['trend'] = trend
-    d['margin_rate'] = round(d['gross'] / d['month_sale'] * 100, 1) if d['month_sale'] else 0
-    d['huikuan_rate'] = round(d['huikuan'] / d['month_sale'] * 100, 1) if d['month_sale'] else 0
-    d['loop_order'] = c.execute("SELECT COALESCE(SUM(total),0) FROM sale_porders WHERE substr(mdate,1,7)=?", (month,)).fetchone()[0]
-    d['loop_out'] = d['month_sale']
-    d['loop_pay'] = c.execute("SELECT COALESCE(SUM(amount),0) FROM bank_bills WHERE btype='收款单' AND substr(mdate,1,7)=?", (month,)).fetchone()[0]
-    d['cust_rank'] = [dict(r) for r in c.execute('SELECT customer AS name, SUM(total) AS amount FROM trade_sales GROUP BY customer ORDER BY amount DESC LIMIT 10')]
-    d['supp_rank'] = [dict(r) for r in c.execute('SELECT supplier AS name, SUM(total) AS amount FROM trade_purchases GROUP BY supplier ORDER BY amount DESC LIMIT 10')]
-    d['staff_rank'] = [dict(r) for r in c.execute("SELECT COALESCE(NULLIF(keyman,''),'未填') AS name, SUM(total) AS amount FROM trade_sales GROUP BY keyman ORDER BY amount DESC LIMIT 10")]
-    d['hot_prod'] = [dict(r) for r in c.execute('SELECT pname AS name, SUM(qty) AS qty, SUM(total) AS amount FROM trade_sale_items GROUP BY pname ORDER BY amount DESC LIMIT 10')]
-    d['stock_value'] = c.execute('SELECT COALESCE(SUM(qty*price),0) FROM stock').fetchone()[0]
-    d['sku_count'] = c.execute('SELECT COUNT(DISTINCT pid) FROM stock WHERE qty>0').fetchone()[0]
-    cost30 = c.execute('SELECT COALESCE(SUM(si.qty*COALESCE(p.price_in,0)),0) FROM trade_sale_items si JOIN products p ON si.pid=p.id JOIN trade_sales so ON si.num=so.num WHERE substr(so.mdate,1,7)=?', (month,)).fetchone()[0]
-    d['turnover_days'] = round(d['stock_value'] / (cost30 / 30), 1) if cost30 > 0 else 0
-    stale = c.execute("SELECT COALESCE(SUM(s.qty*s.price),0) FROM stock s JOIN products p ON s.pid=p.id WHERE s.qty>0 AND p.id NOT IN (SELECT DISTINCT si.pid FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num WHERE substr(so.mdate,1,10)>=?)", (today,)).fetchone()[0]
-    d['stale_value'] = stale
-    d['out_sku'] = c.execute('''SELECT COUNT(*) FROM products p WHERE p.stop=0 AND p.lowqty>0 AND
-        COALESCE((SELECT SUM(s.qty) FROM stock s WHERE s.pid=p.id),0) < p.lowqty''').fetchone()[0]
-    d['low_stock'] = [dict(r) for r in c.execute('SELECT p.code, p.name, COALESCE(SUM(s.qty),0) AS qty FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id HAVING COALESCE(SUM(s.qty),0) <= 5 ORDER BY COALESCE(SUM(s.qty),0) LIMIT 10')]
-    rows = {r['key']: r['value'] for r in c.execute("SELECT key,value FROM settings WHERE key LIKE 'dash_goal%'")}
-    d['goal_sale'] = float(rows.get('dash_goal_sale', 0) or 0)
-    d['goal_profit'] = float(rows.get('dash_goal_profit', 0) or 0)
-    d['goal_purchase'] = float(rows.get('dash_goal_purchase', 0) or 0)
-    d['month_profit'] = c.execute('SELECT COALESCE(SUM(si.total-si.qty*COALESCE(p.price_in,0)),0) FROM trade_sale_items si JOIN products p ON si.pid=p.id JOIN trade_sales so ON si.num=so.num WHERE substr(so.mdate,1,7)=?', (month,)).fetchone()[0]
-    c.close()
-    RX.cache_set('dashboard2', d, int(os.environ.get('JXC_CACHE_TTL', '60')))
+    data = _dashboard_snapshot()
+    RX.cache_set(_ck, data, int(os.environ.get('JXC_CACHE_TTL', '60')))
+    return data
+
+
+def _dashboard_snapshot():
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        today = datetime.now().strftime('%Y-%m-%d')
+        month = today[:7]
+        d = {}
+        d['today_sale'] = c.execute('SELECT COALESCE(jxc_sum(total),0) FROM trade_sales WHERE substr(mdate,1,10)=?', (today,)).fetchone()[0]
+        d['trend'] = profit_reports.trend(c, month)
+        d['month_sale'] = d['trend'][-1]['sale']
+        d['huikuan'] = c.execute("SELECT COALESCE(jxc_sum(amount),0) FROM bank_bills WHERE btype='收款单'").fetchone()[0]
+        d['purchase_total'] = c.execute('SELECT COALESCE(jxc_sum(total),0) FROM trade_purchases').fetchone()[0]
+        totals = profit_reports.dashboard_totals(c, month)
+        d['gross'] = totals['gross']
+        d['month_profit'] = totals['month_profit']
+        d['receivable'] = c.execute('SELECT COALESCE(jxc_sum(money),0) FROM customers').fetchone()[0]
+        d['payable'] = c.execute('SELECT COALESCE(jxc_sum(money),0) FROM suppliers').fetchone()[0]
+        d['margin_rate'] = bill_amount.display_ratio(d['month_profit'], d['month_sale'], 100) if d['month_sale'] else 0
+        d['loop_order'] = c.execute("SELECT COALESCE(jxc_sum(total),0) FROM sale_porders WHERE substr(mdate,1,7)=?", (month,)).fetchone()[0]
+        d['loop_out'] = d['month_sale']
+        d['loop_pay'] = c.execute("SELECT COALESCE(jxc_sum(amount),0) FROM bank_bills WHERE btype='收款单' AND substr(mdate,1,7)=?", (month,)).fetchone()[0]
+        d['huikuan_rate'] = bill_amount.display_ratio(d['loop_pay'], d['month_sale'], 100) if d['month_sale'] else 0
+        d['cust_rank'] = [dict(r) for r in c.execute('SELECT customer AS name, jxc_sum(total) AS amount FROM trade_sales GROUP BY customer ORDER BY amount DESC LIMIT 10')]
+        d['supp_rank'] = [dict(r) for r in c.execute('SELECT supplier AS name, jxc_sum(total) AS amount FROM trade_purchases GROUP BY supplier ORDER BY amount DESC LIMIT 10')]
+        d['staff_rank'] = [dict(r) for r in c.execute("SELECT COALESCE(NULLIF(keyman,''),'未填') AS name, jxc_sum(total) AS amount FROM trade_sales GROUP BY keyman ORDER BY amount DESC LIMIT 10")]
+        d['hot_prod'] = [dict(r) for r in c.execute('SELECT pname AS name, jxc_sum(qty) AS qty, jxc_sum(total) AS amount FROM trade_sale_items GROUP BY pname ORDER BY amount DESC LIMIT 10')]
+        # 同一快照取得库存金额、在库品种数和今日无销售的库存金额，避免重复扫描 FIFO 成本层。
+        amount, layer_join = transfer_cost.valuation_sql(cost_method_get(c))
+        inventory = c.execute(f"""WITH active AS (
+                SELECT DISTINCT si.pid FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num WHERE so.mdate>=?
+            ) SELECT COALESCE(jxc_sum({amount}),0) AS stock_value,
+                     COUNT(DISTINCT CASE WHEN s.qty>0 THEN s.pid END) AS sku_count,
+                     COALESCE(jxc_sum(CASE WHEN s.qty>0 AND a.pid IS NULL THEN {amount} END),0) AS stale_value
+                FROM stock s JOIN products p ON p.id=s.pid JOIN warehouses w ON w.id=s.wid
+                     {layer_join} LEFT JOIN active a ON a.pid=s.pid
+               WHERE s.qty<>0""", (today,)).fetchone()
+        d['stock_value'] = inventory['stock_value']
+        d['sku_count'] = inventory['sku_count']
+        d['stale_value'] = inventory['stale_value']
+        cost30 = totals['month_cost']
+        d['turnover_days'] = bill_amount.display_ratio(d['stock_value'], cost30, 30) if cost30 > 0 else 0
+        d['out_sku'] = c.execute("""SELECT COUNT(*) FROM (
+            SELECT p.id FROM products p LEFT JOIN stock s ON s.pid=p.id
+             WHERE p.stop=0 AND p.lowqty>0 GROUP BY p.id,p.lowqty
+            HAVING COALESCE(jxc_sum(s.qty),0)<p.lowqty) below_min""").fetchone()[0]
+        d['low_stock'] = [dict(r) for r in c.execute('SELECT p.code, p.name, COALESCE(jxc_sum(s.qty),0) AS qty FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id HAVING COALESCE(jxc_sum(s.qty),0) <= 5 ORDER BY COALESCE(jxc_sum(s.qty),0) LIMIT 10')]
+        rows = {r['key']: r['value'] for r in c.execute("SELECT key,value FROM settings WHERE key LIKE 'dash_goal%'")}
+        d['goal_sale'] = float(rows.get('dash_goal_sale', 0) or 0)
+        d['goal_profit'] = float(rows.get('dash_goal_profit', 0) or 0)
+        d['goal_purchase'] = float(rows.get('dash_goal_purchase', 0) or 0)
     return d
 
 
@@ -3771,10 +3828,9 @@ def _ensure_billcols():
                     c.execute('ALTER TABLE ' + t + ' ADD COLUMN ' + col)
         c.commit(); c.close()
 
-_ensure_billcols()
 
 def _payable(total, freight, misc_fee, discount):
-    return round(total + (freight or 0) + (misc_fee or 0) - (discount or 0), 2)
+    return bill_amount.net(total, freight, misc_fee, discount)
 
 
 
@@ -3856,19 +3912,19 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = ''):
             _reverse_purchase(c, num, old['wid'], old_items)
             cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
-            cur.execute('UPDATE suppliers SET money=money-? WHERE name=?', (old_pay - old['paid'], old['supplier']))
-            total = sum(round(it.qty * it.price, 2) for it in req.items)
+            cur.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['supplier']))
+            total = bill_amount.money_sum(*(bill_amount.line(it.qty, it.price) for it in req.items))
             pay = _payable(total, req.freight, req.misc_fee, req.discount)
             cur.execute('UPDATE purchase_orders SET mdate=?,supplier=?,wid=?,keyman=?,total=?,paid=?,paytype=?,memo=?,custom_num=?,pay_date=?,invoice_type=?,deal_type=?,contact=?,mobile=?,pay_account=?,freight=?,misc_fee=?,discount=? WHERE num=?',
-                        (req.mdate, req.supplier, req.wid, req.keyman, round(total, 2), req.paid, req.paytype, req.memo,
+                        (req.mdate, req.supplier, req.wid, req.keyman, total, req.paid, req.paytype, req.memo,
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
-            cur.execute('UPDATE suppliers SET money=money+? WHERE name=?', (pay - req.paid, req.supplier))
+            cur.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(pay, -req.paid), req.supplier))
             cur.execute('DELETE FROM purchase_items WHERE num=?', (num,))
             for it in req.items:
-                _purchase_line(c, num, req, it, round(it.qty * it.price, 2))
+                _purchase_line(c, num, req, it, bill_amount.line(it.qty, it.price))
                 c.execute('UPDATE products SET price_in=? WHERE id=?', (it.price, it.pid))
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username']))
+                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
+                            (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username'], req.mdate))
             cur.execute("UPDATE purchase_items SET pcode=(SELECT code FROM products WHERE id=purchase_items.pid), pname=(SELECT name FROM products WHERE id=purchase_items.pid) WHERE num=?", (num,))
             c.commit()
         except HTTPException:
@@ -3876,38 +3932,37 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = ''):
         except Exception as e:
             c.rollback(); c.close(); raise HTTPException(400, str(e))
         c.close()
-    return {'num': num, 'total': round(total, 2)}
+    return {'num': num, 'total': total}
 
 @app.put('/api/sale/{num}')
 def sale_upd(num: str, req: SaleReq, token: str = ''):
     user = auth(token)
     with DB_LOCK, closing(db()) as c:
         old = _editable_bill(c, '销售单', num, req.mdate)
-        old_items = c.execute('SELECT pid,qty,price,discont,batchno FROM sale_items WHERE num=?', (num,)).fetchall()
+        old_items = c.execute('SELECT pid,qty,price,discont,batchno,cost,cost_amount FROM sale_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
         try:
             _restore_sale(c, num, old['wid'], old_items)
             for it in old_items:
-                stock_add(cur, it['pid'], old['wid'], it['qty'], it['price'], +1)
+                stock_add(c, it['pid'], old['wid'], it['qty'], it['price'], +1, tracked=True)
             cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
-            cur.execute('UPDATE customers SET money=money-? WHERE name=?', (old_pay - old['paid'], old['customer']))
+            cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['customer']))
             _check_outgoing(c, req.wid, req.items)
-            total = 0
-            for it in req.items:
-                total += round(it.qty * it.price * it.discont / 100, 2)
+            total = bill_amount.money_sum(*(bill_amount.line(it.qty, it.price, it.discont) for it in req.items))
             pay = _payable(total, req.freight, req.misc_fee, req.discount)
             cur.execute('UPDATE sale_orders SET mdate=?,customer=?,wid=?,keyman=?,total=?,paid=?,paytype=?,memo=?,custom_num=?,pay_date=?,invoice_type=?,deal_type=?,contact=?,mobile=?,pay_account=?,freight=?,misc_fee=?,discount=? WHERE num=?',
-                        (req.mdate, req.customer, req.wid, req.keyman, round(total, 2), req.paid, req.paytype, req.memo,
+                        (req.mdate, req.customer, req.wid, req.keyman, total, req.paid, req.paytype, req.memo,
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
-            cur.execute('UPDATE customers SET money=money+? WHERE name=?', (pay - req.paid, req.customer))
+            cur.execute('UPDATE customers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(pay, -req.paid), req.customer))
             cur.execute('DELETE FROM sale_items WHERE num=?', (num,))
+            _reserve_sale_batches(c, num, req)
             for it in req.items:
-                itotal = round(it.qty * it.price * it.discont / 100, 2)
+                itotal = bill_amount.line(it.qty, it.price, it.discont)
                 _sale_line(c, num, req, it, itotal)
-                stock_add(cur, it.pid, req.wid, it.qty, it.price, -1)
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                            (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username']))
+                stock_add(c, it.pid, req.wid, it.qty, it.price, -1, tracked=True)
+                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
+                            (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username'], req.mdate))
             cur.execute("UPDATE sale_items SET pcode=(SELECT code FROM products WHERE id=sale_items.pid), pname=(SELECT name FROM products WHERE id=sale_items.pid) WHERE num=?", (num,))
             c.commit()
         except HTTPException:
@@ -3915,7 +3970,7 @@ def sale_upd(num: str, req: SaleReq, token: str = ''):
         except Exception as e:
             c.rollback(); c.close(); raise HTTPException(400, str(e))
         c.close()
-    return {'num': num, 'total': round(total, 2)}
+    return {'num': num, 'total': total}
 
 
 
@@ -3924,14 +3979,13 @@ def _ensure_dicts():
     with DB_LOCK:
         c = db()
         c.execute("CREATE TABLE IF NOT EXISTS dicts(dict_type TEXT, name TEXT, sortcode INTEGER DEFAULT 0, UNIQUE(dict_type, name))")
-        try:
-            c.execute("SELECT parent FROM categories LIMIT 1")
-        except Exception:
+        have = {r[1] for r in c.execute('PRAGMA table_info(categories)')}
+        if 'parent' not in have:
             c.execute("ALTER TABLE categories ADD COLUMN parent TEXT DEFAULT 'TOP'")
+        if 'sortcode' not in have:
             c.execute("ALTER TABLE categories ADD COLUMN sortcode INTEGER DEFAULT 0")
         c.commit(); c.close()
 
-_ensure_dicts()
 
 DICT_TYPES = ['unit', 'spec', 'color', 'brand', 'price_name', 'discount_level', 'income_name', 'expense_name']
 
@@ -4005,7 +4059,7 @@ def bom_query(kw: str = '', token: str = ''):
            'p.price_sale, p.price_sale2, p.price_sale3, p.price_sale4, p.memo,'
            ' bom.mats, COALESCE(bom.bomcost, 0) AS bomcost '
            ' FROM products p '
-           ' JOIN (SELECT pid, COUNT(*) AS mats, SUM(b.qty*COALESCE(mp.price_in,0)) AS bomcost '
+           ' JOIN (SELECT pid, COUNT(*) AS mats, jxc_sum(jxc_mul(b.qty,COALESCE(mp.price_in,0))) AS bomcost '
            ' FROM boms b JOIN products mp ON b.mid = mp.id GROUP BY pid) bom ON bom.pid = p.id '
            ' WHERE 1=1')
     args = []
@@ -4022,8 +4076,8 @@ def bom_cost_detail(pid: int, token: str = ''):
     c = db()
     rows = [dict(r) for r in c.execute(
         'SELECT b.mid, p.code, p.name, p.unit, p.spec, p.color, p.brand, b.qty,'
-        ' COALESCE(p.price_in,0) AS costprice, b.qty*COALESCE(p.price_in,0) AS amount, '
-        ' COALESCE((SELECT SUM(s.qty) FROM stock s WHERE s.pid=b.mid),0) AS stock '
+        ' COALESCE(p.price_in,0) AS costprice, jxc_mul(b.qty,COALESCE(p.price_in,0)) AS amount, '
+        ' COALESCE((SELECT jxc_sum(s.qty) FROM stock s WHERE s.pid=b.mid),0) AS stock '
         ' FROM boms b JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (pid,))]
     c.close()
     return rows
@@ -4044,25 +4098,21 @@ def bom_reverse(kw: str = '', token: str = ''):
 # ---------- 销售退货单删除(回冲库存+客户应收) ----------
 @app.delete('/api/sale_return/{num}')
 def sale_return_del(num: str, token: str = ''):
+    from inventory_sync import reverse
     auth(token)
+    if not num.startswith('XT'):
+        raise HTTPException(400, '不是销售退货单')
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM purchase_orders WHERE num=?', (num,))
         if not head:
-            c.close(); raise HTTPException(404, '不存在')
-        if not head['num'].startswith('XT'):
-            c.close(); raise HTTPException(400, '不是销售退货单')
+            raise HTTPException(404, '退货单不存在')
         _open_periods(c, head['mdate'])
-        items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
-        _check_outgoing(c, head['wid'], [ReturnItem(**dict(r)) for r in items])
-        cur = c.cursor()
-        for it in items:
-            stock_add(cur, it['pid'], head['wid'], it['qty'], it['price'], -1)
-        cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-        cust = head['supplier'].removeprefix('销售退货:')
-        cur.execute('UPDATE customers SET money=money+? WHERE name=?', (round(head['total'], 2), cust))
-        cur.execute('DELETE FROM purchase_items WHERE num=?', (num,))
-        cur.execute('DELETE FROM purchase_orders WHERE num=?', (num,))
-        c.commit(); c.close()
+        reverse(c, head, cost_method_get(c))
+        c.execute('UPDATE customers SET money=jxc_add(money,?) WHERE name=?',
+                  (head['total'], head['supplier'].removeprefix('销售退货:')))
+        c.execute('DELETE FROM purchase_items WHERE num=?', (num,))
+        c.execute('DELETE FROM purchase_orders WHERE num=?', (num,))
+        c.commit()
     return {'ok': 1}
 
 
@@ -4093,7 +4143,7 @@ def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode
         'COALESCE(po.supplier, so.customer, ms.partner, ms.reason, "") AS partner, '
         'COALESCE(po.auditor, so.auditor, "") AS auditor, '
         'p.code, p.barcode, p.name, p.unit, p.spec, p.color, p.brand, '
-        'sm.qty, sm.price, sm.qty*sm.price AS amount, '
+        'sm.qty, sm.price, jxc_mul(sm.qty,sm.price) AS amount, '
         'COALESCE(po.memo, so.memo, ms.reason, "") AS memo1, p.memo AS memo2, '
         'sm.direction, sm.operator '
         'FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id '
@@ -4117,7 +4167,6 @@ def _ensure_prodbills():
                 c.execute('ALTER TABLE productions ADD COLUMN ' + col)
         c.commit(); c.close()
 
-_ensure_prodbills()
 
 def _locked_production(c, num):
     """先锁定再判断状态，审核、反审、修改与删除共用同一事务边界。"""
@@ -4132,13 +4181,22 @@ def _locked_production(c, num):
     for r in rows:
         if r['stock_applied'] is None:
             r['stock_applied'] = 1
-    states = {(r['ptype'], r['audit'] or '待审核', r['stock_applied'], r['plan_num']) for r in rows}
-    if len(states) != 1 or rows[0]['stock_applied'] not in (0, 1):
+    states = {(r['ptype'], r['audit'] or '待审核', r['stock_applied'], r['plan_num'],
+               r['wid'], r['mdate'], r['inventory_tracked']) for r in rows}
+    head = rows[0]
+    if (len(states) != 1 or head['stock_applied'] not in (0, 1) or head['ptype'] not in access.KEYS
+            or (head['audit'] or '待审核') not in ('已审核', '待审核')):
         raise HTTPException(409, '生产单明细状态不一致，请核对原单及库存流水')
-    if rows[0]['ptype'] == '生产入库' and not rows[0]['stock_applied']:
-        if rows[0]['audit'] == '已审核' or any(r['receipt_moves_hash'] for r in rows) or c.execute(
-                'SELECT 1 FROM stock_moves WHERE billnum=? LIMIT 1', (num,)).fetchone():
-            raise HTTPException(409, '生产入库单状态与库存流水不一致，请核对原单')
+    if not head['stock_applied']:
+        if head['audit'] == '已审核' or head['inventory_tracked'] or any(r['receipt_moves_hash'] for r in rows):
+            raise HTTPException(409, '生产单状态与库存流水不一致，请核对原单')
+        _assert_clear(c, num)
+    elif head['ptype'] == '生产领料':
+        _verify_posted(c, num, head['ptype'], head['wid'], rows, -1)
+    elif head['inventory_tracked']:
+        _verify_posted(c, num, head['ptype'], head['wid'], rows, 1)
+        if {r['receipt_moves_hash'] for r in rows} != {_receipt_hash(_receipt_moves(c, num))}:
+            raise HTTPException(409, '生产入库流水已变动，请核对原单')
     return rows
 
 
@@ -4156,27 +4214,19 @@ def _deduct_receipt_stock(c, pid, wid, qty, *, reversal=False):
     sql = 'SELECT qty FROM stock WHERE pid=? AND wid=?'
     row = c.execute(sql + (' FOR UPDATE' if c._is_pg else ''), (pid, wid)).fetchone()
     have = float(row['qty']) if row else 0
-    # 允许浮点加减造成的舍入误差，例如 0.3 - 0.2 略小于 0.1。
-    if not math.isfinite(have) or (have < qty and not math.isclose(have, qty, rel_tol=1e-14, abs_tol=0)):
+    if not math.isfinite(have) or have < qty:
         p = c.execute('SELECT name FROM products WHERE id=?', (pid,)).fetchone()
         msg = '库存不足，无法反审' if reversal else '库存不足'
         raise HTTPException(400, f"{msg}: {p['name'] if p else pid} (现有 {have}, 需 {qty})")
-    c.execute('UPDATE stock SET qty=? WHERE pid=? AND wid=?', (max(0, have - qty), pid, wid))
+    c.execute('UPDATE stock SET qty=?,cost_amount=NULL WHERE pid=? AND wid=?', (qadd(have, -qty), pid, wid))
 
 
-def _post_receipt(c, rows, num, operator):
-    """New receipts post finished goods only. Historical movements remain reversible."""
-    insert = ('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) '
-              'VALUES(?,?,?,?,?,?,?,?,?)')
-    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    for row in rows:
-        pid, wid, qty = int(row['pid']), int(row['wid']), float(row['qty'])
-        price = float(row.get('price') or 0)
-        if not math.isfinite(qty) or qty <= 0:
-            raise HTTPException(400, '入库数量必须大于零')
-        stock_add(c.cursor(), pid, wid, qty, price, 1)
-        c.execute(insert, (num, '生产入库', pid, wid, qty, price, 1, operator, now))
-    c.execute('UPDATE productions SET receipt_moves_hash=? WHERE num=?', (_receipt_hash(_receipt_moves(c, num)), num))
+def _undo_production(c, rows):
+    head = rows[0]
+    if head['ptype'] == '生产入库' and not head['inventory_tracked']:
+        _reverse_receipt(c, rows, head['num'])
+    else:
+        _undo_document(c, head, head['ptype'], rows, -1 if head['ptype'] == '生产领料' else 1)
 
 
 def _reverse_receipt(c, rows, num):
@@ -4200,24 +4250,27 @@ def _reverse_receipt(c, rows, num):
 
     # 同一物料可能既是本单成品又是下行的材料，按仓库合计实际增减量。
     for (pid, wid), amounts in sorted(deltas.items()):
-        delta = math.fsum(amounts)
+        delta = qsum(amounts)
         if delta < 0:
             _deduct_receipt_stock(c, pid, wid, -delta, reversal=True)
         elif delta > 0:
-            if c.execute('UPDATE stock SET qty=qty+? WHERE pid=? AND wid=?', (delta, pid, wid)).rowcount != 1:
+            row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (pid, wid))
+            if row is None:
                 raise HTTPException(409, '原材料库存记录缺失，请核对后再操作')
+            c.execute('UPDATE stock SET qty=?,cost_amount=NULL WHERE pid=? AND wid=?', (qadd(row['qty'], delta), pid, wid))
     c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
     c.execute('UPDATE productions SET receipt_moves_hash=NULL WHERE num=?', (num,))
 
 
 class ProdItem(BaseModel):
-    pid: int; qty: float; price: float = 0; memo: str = ''
+    pid: int; qty: Number; price: Number = 0; memo: str = ''
 
 @app.post('/api/production/in_batch')
 def production_in_batch(req: dict, token: str = ''):
     user = auth(token)
     access.require_entry(user, 'prod_in', req.get('dept'))
-    mdate = req.get('mdate'); wid = int(req.get('wid')); dept = str(req.get('dept') or '').strip()
+    mdate = req.get('mdate') or date.today().isoformat()
+    wid = int(req.get('wid')); dept = str(req.get('dept') or '').strip()
     keyman = req.get('keyman', ''); memo = req.get('memo', '')
     items = req.get('items', [])
     if not items: raise HTTPException(400, '没有明细行')
@@ -4226,24 +4279,26 @@ def production_in_batch(req: dict, token: str = ''):
         cur = c.cursor()
         total_amt = 0
         try:
+            _open_periods(c, mdate)
             plan = plans.lock(c, req.get('plan_num'))
             plans.validate(c, plan, '生产入库', wid, items)
             num = _next_production_num(c, 'SCR')
             for it in items:
-                pid = int(it['pid']); qty = float(it.get('qty', 1)); price = float(it.get('price', 0))
+                pid = int(it['pid']); qty = bill_amount.check(it.get('qty', 1)); price = bill_amount.check(it.get('price', 0))
                 pm = c.execute('SELECT name, price_in FROM products WHERE id=?', (pid,)).fetchone()
                 if not pm: raise HTTPException(400, '产品不存在: ' + str(pid))
                 if not price: price = pm['price_in'] or 0
+                if price < 0: raise HTTPException(400, '成品入库单价不能为负数')
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,audit,price,stock_applied,keyman,plan_num) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (num, mdate, '生产入库', pid, wid, qty, user['username'], memo or it.get('memo', ''), dept, '待审核', price, 0, keyman, plan['num'] if plan else ''))
-                total_amt += qty * price
+                total_amt = bill_amount.money_sum(total_amt, bill_amount.line(qty, price))
             c.commit()
         except HTTPException:
             c.rollback(); c.close(); raise
         except Exception as e:
             c.rollback(); c.close(); raise HTTPException(400, str(e))
         c.close()
-    return {'num': num, 'total': round(total_amt, 2), 'materials': 0, 'audit': '待审核'}
+    return {'num': num, 'total': total_amt, 'materials': 0, 'audit': '待审核'}
 
 class ProdAuditReq(BaseModel):
     status: str
@@ -4264,43 +4319,21 @@ def _audit_production(user, num, req, mobile_key=None):
         old_audit = rows[0].get('audit') or '待审核'
         if old_audit == req.status:
             return {'ok': 1}
-        ptype = rows[0].get('ptype') or '生产领料'
-        is_issue = ptype == '生产领料'
-        is_in = ptype == '生产入库'
-        pending = [r for r in rows if int(r.get('stock_applied') or 0) == 0]
-        applied = [r for r in rows if int(r.get('stock_applied') or 0) == 1]
-        plan = plans.lock(c, rows[0]['plan_num'])
+        head = rows[0]
+        ptype = head['ptype']
+        _open_periods(c, head['mdate'])
+        plan = plans.lock(c, head['plan_num'])
         try:
-            if old_audit == '已审核' and req.status != '已审核':
-                # 反审：按单据类型回冲库存
-                if applied:
-                    if is_issue:
-                        for r in applied:
-                            stock_add(c.cursor(), int(r['pid']), int(r['wid']), float(r['qty']), float(r.get('price') or 0), +1)
-                        c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-                    elif is_in:
-                        _reverse_receipt(c, applied, num)
-                c.execute('UPDATE productions SET stock_applied=0 WHERE num=?', (num,))
-            elif old_audit != '已审核' and req.status == '已审核':
-                # 审核：只处理尚未执行库存的明细
-                if pending:
-                    plans.validate(c, plan, ptype, pending[0]['wid'], pending)
-                    if is_issue:
-                        by_warehouse = defaultdict(list)
-                        for r in pending:
-                            by_warehouse[int(r['wid'])].append(r)
-                        # 不同单据可能同时在两端审核，按固定顺序锁定库存再扣减。
-                        for wid in sorted(by_warehouse):
-                            _check_outgoing(c, wid, by_warehouse[wid])
-                        c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
-                        move_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                        for r in pending:
-                            stock_add(c.cursor(), int(r['pid']), int(r['wid']), float(r['qty']), float(r.get('price') or 0), -1)
-                            c.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
-                                      (num, '生产领料', int(r['pid']), int(r['wid']), float(r['qty']), float(r.get('price') or 0), -1, user['username'], move_date))
-                    elif is_in:
-                        _post_receipt(c, pending, num, user['username'])
-                    c.execute('UPDATE productions SET stock_applied=1 WHERE num=?', (num,))
+            if old_audit == '已审核':
+                _undo_production(c, rows)
+                c.execute('UPDATE productions SET stock_applied=0,inventory_tracked=0,receipt_moves_hash=NULL WHERE num=?', (num,))
+            elif not head['stock_applied']:
+                plans.validate(c, plan, ptype, head['wid'], rows)
+                _post_document(c, num, ptype, head['wid'], head['mdate'], rows,
+                               -1 if ptype == '生产领料' else 1, user)
+                digest = _receipt_hash(_receipt_moves(c, num)) if ptype == '生产入库' else None
+                c.execute('UPDATE productions SET stock_applied=1,inventory_tracked=1,receipt_moves_hash=? WHERE num=?',
+                          (digest, num))
             act = '反审' if old_audit == '已审核' and req.status != '已审核' else '审核'
             c.execute('INSERT INTO production_audit_logs(num,action,from_status,to_status,username,realname,memo,created_at) VALUES(?,?,?,?,?,?,?,?)',
                       (num, act, old_audit, req.status, user['username'], user.get('realname') or user['username'], req.auditor or '', datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
@@ -4390,6 +4423,7 @@ def _update_production(user, num, req, mobile_key=None):
         is_issue = ptype == '生产领料'
         if is_issue and not receiver: raise HTTPException(400, '领料人必填')
         old_applied = any(int(r.get('stock_applied') or 0) == 1 for r in old)
+        _open_periods(c, old[0]['mdate'], req.get('mdate') or old[0]['mdate'])
         plan_num = str(req.get('plan_num', old[0]['plan_num']) or '').strip()
         locked = {n: plans.lock(c, n) for n in sorted({old[0]['plan_num'] or '', plan_num}) if n}
         plans.validate(c, locked.get(plan_num), ptype, wid, items)
@@ -4397,21 +4431,17 @@ def _update_production(user, num, req, mobile_key=None):
         try:
             # 修改前回冲原单据已执行的库存（兼容旧版本保存即扣库存的单据）
             if old_applied:
-                if is_issue:
-                    for r in old:
-                        stock_add(cur, int(r['pid']), int(r['wid']), float(r['qty']), float(r.get('price') or 0), +1)
-                elif ptype == '生产入库':
-                    _reverse_receipt(c, old, num)
+                _undo_production(c, old)
             # 领料单编辑后仍为待审核，不立即扣库存；审核时统一扣减
             if is_issue:
                 _check_outgoing(c, wid, items)
                 for pid in {int(it['pid']) for it in items}:
                     if not c.execute('SELECT 1 FROM products WHERE id=?', (pid,)).fetchone():
                         raise HTTPException(400, '产品不存在: ' + str(pid))
-                c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             c.execute('DELETE FROM productions WHERE num=?', (num,))
             for it in items:
-                pid = int(it['pid']); qty = float(it.get('qty', 1)); price = float(it.get('price') or 0)
+                pid = int(it['pid']); qty = bill_amount.check(it.get('qty', 1)); price = bill_amount.check(it.get('price') or 0)
+                if price < 0: raise HTTPException(400, '单价不能为负数')
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (num, req.get('mdate') or old[0].get('mdate'), ptype, pid, wid, qty,
                              old[0].get('operator') or user['username'], it.get('memo', req.get('memo', '')),
@@ -4441,19 +4471,11 @@ def _delete_production(user, num, mobile_key=None):
             _check_unposted(c, num, rows[0]['stock_applied'])
         if any((r.get('audit') or '待审核') == '已审核' for r in rows):
             raise HTTPException(400, '已审核单据请先反审后再删除')
-        ptype = rows[0].get('ptype') or '生产领料'
-        is_issue = ptype == '生产领料'
+        _open_periods(c, rows[0]['mdate'])
         plan = plans.lock(c, rows[0]['plan_num'])
-        cur = c.cursor()
         try:
             if any(int(r.get('stock_applied') or 0) == 1 for r in rows):
-                if is_issue:
-                    for r in rows:
-                        stock_add(cur, int(r['pid']), int(r['wid']), float(r['qty']), float(r.get('price') or 0), +1)
-                elif ptype == '生产入库':
-                    _reverse_receipt(c, rows, num)
-            if is_issue:
-                c.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
+                _undo_production(c, rows)
             c.execute('DELETE FROM productions WHERE num=?', (num,))
             plans.refresh(c, plan)
             c.commit()
@@ -4471,7 +4493,7 @@ def wh_del(wid: int, token: str = ''):
         n = c.execute('SELECT COUNT(*) FROM warehouses').fetchone()[0]
         if n <= 1:
             c.close(); raise HTTPException(400, '至少保留一个仓库')
-        stk = c.execute('SELECT COALESCE(SUM(ABS(qty)),0) FROM stock WHERE wid=?', (wid,)).fetchone()[0]
+        stk = c.execute('SELECT COALESCE(jxc_sum(ABS(qty)),0) FROM stock WHERE wid=?', (wid,)).fetchone()[0]
         if stk > 0:
             c.close(); raise HTTPException(400, '该仓库仍有库存 ' + str(stk) + ', 请先调拨或清空后再删除')
         mv = c.execute('SELECT COUNT(*) FROM stock_moves WHERE wid=?', (wid,)).fetchone()[0]
@@ -4548,6 +4570,7 @@ def _submit_issue(user, req, source):
                 if not current:
                     raise HTTPException(409, '原领料单已删除，请重新开单')
                 return dict(result, audit=current[0], replayed=True)
+        _open_periods(c, req.get('mdate'))
         plan = plans.lock(c, req.get('num') if source == 'plan' else req.get('plan_num'))
         if source == 'plan':
             if not plan or plan['status'] != '待领料':
@@ -4574,15 +4597,16 @@ def _save_issue(c, user, req, plan, prefix, digest):
     num = _next_production_num(c, prefix)
     total = 0
     for it in items:
-        pid, qty = int(it['pid']), float(it['qty'])
+        pid, qty = int(it['pid']), bill_amount.check(it['qty'])
         price = c.execute('SELECT price_in FROM products WHERE id=?', (pid,)).fetchone()[0] or 0
         c.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman,plan_num,makedate) '
                   'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                   (num, mdate, '生产领料', pid, wid, qty, user['username'], memo or it.get('memo', ''),
-                   dept, receiver, '待审核', price, 0, keyman, plan['num'] if plan else '', now.strftime('%Y-%m-%d %H:%M:%S')))
-        total += qty * price
+                   dept, receiver, '待审核', price, 0, keyman, plan['num'] if plan else '',
+                   now.strftime('%Y-%m-%d %H:%M:%S')))
+        total = bill_amount.money_sum(total, bill_amount.line(qty, price))
     plans.refresh(c, plan)
-    return {'num': num, 'total': round(total, 2), 'audit': '待审核', 'materials': len(items)}
+    return {'num': num, 'total': total, 'audit': '待审核', 'materials': len(items)}
 
 
 @app.post('/api/production/out_batch')
@@ -4614,20 +4638,26 @@ def _ensure_stockcols():
                 cc.execute('ALTER TABLE stock ADD COLUMN ' + col)
         cc.commit(); cc.close()
 
-_ensure_stockcols()
 
-@app.get('/api/stock2')
+@_rows_api('/api/stock2')
 def stock2_list(wid: int = 0, kw: str = '', hide0: int = 0, token: str = ''):
     auth(token)
     c = db()
-    sql = ('SELECT s.pid, s.wid, w.name AS warehouse, p.code, p.name, p.unit, p.spec, p.color, p.brand, '
-           'p.sort, p.price_in, p.price_maxin, p.price_min, s.qty, '
-           'COALESCE(NULLIF(s.cost,0), p.price_in, 0) AS cost, '
-           's.qty * COALESCE(NULLIF(s.cost,0), p.price_in, 0) AS amount, '
-           'p.lowqty, p.maxqty, s.pos, '
-           '(SELECT MAX(substr(mdate,1,10)) FROM stock_moves WHERE pid=s.pid AND wid=s.wid AND btype=\'盘点\') AS last_check, '
-           '(SELECT MAX(substr(mdate,1,10)) FROM stock_moves WHERE pid=s.pid AND direction=-1) AS last_sale '
-           'FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id WHERE 1=1')
+    method = cost_method_get(c)
+    amount, join = transfer_cost.valuation_sql(method)
+    # 按每个商品和仓库的有序索引查最近一次盘点与出库。无需每次搜索都扫描历史流水。
+    sql = f'''
+           SELECT s.pid,s.wid,w.name AS warehouse,p.code,p.name,p.unit,p.spec,p.color,p.brand,
+                  p.sort,p.price_in,p.price_maxin,p.price_min,s.qty,
+                  {transfer_cost.unit_sql(method, amount)} AS cost,
+                  CASE WHEN s.qty=0 THEN 0 ELSE {amount} END AS amount,
+                  p.lowqty,p.maxqty,s.pos,
+                  (SELECT MAX(substr(mdate,1,10)) FROM stock_moves WHERE pid=s.pid AND wid=s.wid
+                   AND btype IN ('盘点','库存盘点')) AS last_check,
+                  (SELECT MAX(substr(mdate,1,10)) FROM stock_moves WHERE pid=s.pid AND wid=s.wid
+                   AND btype='销售出库' AND direction=-1) AS last_sale
+           FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id
+           {join} WHERE 1=1'''
     args = []
     if wid: sql += ' AND s.wid=?'; args.append(wid)
     if kw:
@@ -4642,45 +4672,54 @@ def stock2_list(wid: int = 0, kw: str = '', hide0: int = 0, token: str = ''):
 class StockAdjReq(BaseModel):
     wid: int
     pid: int
-    value: float
+    value: Number
     mode: str = 'add'   # add=增减, set=设为
 
 @app.post('/api/stock/adjust')
 def stock_adjust(req: StockAdjReq, token: str = ''):
     user = auth(token)
-    with DB_LOCK:
-        c = db()
-        row = c.execute('SELECT qty FROM stock WHERE pid=? AND wid=?', (req.pid, req.wid)).fetchone()
-        cur_qty = row['qty'] if row else 0
-        newqty = req.value if req.mode == 'set' else cur_qty + req.value
-        diff = newqty - cur_qty
-        if diff == 0:
-            c.close(); return {'ok': 1, 'qty': cur_qty}
-        p = c.execute('SELECT price_in FROM products WHERE id=?', (req.pid,)).fetchone()
-        price = p['price_in'] if p and p['price_in'] else 0
-        cur = c.cursor()
-        stock_add(cur, req.pid, req.wid, abs(diff), price, 1 if diff > 0 else -1)
-        cur.execute("INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)",
-                    ('ADJ' + datetime.now().strftime('%Y%m%d%H%M%S'), '调整', req.pid, req.wid, abs(diff), price, 1 if diff > 0 else -1, user['username'], datetime.now().strftime('%Y-%m-%d')))
-        c.commit(); c.close()
+    if req.mode not in ('add', 'set') or not math.isfinite(req.value):
+        raise HTTPException(400, '库存调整方式或数量无效')
+    value = bill_amount.check(req.value)
+    with DB_LOCK, closing(db()) as c:
+        now = datetime.now()
+        day = now.date().isoformat()
+        _open_periods(c, day)
+        num = 'ADJ' + now.strftime('%Y%m%d%H%M%S%f') + secrets.token_hex(4)
+        book = _inventory(c, num, req.wid, day, user, [req.pid])
+        old = book.before[req.pid]['qty']
+        newqty = value if req.mode == 'set' else qadd(old, value)
+        if newqty < 0:
+            raise HTTPException(400, '调整后库存不能为负数')
+        diff = qadd(newqty, -old)
+        if diff:
+            book.move(req.pid, diff, '调整')
+            c.commit()
     return {'ok': 1, 'qty': newqty}
 
 class StockCostReq(BaseModel):
     wid: int
     pid: int
-    cost: float
+    cost: Number
 
 @app.post('/api/stock/adjcost')
 def stock_adjcost(req: StockCostReq, token: str = ''):
     auth(token)
-    with DB_LOCK:
-        c = db()
-        r = c.execute('SELECT 1 FROM stock WHERE pid=? AND wid=?', (req.pid, req.wid)).fetchone()
-        if r:
-            c.execute('UPDATE stock SET cost=? WHERE pid=? AND wid=?', (req.cost, req.pid, req.wid))
+    if req.cost < 0:
+        raise HTTPException(400, '成本不能为负数')
+    with DB_LOCK, closing(db()) as c:
+        _open_periods(c, date.today().isoformat())
+        row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (req.pid, req.wid))
+        if row:
+            if cost_method_get(c) == 'fifo' and c.execute(
+                    'SELECT 1 FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 LIMIT 1',
+                    (req.pid, req.wid)).fetchone():
+                raise HTTPException(409, '当前库存按先进先出分层计价，请核对原入库单成本')
+            bill_amount.line(row['qty'], req.cost)  # 验证估值可保存，避免调价后无法查询。
+            c.execute('UPDATE stock SET cost=?,cost_amount=NULL WHERE pid=? AND wid=?', (req.cost, req.pid, req.wid))
         else:
             c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(?,?,0,?)', (req.pid, req.wid, req.cost))
-        c.commit(); c.close()
+        c.commit()
     return {'ok': 1}
 
 class StockPosReq(BaseModel):
@@ -4715,7 +4754,6 @@ def _ensure_misccols():
                 cc.execute('ALTER TABLE misc_stock ADD COLUMN ' + col)
         cc.commit(); cc.close()
 
-_ensure_misccols()
 
 @app.get('/api/miscq')
 def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: int = 0, wto: int = 0,
@@ -4751,7 +4789,9 @@ def miscq_detail(num: str, token: str = ''):
         c.close(); raise HTTPException(404, '不存在')
     items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=?', (num,))]
     c.close()
-    return {'head': dict(head), 'items': items}
+    public_head = dict(head)
+    public_head.pop('transfer_state', None)
+    return {'head': public_head, 'items': items}
 
 class MiscqAuditReq(BaseModel):
     status: str
@@ -4760,13 +4800,16 @@ class MiscqAuditReq(BaseModel):
 @app.post('/api/miscq/{num}/audit')
 def miscq_audit(num: str, req: MiscqAuditReq, token: str = ''):
     user = auth(token)
-    with DB_LOCK:
-        c = db()
-        updated = c.execute("UPDATE misc_stock SET audit=?, auditor=? WHERE num=? AND btype<>'生产退料'", (req.status, req.auditor or user['realname'], num))
-        if not updated.rowcount:
-            c.rollback(); c.close()
+    with DB_LOCK, closing(db()) as c:
+        head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=?', (num,))
+        if head and head['btype'] in ('其它入库', '其它出库'):
+            return _audit_misc(c, head, req.status, user)
+        if not head or head['btype'] not in ('调拨', '盘点') or req.status not in ('待审核', '已审核'):
             raise HTTPException(409, '单据不存在或不支持此审核操作')
-        c.commit(); c.close()
+        _open_periods(c, head['mdate'])
+        c.execute('UPDATE misc_stock SET audit=?,auditor=? WHERE num=?',
+                  (req.status, user['realname'] or user['username'], num))
+        c.commit()
     return {'ok': 1}
 
 
@@ -4784,17 +4827,8 @@ def _reverse_check(c, head, moves):
             'SELECT pid,qty FROM ' + table + ' WHERE num=? ORDER BY pid,qty', (num,))]
         if expected != items:
             raise HTTPException(409, '盘点明细与库存流水不符，请核对原单')
-    changes = defaultdict(float)
-    for m in moves:
-        if (m['btype'] != '库存盘点' or m['wid'] != wid or m['direction'] not in (-1, 1)
-                or not math.isfinite(m['qty']) or m['qty'] <= 0):
-            raise HTTPException(409, '盘点库存流水异常')
-        changes[m['pid']] -= m['direction'] * m['qty']
-    for pid, qty in sorted(changes.items()):
-        row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (pid, wid))
-        if not row or row['qty'] + qty < 0:
-            raise HTTPException(409, '盘点回冲库存不足，请先核对后续出库')
-        c.execute('UPDATE stock SET qty=qty+? WHERE pid=? AND wid=?', (qty, pid, wid))
+    from inventory_sync import reverse
+    reverse(c, head, cost_method_get(c))
     c.execute('DELETE FROM purchase_items WHERE num=?', (num,))
     c.execute('DELETE FROM purchase_orders WHERE num=?', (num,))
 
@@ -4818,24 +4852,11 @@ def _delete_miscq(num, mobile_key=None):
         cur = c.cursor()
         if head['btype'] == '盘点' or num.startswith('PD'):
             _reverse_check(c, head, moves)
-        elif head['btype'] == '调拨':
+        elif head['btype'] == '调拨' or num.startswith('DB'):
             _open_periods(c, head['mdate'])
-            source, target = head['wid_from'], head['wid_to']
-            items = [dict(r) for r in c.execute('SELECT pid,qty FROM misc_stock_items WHERE num=?', (num,))]
-            expected = Counter((it['pid'], wid, it['qty'], sign) for it in items
-                               for wid, sign in ((source, -1), (target, 1)))
-            actual = Counter((m['pid'], m['wid'], m['qty'], m['direction']) for m in moves)
-            if not source or not target or source == target or not items or expected != actual or any(
-                    m['btype'] != '库存调拨' for m in moves):
-                raise HTTPException(409, '调拨明细与库存流水不符，请核对原单')
-            _check_outgoing(c, target, items)
-            for m in moves:
-                if c.execute('UPDATE stock SET qty=qty-? WHERE pid=? AND wid=?',
-                             (m['direction'] * m['qty'], m['pid'], m['wid'])).rowcount != 1:
-                    raise HTTPException(409, '调拨库存记录缺失，请核对原单')
+            transfer_cost.reverse(c, head, cost_method_get(c), mobile=bool(mobile_key))
         else:
-            for m in moves:
-                stock_add(cur, m['pid'], m['wid'], m['qty'], 0, -m['direction'])
+            raise HTTPException(409, '请从对应的出入库查询页面撤销单据')
         cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
         cur.execute('DELETE FROM misc_stock_items WHERE num=?', (num,))
         cur.execute('DELETE FROM misc_stock WHERE num=?', (num,))
@@ -4888,7 +4909,6 @@ def _ensure_iecols():
                 cc.execute('ALTER TABLE income_expense ADD COLUMN ' + col)
         cc.commit(); cc.close()
 
-_ensure_iecols()
 
 @app.get('/api/income_expense_q')
 def ie_list_q(ietype: str = '', token: str = '', d1: str = '', d2: str = '', category: str = '', audit: str = ''):
@@ -4949,8 +4969,8 @@ def bankflow_list(token: str = '', account: str = '', d1: str = '', d2: str = ''
     rows.sort(key=lambda x: (x['mdate'] or '', x['num'] or ''))
     bal = 0
     for r in rows:
-        bal += (r['inflow'] or 0) - (r['outflow'] or 0)
-        r['balance'] = round(bal, 2)
+        bal = bill_amount.money_sum(bal, r['inflow'], -(r['outflow'] or 0))
+        r['balance'] = bal
     return rows
 
 
@@ -4966,7 +4986,6 @@ def _ensure_bankbillcols():
                 cc.execute('ALTER TABLE bank_bills ADD COLUMN ' + col)
         cc.commit(); cc.close()
 
-_ensure_bankbillcols()
 
 @app.get('/api/fundbill')
 def fundbill_list(btype: str, token: str = '', partner: str = '', d1: str = '', d2: str = '', audit: str = ''):
@@ -4987,7 +5006,7 @@ class FundBillReq(BaseModel):
     partner: str
     mdate: str
     account: str = ''
-    amount: float = 0
+    amount: Number = 0
     way: str = ''
     keyman: str = ''
     memo: str = ''
@@ -5007,7 +5026,7 @@ def fundbill_add(req: FundBillReq, token: str = ''):
             r2 = c.execute('SELECT id FROM bank_accounts WHERE name=?', (req.account,)).fetchone()
             if r2:
                 delta = -req.amount if req.btype == '预付款' else req.amount
-                c.execute('UPDATE bank_accounts SET balance=balance+? WHERE id=?', (delta, r2['id']))
+                c.execute('UPDATE bank_accounts SET balance=jxc_add(balance,?) WHERE id=?', (delta, r2['id']))
         c.commit(); c.close()
     return {'num': num}
 
@@ -5031,7 +5050,7 @@ def _delete_fundbill(num, mobile_key=None):
             r2 = c.execute('SELECT id FROM bank_accounts WHERE name=?', (row['account'],)).fetchone()
             if r2:
                 delta = row['amount'] if row['btype'] == '预付款' else -row['amount']
-                c.execute('UPDATE bank_accounts SET balance=balance+? WHERE id=?', (delta, r2['id']))
+                c.execute('UPDATE bank_accounts SET balance=jxc_add(balance,?) WHERE id=?', (delta, r2['id']))
         c.execute('DELETE FROM bank_bills WHERE num=?', (num,))
         c.commit(); c.close()
     return {'ok': 1}
@@ -5057,14 +5076,13 @@ def _ensure_credit_tables():
         cc.execute('CREATE TABLE IF NOT EXISTS approval_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, billnum TEXT, btype TEXT, action TEXT, level INTEGER DEFAULT 1, username TEXT, remark TEXT, ts TEXT)')
         cc.commit(); cc.close()
 
-_ensure_credit_tables()
 
 def _setting_get(c, key, default=''):
     r = c.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
     return r['value'] if r else default
 
 class CreditReq(BaseModel):
-    credit_limit: float
+    credit_limit: Number
 
 @app.post('/api/customer_credit/{cid}')
 def customer_credit_set(cid: int, req: CreditReq, token: str = ''):
@@ -5133,9 +5151,11 @@ def _ensure_cost_tables():
             cc.execute('ALTER TABLE sale_items ADD COLUMN cost REAL DEFAULT 0')
         cc.commit(); cc.close()
 
-_ensure_cost_tables()
 
 def cost_method_get(c):
+    # 计价方式在同一笔业务内必须一致。PG 共享事务锁允许不同商品并行过账。
+    if c._is_pg:
+        c.execute('SELECT pg_advisory_xact_lock_shared(72872,2)')
     return _setting_get(c, 'cost_method', 'moving')
 
 @app.get('/api/cost_method')
@@ -5149,57 +5169,101 @@ class CostMethodReq(BaseModel):
 @app.post('/api/cost_method')
 def api_cost_method_set(req: CostMethodReq, token: str = ''):
     auth(token)
-    with DB_LOCK:
-        c = db()
-        if c.execute("SELECT 1 FROM settings WHERE key='cost_method'").fetchone():
-            c.execute("UPDATE settings SET value=? WHERE key='cost_method'", (req.method,))
+    if req.method not in ('moving', 'fifo'):
+        raise HTTPException(400, '请选择移动加权或先进先出')
+    with DB_LOCK, closing(db()) as c:
+        if c._is_pg:
+            c.execute('SELECT pg_advisory_xact_lock(72872,2)')
         else:
-            c.execute("INSERT INTO settings(key,value) VALUES('cost_method',?)", (req.method,))
-        c.commit(); c.close()
+            c.execute('BEGIN IMMEDIATE')
+        if req.method != _setting_get(c, 'cost_method', 'moving'):
+            if c.execute('SELECT 1 FROM inv_batches WHERE qty_remain>0 LIMIT 1').fetchone():
+                raise HTTPException(409, '存在未耗尽的入库批次，直接切换会使库存估值与成本层不符，请先核对和结清批次')
+            c.execute("INSERT INTO settings(key,value) VALUES('cost_method',?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (req.method,))
+        c.commit()
     return {'ok': 1}
 
-def _sale_line(c, num, req, it, total):
+
+def _sale_line(c, num, req, it, total, code='', name=''):
     cur = c.cursor()
-    cost = cost_out(cur, c, it.pid, req.wid, it.qty, num, req.mdate)
-    if it.batchno:
-        batch_out_specific(cur, c, it.pid, req.wid, it.qty, num, it.batchno)
-    else:
+    cost, amount = cost_out(cur, c, it.pid, req.wid, it.qty, num, req.mdate, with_amount=True)
+    if not it.batchno:
         batch_out(cur, c, it.pid, req.wid, it.qty, num)
-    c.execute('INSERT INTO sale_items(num,pid,pcode,pname,qty,price,discont,total,memo,cost,batchno) '
-              'VALUES(?,?,?,?,?,?,?,?,?,?,?)', (num, it.pid, '', '', it.qty, it.price, it.discont, total,
-                                                 it.memo, round(cost, 6), it.batchno))
+    c.execute('INSERT INTO sale_items(num,pid,pcode,pname,qty,price,discont,total,memo,cost,cost_amount,batchno) '
+              'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (num, it.pid, code, name, it.qty, it.price, it.discont, total,
+                                                  it.memo, cost, amount, it.batchno))
 
 
-def _purchase_line(c, num, req, it, total):
-    if not math.isfinite(it.qty) or it.qty <= 0 or not c.execute('SELECT 1 FROM products WHERE id=?', (it.pid,)).fetchone():
+def _purchase_line(c, num, req, it, total, product=None):
+    if product is None:
+        product = c.execute('SELECT code,name FROM products WHERE id=?', (it.pid,)).fetchone()
+    if not math.isfinite(it.qty) or it.qty <= 0 or not product:
         raise HTTPException(400, '请检查采购商品和数量')
+    code, name = product['code'], product['name']
     cur = c.cursor()
-    stock_add(cur, it.pid, req.wid, it.qty, it.price, 1)
+    stock_add(c, it.pid, req.wid, it.qty, it.price, 1, tracked=True)
     cost_in(cur, c, it.pid, req.wid, it.qty, it.price, num, req.mdate)
     bn = batch_in(cur, c, it.pid, req.wid, it.qty, it.price, num, req.mdate, it.batchno)
-    c.execute('INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo,batchno) VALUES(?,?,?,?,?,?,?,?,?)',
-              (num, it.pid, '', '', it.qty, it.price, total, it.memo, bn))
+    c.execute('INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo,batchno,cost_amount) '
+              'VALUES(?,?,?,?,?,?,?,?,?,?)', (num, it.pid, code, name, it.qty, it.price, total, it.memo, bn, total))
+
+
+def _cost_amount(row, qty=None):
+    """旧库存和旧销售行没有总成本时才按单价重算，零金额也是有效的账面金额。"""
+    if row is None:
+        return 0
+    if row['cost_amount'] is not None:
+        return bill_amount.check(row['cost_amount'])
+    return bill_amount.line(row['qty'] if qty is None else qty, row['cost'])
 
 
 def _restore_sale(c, num, wid, items):
-    for pid in sorted({r['pid'] for r in items}):
-        _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (pid, wid))
+    moving = cost_method_get(c) == 'moving'
+    by_product = defaultdict(list)
+    for item in items:
+        by_product[item['pid']].append(item)
+    for pid, lines in sorted(by_product.items()):
+        stock = _locked_row(c, 'SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid))
+        if moving:
+            # 调用方随后逐行恢复数量。先按同一商品归集实际结转额，避免用截断后的单价反算。
+            qty = qsum([stock['qty'] if stock else 0, *(line['qty'] for line in lines)])
+            value = bill_amount.money_sum(_cost_amount(stock), *(_cost_amount(line) for line in lines))
+            cost = bill_amount.ratio(value, qty) if qty else 0
+            if stock:
+                c.execute('UPDATE stock SET cost=?,cost_amount=? WHERE pid=? AND wid=?', (cost, value, pid, wid))
+            else:
+                c.execute('INSERT INTO stock(pid,wid,qty,cost,cost_amount) VALUES(?,?,0,?,?)', (pid, wid, cost, value))
+        elif stock and stock['cost_amount'] is not None:
+            c.execute('UPDATE stock SET cost_amount=NULL WHERE pid=? AND wid=?', (pid, wid))
     # 旧销售没有记录 FIFO 分摊来源，不能从当前层余额猜原来用了哪一层。
     for item in items:
         if item['batchno'] is None and c.execute(
                 'SELECT 1 FROM cost_layers WHERE pid=? AND wid=? LIMIT 1', (item['pid'], wid)).fetchone():
             raise HTTPException(409, '历史销售单无成本层分摊记录，请先核对成本')
-    for move in c.execute('SELECT * FROM batch_moves WHERE billnum=?', (num,)):
-        updated = c.execute('UPDATE inv_batches SET qty_remain=qty_remain+? WHERE id=? AND pid=? AND wid=? '
-                            'AND qty_remain+?<=qty_in+0.00000001',
-                            (move['qty'], move['batch_id'], move['pid'], wid, move['qty']))
-        if updated.rowcount != 1:
-            raise HTTPException(409, '原批次记录不匹配，请先核对')
-    for move in c.execute('SELECT * FROM cost_moves WHERE billnum=?', (num,)):
-        updated = c.execute('UPDATE cost_layers SET qty_remain=qty_remain+? WHERE id=? AND pid=? AND wid=?',
-                            (move['qty'], move['layer_id'], move['pid'], wid))
-        if updated.rowcount != 1:
-            raise HTTPException(409, '原成本层不存在，请先核对')
+    for table, source, key in (('inv_batches', 'batch_moves', 'batch_id'), ('cost_layers', 'cost_moves', 'layer_id')):
+        grouped = defaultdict(list)
+        for move in c.execute(f'SELECT * FROM {source} WHERE billnum=?', (num,)):
+            grouped[move[key], move['pid']].append(move)
+        for (record, pid), changes in sorted(grouped.items()):
+            row = _locked_row(c, f'SELECT * FROM {table} WHERE id=? AND pid=? AND wid=?', (record, pid, wid))
+            if row is None:
+                raise HTTPException(409, '原批次或成本层不存在，请先核对')
+            balance = qsum([row['qty_remain'], *(move['qty'] for move in changes)])
+            if table == 'inv_batches':
+                if balance > row['qty_in']:
+                    raise HTTPException(409, '原批次记录不匹配，请先核对')
+                c.execute('UPDATE inv_batches SET qty_remain=? WHERE id=?', (balance, record))
+            else:
+                amounts = [move['cost_amount'] for move in changes]
+                if None in amounts:  # 旧单没有逐层金额，沿用原层单价恢复。
+                    value = bill_amount.line(balance, row['unit_cost'])
+                else:
+                    value = row['cost_amount']
+                    if value is None:
+                        value = bill_amount.line(row['qty_remain'], row['unit_cost'])
+                    value = bill_amount.money_sum(value, *amounts)
+                c.execute('UPDATE cost_layers SET qty_remain=?,cost_amount=? WHERE id=?', (balance, value, record))
     c.execute('DELETE FROM batch_moves WHERE billnum=?', (num,))
     c.execute('DELETE FROM cost_moves WHERE billnum=?', (num,))
 
@@ -5209,85 +5273,90 @@ def _reverse_purchase(c, num, wid, items):
     for item in items:
         grouped[item['pid']].append(item)
     for pid, lines in sorted(grouped.items()):
-        stock = _locked_row(c, 'SELECT qty,cost FROM stock WHERE pid=? AND wid=?', (pid, wid))
-        qty = math.fsum(r['qty'] for r in lines)
+        stock = _locked_row(c, 'SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid))
+        qty = qsum(r['qty'] for r in lines)
         batches = c.execute('SELECT qty_in,qty_remain FROM inv_batches WHERE pid=? AND wid=? AND billnum=?',
                             (pid, wid, num)).fetchall()
         layers = c.execute('SELECT qty_remain FROM cost_layers WHERE pid=? AND wid=? AND billnum=?',
                            (pid, wid, num)).fetchall()
         if (not stock or stock['qty'] < qty or any(r['qty_in'] != r['qty_remain'] for r in batches)
-                or not math.isclose(math.fsum(r['qty_in'] for r in batches), qty, rel_tol=1e-12)
-                or (layers and not math.isclose(math.fsum(r['qty_remain'] for r in layers), qty, rel_tol=1e-12))):
+                or qsum(r['qty_in'] for r in batches) != qty
+                or (layers and qsum(r['qty_remain'] for r in layers) != qty)):
             raise HTTPException(409, '采购批次已耗用或记录不完整，不能直接修改或删除')
         c.execute('DELETE FROM inv_batches WHERE billnum=? AND pid=? AND wid=?', (num, pid, wid))
         c.execute('DELETE FROM cost_layers WHERE billnum=? AND pid=? AND wid=?', (num, pid, wid))
-        left = stock['qty'] - qty
+        left = qadd(stock['qty'], -qty)
         if layers:
             last = c.execute('SELECT unit_cost FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 ORDER BY id DESC LIMIT 1',
                              (pid, wid)).fetchone()
-            cost = last[0] if last else 0
+            cost = bill_amount.cut(last[0]) if last else 0
+            value = None
         else:
-            value = stock['qty'] * (stock['cost'] or 0) - math.fsum(r['qty'] * r['price'] for r in lines)
-            cost = round(value / left, 6) if left else 0
-            if cost < -0.000001:
+            value = bill_amount.money_sum(_cost_amount(stock), *(
+                -bill_amount.line(r['qty'], r['price']) for r in lines))
+            # 可能已按移动均价售出其他批次。不能因撤单后数量为零就抹掉已跟踪的差额。
+            if not left and stock['cost_amount'] is None:
+                value = 0  # 旧单仅留有近似单价，无法还原历史尾差。
+            if value < 0 or (not left and value):
                 raise HTTPException(409, '采购成本已被后续业务使用，请先核对成本')
-        c.execute('UPDATE stock SET qty=?,cost=? WHERE pid=? AND wid=?', (left, max(cost, 0), pid, wid))
+            cost = bill_amount.ratio(value, left) if left else 0
+        c.execute('UPDATE stock SET qty=?,cost=?,cost_amount=? WHERE pid=? AND wid=?', (left, cost, value, pid, wid))
 
 
 def cost_in(cur, c, pid, wid, qty, unit_cost, billnum='', mdate=''):
-    """入库: moving=加权平均更新 stock.cost; fifo=压入批次层"""
-    method = cost_method_get(c)
-    row = c.execute('SELECT qty, COALESCE(cost,0) AS cost FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
-    # 调用发生在 stock_add 之后, 故入库前数量 = 现数量 - 本次入库量
-    old_qty = (row['qty'] - qty) if row else 0
-    old_cost = row['cost'] if row else 0
-    if method == 'moving':
-        new_qty = old_qty + qty
-        if new_qty > 0:
-            avg = (max(old_qty, 0) * (old_cost or 0) + qty * (unit_cost or 0)) / new_qty if new_qty else unit_cost
-        else:
-            avg = unit_cost
-        if row:
-            c.execute('UPDATE stock SET cost=? WHERE pid=? AND wid=?', (round(avg, 6), pid, wid))
-        else:
-            c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(?,?,0,?)', (pid, wid, round(avg, 6)))
+    """stock_add 已在事务内增加数量。按入库行账面金额增记成本。"""
+    unit_cost = bill_amount.check(unit_cost)
+    value = bill_amount.line(qty, unit_cost)
+    if cost_method_get(c) == 'moving':
+        row = c.execute('SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
+        old_qty = qadd(row['qty'], -qty)
+        if old_qty > 0:
+            value = bill_amount.money_sum(_cost_amount(row, old_qty), value)
+        cost = bill_amount.ratio(value, row['qty']) if old_qty > 0 else unit_cost
+        c.execute('UPDATE stock SET cost=?,cost_amount=? WHERE pid=? AND wid=?', (cost, value, pid, wid))
     else:
-        c.execute('INSERT INTO cost_layers(pid,wid,mdate,billnum,qty_remain,unit_cost) VALUES(?,?,?,?,?,?)',
-                  (pid, wid, mdate, billnum, qty, unit_cost or 0))
-        if row:
-            c.execute('UPDATE stock SET cost=? WHERE pid=? AND wid=?', (unit_cost or 0, pid, wid))
-        else:
-            c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(?,?,0,?)', (pid, wid, unit_cost or 0))
+        c.execute('INSERT INTO cost_layers(pid,wid,mdate,billnum,qty_remain,unit_cost,cost_amount) VALUES(?,?,?,?,?,?,?)',
+                  (pid, wid, mdate, billnum, qty, unit_cost, value))
+        # FIFO 未建层的期初数量仍按原成本估值，不能跟随新入库的单价变化。
+        c.execute('UPDATE stock SET cost=CASE WHEN qty>(SELECT COALESCE(jxc_sum(qty_remain),0) '
+                  'FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0) THEN cost ELSE ? END,'
+                  'cost_amount=NULL WHERE pid=? AND wid=?', (pid, wid, unit_cost, pid, wid))
 
-def cost_out(cur, c, pid, wid, qty, billnum='', mdate=''):
-    """出库: 返回本次出库单位成本; fifo 按层消耗"""
-    method = cost_method_get(c)
-    if method == 'moving':
-        row = c.execute('SELECT COALESCE(cost,0) AS cost FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
-        return row['cost'] if row else 0
-    # FIFO 消耗
-    remain = qty
-    total_cost = 0.0
-    rows = c.execute('SELECT id, qty_remain, unit_cost FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 ORDER BY id', (pid, wid)).fetchall()
-    for l in rows:
-        if remain <= 0: break
-        take = min(remain, l['qty_remain'])
-        total_cost += take * (l['unit_cost'] or 0)
-        c.execute('INSERT INTO cost_moves(billnum,layer_id,pid,wid,qty) VALUES(?,?,?,?,?)', (billnum, l['id'], pid, wid, take))
-        c.execute('UPDATE cost_layers SET qty_remain=qty_remain-? WHERE id=?', (take, l['id']))
-        remain -= take
-    if remain > 0:
-        # 层不足, 用 stock.cost 补
-        row = c.execute('SELECT COALESCE(cost,0) AS cost FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
-        total_cost += remain * (row['cost'] if row else 0)
-    return round(total_cost / qty, 6) if qty else 0
+
+def cost_out(cur, c, pid, wid, qty, billnum='', mdate='', *, with_amount=False):
+    """在扣减库存数量前结转成本，整批售罄时结转全部余额，包括分摊尾差。"""
+    stock = c.execute('SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
+    if not stock or qty <= 0 or stock['qty'] < qty:
+        raise HTTPException(400, '出库数量无效或库存不足')
+    left = qadd(stock['qty'], -qty)
+    if cost_method_get(c) == 'moving':
+        value = _cost_amount(stock)
+        amount = transfer_cost.share(value, qty, stock['qty'])
+        balance = bill_amount.money_sum(value, -amount)
+        cost = bill_amount.ratio(balance, left) if left else stock['cost']
+        c.execute('UPDATE stock SET cost=?,cost_amount=? WHERE pid=? AND wid=?', (cost, balance, pid, wid))
+    else:
+        if stock['cost_amount'] is not None:
+            c.execute('UPDATE stock SET cost_amount=NULL WHERE pid=? AND wid=?', (pid, wid))
+        remain = qty
+        amounts = []
+        for layer, take, moved in transfer_cost.take(c, 'cost_layers', pid, wid, qty):
+            amounts.append(moved)
+            c.execute('INSERT INTO cost_moves(billnum,layer_id,pid,wid,qty,cost_amount) VALUES(?,?,?,?,?,?)',
+                      (billnum, layer['id'], pid, wid, take, moved))
+            remain = qadd(remain, -take)
+        if remain > 0:
+            # 兼容没有对应成本层的期初库存，按该部分出库前后的账面金额差结转。
+            amounts.append(transfer_cost.unlayered_cost(left, remain, stock['cost']))
+        amount = bill_amount.money_sum(*amounts)
+    unit = bill_amount.ratio(amount, qty)
+    return (unit, amount) if with_amount else unit
 
 @app.get('/api/cost/layers')
 def cost_layers(pid: int = 0, wid: int = 0, token: str = ''):
-    auth(token)
+    scope, args = access.movement_condition(auth(token), 'l')
     c = db()
-    sql = 'SELECT l.*, p.code, p.name, w.name AS warehouse FROM cost_layers l JOIN products p ON l.pid=p.id JOIN warehouses w ON l.wid=w.id WHERE 1=1'
-    args = []
+    sql = 'SELECT l.*, p.code, p.name, w.name AS warehouse FROM cost_layers l JOIN products p ON l.pid=p.id JOIN warehouses w ON l.wid=w.id WHERE ' + scope
     if pid: sql += ' AND l.pid=?'; args.append(pid)
     if wid: sql += ' AND l.wid=?'; args.append(wid)
     rows = [dict(r) for r in c.execute(sql + ' ORDER BY l.id DESC LIMIT 500', args)]
@@ -5297,14 +5366,8 @@ def cost_layers(pid: int = 0, wid: int = 0, token: str = ''):
 @app.get('/api/cost/valuation')
 def cost_valuation(token: str = ''):
     auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute(
-        'SELECT p.code, p.name, w.name AS warehouse, s.qty, COALESCE(s.cost,0) AS cost, s.qty*COALESCE(s.cost,0) AS amount '
-        'FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id WHERE s.qty<>0 ORDER BY amount DESC')]
-    m = cost_method_get(c)
-    c.close()
-    return {'method': m, 'rows': rows, 'total': round(sum(x['amount'] for x in rows), 2)}
-
+    with closing(db()) as c:
+        return transfer_cost.valuation(c, cost_method_get(c))
 
 
 # ==================== B2: 审批流引擎 ====================
@@ -5315,7 +5378,6 @@ def _ensure_approval_tables():
         cc.execute('CREATE TABLE IF NOT EXISTS bill_approvals(id INTEGER PRIMARY KEY AUTOINCREMENT, billnum TEXT, btype TEXT, level INTEGER, status TEXT, approver TEXT, ts TEXT)')
         cc.commit(); cc.close()
 
-_ensure_approval_tables()
 
 class FlowLevel(BaseModel):
     level: int
@@ -5428,7 +5490,6 @@ def _ensure_price_tiers():
         cc.execute('CREATE TABLE IF NOT EXISTS price_tiers(id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, min_qty REAL DEFAULT 1, price REAL DEFAULT 0)')
         cc.commit(); cc.close()
 
-_ensure_price_tiers()
 
 @app.get('/api/price_tiers')
 def price_tier_list(pid: int = 0, token: str = ''):
@@ -5443,8 +5504,8 @@ def price_tier_list(pid: int = 0, token: str = ''):
 
 class TierReq(BaseModel):
     pid: int
-    min_qty: float
-    price: float
+    min_qty: Number
+    price: Number
 
 @app.post('/api/price_tiers')
 def price_tier_add(req: TierReq, token: str = ''):
@@ -5464,10 +5525,10 @@ def price_tier_del(tid: int, token: str = ''):
     return {'ok': 1}
 
 @app.get('/api/price_lookup')
-def price_lookup(pid: int, qty: float = 1, token: str = ''):
+def price_lookup(pid: int, qty: Number = 1, token: str = ''):
     auth(token)
     c = db()
-    r = c.execute('SELECT price FROM price_tiers WHERE pid=? AND min_qty<=? ORDER BY min_qty DESC LIMIT 1', (pid, qty)).fetchone()
+    r = c.execute('SELECT price FROM price_tiers WHERE pid=? AND min_qty<=? ORDER BY min_qty DESC,id LIMIT 1', (pid, qty)).fetchone()
     p = c.execute('SELECT price_sale FROM products WHERE id=?', (pid,)).fetchone()
     c.close()
     return {'price': (r['price'] if r else (p['price_sale'] if p else 0)), 'source': 'tier' if r else 'default'}
@@ -5482,33 +5543,27 @@ def _ensure_batch_tables():
         cc.execute('CREATE TABLE IF NOT EXISTS batch_moves(id INTEGER PRIMARY KEY AUTOINCREMENT, billnum TEXT, batch_id INTEGER, pid INTEGER, qty REAL, ts TEXT)')
         cc.commit(); cc.close()
 
-_ensure_batch_tables()
 
 def batch_in(cur, c, pid, wid, qty, price, billnum, mdate, batchno=''):
+    price = bill_amount.check(price)
     bn = batchno or (billnum + '-' + datetime.now().strftime('%H%M%S%f')[:10])
     c.execute('INSERT INTO inv_batches(pid,wid,batchno,mdate,qty_in,qty_remain,price,billnum) VALUES(?,?,?,?,?,?,?,?)',
               (pid, wid, bn, mdate, qty, qty, price, billnum))
     return bn
 
 def batch_out(cur, c, pid, wid, qty, billnum):
-    remain = qty
-    rows = c.execute('SELECT id, qty_remain FROM inv_batches WHERE pid=? AND wid=? AND qty_remain>0 ORDER BY id', (pid, wid)).fetchall()
     used = []
-    for r in rows:
-        if remain <= 0: break
-        take = min(remain, r['qty_remain'])
-        c.execute('UPDATE inv_batches SET qty_remain=qty_remain-? WHERE id=?', (take, r['id']))
+    for r, take, _ in transfer_cost.take(c, 'inv_batches', pid, wid, qty):
         c.execute('INSERT INTO batch_moves(billnum,batch_id,pid,qty,ts) VALUES(?,?,?,?,?)',
                   (billnum, r['id'], pid, take, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
         used.append({'batch_id': r['id'], 'qty': take})
-        remain -= take
     return used
 
 @app.get('/api/batches')
 def batch_list(pid: int = 0, wid: int = 0, only_remain: int = 0, token: str = ''):
-    auth(token)
+    scope, args = access.movement_condition(auth(token), 'b')
     c = db()
-    conds, args = ['1=1'], []
+    conds = [scope]
     if pid: conds.append('b.pid=?'); args.append(pid)
     if wid: conds.append('b.wid=?'); args.append(wid)
     if only_remain: conds.append('b.qty_remain>0')
@@ -5521,11 +5576,10 @@ def batch_list(pid: int = 0, wid: int = 0, only_remain: int = 0, token: str = ''
 
 @app.get('/api/batch_moves/{billnum}')
 def batch_moves_of(billnum: str, token: str = ''):
-    auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute('SELECT * FROM batch_moves WHERE billnum=? ORDER BY id', (billnum,))]
-    c.close()
-    return rows
+    scope, args = access.movement_condition(auth(token))
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute('SELECT sm.* FROM batch_moves sm WHERE sm.billnum=? AND '
+                                           + scope + ' ORDER BY sm.id', [billnum, *args])]
 
 
 
@@ -5540,10 +5594,9 @@ def _ensure_bomcols():
                 cc.execute('ALTER TABLE boms ADD COLUMN ' + col)
         cc.commit(); cc.close()
 
-_ensure_bomcols()
 
 @app.get('/api/bom_tree/{pid}')
-def bom_tree(pid: int, qty: float = 1, depth: int = 6, token: str = ''):
+def bom_tree(pid: int, qty: Number = 1, depth: int = 6, token: str = ''):
     """多级 BOM 展开 + 齐套(缺口)分析"""
     auth(token)
     c = db()
@@ -5556,12 +5609,13 @@ def bom_tree(pid: int, qty: float = 1, depth: int = 6, token: str = ''):
         rows = c.execute('SELECT b.mid, b.qty, COALESCE(b.scrap,0) AS scrap, COALESCE(b.substitute,"") AS substitute, '
                          'p.code, p.name, p.unit FROM boms b JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (parent_pid,)).fetchall()
         for r in rows:
-            per = (r['qty'] or 0) * (1 + (r['scrap'] or 0) / 100.0)
-            total = round(per * need_qty, 4)
-            st = c.execute('SELECT COALESCE(SUM(qty),0) AS q FROM stock WHERE pid=?', (r['mid'],)).fetchone()['q']
+            rate = bill_amount.money_sum(100, r['scrap'])
+            per = bill_amount.line(r['qty'], 1, rate)
+            total = bill_amount.line(r['qty'], need_qty, rate)
+            st = c.execute('SELECT COALESCE(jxc_sum(qty),0) AS q FROM stock WHERE pid=?', (r['mid'],)).fetchone()['q']
             out.append({'level': level, 'code': r['code'], 'name': r['name'], 'unit': r['unit'],
-                        'qty_per': round(per, 4), 'total_qty': total, 'stock': st,
-                        'short': round(max(total - st, 0), 4), 'substitute': r['substitute'], 'path': path})
+                        'qty_per': per, 'total_qty': total, 'stock': st,
+                        'short': max(qadd(total, -st), 0), 'substitute': r['substitute'], 'path': path})
             explode(r['mid'], total, level + 1, path + '/' + r['code'])
     explode(pid, qty, 1, root['code'])
     # 汇总(按编码合并)
@@ -5569,8 +5623,8 @@ def bom_tree(pid: int, qty: float = 1, depth: int = 6, token: str = ''):
     for r in out:
         k = r['code']
         if k in agg:
-            agg[k]['total_qty'] = round(agg[k]['total_qty'] + r['total_qty'], 4)
-            agg[k]['short'] = round(max(agg[k]['total_qty'] - agg[k]['stock'], 0), 4)
+            agg[k]['total_qty'] = qadd(agg[k]['total_qty'], r['total_qty'])
+            agg[k]['short'] = max(qadd(agg[k]['total_qty'], -agg[k]['stock']), 0)
         else:
             agg[k] = dict(r)
     c.close()
@@ -5587,9 +5641,9 @@ def bom_version_list(pid: int, token: str = ''):
 class BomItemUpd(BaseModel):
     pid: int
     mid: int
-    qty: float = 1
+    qty: Number = 1
     version: str = 'V1'
-    scrap: float = 0
+    scrap: Number = 0
     substitute: str = ''
 
 @app.post('/api/bom_item')
@@ -5617,7 +5671,6 @@ def _ensure_gl_tables():
         cc.execute('CREATE TABLE IF NOT EXISTS periods(period TEXT PRIMARY KEY, status TEXT, closed_at TEXT)')
         cc.commit(); cc.close()
 
-_ensure_gl_tables()
 
 @app.get('/api/periods')
 def periods_list(token: str = ''):
@@ -5625,7 +5678,7 @@ def periods_list(token: str = ''):
     c = db()
     rows = [dict(r) for r in c.execute('SELECT p.period, p.status, p.closed_at, '
         '(SELECT COUNT(*) FROM vouchers v WHERE v.period=p.period) AS vcount, '
-        '(SELECT COALESCE(SUM(v.amount),0) FROM vouchers v WHERE v.period=p.period) AS vamount '
+        '(SELECT COALESCE(jxc_sum(v.amount),0) FROM vouchers v WHERE v.period=p.period) AS vamount '
         'FROM periods p ORDER BY p.period DESC')]
     c.close()
     return rows
@@ -5645,7 +5698,7 @@ def _add_voucher(c, period, vno_seq, summary, debit, credit, amount, source, src
     if not amount: return vno_seq
     vno = 'PZ' + period.replace('-', '') + str(vno_seq).zfill(4)
     c.execute('INSERT INTO vouchers(period,vno,vdate,summary,debit_acct,credit_acct,amount,source,srcnum,ts) VALUES(?,?,?,?,?,?,?,?,?,?)',
-              (period, vno, vdate, summary, debit, credit, round(amount, 2), source, srcnum, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+              (period, vno, vdate, summary, debit, credit, bill_amount.cut(amount), source, srcnum, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
     return vno_seq + 1
 
 def _period_lock(c, period, *, exclusive=False):
@@ -5694,7 +5747,7 @@ def month_close(period: str, token: str = ''):
         for r in c.execute("SELECT num, mdate, total FROM sale_orders WHERE num NOT LIKE 'CT%' AND substr(mdate,1,7)=?", (period,)):
             seq = _add_voucher(c, period, seq, '销售收入 ' + r['num'], '应收账款', '主营业务收入', r['total'], '销售', r['num'], r['mdate'])
         # 2) 销售成本结转
-        for r in c.execute("SELECT so.num, so.mdate, COALESCE(SUM(si.qty*COALESCE(si.cost,0)),0) AS cost FROM sale_orders so JOIN sale_items si ON si.num=so.num WHERE so.num NOT LIKE 'CT%' AND substr(so.mdate,1,7)=? GROUP BY so.num,so.mdate", (period,)):
+        for r in c.execute("SELECT so.num, so.mdate, COALESCE(jxc_sum(COALESCE(si.cost_amount,jxc_mul(si.qty,COALESCE(si.cost,0)))),0) AS cost FROM sale_orders so JOIN sale_items si ON si.num=so.num WHERE so.num NOT LIKE 'CT%' AND substr(so.mdate,1,7)=? GROUP BY so.num,so.mdate", (period,)):
             if (r['cost'] or 0) > 0:
                 seq = _add_voucher(c, period, seq, '结转销售成本 ' + r['num'], '主营业务成本', '库存商品', r['cost'], '成本', r['num'], r['mdate'])
         # 3) 采购: 库存/应付
@@ -5704,6 +5757,11 @@ def month_close(period: str, token: str = ''):
             seq = _add_voucher(c, period, seq, '采购退货 ' + r['num'], '应付账款', '库存商品', r['total'], '采购退货', r['num'], r['mdate'])
         for r in c.execute("SELECT num,mdate,total FROM purchase_orders WHERE num LIKE 'XT%' AND substr(mdate,1,7)=?", (period,)):
             seq = _add_voucher(c, period, seq, '销售退货 ' + r['num'], '主营业务收入', '应收账款', r['total'], '销售退货', r['num'], r['mdate'])
+        for r in c.execute("SELECT po.num,po.mdate,jxc_sum(pi.cost_amount) AS cost FROM purchase_orders po "
+                           "JOIN purchase_items pi ON pi.num=po.num WHERE po.num LIKE 'XT%' "
+                           "AND substr(po.mdate,1,7)=? GROUP BY po.num,po.mdate", (period,)):
+            if r['cost']:
+                seq = _add_voucher(c, period, seq, '退回销售成本 ' + r['num'], '库存商品', '主营业务成本', r['cost'], '退货成本', r['num'], r['mdate'])
         # 4) 收付款
         for r in c.execute("SELECT num, mdate, btype, amount FROM bank_bills WHERE btype IN ('收款单','付款单','预收款','预付款') AND substr(mdate,1,7)=?", (period,)):
             if r['btype'] in ('预收款', '预付款'):
@@ -5744,34 +5802,48 @@ def ledger(period: str, token: str = ''):
     auth(token)
     c = db()
     rows = [dict(r) for r in c.execute(
-        'SELECT acct, SUM(debit) AS debit, SUM(credit) AS credit FROM ('
+        'SELECT acct, jxc_sum(debit) AS debit, jxc_sum(credit) AS credit FROM ('
         ' SELECT debit_acct AS acct, amount AS debit, 0 AS credit FROM vouchers WHERE period=?'
         ' UNION ALL'
         ' SELECT credit_acct AS acct, 0 AS debit, amount AS credit FROM vouchers WHERE period=?) x'
         ' GROUP BY acct ORDER BY acct', (period, period))]
     c.close()
-    td = round(sum(r['debit'] for r in rows), 2)
-    tc = round(sum(r['credit'] for r in rows), 2)
+    td = bill_amount.money_sum(*(r['debit'] for r in rows))
+    tc = bill_amount.money_sum(*(r['credit'] for r in rows))
     return {'rows': rows, 'total_debit': td, 'total_credit': tc, 'balanced': abs(td - tc) < 0.01}
 
 
 
 # ==================== 出库指定批次 + 序列号 ====================
-def batch_out_specific(cur, c, pid, wid, qty, billnum, batchno):
-    """优先从指定批次扣, 不足部分再按FIFO补"""
-    remain = qty
-    used = []
-    row = c.execute('SELECT id, qty_remain FROM inv_batches WHERE pid=? AND wid=? AND batchno=?', (pid, wid, batchno)).fetchone()
-    if row and row['qty_remain'] > 0:
-        take = min(remain, row['qty_remain'])
-        c.execute('UPDATE inv_batches SET qty_remain=qty_remain-? WHERE id=?', (take, row['id']))
-        c.execute('INSERT INTO batch_moves(billnum,batch_id,pid,qty,ts) VALUES(?,?,?,?,?)',
-                  (billnum, row['id'], pid, take, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
-        used.append({'batch_id': row['id'], 'qty': take})
-        remain -= take
-    if remain > 0:
-        used += batch_out(cur, c, pid, wid, remain, billnum)
-    return used
+def _reserve_sale_batches(c, num, req):
+    """先扣指定批号，再由未指定的明细按 FIFO 分配，避免行次影响结果。"""
+    # 调用方已用 _check_outgoing 锁定商品库存，SQLite 使用 IMMEDIATE 事务。
+    requested = defaultdict(list)
+    for item in req.items:
+        if item.batchno:
+            requested[item.pid, item.batchno].append(item.qty)
+    for (pid, batchno), quantities in sorted(requested.items()):
+        qty = qsum(quantities)
+        sql = ('SELECT id, qty_remain FROM inv_batches WHERE pid=? AND wid=? '
+               'AND batchno=? AND qty_remain>0 ORDER BY id')
+        rows = c.execute(sql + (' FOR UPDATE' if c._is_pg else ''), (pid, req.wid, batchno)).fetchall()
+        available = qsum(row['qty_remain'] for row in rows)
+        if not rows or available < qty:
+            raise HTTPException(400, f'商品 {pid} 指定批号「{batchno}」库存不足，'
+                                     f'本仓可用 {available}，需要 {qty}。请核对批号或分行出库。')
+        remaining = qty
+        for row in rows:
+            if remaining <= 0:
+                break
+            take = min(remaining, row['qty_remain'])
+            changed = c.execute('UPDATE inv_batches SET qty_remain=? WHERE id=? AND qty_remain>=?',
+                                (qadd(row['qty_remain'], -take), row['id'], take))
+            if changed.rowcount != 1:
+                raise HTTPException(409, '指定批次库存已变动，请刷新后重试')
+            c.execute('INSERT INTO batch_moves(billnum,batch_id,pid,qty,ts) VALUES(?,?,?,?,?)',
+                      (num, row['id'], pid, take, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+            remaining = qadd(remaining, -take)
+
 
 def _ensure_serial_table():
     with DB_LOCK:
@@ -5779,7 +5851,6 @@ def _ensure_serial_table():
         cc.execute('CREATE TABLE IF NOT EXISTS serials(id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, wid INTEGER, sn TEXT, status TEXT DEFAULT \'在库\', billnum_in TEXT, mdate_in TEXT, billnum_out TEXT, mdate_out TEXT, UNIQUE(sn))')
         cc.commit(); cc.close()
 
-_ensure_serial_table()
 
 class SerialInReq(BaseModel):
     pid: int
@@ -5843,8 +5914,8 @@ def serial_summary(token: str = ''):
     auth(token)
     c = db()
     rows = [dict(r) for r in c.execute(
-        "SELECT p.code, p.name, SUM(CASE WHEN s.status='在库' THEN 1 ELSE 0 END) AS in_stock, "
-        "SUM(CASE WHEN s.status='已出' THEN 1 ELSE 0 END) AS out_stock, COUNT(*) AS total "
+        "SELECT p.code, p.name, jxc_sum(CASE WHEN s.status='在库' THEN 1 ELSE 0 END) AS in_stock, "
+        "jxc_sum(CASE WHEN s.status='已出' THEN 1 ELSE 0 END) AS out_stock, COUNT(*) AS total "
         "FROM serials s JOIN products p ON s.pid=p.id GROUP BY p.code, p.name ORDER BY p.code")]
     c.close()
     return rows
@@ -5871,6 +5942,8 @@ INDEXES = [
     ('idx_productions_ptype_audit', 'productions(ptype, audit)'),
     ('idx_misc_stock_mdate_btype', 'misc_stock(mdate, btype)'),
     ('idx_misc_items_num', 'misc_stock_items(num)'),
+    ('idx_latest_sale_day', "stock_moves(pid,wid,substr(mdate,1,10)) WHERE btype='销售出库' AND direction=-1"),
+    ('idx_latest_check_day', "stock_moves(pid,wid,substr(mdate,1,10)) WHERE btype IN ('盘点','库存盘点')"),
     ('idx_stock_moves_daily_mdate', 'stock_moves_daily(mdate)'),
     ('idx_stock_moves_daily_pid_date', 'stock_moves_daily(pid, mdate)'),
     ('idx_sale_items_num', 'sale_items(num)'),
@@ -5882,10 +5955,15 @@ INDEXES = [
     ('idx_products_barcode', 'products(barcode)'),
     ('idx_customers_name', 'customers(name)'),
     ('idx_suppliers_name', 'suppliers(name)'),
+    ('idx_price_lookup', 'price_tiers(pid,min_qty DESC,id)'),
+    ('idx_batch_number_open', 'inv_batches(pid,wid,batchno,id,qty_remain) WHERE qty_remain>0'),
     ('idx_inv_batches_pid', 'inv_batches(pid, wid, qty_remain)'),
     ('idx_serials_sn', 'serials(sn)'),
     ('idx_vouchers_period', 'vouchers(period)'),
     ('idx_auth_tokens_exp', 'auth_tokens(expires_at)'),
+    ('idx_boms_parent_material', 'boms(pid,mid)'),
+    ('idx_pending_sale_state', 'sale_porders(status,num)'),
+    ('idx_pending_sale_item', 'sale_porder_items(num,pid)'),
     ('idx_log_mdate', 'system_log(mdate)'),
 ]
 
@@ -5906,26 +5984,18 @@ def _refresh_stock_daily(c, d1='', d2=''):
     where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
     c.execute('DELETE FROM stock_moves_daily' + where, args)
     c.execute('''INSERT INTO stock_moves_daily(mdate,pid,wid,btype,direction,qty,amount,cnt)
-                 SELECT substr(mdate,1,10),pid,wid,btype,direction,SUM(qty),SUM(qty*price),COUNT(*)
+                 SELECT substr(mdate,1,10),pid,wid,btype,direction,jxc_sum(qty),jxc_sum(jxc_mul(qty,price)),COUNT(*)
                  FROM stock_moves''' + where + ''' GROUP BY substr(mdate,1,10),pid,wid,btype,direction''', args)
     c.commit()
 
 def _ensure_indexes():
-    ok = 0
-    with DB_LOCK:
-        cc = db()
+    with DB_LOCK, closing(db()) as cc:
+        if not cc._is_pg:
+            cc.execute('CREATE INDEX IF NOT EXISTS idx_catalog_display ON products(' + _PRODUCT_ORDER + ')')
         for name, cols in INDEXES:
-            try:
-                cc.execute('CREATE INDEX IF NOT EXISTS %s ON %s' % (name, cols))
-                cc.commit(); ok += 1
-            except Exception:
-                try: cc.rollback()
-                except Exception: pass
-        cc.close()
-    print('[init] 索引就绪:', ok)
+            cc.execute('CREATE INDEX IF NOT EXISTS %s ON %s' % (name, cols))
+        cc.commit()
 
-_ensure_summary_tables()
-_ensure_indexes()
 
 def _read_version():
     try:
@@ -5945,17 +6015,23 @@ def api_version():
 STATS = {'requests': 0, 'errors': 0, 'slow': 0, 'total_ms': 0.0}
 
 @app.get('/api/health')
-def health():
-    c = db()
+def health(response: Response):
     try:
-        c.execute('SELECT 1').fetchone()
-        dbok = True
+        with closing(db()) as c:
+            c.execute('SELECT p.sortcode,p.discont_yn,w.code,w.person,w.phone,m.transfer_state,m.inventory_tracked,'
+                      'x.custom_num,x.auditor,y.custom_num,y.auditor,q.custom_num '
+                      'FROM products p, warehouses w, misc_stock m, purchase_porders x, sale_porders y, quote_orders q WHERE 1=0')
+            c.execute('SELECT pr.inventory_tracked,i.username,i.request_id,i.payload_hash,i.result,r.state,s.legacy_opening '
+                      'FROM productions pr, issue_requests i, inventory_reversals r, stock_moves s WHERE 1=0')
+            dbok = True
     except Exception:
+        response.status_code = 503
         dbok = False
-    c.close()
     return {'status': 'ok' if dbok else 'degraded', 'version': APP_VERSION, 'db': dbok,
             'engine': dbcompat.engine_info().get('engine'), 'redis': RX.info(),
             'uptime_s': int((datetime.now() - APP_START).total_seconds()),
+            'admission': app.state.gate.snapshot(), 'capacity': app.state.gate.capacity(),
+            'native': native_core.status(), 'bill_writer': _posting.metrics(), 'snapshots': _snapshots.snapshot(),
             'requests': STATS['requests'], 'errors': STATS['errors'],
             'slow': STATS['slow'], 'avg_ms': round(STATS['total_ms'] / max(STATS['requests'], 1), 2)}
 
@@ -5975,6 +6051,9 @@ def metrics():
         '# TYPE jxc_uptime_seconds gauge',
         'jxc_uptime_seconds %d' % int((datetime.now() - APP_START).total_seconds()),
     ]
+    for key, value in app.state.gate.snapshot().items():
+        kind = 'counter' if key.endswith('_total') else 'gauge'
+        lines.extend((f'# TYPE jxc_admission_{key} {kind}', f'jxc_admission_{key} {value}'))
     from fastapi.responses import PlainTextResponse
     return PlainTextResponse('\n'.join(lines) + '\n')
 
@@ -5998,18 +6077,27 @@ class JobExportReq(BaseModel):
     d2: str = ''
     ftype: str = 'supplier'
 
+def _check_export(user, kind):
+    modules = ['export']
+    if kind.startswith('report2:'):
+        modules.append('reports')
+    if kind == 'customers_credit':
+        modules.append('customers')
+    if not user['is_admin'] and any(user['perms'].get(key) is False for key in modules):
+        raise HTTPException(403, '没有该报表的导出权限')
+
+
 def _production_export_scope(user, kind):
     if kind not in ('report2:production_in', 'report2:production_out'):
         return None
+    _check_export(user, kind)
     key = _production_report_key(user, kind.split(':')[1])
-    if not user['is_admin'] and user['perms'].get('export') is False:
-        raise HTTPException(403, '没有导出权限')
     scope = json.dumps([user['username'], kind, user['production'][key]], sort_keys=True)
     return hashlib.sha256(scope.encode()).hexdigest()
 
 
 def _check_production_job(user, job):
-    args = job.args
+    args = getattr(job, 'args', ())
     if not args or args[0] not in ('report2:production_in', 'report2:production_out'):
         return
     params = args[1] if len(args) > 1 else {}
@@ -6018,90 +6106,136 @@ def _check_production_job(user, job):
         raise HTTPException(403, '当前账号无权访问此报表，请重新导出')
 
 
+def _export_meta(result):
+    return {k: v for k, v in result.items() if k != 'file'} if isinstance(result, dict) else result
+
+
+def _job_visible(user, job):
+    return bool(user['is_admin'] or (job.meta or {}).get('owner') == user['username'])
+
+
+def _job_lookup(user, job_id):
+    q = _rq_queue()
+    if q is not None:
+        try:
+            from rq.job import Job
+            job = Job.fetch(job_id, connection=q.connection)
+        except Exception:
+            job = None
+        if job and _job_visible(user, job):
+            _check_production_job(user, job)
+            kind = (job.meta or {}).get('export_kind')
+            if kind:
+                _check_export(user, kind)
+            return job
+    raise HTTPException(404, '任务不存在或已过期')
+
+
+def _local_export(user, job_id):
+    # 同步导出无需 Redis。按用户分开保存并沿用相同的下载入口。
+    import re
+    if not re.fullmatch(r'sync-[0-9a-f]{32}', job_id):
+        raise HTTPException(404, '任务不存在或已过期')
+    _check_export(user, '')
+    # 同步文件也绑定生成时的权限，改权后旧下载地址自动失效。
+    scope = json.dumps([user['username'], job_id, user['perms'], user['production']], sort_keys=True)
+    key = hashlib.sha256(scope.encode()).hexdigest()
+    return os.path.join(_backup_tasks.EXPORT_DIR, 'local-' + key + '.xlsx')
+
+
 @app.post('/api/jobs/export')
 def job_export(req: JobExportReq, token: str = ''):
     user = auth(token)
+    _check_export(user, req.kind)
+    if req.d1 and req.d2 and req.d1 > req.d2:
+        raise HTTPException(400, '开始日期不能晚于结束日期')
+    if req.kind not in ('finance_summary','customers_credit'):
+        reports = set(BILL_REPORTS) | set(MISC_REPORTS) | {'diaobo','pandian','inout_summary','shoufacun','jingying','matplan'}
+        if not req.kind.startswith('report2:') or req.kind[8:] not in reports:
+            raise HTTPException(400, '不支持该报表')
+    q = _rq_queue()
     params = {'d1': req.d1, 'd2': req.d2, 'ftype': req.ftype}
     scope = _production_export_scope(user, req.kind)
     if scope:
         params.update(requested_by=user['username'], production_scope=scope)
-    q = _rq_queue()
     if q is None:
-        import tasks
-        import uuid as _u
-        jid = _u.uuid4().hex[:12]
-        res = tasks.export_excel(req.kind, params)
-        return {'mode': 'sync', 'job_id': jid, 'status': 'finished', 'result': res}
-    job = q.enqueue('tasks.export_excel', req.kind, params,
+        jid = 'sync-' + secrets.token_hex(16)
+        res = _backup_tasks.export_excel(req.kind, params)
+        os.replace(res['file'], _local_export(user, jid))
+        return {'mode': 'sync', 'job_id': jid, 'status': 'finished', 'result': _export_meta(res)}
+    job = q.enqueue('tasks.export_excel', req.kind, params, meta={'owner': user['username'], 'export_kind': req.kind},
                     job_timeout=600, result_ttl=86400)
     return {'mode': 'async', 'job_id': job.id, 'status': job.get_status(refresh=True)}
+
 
 class JobMonthReq(BaseModel):
     period: str
 
+
 @app.post('/api/jobs/month_close')
 def job_month_close(req: JobMonthReq, token: str = ''):
-    auth(token)
+    user = auth(token)
     q = _rq_queue()
     if q is None:
-        import tasks
-        res = tasks.month_close_job(req.period)
+        res = month_close(req.period, token=token)
         return {'mode': 'sync', 'status': 'finished', 'result': res}
-    job = q.enqueue('tasks.month_close_job', req.period, job_timeout=900, result_ttl=86400)
+    job = q.enqueue('tasks.month_close_job', req.period, meta={'owner': user['username']},
+                    job_timeout=900, result_ttl=86400)
     return {'mode': 'async', 'job_id': job.id, 'status': job.get_status(refresh=True)}
+
+
+def _local_ready(user, job_id):
+    path = _local_export(user, job_id)
+    if os.path.isfile(path) and not os.path.islink(path) and _time_mod.time() - os.path.getmtime(path) < 86400:
+        return path
+    raise HTTPException(404, '任务不存在或已过期')
+
 
 @app.get('/api/jobs/{job_id}')
 def job_status(job_id: str, token: str = ''):
     user = auth(token)
-    url = os.environ.get('REDIS_URL', '').strip()
-    try:
-        import redis as _redis
-        from rq.job import Job
-        conn = _redis.Redis.from_url(url)
-        job = Job.fetch(job_id, connection=conn)
-        _check_production_job(user, job)
-        return {'job_id': job_id, 'status': job.get_status(refresh=True),
-                'result': job.result if job.is_finished else None,
-                'error': job.exc_info[-500:] if job.is_failed else None}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(404, '任务不存在或已过期: ' + str(e)[:80])
+    if job_id.startswith('sync-'):
+        _local_ready(user, job_id)
+        return {'job_id': job_id, 'status': 'finished', 'result': {}, 'error': None}
+    job = _job_lookup(user, job_id)
+    return {'job_id': job_id, 'status': job.get_status(refresh=True),
+            'result': _export_meta(job.result) if job.is_finished else None,
+            'error': '任务执行失败，请联系管理员核对日志' if job.is_failed else None}
+
 
 @app.get('/api/jobs/{job_id}/download')
 def job_download(job_id: str, token: str = ''):
     user = auth(token)
-    url = os.environ.get('REDIS_URL', '').strip()
-    import redis as _redis
-    from rq.job import Job
-    conn = _redis.Redis.from_url(url)
-    job = Job.fetch(job_id, connection=conn)
-    _check_production_job(user, job)
-    res = job.result or {}
-    fn = res.get('file') if isinstance(res, dict) else None
-    if not fn or not os.path.exists(fn):
-        raise HTTPException(404, '文件不存在')
-    from fastapi.responses import FileResponse
-    return FileResponse(fn, filename=os.path.basename(fn))
+    if job_id.startswith('sync-'):
+        fn = _local_ready(user, job_id)
+    else:
+        job = _job_lookup(user, job_id)
+        res = job.result or {}
+        fn = res.get('file') if isinstance(res, dict) else None
+        if (not fn or os.path.basename(fn) != job.id + '.xlsx' or os.path.islink(fn)
+                or os.path.realpath(os.path.dirname(fn)) != os.path.realpath(_backup_tasks.EXPORT_DIR)
+                or not os.path.isfile(fn)):
+            raise HTTPException(404, '文件不存在')
+    return FileResponse(fn, filename=job_id + '.xlsx')
+
 
 @app.get('/api/jobs')
 def job_list(token: str = ''):
     user = auth(token)
-    url = os.environ.get('REDIS_URL', '').strip()
-    import redis as _redis
-    from rq import Queue
-    q = Queue('jxc', connection=_redis.Redis.from_url(url))
+    q = _rq_queue()
+    if q is None:
+        return []
     out = []
-    for jid in (q.job_ids or [])[:50]:
+    for jid in q.get_job_ids(offset=0, length=50):
         try:
             from rq.job import Job
-            j = Job.fetch(jid, connection=_redis.Redis.from_url(url))
-            _check_production_job(user, j)
-            out.append({'job_id': jid, 'status': j.get_status(refresh=True), 'desc': j.description, 'enqueued': str(j.enqueued_at)})
+            j = Job.fetch(jid, connection=q.connection)
+            if _job_visible(user, j):
+                _check_production_job(user, j)
+                out.append({'job_id': jid, 'status': j.get_status(refresh=True), 'desc': j.description, 'enqueued': str(j.enqueued_at)})
         except Exception:
             pass
     return out
-
 
 
 # ==================== 报表/查询 打印模板 ====================
@@ -6136,24 +6270,6 @@ def report_tpl_save(req: ReportTplReq, token: str = ''):
     return {'ok': 1}
 
 # ---------- 手机工作台 ----------
-def _web_account(username):
-    with closing(db()) as c:
-        row = c.execute('SELECT username,realname,is_admin,perms FROM users WHERE username=? AND stop=0',
-                        (username,)).fetchone()
-        if not row:
-            raise HTTPException(401, '账号已停用，请重新登录')
-        user = dict(row)
-        try:
-            user['perms'] = json.loads(user['perms'] or '{}')
-            if not isinstance(user['perms'], dict):
-                raise ValueError
-            user['rights'] = mobile_access.rights(user['is_admin'], user['perms'])
-            access.configure(c, user)
-        except (ValueError, AttributeError, TypeError):
-            raise HTTPException(403, '权限配置有误，请联系管理员')
-    return user
-
-
 def _web_scope(key=None, verb='read'):
     user = _ctx_web_user.get()
     if not user or (key and not user['rights'].get(key, {}).get(verb)):
@@ -6394,8 +6510,55 @@ def mobile_index():
 def index():
     return FileResponse(os.path.join(STATIC, 'index.html'))
 
-migrations.apply_all()
+
+# 每个应用进程与后台任务都走同一条初始化路径。持有跨进程锁直至索引就绪。
+def _initialize_database():
+    with migrations.startup_lock():
+        init_db()
+        _ensure_auth_tokens()
+        _ensure_print_templates()
+        _ensure_phase3()
+        _ensure_phase4()
+        _ensure_mrp_runs()
+        _ensure_batch1()
+        _ensure_batch2()
+        _ensure_batch3()
+        _ensure_batch5()
+        _ensure_batch6()
+        _ensure_pimg()
+        _ensure_batch9()
+        _ensure_billcols()
+        _ensure_dicts()
+        _ensure_prodbills()
+        _ensure_stockcols()
+        _ensure_misccols()
+        _ensure_iecols()
+        _ensure_bankbillcols()
+        _ensure_credit_tables()
+        _ensure_cost_tables()
+        _ensure_approval_tables()
+        _ensure_price_tiers()
+        _ensure_batch_tables()
+        _ensure_bomcols()
+        _ensure_gl_tables()
+        _ensure_serial_table()
+        _ensure_summary_tables()
+        migrations.apply_all()
+        _ensure_indexes()
+
+
+_posting = PostingService(
+    connect=db, lock=DB_LOCK, pg=dbcompat._PG, writer=local_writer(dbcompat._PG),
+    new_number=new_num, reserve_number=_reserve_number, open_periods=_open_periods,
+    check_outgoing=_check_outgoing, locked_row=_locked_row, setting_get=_setting_get,
+    reserve_sale_batches=_reserve_sale_batches, sale_line=_sale_line,
+    stock_add=stock_add, purchase_line=_purchase_line,
+)
+# Order conversion and quotations already own their transaction. Reuse the same posting rules.
+_insert_sale, _insert_purchase = _posting.sale, _posting.purchase
+app.add_middleware(Admission, postgres=dbcompat._PG, state=app.state, bill_slots=_posting.slots)
+_initialize_database()
 
 if __name__ == '__main__':
     import uvicorn
-    uvicorn.run(app, host='0.0.0.0', port=8899)
+    uvicorn.run(app, host='0.0.0.0', port=8899, access_log=False)
