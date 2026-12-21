@@ -1,6 +1,15 @@
 ﻿JXC 进销存系统
 Copyright 2026 youthyoung2025
 
+Project materials owned by youthyoung2025 are distributed under the
+MIT + NO CLAUDE License (MITNC-1.0). See LICENSE for the full terms.
+Third-party components retain their respective licenses.
+
+Historical Apache-2.0 notices and attribution
+-------------------------------------------
+Previous releases, including tag v2.9.1, retain their original grants.
+The Apache License 2.0 text is preserved in native/notices/Apache-2.0.txt.
+
 This product includes software developed by the JXC project.
 
 Licensed under the Apache License, Version 2.0 (the "License");

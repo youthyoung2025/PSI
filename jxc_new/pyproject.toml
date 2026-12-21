@@ -3,6 +3,7 @@
 name = "jxc-new"
 version = "2.9.1"
 requires-python = ">=3.11"
+license = "LicenseRef-MITNC-1.0"
 
 [tool.ruff]
 line-length = 160
