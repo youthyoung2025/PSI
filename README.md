@@ -1,5 +1,7 @@
 # JXC 进销存系统 · PSI 2.9.1
 
+[![许可协议 MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 JXC 面向制造和商贸企业，管理采购、销售、生产、库存和资金往来。办公室可以用电脑建计划、分配权限、核对报表，仓库和车间可以用手机领料、审核、退料和入库。**电脑网页、手机网页和 Android App 共用同一套账号、单据和库存。**
 
 [下载 2.9.1 源码](https://github.com/youthyoung2025/PSI/archive/refs/tags/v2.9.1.zip) · [下载 Android 0.3.1 APK](https://github.com/youthyoung2025/PSI/releases/download/v2.9.0/JXC-Flutter-0.3.1-android.apk) · [Flutter 源码](jxc_flutter/) · [更新日志](CHANGELOG.md)
@@ -201,4 +203,8 @@ python -m pytest jxc_new/tests/test_production_plan.py jxc_new/tests/test_produc
 
 ## 许可与校验
 
-项目采用 [Apache License 2.0](LICENSE)。版权与第三方声明见 [NOTICE](NOTICE) 和 [native/notices/](native/notices/)。源码文件校验值见 [SHA256SUMS.txt](SHA256SUMS.txt)，APK 校验值单独列在[安装包说明](releases/README.md)中。
+本仓库中由 youthyoung2025 持有版权的代码和文档采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。除第 2 条列明的 Anthropic 及相关主体外，使用者可按协议使用、修改、分发和商用。再分发时须保留版权声明、许可声明和第 2 条的限制。完整条款见 [LICENSE](LICENSE)。
+
+此前按 [Apache License 2.0](native/notices/Apache-2.0.txt) 发布的版本（包括 `v2.9.1` 标签对应的源码）保留原授权。第三方组件沿用各自的许可，详见 [NOTICE](NOTICE) 和 [native/notices/](native/notices/)。
+
+源码文件校验值见 [SHA256SUMS.txt](SHA256SUMS.txt)，APK 校验值单独列在[安装包说明](releases/README.md)中。
