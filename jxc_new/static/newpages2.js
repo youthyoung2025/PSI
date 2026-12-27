@@ -115,14 +115,15 @@ const BANK_BILL_TYPES = {
 async function bankBillPage(kind, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const info = BANK_BILL_TYPES[kind];
-  const today = new Date().toISOString().slice(0, 10);
-  const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
-  bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '开单</b> <button class="btn gray" onclick="nav(\'' + kind + '\')">重置</button>';
+  const today = jxcUI.today();
+  const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
+  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+  const query = {shoukuan:'q_c_rec',fukuan:'q_s_pay'}[kind] || 'bank_flow';
+  const tools = entryForms.toolbar(bar,grid,{prefix:'bb',title:info[0],query});
   let partnerHtml = '';
   if (info[1]) {
     const src = info[1] === '客户' ? 'customers' : 'suppliers';
-    const rows = await api('/api/' + src);
+    const rows = await api('/api/' + src + '?for_bill=1');
     partnerHtml = '<label>' + info[1] + '</label><select id="b_partner">' +
       rows.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + '</option>'; }).join('') + '</select>';
   }
@@ -137,18 +138,23 @@ async function bankBillPage(kind, bar, grid) {
     '<label>金额</label><input id="b_amount" type="number" step="any" value="0">' +
     '<label>方式</label><select id="b_way"><option>现金</option><option>银行转账</option><option>微信</option><option>支付宝</option><option>支票</option></select>' +
     '<label>备注</label><input id="b_memo"></div>' +
-    '<div class="dlgbtns"><button class="btn green" id="bb_save">保存' + info[0] + '</button></div>' +
     '<div style="margin-top:16px"><b style="color:#2b528c">' + info[0] + '列表</b>' +
-    ' <button class="btn gray" onclick="doExport(\'bank_bills\',\'银行流水账.xlsx\')">全部流水导出</button></div><div id="bblist"></div>';
+    ' <button id="bb_export" class="btn gray">全部流水导出</button></div><div id="bblist"></div></div>';
+  financeExport($('bb_export'),'bankflow',()=>({}),'银行流水账');
   $('bb_save').onclick = function() {
-    api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
+    tools.run(async () => {
+      const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
       account: $('b_account').value, account_to: $('b_ato') ? $('b_ato').value : '',
       partner: $('b_partner') ? $('b_partner').value : '', amount: pageDecimal('b_amount'),
-      way: $('b_way').value, memo: $('b_memo').value })
-    .then(function(r) { alert(info[0] + '已保存!\n单号: ' + r.num); nav(kind); })
-    .catch(function(e) { alert(e.message); });
+      way: $('b_way').value, memo: $('b_memo').value });
+      if (!tools.active()) return;
+      entryForms.success('已保存 ' + r.num);
+      nav(window.__JXC_CUR_PG);
+    });
   };
-  loadBBList(info[0]);
+  if (kind==='zhuanzhang' && accounts.length>1) $('b_ato').selectedIndex=1;
+  if (['shoukuan','fukuan'].includes(kind) && !navGuard(query,true)) $('bblist').previousElementSibling.hidden=true;
+  else loadBBList(info[0]);
 }
 async function loadBBList(btype) {
   const rows = await api('/api/bank/bills?btype=' + encodeURIComponent(btype));

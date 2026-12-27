@@ -1,6 +1,7 @@
 # Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md.
 """Material plan snapshots and stock document links. All writes use the caller's transaction."""
 import math
+import catalog_guard as catalog
 from fastapi import HTTPException
 from decimal import Decimal, localcontext
 from amounts import check, line, money_sum, ratio
@@ -44,8 +45,7 @@ def choices(c):
 def validate(c, plan, kind, wid, items):
     if not items:
         raise HTTPException(400, '没有明细行')
-    if not c.execute('SELECT 1 FROM warehouses WHERE id=? AND COALESCE(stop,0)=0', (wid,)).fetchone():
-        raise HTTPException(400, '仓库不存在或已停用')
+    catalog.warehouses(c, wid)
     pids = set()
     for it in items:
         try:
@@ -55,13 +55,12 @@ def validate(c, plan, kind, wid, items):
         if not math.isfinite(qty) or qty <= 0:
             raise HTTPException(400, '数量必须大于零')
         pids.add(pid)
-    for pid in pids:
-        if not c.execute('SELECT 1 FROM products WHERE id=?', (pid,)).fetchone():
-            raise HTTPException(400, '商品不存在')
-        if not plan and kind == '生产入库' and c.execute('SELECT 1 FROM boms WHERE pid=?', (pid,)).fetchone():
-            raise HTTPException(409, '该成品有 BOM，请选择材料领用计划并核对已审核领料单')
+    check_bom = not plan and kind == '生产入库'
+    products = catalog.products(c, pids, check_bom=check_bom)
+    if check_bom and any(p['has_bom'] for p in products.values()):
+        raise HTTPException(409, '该成品有 BOM，请选择材料领用计划并核对已审核领料单')
     if not plan:
-        return
+        return products
     if kind == '生产入库':
         if pids != {plan['pid']}:
             raise HTTPException(409, '入库成品与计划不一致，请按计划分单入库')
@@ -71,6 +70,7 @@ def validate(c, plan, kind, wid, items):
         allowed = {r[0] for r in c.execute('SELECT pid FROM material_plan_items WHERE num=?', (plan['num'],))}
         if not pids <= allowed:
             raise HTTPException(409, '所选材料不属于该计划')
+    return products
 
 
 def linked(c, num):

@@ -31,36 +31,48 @@ async function custAuthPage(bar, grid) {
   const customers = await api('/api/customers');
   const userOpts = users.map(function(u2){ return '<option value="' + esc(u2.username) + '">' + esc(u2.username) + '(' + esc(u2.realname || '') + ')</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">客户资料授权</b>' +
-    ' <span style="font-size:12px;color:#888">给操作员分配可接洽的客户; 配置后该操作员只能看到名单内客户(管理员不受限)</span>';
+    ' <span style="font-size:12px;color:#888">未勾选客户表示不限范围，管理员不受限制</span>';
   grid.innerHTML = '<div style="display:flex;gap:14px;padding:12px;align-items:flex-start">' +
     '<div style="width:220px"><b style="color:#2b528c">操作员</b>' +
     '<select id="ca_user" style="width:100%;padding:6px;margin:8px 0"><option value="">选择操作员...</option>' + userOpts + '</select>' +
     '<div id="ca_current"></div></div>' +
     '<div style="flex:1"><b style="color:#2b528c">客户名单(勾选=授权)</b>' +
     '<div id="ca_list" style="max-height:400px;overflow:auto;border:1px solid #dde3ea;border-radius:4px;padding:8px;margin-top:8px"></div>' +
-    '<div class="dlgbtns"><button class="btn green" id="ca_save">保存授权</button></div></div></div>';
-  $('ca_user').onchange = loadAuth;
-  $('ca_save').onclick = function() {
-    const username = $('ca_user').value;
-    if (!username) { alert('先选择操作员'); return; }
-    const selected = [];
-    document.querySelectorAll('.ca_chk:checked').forEach(function(chk) { selected.push(chk.dataset.cust); });
-    api('/api/custauth', 'POST', { username: username, customers: selected })
-      .then(function(){ alert('授权已保存: ' + username + ' → ' + selected.length + ' 个客户'); loadAuth(); })
-      .catch(function(e) { alert(e.message); });
+    '<div class="dlgbtns"><button class="btn green" id="ca_save" disabled>保存授权</button></div></div></div>';
+  const user = $('ca_user'), save = $('ca_save'), list = $('ca_list'), current = $('ca_current');
+  let generation = 0, expected = null;
+  user.onchange = loadAuth;
+  save.onclick = async function() {
+    const username = user.value;
+    if (!username || !expected || save.disabled) return;
+    const selected = Array.from(list.querySelectorAll('.ca_chk:checked'), chk => chk.dataset.cust);
+    if (!selected.length && !confirm('不勾选客户将允许「' + username + '」接洽全部客户。确认保存？')) return;
+    save.disabled = user.disabled = true;
+    try {
+      await api('/api/custauth', 'POST', {username, customers:selected, expected});
+      alert('授权已保存：' + username + ' / ' + (selected.length ? selected.length + ' 个客户' : '不限客户'));
+    } catch(e) { alert(e.message); }
+    finally { user.disabled = false; await loadAuth(); }
   };
-  function loadAuth() {
-    const username = $('ca_user').value;
-    if (!username) { $('ca_list').innerHTML = ''; $('ca_current').innerHTML = ''; return; }
-    api('/api/custauth?username=' + encodeURIComponent(username)).then(function(authRows) {
-      const allowed = {};
-      authRows.forEach(function(r2){ allowed[r2.customer] = true; });
-      $('ca_list').innerHTML = customers.map(function(c2) {
+  async function loadAuth() {
+    const request = ++generation, username = user.value;
+    save.disabled = true;
+    expected = null;
+    list.innerHTML = '';
+    current.textContent = '';
+    if (!username) return;
+    try {
+      const authRows = await api('/api/custauth?username=' + encodeURIComponent(username));
+      if (request !== generation) return;
+      expected = authRows.map(r => r.customer);
+      const allowed = new Set(expected);
+      list.innerHTML = customers.map(function(c2) {
         return '<label style="display:block;padding:4px;font-size:13px"><input type="checkbox" class="ca_chk" data-cust="' + esc(c2.name) + '"' +
-          (allowed[c2.name] ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + jxcUI.money(c2.money) + ')</span>' : '') + '</label>';
+          (allowed.has(c2.name) ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + jxcUI.money(c2.money) + ')</span>' : '') + '</label>';
       }).join('');
-      $('ca_current').innerHTML = '<div style="font-size:12px;color:#2b528c">已授权: ' + authRows.length + ' 个客户</div>';
-    });
+      current.textContent = allowed.size ? '已授权：' + allowed.size + ' 个客户' : '不限客户';
+      save.disabled = false;
+    } catch(e) { if (request === generation) current.textContent = e.message; }
   }
 }
 

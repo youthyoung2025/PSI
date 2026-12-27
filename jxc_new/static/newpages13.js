@@ -11,8 +11,8 @@ const Q2_CFG = {
     cols: [['num','单据编号'],['mdate','入库日期'],['supplier','供应商'],['custom_num','自定义单号'],['pay_account','付款银行'],['total','商品金额','r'],['freight','运费','r'],['discount','优惠','r'],['paid','已付','r'],['memo','备注'],['keyman','经手人'],['operator','制单'],['audit','审核']],
     totals: [['total','商品金额'],['freight','运费'],['paid','已付']] },
   q_cg_ret: { title: '采购退货查询', api: '/api/purchase?numfilter=CT', partnerField: 'supplier', partnerSrc: 'suppliers',
-    dateKey: 'mdate', audit: true,
-    cols: [['num','单据编号'],['mdate','日期'],['supplier','供应商'],['total','退货金额','r'],['memo','备注'],['operator','制单'],['audit','审核']],
+    dateKey: 'mdate', returned: true,
+    cols: [['num','单据编号'],['mdate','日期'],['supplier','供应商'],['total','退货金额','r'],['memo','备注'],['operator','制单'],['status','状态']],
     totals: [['total','退货金额']] },
   q_xs_quote: { title: '销售报价查询', api: '/api/quote', partnerField: 'customer', partnerSrc: 'customers',
     dateKey: 'mdate', audit: false, statusField: 'status',
@@ -25,8 +25,8 @@ const Q2_CFG = {
     cols: [['num','单据编号'],['mdate','出库日期'],['customer','客户'],['custom_num','自定义单号'],['pay_account','收款账户'],['total','商品金额','r'],['freight','运费','r'],['discount','优惠','r'],['paid','已收','r'],['memo','备注'],['keyman','经手人'],['operator','制单'],['audit','审核']],
     totals: [['total','商品金额'],['freight','运费'],['paid','已收']] },
   q_xs_ret: { title: '销售退货查询', api: '/api/purchase?numfilter=XT', partnerField: 'supplier', partnerSrc: 'customers',
-    dateKey: 'mdate', audit: true,
-    cols: [['num','单据编号'],['mdate','日期'],['supplier','客户'],['total','退货金额','r'],['memo','备注'],['operator','制单'],['audit','审核']],
+    dateKey: 'mdate', returned: true,
+    cols: [['num','单据编号'],['mdate','日期'],['supplier','客户'],['total','退货金额','r'],['memo','备注'],['operator','制单'],['status','状态']],
     totals: [['total','退货金额']] },
   q_prod_in:  { title: '生产入库查询', api: '/api/productions', ptype: '生产入库', noFilter: true, dateKey: 'mdate', edit: true, search: true, audit: true,
     cols: [['num','单号'],['mdate','日期'],['audit','审核状态'],['plan_num','计划号'],['pcode','产品编号'],['pname','产品名称'],['warehouse','仓库'],['qty','数量','r'],['operator','操作员']] },
@@ -48,8 +48,8 @@ const Q2_CFG = {
   q_qt_in:    { title: '其它入库查询', api: '/api/misc/misc_in/items', dateKey: 'mdate', audit: true,
     cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['pcode','产品代码'],['pname','产品名称'],['qty','数量','r'],['total','金额','r'],['audit','审核'],['reason','事由'],['operator','操作员']],
     totals: [['total','金额']] },
-  q_qt_out:   { title: '其它出库查询', api: '/api/misc/misc_out', dateKey: 'mdate', audit: false,
-    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额','r'],['operator','操作员']],
+  q_qt_out:   { title: '其它出库查询', api: '/api/misc/misc_out', dateKey: 'mdate', audit: true,
+    cols: [['num','单号'],['mdate','日期'],['warehouse','仓库'],['reason','事由'],['total','金额','r'],['audit','审核'],['operator','操作员']],
     totals: [['total','金额']] },
   q_s_pay:    { title: '供应商付款查询', api: '/api/bank/bills?btype=' + encodeURIComponent('付款单'), partnerField: 'partner', partnerSrc: 'suppliers',
     dateKey: 'mdate', audit: false,
@@ -79,6 +79,11 @@ Object.keys(Q2_CFG).forEach(function(k){ var c=Q2_CFG[k]; if (!c.search && c.col
   for (const k in map) { if (Q2_CFG[k]) Q2_CFG[k].mod = map[k]; }
 })();
 
+// Returns post on save. The default audit flag on the storage table does not apply.
+function returnSummary({num,mdate,supplier,wid,keyman,total,operator,memo}) {
+  return {num,mdate,supplier,wid,keyman,total,operator,status:'已退货',memo};
+}
+
 async function q2Page(key, bar, grid) {
   const cfg = Q2_CFG[key];
   const monthStart = new Date().toISOString().slice(0, 8) + '01';
@@ -91,7 +96,7 @@ async function q2Page(key, bar, grid) {
     partnerOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   }
   bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
-    (cfg.partnerField ? ' <label style="font-size:13px">' + (cfg.partnerField === 'supplier' ? '供应商' : '客户') + ':</label><select id="q2_partner" style="width:130px"><option value="">全部</option>' + partnerOpts + '</select>' : '') +
+    (cfg.partnerField ? ' <label style="font-size:13px">' + (cfg.partnerSrc === 'suppliers' ? '供应商' : '客户') + ':</label><select id="q2_partner" style="width:130px"><option value="">全部</option>' + partnerOpts + '</select>' : '') +
     ' <label style="font-size:13px">日期:</label><input id="q2_d1" type="date" value="' + monthStart + '" style="width:120px">' +
     ' 至 <input id="q2_d2" type="date" value="' + today + '" style="width:120px">' +
     (cfg.audit ? ' <label style="font-size:13px">审核:</label><select id="q2_audit"><option value="">全部</option><option>待审核</option><option>已审核</option></select>' : '') +
@@ -106,6 +111,7 @@ async function q2Page(key, bar, grid) {
 
   async function loadQ2() {
     let rows = await api(cfg.api);
+    if (cfg.returned) rows = rows.map(returnSummary);
     if (cfg.ptype) rows = rows.filter(function(r){ return r.ptype === cfg.ptype; });
     const partner = $('q2_partner') ? $('q2_partner').value : '';
     const d1 = $('q2_d1') ? $('q2_d1').value : '';

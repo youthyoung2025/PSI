@@ -26,6 +26,7 @@
   document.querySelectorAll('#toolbar .ico').forEach((node,i) => node.innerHTML = icon(classicIcons[i] || 'Grid'));
   const search = $('menu-search'), results = $('menu-results');
   const fold = $('fold-menu'), style = $('style_btn');
+  const compact = window.matchMedia('(max-width:600px)');
   const tabs = $('tabs'), empty = $('empty-tabs');
   let entries = [], matches = [], cursor = 0;
 
@@ -44,13 +45,18 @@
     setIcon(style,classic?'Menu':'Grid',classic?'切换到侧栏菜单':'切换到顶部菜单');
   }
   fold.onclick = () => {
-    localStorage.setItem('jxc_folded',body.classList.toggle('menu-folded')?'1':'0');
+    const folded = body.classList.toggle('menu-folded');
+    if (!compact.matches) localStorage.setItem('jxc_folded',folded?'1':'0');
     syncLayout();
   };
   style.onclick = () => { toggleStyle(); syncLayout(); };
   $('preferences').onclick = () => nav('personal');
-  body.classList.toggle('menu-folded',localStorage.getItem('jxc_folded') === '1');
-  syncLayout();
+  function fitMenu() {
+    body.classList.toggle('menu-folded',compact.matches || localStorage.getItem('jxc_folded') === '1');
+    syncLayout();
+  }
+  compact.addEventListener('change',fitMenu);
+  fitMenu();
 
   function closeSearch() {
     results.hidden = true;
@@ -134,6 +140,7 @@
     }
   });
   window.addEventListener('jxc-nav', () => {
+    if (compact.matches) fitMenu();
     const menu = $('menu');
     const reveal = () => {
       const selected = menu.querySelector('.el-menu-item.is-active');

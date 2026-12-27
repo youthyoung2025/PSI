@@ -84,7 +84,7 @@
     <div class="list-tools">
       <el-input v-model="kw" :prefix-icon="icons.Search" placeholder="搜索关键字" clearable style="width:240px"/>
       <el-button :icon="icons.Refresh" aria-label="刷新" title="刷新" @click="load"/>
-      <el-button type="primary" :icon="icons.Plus" @click="openAdd">新增</el-button>
+      <el-button v-if="canAdd" type="primary" :icon="icons.Plus" @click="openAdd">新增</el-button>
     </div>
   </div>
   <div class="vcrud-table" v-loading="loading">
@@ -112,8 +112,10 @@
       <h3 v-if="section.name">{{section.name}}</h3>
       <el-row :gutter="12">
         <el-col :span="!section.name ? 12 : f.key==='address' ? 16 : 8" v-for="f in section.fields" :key="f.key">
-          <el-form-item :label="f.key==='stop'?'停用':f.label" :prop="f.key">
+          <el-form-item :label="fieldLabel(f)" :prop="f.key">
             <el-switch v-if="f.type==='switch'" v-model="form[f.key]" :active-value="1" :inactive-value="0"/>
+            <el-input v-else-if="f.key==='credit'" readonly :model-value="form.credit_limit ? $decimal.cell(form.credit_limit) : '不限'"/>
+            <el-input v-else-if="f.key==='money' && form.id" readonly :model-value="$decimal.cell(form.money)"/>
             <el-input inputmode="decimal" class="decimal-field" v-else-if="f.type==='number'" :model-value="$decimal.cell(form[f.key])" @update:model-value="form[f.key]=$event" style="width:100%"/>
             <el-input v-else v-model="form[f.key]" :type="f.type==='password'?'password':'text'" clearable/>
           </el-form-item>
@@ -123,13 +125,14 @@
     </el-form>
     <template #footer>
       <el-button @click="dlg=false">取消</el-button>
-      <el-button type="primary" @click="save">保存</el-button>
+      <el-button type="primary" :loading="saving" @click="save">保存</el-button>
     </template>
   </el-dialog>
 </div>`;
 
   function mountCrudVue(kind, bar, grid) {
     var cfg = CFG[kind];
+    const partner = ['customers','suppliers'].includes(kind);
     if (!cfg) return false;
     bar.innerHTML = '';
     grid.innerHTML = '<div id="vue-crud-app" style="height:100%"></div>';
@@ -141,12 +144,13 @@
         cfg.fields.forEach(function (f) {
           if (f.required) rules[f.key] = [{ required: true, message: f.label + '必填', trigger: 'blur' }];
         });
-        return { icons: Vue.markRaw(ElementPlusIconsVue), cfg: cfg, rows: [], kw: '', current: null, loading: false, dlg: false, form: {}, rules: rules };
+        return { icons: Vue.markRaw(ElementPlusIconsVue), cfg: cfg, rows: [], kw: '', current: null, loading: false,
+          canAdd: kind !== 'customers' || !ME?.restricted_customers, dlg: false, form: {}, original: {}, saving:false, rules: rules };
       },
       watch: { kw() { this.pageNo = 1; } },
       computed: {
         fieldGroups: function () {
-          if (!['customers','suppliers'].includes(kind)) return [{name:'',fields:cfg.fields}];
+          if (!partner) return [{name:'',fields:cfg.fields}];
           const groups = {'基本信息':[], '联系方式':[], '财务与结算':[], '备注':[]};
           for (const f of cfg.fields) {
             const name = f.key.startsWith('memo') ? '备注' :
@@ -166,6 +170,12 @@
         }
       },
       methods: {
+        fieldLabel(f) {
+          if (f.key === 'stop') return '停用';
+          if (f.key === 'credit') return '信用额度';
+          if (f.key === 'money') return (this.form.id ? '当前' : '期初') + f.label;
+          return f.label;
+        },
         async load() {
           this.loading = true;
           try { this.rows = Vue.markRaw(await apiGet(cfg.api)); }
@@ -178,15 +188,19 @@
           return f;
         },
         openAdd() { this.form = this.emptyForm(); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
-        openEdit(r) { this.form = Object.assign(this.emptyForm(), r); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
+        openEdit(r) { this.form = Object.assign(this.emptyForm(), r); this.original = {...this.form}; this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
         async save() {
+          if (this.saving) return;
           var self = this;
           await this.$refs.fref.validate(async function (ok) {
-            if (!ok) return;
+            if (!ok || self.saving) return;
+            self.saving = true;
             var body = {};
             try {
               cfg.fields.forEach(function (x) {
                 var v = self.form[x.key];
+                if (partner && (x.key === 'credit' || (self.form.id &&
+                    (x.key === 'money' || v === self.original[x.key])))) return;
                 if (x.type === 'number') v = jxcAmount.check(v);
                 else if (x.type === 'switch') v = v ? 1 : 0;
                 body[x.key] = v;
@@ -197,6 +211,7 @@
               self.dlg = false;
               await self.load();
             } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
+            finally { self.saving = false; }
           });
         },
         async delRow(r) {

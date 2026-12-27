@@ -69,6 +69,7 @@ def build(root, version):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="2.9.1", help="本地脚本的缓存版本号")
+    parser.add_argument("--version", default=(STATIC.parent / "VERSION").read_text(encoding="utf-8").strip(),
+                        help="本地脚本的缓存版本号")
     args = parser.parse_args()
     print(build(STATIC, args.version))

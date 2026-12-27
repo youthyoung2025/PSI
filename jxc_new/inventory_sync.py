@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from fastapi import HTTPException
 
+import catalog_guard as catalog
 from amounts import check, line, money_sum, ratio
 from quantities import qadd, qsum
 
@@ -90,11 +91,9 @@ class Inventory:
         self.cost_in, self.cost_out = cost_in, cost_out
         self.batch_in, self.batch_out = batch_in, batch_out
         self.before, self.opening, self.changed, self.sequence = {}, {}, set(), 0
-        if not c.execute("SELECT 1 FROM warehouses WHERE id=? AND stop=0", (wid,)).fetchone():
-            raise HTTPException(400, "仓库不存在或已停用")
-        for pid in sorted(set(pids)):
-            if not c.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone():
-                raise HTTPException(400, "商品不存在")
+        catalog.warehouses(c, wid)
+        products = catalog.products(c, pids, active=False)
+        for pid in sorted(products):
             c.execute("INSERT INTO stock(pid,wid,qty,price,cost) VALUES(?,?,0,0,0) "
                       "ON CONFLICT(pid,wid) DO NOTHING", (pid, wid))
             row = _stock(c, pid, wid)

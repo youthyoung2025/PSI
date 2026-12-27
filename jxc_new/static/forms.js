@@ -31,6 +31,11 @@ const jxcUI = (() => {
   function checkedFields(source, fields) {
     return Object.fromEntries(fields.map(k => [k, jxcAmount.check(source[k])]));
   }
+  function today(offset=0) {
+    const day = new Date();
+    day.setDate(day.getDate()+offset);
+    return new Date(day.getTime()-day.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  }
   function notify(event) {
     const err = event.reason || event.error;
     if (err?.name !== 'AmountError') return;
@@ -39,7 +44,7 @@ const jxcUI = (() => {
   }
   window.addEventListener('error',notify);
   window.addEventListener('unhandledrejection',notify);
-  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields});
+  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields, today});
 })();
 
 /* Shared line editor for the non-Vue document pages. */
@@ -55,6 +60,248 @@ const entryForms = (() => {
       Vue.render(null, holder);
     }
     return icons.get(name);
+  }
+
+  function button(id, label, glyph, primary = false) {
+    return `<button type="button" id="${id}" class="el-button${primary ? ' el-button--primary' : ''}">${icon(glyph)}<span>${esc(label)}</span></button>`;
+  }
+
+  let feedback;
+  function success(message) {
+    feedback?.close();
+    feedback = ElementPlus.ElMessage.success({message,customClass:'entry-feedback',duration:2200});
+  }
+
+  function openQuery(page) {
+    if (!navGuard(page)) return;
+    // Keep the document (including unsaved lines) in its own workspace tab.
+    if (window.parent !== window && window.parent.nav) {
+      const tab = window.parent.document.querySelector(`iframe[src*="pg=${page}&"]`)?.contentWindow;
+      const grid = tab?.document.getElementById('grid');
+      if (tab?.__JXC_CUR_PG && tab.__JXC_CUR_PG !== page) {
+        if (grid?.canLeaveEntry && !grid.canLeaveEntry()) return;
+        if (tab !== window) window.parent.nav(page);
+        return tab.nav(page);
+      }
+      window.parent.nav(page);
+      if (tab?.__JXC_CUR_PG === page) grid?.refreshQuery?.();
+    } else nav(page);
+  }
+
+  function documentChanged(path, number, change) {
+    for (const tab of window.parent.OPEN_TABS || []) {
+      const pane = tab.iframe?.contentWindow;
+      if (pane && pane !== window) pane.document.getElementById('grid')?.onDocumentChange?.(path,number,change);
+    }
+  }
+
+  async function printDocument(title, path, num, returned) {
+    const preview = window.open('', '_blank');
+    if (!preview) return alert('请允许本页打开打印窗口');
+    try {
+      const {head,items} = await apiGet(path + encodeURIComponent(num));
+      const warehouse = id => WAREHOUSES.find(w=>w.id===id)?.name || id;
+      const subtitle = [num, head.mdate, returned ? '已退货' : head.audit, head.wid_name || warehouse(head.wid),
+        warehouse(head.wid_to), head.dept, head.receiver, head.customer || head.supplier || head.partner || head.reason,
+        head.plan_num, head.keyman, head.memo].filter(Boolean).join(' · ');
+      if (!items.length && head.btype==='盘点') {
+        return await printGrid({preview,title,subtitle,cols:[['detail','盘点结果']],rows:[{detail:'无库存差异'}],
+          showCount:false,tpl:{showTotal:false}});
+      }
+      const rows = items.map(it=>({...it,total:it.total ?? (it.price==null ? null : lineTotal(it))}));
+      const cols = [['pcode','商品编号'],['pname','商品名称'],['unit','单位'],['qty','数量','r'],
+        ['price','单价','r'],['total','金额','r'],['memo','备注']].filter(([key])=>rows.some(it=>it[key]!=null && it[key]!==''));
+      await printGrid({preview,title,subtitle,cols,rows,numeric:label=>['数量','金额'].includes(label)});
+    } catch (e) {
+      preview.close();
+      ElementPlus.ElMessage.error('打印失败，' + e.message);
+    }
+  }
+
+  // A saved production document is operable only after its own actions have loaded.
+  function toolbar(bar, grid, options) {
+    const {prefix, title, query, path, rule, audit, hint, onStockChange} = options;
+    const page = window.__JXC_CUR_PG;
+    const returned = query==='q_xs_ret' || query==='q_cg_ret';
+    const canQuery = query && navGuard(query,true) && (!rule || rule.read);
+    const canPrint = path && canQuery;
+    const saveId = options.saveId || prefix + '_save';
+    const withState = !!path;
+    bar.innerHTML = `<div class="entry-heading"><b>${esc(title)}</b>
+      ${withState ? `<span class="entry-state" role="status" id="${prefix}_badge">待保存</span>` : ''}
+      ${hint ? `<span class="entry-hint" id="${prefix}_hint">${esc(hint)}</span>` : ''}
+      </div><div class="entry-actions">
+      ${options.extra || ''}
+      ${canPrint ? button(prefix+'_print','打印','Printer') : ''}
+      ${!rule || rule.create ? button(prefix+'_reset','重置','Refresh') : ''}
+      ${canQuery ? button(prefix+'_query','单据查询','Search') : ''}
+      <div class="entry-commit">
+        ${audit && (!rule || rule.audit) ? button(prefix+'_audit','审核','CircleCheck') : ''}
+        ${audit && (!rule || rule.reverse) ? button(prefix+'_unaudit','反审','RefreshLeft') : ''}
+        ${button(saveId,options.saveLabel || '保存','Check',true)}
+      </div>
+      </div>`;
+    const get = name => $(prefix+'_'+name);
+    const save = $(saveId), badge = get('badge'), print = get('print'), reset = get('reset');
+    const approve = get('audit'), reverse = get('unaudit');
+    let num = '', state = '待保存', busy = false, dirty = false, actions = ['edit'], stale = false, refreshPending = false;
+    const active = () => save.isConnected;
+    function sync() {
+      if (!active()) return;
+      const locked = busy || stale || !actions.includes('edit');
+      if (badge) {
+        badge.textContent = dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
+        badge.classList.toggle('approved',!dirty && ['已审核','已保存','已退货'].includes(state));
+      }
+      if (reset) reset.disabled = busy;
+      if (print) print.disabled = busy || !num || dirty || stale || state==='载入失败';
+      if (approve) approve.disabled = busy || stale || dirty || !num || state!=='待审核' || !actions.includes('audit');
+      if (reverse) reverse.disabled = busy || stale || !num || state!=='已审核' || !actions.includes('reverse');
+      save.disabled = locked;
+      // Preserve fields that were already disabled, e.g. receiver before choosing a department.
+      for (const field of grid.querySelectorAll(locked ? 'input:enabled,select:enabled,button:enabled' : '[data-entry-lock]')) {
+        field.disabled = locked;
+        field.toggleAttribute('data-entry-lock', locked);
+      }
+    }
+    function changed() {
+      if (num && !dirty && !busy && !save.disabled) { dirty = true; sync(); }
+    }
+    async function run(fn) {
+      if (busy || !active()) return;
+      busy = true;
+      sync();
+      try { await fn(); }
+      catch (e) {
+        if (state==='载入中') state = '载入失败';
+        if (active()) alert(e.message);
+      }
+      finally {
+        busy = false;
+        if (refreshPending && active() && !stale) {
+          refreshPending = false;
+          await run(()=>refresh(num));
+        } else sync();
+      }
+    }
+    function setDocument(number, status, allowed, keepChanges = false) {
+      num = number;
+      state = status;
+      if (!keepChanges) dirty = false;
+      if (rule || allowed) actions = allowed || [];
+      else if (!audit) actions = options.editable ? ['edit'] : [];
+      else actions = status==='待审核' ? ['edit','audit'] : status==='已审核' ? ['reverse'] : [];
+      if (options.createOnly) actions = actions.filter(a=>a!=='edit');
+      sync();
+    }
+    async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit') {
+      if (num) documentChanged(path,number,change);
+      setDocument(number,status,undefined,change==='audit');
+      await refresh(number,false);
+    }
+    async function refresh(number,fromQuery = true) {
+      if (rule?.read || fromQuery) {
+        try {
+          const {head} = await apiGet(path + encodeURIComponent(number));
+          if (!active() || stale) return;
+          setDocument(number,head.audit,head.actions,true);
+        } catch (e) {
+          if (!active() || stale) return;
+          setDocument(number,'载入失败',[],true);
+          ElementPlus.ElMessage.warning('单据状态刷新失败，请重新查询原单。' + e.message);
+        }
+      }
+      if (active() && onStockChange && !dirty) {
+        try { await onStockChange(); }
+        catch (e) { if (active()) ElementPlus.ElMessage.warning('库存刷新失败，' + e.message); }
+      }
+    }
+    function changeAudit(next) {
+      return run(async () => {
+        await api(path + encodeURIComponent(num) + '/audit','POST',{status:next});
+        if (!active()) return;
+        await saved(num,next,'audit');
+        if (active()) success(next==='已审核' ? '已审核' : '已反审');
+      });
+    }
+    if (print) print.onclick = () => printDocument(title,path,num,returned);
+    if (reset) reset.onclick = () => nav(page);
+    if (canQuery) get('query').onclick = () => openQuery(query);
+    if (approve) approve.onclick = () => changeAudit('已审核');
+    if (reverse) reverse.onclick = () => changeAudit('待审核');
+    if (withState) {
+      grid.oninput = e => { if (e.target.closest('.entry-fields,#be_items,.paired-fields')) changed(); };
+      grid.onchange = grid.oninput;
+      grid.onentrychange = changed;
+      grid.canLeaveEntry = () => !busy && (!(dirty || (!num && grid.querySelector('[data-line]'))) ||
+        confirm('当前单据有未保存的修改，放弃修改并返回查询吗？'));
+      // Only the audit state may be refreshed without replacing a draft's lines.
+      grid.onDocumentChange = (source,number,change) => {
+        if (!active() || source!==path || number!==num || !num) return;
+        if (change==='delete' || change==='edit') {
+          stale = true;
+          setDocument(num,change==='delete' ? '已删除' : '原单已修改，请重新查询',[],true);
+        } else if (busy) refreshPending = true;
+        else if (!stale) run(()=>refresh(num));
+      };
+    }
+    sync();
+    return {run, saved, setDocument, active};
+  }
+
+  // The selected record may disappear when a status or date filter changes.
+  function listActions(bar, path) {
+    const title = bar.querySelector('b');
+    const buttons = Array.from(bar.querySelectorAll('button'));
+    const add = bar.querySelector('[data-act="add"]');
+    const remove = bar.querySelector('[data-act="del"],#mq_del');
+    const heading = document.createElement('div');
+    heading.className = 'entry-heading';
+    heading.append(title);
+    const group = document.createElement('div');
+    group.className = 'entry-actions';
+    for (const control of buttons) {
+      const glyph = {add:'Plus',del:'Delete',exp:'Download',close:'Close',names:'Setting'}[control.dataset.act] || 'Delete';
+      const type = control===add ? ' el-button--primary' : control===remove ? ' el-button--danger is-plain' : '';
+      control.className = 'el-button'+type;
+      control.innerHTML = icon(glyph)+'<span>'+esc(control.textContent.trim())+'</span>';
+      group.append(control);
+    }
+    if (path) group.insertAdjacentHTML('beforeend',button('list_audit','审核','CircleCheck')+button('list_unaudit','反审','RefreshLeft'));
+    group.append(add);
+    bar.replaceChildren(heading,group);
+    group.querySelector('[data-act="close"]').onclick = () => {
+      const index = window.parent.OPEN_TABS?.findIndex(tab=>tab.iframe===window.frameElement);
+      if (index>=0) window.parent.document.querySelector(`[data-tab-close="${index}"]`)?.click();
+      else history.back();
+    };
+    const approve = $('list_audit'), reverse = $('list_unaudit');
+    let selected, busy = false;
+    function select(row) {
+      selected = row;
+      remove.disabled = busy || !row || (['/api/income_expense/','/api/fundbill/'].includes(path) && row.audit!=='待审核');
+      if (approve) approve.disabled = busy || !row || (row.audit || '待审核')!=='待审核';
+      if (reverse) reverse.disabled = busy || row?.audit!=='已审核';
+    }
+    select(null);
+    async function submit(next) {
+      if (busy || !selected) return;
+      const num = selected.num;
+      busy = true;
+      select(selected);
+      try {
+        await api(path+encodeURIComponent(num)+'/audit','POST',{status:next});
+        documentChanged(path,num,'audit');
+        if (!group.isConnected) return;
+        select(null);
+        await $('grid').refreshQuery();
+        success(next==='已审核' ? '已审核' : '已反审');
+      } catch (e) { alert(e.message); }
+      finally { busy=false; select(selected); }
+    }
+    if (approve) approve.onclick=()=>submit('已审核');
+    if (reverse) reverse.onclick=()=>submit('待审核');
+    return {select, toggle:()=>selected?.audit==='已审核' ? reverse.click() : approve.click()};
   }
 
   function detail(prefix) {
@@ -73,6 +320,7 @@ const entryForms = (() => {
 
   function lines(prefix, items, render, options = {}) {
     const box = $('be_items');
+    $('grid').onentrychange?.();
     const priced = prefix !== 'tr';
     const stock = options.stock;
     const memo = options.memo;
@@ -163,33 +411,10 @@ const entryForms = (() => {
     if (!grid.querySelector('.entry-quick')) return;
     const head = grid.firstElementChild;
     const fields = head.nextElementSibling;
-    const title = head.querySelector('b');
-    const badge = head.querySelector('[id$="_badge"]');
-    const heading = bar.querySelector('b');
-    heading.textContent = title.textContent;
-    if (badge) {
-      heading.after(badge);
-      const syncStatus=()=>{
-        const saved=badge.textContent!=='待保存';
-        const approved=badge.textContent==='已审核';
-        badge.classList.toggle('approved',approved);
-        bar.querySelector('[id$="_audit"]').disabled=!saved || approved;
-        bar.querySelector('[id$="_unaudit"]').disabled=!approved;
-        bar.querySelector('[id$="_save"]').disabled=approved;
-      };
-      syncStatus();
-      new MutationObserver(syncStatus).observe(badge,{childList:true});
-    }
-    const actions = {'保存':'Check','单据查询':'Search','订单查询':'Search','调拨查询':'Search',
-      '审核':'CircleCheck','反审':'RefreshLeft','重置':'Refresh','打印':'Printer'};
-    for (const button of bar.querySelectorAll('button')) {
-      const name = actions[button.textContent.trim()];
-      if (name) button.insertAdjacentHTML('afterbegin',icon(name));
-      if (button.id.endsWith('_save')) button.addEventListener('click', e => {
-        const invalid = grid.querySelector('#be_items input:invalid');
-        if (invalid) { e.stopImmediatePropagation(); invalid.reportValidity(); }
-      },true);
-    }
+    bar.querySelector('[id$="_save"]')?.addEventListener('click', e => {
+      const invalid = grid.querySelector('#be_items input:invalid');
+      if (invalid) { e.stopImmediatePropagation(); invalid.reportValidity(); }
+    },true);
     const form = document.createElement('div');
     form.className = 'entry-fields';
     const labels = [...head.querySelectorAll('label'), ...fields.querySelectorAll('label')];
@@ -220,5 +445,5 @@ const entryForms = (() => {
     const logo=document.getElementById(id);
     if (logo) logo.innerHTML=icon('Box');
   }
-  return {detail, lines, setup, icon};
+  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success};
 })();

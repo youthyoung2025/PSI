@@ -5,7 +5,7 @@ const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
   <div class="vp-toolbar"><b style="color:#2f6fb3;font-size:15px">业务增强中心</b>
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
-    <el-button style="margin-left:auto" :icon="Refresh" @click="loadAll">刷新</el-button>
+    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving" @click="loadAll">刷新</el-button>
   </div>
   <el-tabs v-model="tab" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
@@ -22,23 +22,23 @@ const __VUE_BIZ_TPL = `
       </biz-list>
     </el-tab-pane>
     <!-- 流程配置 -->
-    <el-tab-pane lazy label="审批流程配置" name="flow">
+    <el-tab-pane v-if="canManageFlow" lazy label="审批流程配置" name="flow">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
         <span>单据类型</span>
-        <el-select v-model="flowType" style="width:140px" @change="loadFlow">
+        <el-select v-model="flowType" aria-label="单据类型" style="width:140px" :disabled="flowSaving" @change="loadFlow">
           <el-option label="销售单" value="销售单"/><el-option label="采购单" value="采购单"/>
         </el-select>
-        <el-button type="primary" plain @click="addLevel">添加审批级</el-button>
-        <el-button type="success" @click="saveFlow">保存流程</el-button>
+        <el-button type="primary" plain :disabled="!flowOriginal || flowSaving" @click="addLevel">添加审批级</el-button>
+        <el-button type="success" :disabled="!flowOriginal" :loading="flowSaving" @click="saveFlow">保存流程</el-button>
         <span class="vb-tip">(0 级=不启用审批，直接审核)</span>
       </div>
       <el-table :data="flowLevels" border size="small" style="width:640px">
         <el-table-column prop="level" label="级别" width="80" align="center"/>
         <el-table-column label="审批人账号" >
-          <template #default="s"><el-input v-model="s.row.approver" size="small" placeholder="留空=任意管理员"/></template>
+          <template #default="s"><el-input v-model="s.row.approver" size="small" :disabled="flowSaving" placeholder="留空=任意管理员"/></template>
         </el-table-column>
         <el-table-column label="操作" width="90" align="center">
-          <template #default="s"><el-button type="danger" link @click="flowLevels.splice(s.$index,1);reindex()">删除</el-button></template>
+          <template #default="s"><el-button type="danger" link :disabled="flowSaving" @click="flowLevels.splice(s.$index,1);reindex()">删除</el-button></template>
         </el-table-column>
       </el-table>
     </el-tab-pane>
@@ -77,7 +77,7 @@ const __VUE_BIZ_TPL = `
       </el-row>
     </el-tab-pane>
     <!-- 信用看板 -->
-    <el-tab-pane lazy label="信用看板" name="credit">
+    <el-tab-pane v-if="canCredit" lazy label="信用看板" name="credit">
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>管控模式</span>
         <el-select v-model="creditMode" style="width:150px" @change="saveCreditMode">
@@ -157,7 +157,7 @@ const __VUE_BIZ_TPL = `
       </el-table>
     </el-tab-pane>
     <!-- 月结凭证 -->
-    <el-tab-pane lazy label="月结凭证" name="gl">
+    <el-tab-pane v-if="canLedger" lazy label="月结凭证" name="gl">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>期间</span><el-input v-model="glPeriod" placeholder="2026-11" style="width:120px"/>
         <el-button type="success" @click="doClose">期末结账(生成凭证)</el-button>
@@ -212,8 +212,14 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
+  let flowRequest = 0;
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
+    computed: {
+      canManageFlow() { return !!ME?.is_admin; },
+      canCredit() { return !!ME?.is_admin || ME?.perms?.customers !== false; },
+      canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; }
+    },
     components: {
       // 各表独立翻页，仅切分渲染数据。库存估值、试算等仍展示服务端全量合计。
       BizList: {
@@ -224,15 +230,18 @@ function mountBizCenter(bar, grid) {
           ${JXC_LIST_FOOT}`
       }
     },
-    data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null, glPeriod: '', vouchers: [], ledger: null, snPid: null, snList: '', serials: [] }; },
+    data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
+      costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null, glPeriod: '', vouchers: [], ledger: null, snPid: null, snList: '', serials: [] }; },
     methods: {
       async loadAll() {
         this.pending = await api('/api/approvals/pending').catch(()=>[]);
         this.costMethod = (await api('/api/cost_method')).method;
         const v = await api('/api/cost/valuation'); this.valuation = v;
         this.layers = await api('/api/cost/layers').catch(()=>[]);
-        this.creditMode = (await api('/api/credit_mode')).mode;
-        this.credit = await api('/api/customers_credit').catch(()=>[]);
+        if (this.canCredit) {
+          this.creditMode = (await api('/api/credit_mode')).mode;
+          this.credit = await api('/api/customers_credit').catch(()=>[]);
+        }
         await this.loadFlow();
       },
       async approve(row) {
@@ -244,17 +253,47 @@ function mountBizCenter(bar, grid) {
         catch(e) { ElementPlus.ElMessage.error(e.message); }
         finally { this.pending = await api('/api/approvals/pending').catch(()=>[]); }
       },
-      async loadFlow() { this.flowLevels = await api('/api/approval_flow/' + encodeURIComponent(this.flowType)).catch(()=>[]); },
+      async loadFlow() {
+        if (!this.canManageFlow || this.flowSaving) return;
+        const id = ++flowRequest;
+        this.flowOriginal = null;
+        this.flowLevels = [];
+        try {
+          const levels = await api('/api/approval_flow/' + encodeURIComponent(this.flowType));
+          if (id !== flowRequest) return;
+          this.flowOriginal = levels;
+          this.flowLevels = levels.map(row=>({...row}));
+        } catch(e) {
+          if (id === flowRequest) ElementPlus.ElMessage.error('审批流程读取失败：' + e.message);
+        }
+      },
       addLevel() { this.flowLevels.push({ level: this.flowLevels.length + 1, approver: '' }); },
       reindex() { this.flowLevels.forEach((l,i)=>l.level=i+1); },
       async saveFlow() {
+        if (!this.flowOriginal || this.flowSaving) return;
+        if (this.flowOriginal.length && !this.flowLevels.length && !confirm('确定关闭' + this.flowType + '的分级审批？')) return;
         this.reindex();
-        try { await api('/api/approval_flow/' + encodeURIComponent(this.flowType), 'POST', { levels: this.flowLevels.map(l=>({level:l.level, approver:l.approver})) });
-          ElementPlus.ElMessage.success('流程已保存(' + this.flowLevels.length + '级)'); }
+        const levels = this.flowLevels.map(l=>({level:l.level, approver:(l.approver||'').trim()}));
+        this.flowSaving = true;
+        try {
+          await api('/api/approval_flow/' + encodeURIComponent(this.flowType), 'POST', { levels, expected:this.flowOriginal });
+          this.flowOriginal = levels;
+          this.flowLevels = levels.map(row=>({...row}));
+          ElementPlus.ElMessage.success('流程已保存(' + levels.length + '级)');
+        }
         catch(e) { ElementPlus.ElMessage.error(e.message); }
+        finally { this.flowSaving = false; }
       },
       async saveCost(v) { await api('/api/cost_method','POST',{method:v}); ElementPlus.ElMessage.success('成本方法: ' + (v==='fifo'?'FIFO':'移动加权')); this.loadAll(); },
-      async saveCreditMode(v) { await api('/api/credit_mode','POST',{mode:v}); ElementPlus.ElMessage.success('信用模式已更新'); },
+      async saveCreditMode(v) {
+        try {
+          await api('/api/credit_mode','POST',{mode:v});
+          ElementPlus.ElMessage.success('信用模式已更新');
+        } catch (e) {
+          ElementPlus.ElMessage.error(e.message);
+          this.creditMode = (await api('/api/credit_mode')).mode;
+        }
+      },
       async loadTiers() {
         this.tiers = this.tierPid ? await api('/api/price_tiers?pid=' + this.tierPid).catch(()=>[]) : [];
       },
@@ -316,7 +355,7 @@ function mountBizCenter(bar, grid) {
       this.glPeriod = (new Date()).toISOString().slice(0,7);
       await this.loadAll();
       await this.loadBatches();
-      await this.loadGl();
+      if (this.canLedger) await this.loadGl();
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

@@ -11,7 +11,7 @@ const MISCQ_CFG = {
   '报溢': { title: '库存报溢查询', addPage: 'baoyi',
     cols: [['num','单据编号'],['mdate','报溢日期'],['warehouse','仓库'],['reason','事由'],['total','金额'],['operator','制单人'],['auditor','审核人'],['audit','状态']],
     masterFilter: 'wid' },
-  '盘点': { title: '库存盘点查询', addPage: 'stock_check',
+  '盘点': { title: '库存盘点查询', addPage: 'check',
     cols: [['num','单据编号'],['mdate','盘点日期'],['warehouse','仓库'],['reason','事由'],['total','差异金额'],['operator','制单人'],['auditor','审核人'],['audit','状态']],
     masterFilter: 'wid' }
 };
@@ -34,7 +34,6 @@ async function miscqPage(bname, bar, grid) {
   // 事件绑定(避免内联引号转义问题)
   bar.querySelector('[data-act="add"]').onclick = function(){ nav(cfg.addPage); };
   bar.querySelector('[data-act="exp"]').onclick = function(){ doExport('miscq', cfg.title + '.xlsx'); };
-  bar.querySelector('[data-act="close"]').onclick = function(){ nav('stock'); };
 
   let filterHtml = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">';
   if (cfg.masterFilter === 'transfer') {
@@ -59,9 +58,20 @@ async function miscqPage(bname, bar, grid) {
   $('mq_del').onclick = function() {
     if (!MQ_CUR) { alert('请先点击选择一张单据'); return; }
     if (!confirm('确定删除单据 ' + MQ_CUR.num + ' ? 库存将自动回冲')) return;
-    api('/api/miscq/' + MQ_CUR.num, 'DELETE').then(function(){ MQ_CUR=null; loadMQ(); $('mq_detail').innerHTML=''; status('已删除'); }).catch(function(e){ alert(e.message); });
+    const num = MQ_CUR.num;
+    api('/api/miscq/' + num, 'DELETE').then(function(){
+      entryForms.documentChanged('/api/miscq/',num,'delete');
+      MQ_CUR=null; loadMQ(); $('mq_detail').innerHTML=''; status('已删除');
+    }).catch(function(e){ alert(e.message); });
   };
 
+  grid.refreshQuery = loadMQ;
+  const canWrite = navGuard(cfg.addPage,true);
+  const controls = entryForms.listActions(bar,canWrite && ['调拨','盘点'].includes(bname) ? '/api/miscq/' : null);
+  if (!canWrite) {
+    bar.querySelector('[data-act="add"]').remove();
+    $('mq_del').remove();
+  }
   await loadMQ();
 
   async function loadMQ() {
@@ -69,6 +79,13 @@ async function miscqPage(bname, bar, grid) {
     if (cfg.masterFilter === 'transfer') qs += '&wfrom=' + $('mq_wf').value + '&wto=' + $('mq_wt').value;
     else qs += '&wid=' + $('mq_w').value;
     const rows = await api('/api/miscq' + qs);
+    if (!$('mq_master')) return;
+    MQ_CUR = rows.find(r=>r.num===MQ_CUR?.num) || null;
+    controls.select(MQ_CUR);
+    if (!MQ_CUR) {
+      $('mq_dethead').textContent='明细';
+      $('mq_detail').replaceChildren();
+    }
     let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
@@ -86,6 +103,7 @@ async function miscqPage(bname, bar, grid) {
     $('mq_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
         MQ_CUR = rows[parseInt(tr.dataset.i)];
+        controls.select(MQ_CUR);
         $('mq_master').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; });
         tr.style.background = '#dceafa';
         loadDetail(MQ_CUR.num);
@@ -96,6 +114,7 @@ async function miscqPage(bname, bar, grid) {
 
   async function loadDetail(num) {
     const d = await api('/api/miscq/' + num);
+    if (MQ_CUR?.num!==num || !$('mq_detail')) return;
     const head = d.head, items = d.items || [];
     $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';

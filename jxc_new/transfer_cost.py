@@ -10,6 +10,7 @@ from decimal import Decimal, localcontext
 
 from fastapi import HTTPException
 
+import catalog_guard as catalog
 from amounts import check, line, money_sum, ratio
 from inventory_sync import verify_balance
 from quantities import qadd, qsum
@@ -194,14 +195,13 @@ def _signature(c, num, before, method):
 
 def post(c, num, req, method, operator):
     src, dst = req.wid_from, req.wid_to
-    if c.execute("SELECT COUNT(*) FROM warehouses WHERE id IN (?,?) AND COALESCE(stop,0)=0",
-                 (src, dst)).fetchone()[0] != 2:
-        raise HTTPException(400, "仓库不存在或已停用")
+    catalog.warehouses(c, src, dst)
     required = defaultdict(list)
     for item in req.items:
         if not math.isfinite(item.qty) or item.qty <= 0:
             raise HTTPException(400, "调拨数量必须大于零")
         required[item.pid].append(check(item.qty))
+    catalog.products(c, required, active=False)
     stock = _lock(c, required, src, dst, True)
     for (pid, wid), balance in stock.items():
         verify_balance(c, pid, wid, balance, method)

@@ -28,7 +28,7 @@
   window.printGrid = async function (opts) {
     opts = opts || {};
     // 同步打开空白打印窗口(避免异步后被浏览器拦截)
-    var w = window.open('', '_blank');
+    var w = opts.preview || window.open('', '_blank');
     if (!w) { alert('浏览器拦截了打印窗口，请允许本页弹出窗口后重试'); return; }
     try { w.document.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>准备打印...</title></head><body style="font-family:sans-serif;padding:20px;color:#333">正在准备打印数据...</body></html>'); } catch (e) {}
     var comp = opts.companyObj || await getCompany();

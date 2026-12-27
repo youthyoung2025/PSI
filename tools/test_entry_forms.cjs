@@ -1,0 +1,648 @@
+// Run with Node, Playwright and the server's Python environment. Never use an existing database.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {once} = require('node:events');
+const {spawn} = require('node:child_process');
+const {randomBytes} = require('node:crypto');
+const {chromium} = require('playwright');
+
+const root = path.resolve(__dirname,'../jxc_new');
+const temp = fs.mkdtempSync(path.join(os.tmpdir(),'psi-entry-'));
+const password = randomBytes(24).toString('hex');
+const output = process.env.TEST_SCREENSHOTS;
+const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>! /^(JXC_|PG|REDIS_|RQ_|DATABASE_URL)/i.test(k)));
+const errors = [];
+const actions = ['打印','重置','单据查询','审核','反审','保存'];
+const queries = {
+  prod_out:'q_prod_out', prod_in:'q_prod_in', misc_out:'q_qt_out', misc_in:'q_qt_in', purchase:'q_cg_in', sale:'q_xs_out',
+  transfer:'r2_diaobo', check:'r2_pandian', purchase_order:'q_cg_order', sale_order:'q_xs_order',
+  quote:'q_xs_quote', purchase_return:'q_cg_ret', sale_return:'q_xs_ret', baoyi:'r2_baoyi', baosun:'r2_baosun',
+  scrt:'q_sc_ret', wailiao:'q_ww_ling', watui:'q_ww_tui', wairu:'q_ww_in', matplan:'q_plan',
+  shoukuan:'q_c_rec', fukuan:'q_s_pay', bankaccess:'bank_flow', zhuanzhang:'bank_flow', cunru:'bank_flow',
+  qukuan:'bank_flow', s_inv:'q_s_inv', c_inv:'q_c_inv'
+};
+
+async function main() {
+  if (output) fs.mkdirSync(output,{recursive:true});
+  for (const name of fs.readdirSync(root)) {
+    if (name==='static' || name==='VERSION' || name.endsWith('.py')) {
+      fs.cpSync(path.join(root,name),path.join(temp,name),{recursive:true});
+    }
+  }
+  const server = spawn(process.env.TEST_PYTHON || 'python',
+    ['-B','-X','utf8','-m','uvicorn','server:app','--host','127.0.0.1','--port','0','--no-access-log'],
+    {cwd:temp,windowsHide:true,env:{...env,JXC_LOCAL_MODE:'1',JXC_ADMIN_PASSWORD:password,JXC_QPS_LIMIT:'5000'}});
+  let browser;
+  try {
+    const url = await new Promise((resolve,reject)=>{
+      let log = '';
+      server.stderr.on('data',data=>{
+        log += data;
+        const match = log.match(/Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match) resolve(match[1]);
+      });
+      server.on('error',reject);
+      server.on('exit',()=>reject(new Error(log.slice(-1000))));
+      setTimeout(()=>reject(new Error('Server startup timed out')),30000).unref();
+    });
+    let token;
+    async function api(route,body,method=body?'POST':'GET') {
+      const headers = {'Content-Type':'application/json'};
+      if (token) headers.Authorization=`Bearer ${token}`;
+      const res = await fetch(url+'/api/'+route,{method,headers,body:body && JSON.stringify(body)});
+      if (!res.ok) throw new Error(`${route} ${res.status} ${await res.text()}`);
+      return res.json();
+    }
+    assert.equal((await api('version')).version,fs.readFileSync(path.join(root,'VERSION'),'utf8').trim());
+    token = (await api('login',{username:'admin',password})).token;
+    const pid = (await api('products',{name:'绝缘套管',code:'RM-001',pym:'JYTG',sort:'原料',unit:'米',price_in:10,price_sale:12,init_wid:1,init_qty:100,init_price:10})).id;
+    const dept = (await api('departments'))[0];
+    await api('staff',{dept_id:dept.id,name:'装配一组'});
+    await api('warehouses',{name:'备用仓库',code:'ZZ'});
+    await api('customers',{name:'试用客户'});
+    await api('suppliers',{name:'试用供应商'});
+    await api('custprice',{customer:'试用客户',pid,price:0});
+    await api('bank/accounts',{name:'备用金账户',balance:1000});
+    await api('users',{username:'maker',password,realname:'制单员'});
+    await api('custauth',{username:'maker',customers:['试用客户']});
+    const user = (await api('users')).find(r=>r.username==='maker');
+    await api(`users/${user.id}/perms`,{perms:{customers:false,bank:false,'menu:q_qt_out':false,production:{
+      prod_out:{scope:'self',create:true,edit:'self',audit:true,self_audit:false,reverse:false},
+      prod_in:{scope:'self',create:true,audit:false,reverse:false}
+    }}},'PUT');
+    browser = await chromium.launch({channel:process.env.TEST_BROWSER || undefined,headless:true});
+    let scopeWarnings=0, flowWarnings=0;
+    const login = async username=>{
+      const page = await browser.newPage({viewport:{width:1440,height:860}});
+      page.setDefaultTimeout(7000);
+      page.on('pageerror',e=>errors.push(e.message));
+      page.on('dialog',async d=>{
+        if (d.type()==='confirm' && d.message().includes('接洽全部客户')) {
+          scopeWarnings++;
+          return d.dismiss();
+        }
+        if (d.type()==='confirm' && d.message().includes('关闭采购单的分级审批')) {
+          flowWarnings++;
+          return d.dismiss();
+        }
+        if (!/已保存|已修改|已提交|调拨完成/.test(d.message())) errors.push(d.message());
+        await d.accept();
+      });
+      page.on('response',r=>{if (r.status()>=400) errors.push(new URL(r.url()).pathname+' '+r.status());});
+      await page.goto(url);
+      await page.fill('#lg_user',username);
+      await page.fill('#lg_pass',password);
+      await page.click('#lg_btn');
+      await page.locator('iframe[src*="pg=products&"]').waitFor();
+      return page;
+    };
+    const pc = await login('admin');
+    const frame = (page,key)=>page.frameLocator(`iframe[src*="pg=${key}&"]`);
+    const open = async (key,page=pc)=>{
+      await page.evaluate(pg=>nav(pg),key);
+      const f = frame(page,key);
+      await f.locator('#vue-page-shell .entry-heading,.vb-toolbar .entry-heading,.vinv-head .entry-heading').waitFor();
+      await f.locator('.el-loading-mask').first().waitFor({state:'hidden'});
+      return f;
+    };
+    const btn = (f,name)=>f.locator('.entry-actions').getByRole('button',{name,exact:true});
+    const state = async (f,label,enabled)=>{
+      await f.locator('.entry-state').filter({hasText:label}).waitFor();
+      await f.locator('.entry-actions button:enabled').filter({hasText:enabled}).first().waitFor();
+    };
+    async function shot(page,name) {
+      if (!output) return;
+      await page.mouse.move(0,0);
+      await page.waitForTimeout(240);
+      await page.screenshot({path:path.join(output,name+'.png'),animations:'disabled'});
+    }
+    const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
+    async function download(f,table,filters) {
+      const [doc,res] = await Promise.all([
+        pc.waitForEvent('download',{timeout:15000}),
+        pc.waitForResponse(r=>new URL(r.url()).pathname==='/api/export/'+table,{timeout:15000}),
+        f.locator('[data-act="exp"]').click()
+      ]);
+      const target = new URL(res.url());
+      assert.equal(res.status(),200);
+      assert.equal(target.searchParams.has('token'),false);
+      for (const [key,value] of Object.entries(filters)) assert.equal(target.searchParams.get(key),value);
+      assert.match(doc.suggestedFilename(),/\.xlsx$/);
+      assert.equal(await doc.failure(),null);
+      const bytes = fs.readFileSync(await doc.path());
+      assert.equal(bytes.subarray(0,2).toString(),'PK');
+      assert.ok(bytes.equals(await res.body()));
+    }
+    async function add(f) {
+      await f.locator('.entry-fields').waitFor();
+      await f.locator('#be_quick').fill('RM-001');
+      await f.locator('#be_quick').press('Enter');
+      await f.locator('#be_items [data-line]').first().waitFor();
+    }
+    async function profile(table,kind,label,debt) {
+      const name='停用'+label;
+      await pc.evaluate(pg=>nav(pg),table);
+      const f=frame(pc,table), dlg=f.locator('.vcrud-dlg');
+      const input=key=>dlg.locator('.el-form-item').filter({hasText:key}).locator('input').first();
+      const save=()=>dlg.getByRole('button',{name:'保存',exact:true}).click();
+      await f.locator('.vcrud-toolbar button.el-button--primary').click();
+      await input(label+'名称').fill(name);
+      await input('期初'+debt).fill('5');
+      await save();
+      const row=f.locator('.vcrud-table .el-table__row').filter({hasText:name}).first();
+      await row.getByRole('button',{name:'修改',exact:true}).click();
+      const original=(await api(table)).find(p=>p.name===name);
+      const route=table+'/'+original.id;
+      assert.equal(original.money,5);
+      await dlg.waitFor();
+      const amount=input('当前'+debt);
+      assert.equal(await amount.isEditable(),false);
+      assert.equal(Number(await amount.inputValue()),5);
+      if (table==='customers') assert.equal(await input('信用额度').isEditable(),false);
+      await shot(pc,'profile-'+table);
+      const bill=await api(kind,{[table.slice(0,-1)]:name,mdate:new Date().toISOString().slice(0,10),wid:1,
+        items:[{pid,qty:1,price:10}]});
+      await api(route,{stop:1,address:'另一个窗口'},'PUT');
+      await input('电话').fill('0123');
+      const changed=pc.waitForResponse(r=>new URL(r.url()).pathname==='/api/'+route && r.request().method()==='PUT');
+      await save();
+      const result=await changed;
+      assert.deepEqual(result.request().postDataJSON(),{phone:'0123'});
+      await dlg.waitFor({state:'hidden'});
+      const updated=(await api(table)).find(p=>p.id===original.id);
+      assert.deepEqual([updated.phone,updated.stop,updated.address,updated.money],['0123',1,'另一个窗口',15]);
+      await api(kind+'/'+bill.num,null,'DELETE');
+      assert.equal((await api(table)).find(p=>p.name===name).money,5);
+      console.log('Verified profile edits and concurrent posting',table);
+    }
+    async function authorization() {
+      await pc.evaluate(()=>nav('custauth'));
+      const f=frame(pc,'custauth'), user=f.locator('#ca_user'), save=f.locator('#ca_save');
+      await user.waitFor();
+      let release, requested;
+      const pause=new Promise(resolve=>release=resolve);
+      const started=new Promise(resolve=>requested=resolve);
+      const url='**/api/custauth?username=maker';
+      await pc.route(url,async route=>{
+        requested();
+        await pause;
+        await route.continue();
+      },{times:1});
+      try {
+        await user.selectOption('maker');
+        await started;
+        assert.ok(await save.isDisabled());
+        await user.selectOption('admin');
+        await f.locator('#ca_save:enabled').waitFor();
+        const loaded=pc.waitForResponse(url);
+        release();
+        await (await loaded).finished();
+        await user.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        assert.equal(await f.locator('#ca_list input:checked').count(),0);
+      } finally { release(); }
+      await user.selectOption('maker');
+      const current=f.locator('#ca_list input:checked');
+      await current.waitFor();
+      assert.equal(await current.getAttribute('data-cust'),'试用客户');
+      await current.uncheck();
+      await save.click();
+      assert.equal(scopeWarnings,1);
+      assert.deepEqual((await api('custauth?username=maker')).map(r=>r.customer),['试用客户']);
+      console.log('Verified out-of-order authorization responses and cancelled access expansion');
+    }
+    const print = async (f,num,page=pc)=>{
+      const popup = page.waitForEvent('popup');
+      await btn(f,'打印').click();
+      const preview = await popup;
+      await preview.getByText(num,{exact:false}).first().waitFor({timeout:5000});
+      await preview.getByText('绝缘套管',{exact:false}).first().waitFor({timeout:5000});
+      if (/^(CT|XT)/.test(num)) {
+        const text = await preview.locator('body').innerText();
+        assert.match(text,/已退货/);
+        assert.doesNotMatch(text,/待审核/);
+      }
+      await preview.close();
+    };
+    async function returnDetail(list,num) {
+      const row = list.locator('.el-table__row').filter({hasText:num}).first();
+      await row.waitFor();
+      assert.match(await row.innerText(),/已退货/);
+      assert.equal(await list.locator('.filter-status').count(),0);
+      await row.getByRole('button',{name:'查看',exact:true}).click();
+      const dialog = list.getByRole('dialog');
+      await dialog.getByText('绝缘套管',{exact:true}).first().waitFor();
+      const text = await dialog.innerText();
+      assert.match(text,/已退货/);
+      assert.doesNotMatch(text,/待审核|paytype|misc_fee/);
+      await dialog.getByText(num.startsWith('XT')?'客户':'供应商',{exact:true}).waitFor();
+      return dialog;
+    }
+    async function tradePermissions() {
+      await api('users',{username:'sales',password,realname:'销售录入'});
+      const sales = (await api('users')).find(r=>r.username==='sales');
+      await api(`users/${sales.id}/perms`,{perms:{purchase:false,export:false,'menu:q_xs_out':false}},'PUT');
+      const page = await login('sales');
+      const before = await stock();
+      const queried = [];
+      page.on('request',req=>{
+        const url = new URL(req.url());
+        if (req.method()==='GET' && /^\/api\/sale(\/|$)/.test(url.pathname)) queried.push(url.pathname);
+      });
+      const bill = await open('sale',page);
+      for (const action of ['打印','单据查询','审核','反审']) assert.equal(await btn(bill,action).count(),0);
+      await bill.locator('.vb-wrap').evaluate((_,id)=>{
+        window.__BILL_VM.onPick(id);
+        window.__BILL_VM.h.partner='试用客户';
+      },pid);
+      await btn(bill,'保存').click();
+      await state(bill,'待审核','重置');
+      assert.ok(await btn(bill,'保存').isDisabled());
+      await shot(page,'sales-entry-only');
+      assert.equal(await stock(),before-1);
+      await btn(bill,'重置').click();
+      await state(bill,'待保存','保存');
+      assert.deepEqual(queried,[]);
+      const ret = await open('sale_return',page);
+      await ret.locator('#xt_partner').selectOption('试用客户');
+      await add(ret);
+      await btn(ret,'保存').click();
+      await state(ret,'已退货','打印');
+      const num = await ret.locator('#xt_num').inputValue();
+      assert.ok(num.startsWith('XT'));
+      await print(ret,num,page);
+      await btn(ret,'单据查询').click();
+      const list = frame(page,'q_xs_ret');
+      await returnDetail(list,num);
+      assert.equal(await list.getByRole('button',{name:'导出',exact:true}).count(),0);
+      await shot(page,'sales-return-detail');
+      assert.equal(await stock(),before);
+      await page.close();
+      console.log('Verified write-only sale and sales-only return, print and query');
+    }
+    async function flowEditor() {
+      const pathFor = kind=>'approval_flow/'+encodeURIComponent(kind);
+      const purchase = [{level:1,approver:'maker'}];
+      await api(pathFor('销售单'),{levels:[{level:1,approver:'admin'}]});
+      await api(pathFor('采购单'),{levels:purchase});
+      await pc.evaluate(()=>nav('bizcenter'));
+      const center = frame(pc,'bizcenter');
+      await center.getByRole('tab',{name:'审批流程配置'}).click();
+      const pane = center.locator('#pane-flow');
+      const save = pane.getByRole('button',{name:'保存流程'});
+      const editor = pane.locator('input[placeholder="留空=任意管理员"]');
+      await center.getByRole('button',{name:'刷新',exact:true}).click();
+      await editor.waitFor();
+      assert.equal(await editor.inputValue(),'admin');
+      let release;
+      const pause = new Promise(resolve=>release=resolve);
+      const saleURL = '**/api/'+pathFor('销售单');
+      await pc.route(saleURL,async route=>{await pause; await route.continue();},{times:1});
+      try {
+        const requested = pc.waitForRequest(saleURL,{timeout:7000});
+        await center.getByRole('button',{name:'刷新',exact:true}).click();
+        await requested;
+        assert.ok(await save.isDisabled());
+        await pane.locator('.el-select').click();
+        await center.getByRole('option',{name:'采购单'}).click();
+        await editor.waitFor();
+        assert.equal(await editor.inputValue(),'maker');
+        const loaded = pc.waitForResponse(saleURL,{timeout:7000});
+        release();
+        await (await loaded).finished();
+        await editor.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)))));
+        assert.equal(await editor.inputValue(),'maker');
+        await shot(pc,'approval-flow');
+      } finally { release(); }
+      await editor.fill('admin');
+      const changed = pc.waitForResponse(r=>r.request().method()==='POST' && r.url().endsWith(pathFor('采购单')),{timeout:7000});
+      await save.click();
+      const response = await changed;
+      assert.equal(response.status(),200);
+      assert.deepEqual(response.request().postDataJSON().expected,purchase);
+      await pane.getByRole('button',{name:'删除',exact:true}).click();
+      await save.click();
+      assert.equal(flowWarnings,1);
+      assert.deepEqual(await api(pathFor('采购单')),[{level:1,approver:'admin'}]);
+      console.log('Verified late approval configuration response, guarded save and cancelled removal');
+    }
+    async function cycle(key) {
+      const f = await open(key);
+      const before = await stock();
+      assert.equal(await btn(f,'审核').isDisabled(),true);
+      assert.equal(await btn(f,'反审').isDisabled(),true);
+      if (key==='prod_out') await shot(pc,'prod-out-new');
+      if (key==='check') {
+        await f.locator('#load_check').click();
+        await f.locator('#bill_items input').first().fill(String(before+1));
+      } else if (['purchase','sale'].includes(key)) {
+        await f.locator('.vb-wrap').evaluate((_,pid)=>{
+          window.__BILL_VM.onPick(pid);
+          window.__BILL_VM.h.pay_account='备用金账户';
+          window.__BILL_VM.h.partner=window.__BILL_VM.kind==='sale'?'试用客户':'试用供应商';
+        },pid);
+        await f.locator('.vb-foot [aria-label="'+(key==='sale'?'已收':'已付')+'"]').fill('5');
+      } else {
+        if (key==='prod_out') {
+          await f.locator('#po2_dept').selectOption(String(dept.id));
+          await f.locator('#po2_receiver').selectOption('装配一组');
+        }
+        if (key==='prod_in') {
+          await f.locator('#pi_dept').selectOption(dept.name);
+          await f.locator('#be_keyman').selectOption('装配一组');
+        }
+        if (key==='transfer') await f.locator('#tr_to').selectOption({label:'备用仓库'});
+        await add(f);
+      }
+      await btn(f,'保存').click();
+      await state(f,'待审核','审核');
+      const number = async ()=>f.locator('.entry-heading').evaluate(()=>document.querySelector('.vb-num')?.textContent || document.querySelector('#grid [id$="_num"]')?.value);
+      const num = await number();
+      assert.ok(num);
+      if (['prod_out','prod_in','misc_out','misc_in','purchase','sale'].includes(key)) {
+        const qty = f.locator('#be_items [data-field="qty"],.vb-table [aria-label="数量"]').first();
+        await qty.fill('2');
+        await f.locator('.entry-state').filter({hasText:'未保存修改'}).waitFor();
+        assert.ok(await btn(f,'审核').isDisabled());
+        assert.ok(await btn(f,'打印').isDisabled());
+        await btn(f,'保存').click();
+        await state(f,'待审核','审核');
+        assert.equal(await number(),num);
+      }
+      if (['prod_out','prod_in','misc_out','misc_in','transfer','check'].includes(key)) await print(f,num);
+      const pending = await stock();
+      if (['prod_out','prod_in','misc_out','misc_in'].includes(key)) assert.equal(pending,before);
+      await shot(pc,key+'-pending');
+      await btn(f,'审核').evaluate(b=>{b.click();b.click();});
+      await state(f,'已审核','反审');
+      assert.ok(await btn(f,'保存').isDisabled());
+      assert.ok(await btn(f,'审核').isDisabled());
+      const delta = ({prod_out:-2,prod_in:2,misc_out:-2,misc_in:2})[key] || 0;
+      assert.equal(await stock(),pending+delta);
+      if (key==='prod_out') await shot(pc,'prod-out-approved');
+      await btn(f,'反审').click();
+      await state(f,'待审核','审核');
+      if (['purchase','sale'].includes(key)) assert.equal(await cash(),key==='purchase'?995:1000);
+      assert.equal(await stock(),pending);
+      assert.equal(await number(),num);
+      if (key==='purchase') {
+        const flow = 'approval_flow/' + encodeURIComponent('采购单');
+        await api(flow,{levels:[{level:1,approver:'admin'},{level:2,approver:'maker'}]});
+        await btn(f,'审核').click();
+        await state(f,'审批中','撤回审批');
+        assert.ok(await btn(f,'保存').isDisabled());
+        await btn(f,'撤回审批').click();
+        await state(f,'待审核','审核');
+        await api(flow,{levels:[]});
+      }
+      if (key==='prod_out') {
+        const qty = f.locator('#be_items [data-field="qty"]').first();
+        await qty.fill('3');
+        await btn(f,'单据查询').click();
+        const row = frame(pc,'q_prod_out').locator('.el-table__row').filter({hasText:num}).first();
+        await row.getByRole('button',{name:'审核',exact:true}).click();
+        await row.getByRole('button',{name:'反审',exact:true}).waitFor();
+        await open(key);
+        await state(f,'已审核，修改未保存','反审');
+        assert.equal(await stock(),pending-2);
+        assert.ok(await qty.isDisabled());
+        await btn(f,'反审').click();
+        await state(f,'未保存修改','保存');
+        assert.equal(await stock(),pending);
+        assert.equal(await qty.inputValue(),'3');
+        assert.ok(await btn(f,'审核').isDisabled());
+        await btn(f,'保存').click();
+        await state(f,'待审核','审核');
+        assert.equal(await number(),num);
+      }
+      if (key==='misc_out') {
+        await btn(f,'单据查询').click();
+        const row = frame(pc,'q_qt_out').locator('.el-table__row').filter({hasText:num}).first();
+        await row.getByRole('button',{name:'审核',exact:true}).click();
+        await row.getByRole('button',{name:'反审',exact:true}).waitFor();
+        await open(key);
+        await state(f,'已审核','反审');
+        assert.ok(await btn(f,'保存').isDisabled());
+        await btn(f,'单据查询').click();
+        assert.equal(await stock(),pending-2);
+        await row.getByRole('button',{name:'反审',exact:true}).click();
+        await row.getByRole('button',{name:'审核',exact:true}).waitFor();
+        assert.equal(await stock(),pending);
+        await open(key);
+        await state(f,'待审核','审核');
+        await btn(f,'单据查询').click();
+        await row.getByRole('button',{name:'修改',exact:true}).click();
+        const edit = frame(pc,'q_qt_out');
+        await state(edit,'待审核','审核');
+        assert.equal(await edit.locator('#be_num').inputValue(),num);
+        await btn(edit,'单据查询').click();
+        await row.waitFor();
+        await open(key);
+      }
+      if (key==='check' || key==='transfer') {
+        const query = queries[key], list = frame(pc,query);
+        await btn(f,'单据查询').click();
+        await list.locator('tr[data-i]').filter({hasText:num}).click();
+        await btn(list,'审核').click();
+        await list.locator('tr[data-i]').filter({hasText:'已审核'}).waitFor();
+        await open(key);
+        await state(f,'已审核','反审');
+        await btn(f,'单据查询').click();
+        await btn(list,'反审').click();
+        await list.locator('tr[data-i]').filter({hasText:'待审核'}).waitFor();
+        assert.equal(await stock(),pending);
+        await btn(list,'关闭').click();
+        await pc.locator(`iframe[src*="pg=${query}&"]`).waitFor({state:'detached'});
+        await open(key);
+        await state(f,'待审核','审核');
+      }
+      await btn(f,'重置').click();
+      await state(f,'待保存','保存');
+      console.log('Verified document',key);
+    }
+    try {
+      await profile('customers','sale','客户','应收款');
+      await profile('suppliers','purchase','供应商','应付款');
+      await authorization();
+      for (const key of Object.keys(queries).slice(0,8)) await cycle(key);
+      const maker = await login('maker');
+      let f = await open('prod_out',maker);
+      assert.equal(await btn(f,'反审').count(),0);
+      await f.locator('#po2_dept').selectOption(String(dept.id));
+      await f.locator('#po2_receiver').selectOption('装配一组');
+      await add(f);
+      await btn(f,'保存').click();
+      await state(f,'待审核','保存');
+      assert.ok(await btn(f,'审核').isDisabled());
+      f = await open('prod_in',maker);
+      assert.equal(await btn(f,'审核').count(),0);
+      f = await open('misc_out',maker);
+      assert.equal(await btn(f,'单据查询').count(),0);
+      for (const page of [maker, pc]) {
+        await page.evaluate(()=>nav('bizcenter'));
+        const center = frame(page,'bizcenter');
+        await center.getByRole('tab',{name:'审批待办'}).waitFor();
+        for (const name of ['信用看板','月结凭证','审批流程配置']) {
+          const tab = center.getByRole('tab',{name});
+          if (page === maker) assert.equal(await tab.count(),0);
+          else await tab.click();
+        }
+      }
+      await maker.close();
+      console.log('Verified restricted accounts');
+      const layout = async (f,key,width)=>{
+        const result = await f.locator('.entry-actions').first().evaluate(group=>{
+          const box=group.getBoundingClientRect(), header=group.parentElement.getBoundingClientRect();
+          const buttons=Array.from(group.querySelectorAll('button'));
+          const bounds=buttons.map(b=>b.getBoundingClientRect());
+          return {
+            names:buttons.map(b=>b.innerText.trim()).filter(Boolean),
+            valid:buttons.every((b,i)=>b.querySelector('svg') && bounds[i].height===34 &&
+              bounds[i].left>=0 && bounds[i].right<=innerWidth && b.scrollWidth<=b.clientWidth+1 &&
+              bounds.every((r,j)=>i===j || r.right<=bounds[i].left || r.left>=bounds[i].right ||
+                r.bottom<=bounds[i].top || r.top>=bounds[i].bottom)),
+            inset:Math.round(header.right-box.right)
+          };
+        });
+        assert.ok(result.valid && result.inset>=8 && result.inset<=24,JSON.stringify({key,width,result}));
+        if (Object.keys(queries).slice(0,8).includes(key)) assert.deepEqual(result.names,actions);
+      };
+      for (const [key,query] of Object.entries(queries)) {
+        const f = await open(key);
+        let returnNum;
+        await layout(f,key,1440);
+        if (['purchase_order','sale_order','quote','purchase_return','sale_return','baoyi','baosun','scrt','wailiao','watui','wairu'].includes(key)) {
+          assert.equal(await btn(f,'审核').count(),0);
+          assert.equal(await btn(f,'反审').count(),0);
+          const partner={purchase_order:'#be_partner',sale_order:'#be_partner',quote:'#qo_cust',sale_return:'#xt_partner'}[key];
+          if (partner) {
+            assert.equal(await f.locator(partner+' option[value^="停用"]').count(),0);
+            await f.locator(partner).selectOption(key==='purchase_order'?'试用供应商':'试用客户');
+          }
+          if (key==='purchase_return') {
+            assert.equal(await f.locator('#retlist option[value^="停用"]').count(),0);
+            await f.locator('#b_partner').fill('试用供应商');
+          }
+          await add(f);
+          if (key==='quote') {
+            await f.locator('#be_pick').click();
+            await f.locator(`#dlg button[data-pid="${pid}"]`).click();
+            const prices=f.locator('#be_items input[data-field="price"]');
+            await prices.nth(1).waitFor();
+            assert.deepEqual(await prices.evaluateAll(inputs=>inputs.map(i=>i.valueAsNumber)),[0,0]);
+            console.log('Verified zero agreement price from both product selectors');
+          }
+          await btn(f,'保存').click();
+          await state(f,key.endsWith('_return')?'已退货':'已保存','打印');
+          const num = await f.locator('#grid [id$="_num"]').first().inputValue();
+          assert.ok(num,key);
+          if (key.endsWith('_return')) returnNum = num;
+          assert.equal(await btn(f,'保存').isEnabled(),key==='scrt');
+          await print(f,num);
+          console.log('Verified save and print',key);
+        }
+        if (['prod_in','prod_out','purchase','misc_out'].includes(key)) {
+          for (const width of [2560,1024,620,390]) {
+            await pc.setViewportSize({width,height:850});
+            await pc.waitForTimeout(100);
+            await layout(f,key,width);
+            if (width===390) {
+              assert.ok(await pc.locator('#menu').isHidden());
+              await pc.locator('#fold-menu').click();
+              await pc.locator('#menu').waitFor();
+              await pc.locator('#fold-menu').click();
+            }
+            if (key==='purchase' || key==='prod_out') await shot(pc,key+'-'+width);
+          }
+          await pc.setViewportSize({width:1440,height:860});
+          if (key==='prod_out') {
+            await f.locator('body').evaluate(b=>b.classList.add('theme-dark'));
+            await layout(f,key,'dark');
+            await shot(pc,'prod-out-dark');
+            await f.locator('body').evaluate(b=>b.classList.remove('theme-dark'));
+          }
+        }
+        await btn(f,'单据查询').click();
+        const target = frame(pc,query);
+        await target.locator('.vp-wrap,.vpage-card').first().waitFor();
+        assert.equal(await target.locator('body').evaluate(()=>window.__JXC_CUR_PG),query);
+        if (returnNum) {
+          if (key==='purchase_return') await pc.setViewportSize({width:390,height:850});
+          const dialog = await returnDetail(target,returnNum);
+          assert.ok(await dialog.evaluate(el=>el.getBoundingClientRect().right<=innerWidth));
+          await shot(pc,key+'-detail');
+          await dialog.getByRole('button',{name:'关闭',exact:true}).last().click();
+          await pc.setViewportSize({width:1440,height:860});
+        }
+      }
+      for (const key of ['income','expense','s_prepaid','c_prepaid']) {
+        const f=await open(key);
+        await layout(f,key,1440);
+        assert.ok(await btn(f,'审核').isDisabled());
+        await btn(f,'新增').click();
+        if (key.endsWith('prepaid')) {
+          assert.equal(await f.locator('#fb_n_partner option[value^="停用"]').count(),0);
+          assert.equal(await f.locator('#fb_partner option[value^="停用"]').count(),1);
+        }
+        await f.locator('#dlg select[id$="_acct"]').selectOption('备用金账户');
+        await f.locator('#dlg input[id$="_amt"]').fill('10');
+        await f.locator('#dlg .entry-actions .el-button--primary').click();
+        await f.locator('tr[data-i]').filter({hasText:'待审核'}).first().waitFor();
+        await btn(f,'审核').click();
+        await f.locator('tr[data-i]').filter({hasText:'已审核'}).first().waitFor();
+        assert.ok(await btn(f,'删除').isDisabled());
+        const pre = key.endsWith('prepaid');
+        const prefix = pre?'fb':'ie';
+        await f.locator(`#${prefix}_days`).selectOption('all');
+        assert.equal(await f.locator(`#${prefix}_d1`).inputValue(),'');
+        await f.locator(`#${prefix}_audit`).selectOption('已审核');
+        await download(f,pre?'fundbill':key,{audit:'已审核',d1:'',...(pre?{btype:key==='s_prepaid'?'预付款':'预收款'}:{})});
+        await f.locator(`#${prefix}_audit`).selectOption('');
+        await f.locator('tr[data-i]').first().click();
+        await btn(f,'反审').click();
+        await f.locator('tr[data-i]').filter({hasText:'待审核'}).first().waitFor();
+        assert.ok(await btn(f,'删除').isEnabled());
+        if (key==='income') await shot(pc,'income');
+        await btn(f,'关闭').click();
+        await pc.locator(`iframe[src*="pg=${key}&"]`).waitFor({state:'detached'});
+      }
+      assert.equal(await cash(),1000);
+      await pc.evaluate(()=>nav('bank_flow'));
+      const bank = frame(pc,'bank_flow');
+      const refreshed = pc.waitForResponse(r=>{
+        const u=new URL(r.url());
+        return u.pathname==='/api/bankflow' && u.searchParams.get('account')==='备用金账户';
+      });
+      await bank.locator('#bf_acct').selectOption('备用金账户');
+      await refreshed;
+      const flows = bank.locator('#bf_body tr');
+      await flows.nth(6).waitFor();
+      assert.equal(await flows.count(),8);
+      assert.equal(await flows.nth(6).locator('td').nth(8).innerText(),'1000.00');
+      await download(bank,'bankflow',{account:'备用金账户'});
+      await shot(pc,'bank-flow');
+      console.log('Verified inline payments, bank flow and five filtered downloads');
+      console.log('Verified',Object.keys(queries).length,'query routes and four finance lists');
+      await tradePermissions();
+      await flowEditor();
+      assert.deepEqual(errors,[]);
+    } catch (e) {
+      await shot(pc,'failure');
+      console.error(errors);
+      throw e;
+    }
+  } finally {
+    if (browser) await browser.close();
+    if (server.pid && server.exitCode===null) {
+      const done = once(server,'exit');
+      server.kill();
+      await done;
+    }
+    if (path.dirname(temp)===path.resolve(os.tmpdir()) && path.basename(temp).startsWith('psi-entry-')) {
+      fs.rmSync(temp,{recursive:true,force:true,maxRetries:3});
+    }
+  }
+}
+main().catch(e=>{console.error(e.stack.replaceAll(password,'***'));process.exitCode=1;});

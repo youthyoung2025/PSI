@@ -98,10 +98,8 @@ async function transferPage(bar, grid) {
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   TRS = { items: [] };
   window.TR_ITEMS = TRS.items;
-  bar.innerHTML = '<b style="color:#2b528c">库存调拨单</b>' +
-    ' <button class="btn green" id="tr_save">保存</button>' +
-    ' <button class="btn" onclick="nav(\'r2_diaobo\')">调拨查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'transfer\')">重置</button>';
+  const tools = entryForms.toolbar(bar,grid,{prefix:'tr',title:'库存调拨单',query:'r2_diaobo',
+    path:'/api/miscq/',audit:true,createOnly:true,hint:'保存时调拨库存，审核和反审只变更状态'});
   grid.innerHTML =
     '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
     '<b style="font-size:20px;color:#2b528c">库存调拨单</b>' +
@@ -176,10 +174,14 @@ async function transferPage(bar, grid) {
     if ($('tr_from').value === $('tr_to').value) { alert('调出/调入仓库相同'); return; }
     const items = pageDocumentLines(TRS.items).map(({pid, qty, memo}) => ({pid, qty, memo}));
     if (!items.length) { alert('没有有效明细行'); return; }
-    api('/api/transfer', 'POST', { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
-      wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman') ? $('tr_keyman').value : '', memo: $('tr_memo').value, items: items })
-    .then(function(r) { $('tr_num').value = r.num; alert('调拨完成!\n单号: ' + r.num); TRS.items = []; trRender(); })
-    .catch(function(e) { alert(e.message); });
+    tools.run(async () => {
+      const r = await api('/api/transfer', 'POST', { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
+        wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman').value, memo: $('tr_memo').value, items });
+      if (!tools.active()) return;
+      $('tr_num').value = r.num;
+      await tools.saved(r.num);
+      entryForms.success('调拨完成 ' + r.num);
+    });
   };
   status('库存调拨 — 保存后可在 库存调拨查询 里查看');
 }

@@ -3,31 +3,61 @@
 
 let FF_SEL = null;
 
-function exportFinance(kind, report, prefix) {
-  const query = new URLSearchParams({token: TOKEN, partner: $(prefix+'_partner').value,
-    d1: $(prefix+'_d1').value, d2: $(prefix+'_d2').value});
-  window.open('/api/export/' + kind + '_' + report + '?' + query, '_blank');
+function financeExport(bar, table, filters, filename) {
+  const button = bar.matches('button') ? bar : bar.querySelector('[data-act="exp"]');
+  button.hidden = !navGuard('export_all',true) || (table==='bankflow' && !navGuard('bank_flow',true));
+  button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const params = new URLSearchParams(filters());
+      const res = await fetch('/api/export/' + table + '?' + params, {headers:{Authorization:'Bearer '+TOKEN}});
+      if (!res.ok) {
+        if (res.status===401) showLogin();
+        const data = await res.json().catch(()=>({}));
+        throw new Error(data.detail || '导出失败');
+      }
+      const url = URL.createObjectURL(await res.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename + '.xlsx';
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+    } catch (e) { ElementPlus.ElMessage.error(e.message); }
+    finally { button.disabled = false; }
+  };
+}
+
+function financeDates(prefix, load) {
+  const preset = $(prefix+'_days'), start = $(prefix+'_d1'), end = $(prefix+'_d2');
+  preset.onchange = () => {
+    if (!preset.value) return;
+    end.value = jxcUI.today();
+    start.value = preset.value==='all' ? '' : preset.value==='month' ? end.value.slice(0,8)+'01' : jxcUI.today(-29);
+    return load();
+  };
+  start.onchange = end.onchange = () => { preset.value=''; return load(); };
 }
 
 async function financeFlowPage(kind, bar, grid) {
   const isSup = kind === 'supplier';
   const src = isSup ? 'suppliers' : 'customers';
   const label = isSup ? '供应商' : '客户';
-  const partners = await api('/api/' + src);
-  const today = new Date().toISOString().slice(0, 10);
+  const partners = await api('/api/' + src + '?for_query=1');
+  const today = jxcUI.today();
   const opts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   FF_SEL = null;
 
   bar.innerHTML = '<b style="color:#2b528c">' + label + '往来账务</b>' +
     ' <button class="btn gray" data-act="exp">导出</button>' +
     ' <button class="btn gray" data-act="close">关闭</button>';
-  bar.querySelector('[data-act="exp"]').onclick = function(){ exportFinance(kind, 'flow', 'ff'); };
+  financeExport(bar,kind+'_flow',()=>({partner:$('ff_partner').value,d1:$('ff_d1').value,d2:$('ff_d2').value}),label+'往来账务');
   bar.querySelector('[data-act="close"]').onclick = function(){ nav('finance'); };
 
   grid.innerHTML =
     '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">' +
     '<label>' + label + '名称</label><select id="ff_partner" style="width:160px"><option value="">全部</option>' + opts + '</select>' +
-    '<select id="ff_days"><option value="30">最近30天</option><option value="all">全部</option><option value="month">本月</option></select>' +
+    '<select id="ff_days"><option value="30">最近30天</option><option value="all">全部</option><option value="month">本月</option><option value="">自定义</option></select>' +
     '<label>日期</label><input id="ff_d1" type="date" style="width:118px"> 至 <input id="ff_d2" type="date" value="' + today + '" style="width:118px">' +
     '<button class="btn" id="ff_go">查询(Q)</button>' +
     '<label><input type="checkbox" id="ff_filter"> 筛选</label></div>' +
@@ -36,16 +66,8 @@ async function financeFlowPage(kind, bar, grid) {
 
   $('ff_go').onclick = loadFF;
   $('ff_partner').onchange = loadFF;
-  ['ff_d1','ff_d2'].forEach(function(id2){ $(id2).onchange = loadFF; });
-  $('ff_days').onchange = function() {
-    const v = $('ff_days').value; const d = new Date(); const iso = function(x){ return x.toISOString().slice(0,10); };
-    if (v === 'all') { $('ff_d1').value = ''; }
-    else if (v === 'month') { $('ff_d1').value = new Date().toISOString().slice(0,8) + '01'; }
-    else { $('ff_d1').value = iso(new Date(d.getTime() - 30*86400000)); }
-    $('ff_d2').value = iso(d); loadFF();
-  };
-  // 默认最近30天
-  $('ff_d1').value = new Date(Date.now() - 30*86400000).toISOString().slice(0,10);
+  financeDates('ff', loadFF);
+  $('ff_d1').value = jxcUI.today(-29);
 
   await loadFF();
 
@@ -107,13 +129,15 @@ async function financeFlowPage(kind, bar, grid) {
 async function financeSummaryPage(kind, title, bar, grid) {
   const isSup = kind === 'supplier';
   const label = isSup ? '供应商' : '客户';
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   bar.innerHTML = '<b style="color:#2b528c">' + title + '</b>' +
     ' <button class="btn" data-act="det">查看明细</button>' +
     ' <button class="btn gray" data-act="exp">导出</button>' +
     ' <button class="btn gray" data-act="close">关闭</button>';
-  bar.querySelector('[data-act="det"]').onclick = function(){ nav(kind + '_flow'); };
-  bar.querySelector('[data-act="exp"]').onclick = function(){ exportFinance(kind, 'summary', 'fs'); };
+  const detailPage = isSup ? 's_flow' : 'c_flow';
+  bar.querySelector('[data-act="det"]').hidden = !navGuard(detailPage,true);
+  bar.querySelector('[data-act="det"]').onclick = function(){ nav(detailPage); };
+  financeExport(bar,kind+'_summary',()=>({partner:$('fs_partner').value,d1:$('fs_d1').value,d2:$('fs_d2').value}),title);
   bar.querySelector('[data-act="close"]').onclick = function(){ nav('finance'); };
 
   grid.innerHTML = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;margin-bottom:6px">' +
@@ -121,7 +145,7 @@ async function financeSummaryPage(kind, title, bar, grid) {
     '<label>日期</label><input id="fs_d1" type="date" style="width:118px"> 至 <input id="fs_d2" type="date" value="' + today + '" style="width:118px">' +
     '<button class="btn" id="fs_go">查询(Q)</button></div><div id="fs_body"></div>';
 
-  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers') + '?for_query=1');
   $('fs_partner').innerHTML = '<option value="">全部</option>' + partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   $('fs_go').onclick = loadFS;
   $('fs_partner').onchange = loadFS;
@@ -156,9 +180,9 @@ async function financeSummaryPage(kind, title, bar, grid) {
 async function statementPage(kind, bar, grid) {
   const isSup = kind === 'supplier';
   const label = isSup ? '供应商' : '客户';
-  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers'));
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
+  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers') + '?for_query=1');
+  const today = jxcUI.today();
+  const monthStart = today.slice(0,8) + '01';
   bar.innerHTML = '<b style="color:#2b528c">' + label + '对账单</b>' +
     ' <button class="btn" data-act="print">打印</button>' +
     ' <button class="btn gray" data-act="close">关闭</button>';
@@ -208,10 +232,10 @@ async function statementPage(kind, bar, grid) {
 async function iePage(ietype, bar, grid) {
   const itype = (ietype === 'income' || ietype === '收入') ? '收入' : '支出';
   const label = itype;
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
+  const today = jxcUI.today();
+  const monthStart = today.slice(0,8) + '01';
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
+  const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   const dict = await api('/api/dict/' + (itype === '收入' ? 'income_name' : 'expense_name')).catch(function(){ return []; });
 
   bar.innerHTML = '<b style="color:#2b528c">' + label + '管理</b>' +
@@ -224,15 +248,18 @@ async function iePage(ietype, bar, grid) {
   const catOpts = (dict || []).map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   grid.innerHTML = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">' +
     '<label>' + label + '名称</label><select id="ie_cat" style="width:140px"><option value="">全部</option>' + catOpts + '</select>' +
-    '<select id="ie_days"><option value="30">最近30天</option><option value="all">全部</option></select>' +
+    '<select id="ie_days"><option value="month">本月</option><option value="30">最近30天</option><option value="all">全部</option><option value="">自定义</option></select>' +
     '<label>日期</label><input id="ie_d1" type="date" value="' + monthStart + '" style="width:118px"> 至 <input id="ie_d2" type="date" value="' + today + '" style="width:118px">' +
     '<label>审核</label><select id="ie_audit"><option value="">全部</option><option>待审核</option><option>已审核</option></select>' +
     '<button class="btn" id="ie_go">查询(Q)</button></div>' +
     '<div id="ie_body"></div>';
 
   let SEL = null;
+  const controls = entryForms.listActions(bar,'/api/income_expense/');
+  grid.refreshQuery = load;
   $('ie_go').onclick = load;
-  ['ie_cat','ie_audit','ie_d1','ie_d2'].forEach(function(id2){ $(id2).onchange = load; });
+  $('ie_cat').onchange = $('ie_audit').onchange = load;
+  financeDates('ie', load);
   bar.querySelector('[data-act="add"]').onclick = function() {
     dlgOpen('<h3>新增' + label + '</h3><div class="frm">' +
       '<label>' + label + '名称</label><input id="ie_n_cat" list="ie_dl_cat" value="' + esc((dict[0]||{}).name || '') + '"><datalist id="ie_dl_cat">' + catOpts + '</datalist>' +
@@ -241,11 +268,20 @@ async function iePage(ietype, bar, grid) {
       '<label>金额</label><input id="ie_n_amt" type="number" step="any" value="0">' +
       '<label>经手人</label><input id="ie_n_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
       '<label>备注</label><input id="ie_n_memo"></div>' +
-      '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="ie_n_ok">保存</button></div>');
-    $('ie_n_ok').onclick = function() {
-      api('/api/income_expense', 'POST', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
-        mdate: $('ie_n_date').value, amount: pageDecimal('ie_n_amt'), keyman: $('ie_n_keyman').value, memo: $('ie_n_memo').value, way: '' })
-        .then(function(){ dlgClose(); load(); }).catch(function(e){ alert(e.message); });
+      '<div class="dlgbtns entry-actions"><button class="el-button" onclick="dlgClose()">取消</button>'+entryForms.button('ie_n_ok','保存','Check',true)+'</div>');
+    $('ie_n_ok').onclick = async function() {
+      if (this.disabled) return;
+      this.disabled = true;
+      try {
+        const r = await api('/api/income_expense', 'POST', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
+          mdate: $('ie_n_date').value, amount: pageDecimal('ie_n_amt'), keyman: $('ie_n_keyman').value, memo: $('ie_n_memo').value, way: '' });
+        if (!this.isConnected) return;
+        dlgClose();
+        SEL = r;
+        entryForms.success('已保存 ' + r.num);
+        await load();
+      } catch(e) { alert(e.message); }
+      finally { this.disabled = false; }
     };
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
@@ -260,15 +296,18 @@ async function iePage(ietype, bar, grid) {
     $('dn_add').onclick = function() { if (!$('dn_name').value.trim()) { alert('请输入名称'); return; } api('/api/dict/' + key, 'POST', { name: $('dn_name').value.trim() }).then(function(){ $('dn_name').value=''; loadN(); }).catch(function(e){ alert(e.message); }); };
     loadN();
   };
-  bar.querySelector('[data-act="exp"]').onclick = function(){ doExport(itype === '收入' ? 'income' : 'expense', label + '管理.xlsx'); };
-  bar.querySelector('[data-act="close"]').onclick = function(){ nav('finance'); };
+  const filters = () => ({ietype:itype,d1:$('ie_d1').value,d2:$('ie_d2').value,
+    category:$('ie_cat').value,audit:$('ie_audit').value});
+  financeExport(bar, itype === '收入' ? 'income' : 'expense', filters, label+'管理');
 
   await load();
 
   async function load() {
-    const qs = '?ietype=' + encodeURIComponent(itype) + '&d1=' + ($('ie_d1').value||'') + '&d2=' + ($('ie_d2').value||'') +
-      '&category=' + encodeURIComponent($('ie_cat').value||'') + '&audit=' + encodeURIComponent($('ie_audit').value||'');
-    const rows = await api('/api/income_expense_q' + qs);
+    const qs = new URLSearchParams(filters()).toString();
+    const rows = await api('/api/income_expense_q?' + qs);
+    if (!$('ie_body') || qs!==new URLSearchParams(filters()).toString()) return;
+    SEL = rows.find(r=>r.num===SEL?.num) || null;
+    controls.select(SEL);
     const cols = [['num','单据编号'],['category',label + '名称'],['account',label + '账户'],['mdate','日期'],['amount','金额'],['operator','制单人'],['keyman','经手人'],['auditor','审核人'],['memo','备注'],['audit','状态']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.amount));
@@ -284,12 +323,8 @@ async function iePage(ietype, bar, grid) {
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="4" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td colspan="5"></td></tr>';
     $('ie_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     $('ie_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
-      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; $('ie_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
-      tr.ondblclick = function() {
-        SEL = rows[parseInt(tr.dataset.i)];
-        const st = SEL.audit === '已审核' ? '待审核' : '已审核';
-        api('/api/income_expense/' + SEL.num + '/audit', 'POST', { status: st }).then(load).catch(function(e){ alert(e.message); });
-      };
+      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); $('ie_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
+      tr.ondblclick = controls.toggle;
     });
     status(label + '管理: ' + rows.length + ' 条 | 金额合计 ' + jxcUI.money(tot));
   }
@@ -298,19 +333,23 @@ async function iePage(ietype, bar, grid) {
 /* ================= 银行流水账 ================= */
 async function bankFlowPage(bar, grid) {
   const accounts = await api('/api/bank/accounts');
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   bar.innerHTML = '<b style="color:#2b528c">银行流水账</b> <button class="btn gray" data-act="exp">导出</button> <button class="btn gray" data-act="close">关闭</button>';
-  bar.querySelector('[data-act="exp"]').onclick = function(){ doExport('bankflow', '银行流水账.xlsx'); };
+  const filters = () => ({account:$('bf_acct').value,d1:$('bf_d1').value,d2:$('bf_d2').value});
+  financeExport(bar, 'bankflow', filters, '银行流水账');
   bar.querySelector('[data-act="close"]').onclick = function(){ nav('finance'); };
   grid.innerHTML = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;margin-bottom:6px">' +
     '<label>账户</label><select id="bf_acct" style="width:160px"><option value="">全部</option>' + accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('') + '</select>' +
     '<label>日期</label><input id="bf_d1" type="date" style="width:118px"> 至 <input id="bf_d2" type="date" value="' + today + '" style="width:118px">' +
     '<button class="btn" id="bf_go">查询(Q)</button></div><div id="bf_body"></div>';
   $('bf_go').onclick = load;
-  $('bf_acct').onchange = load;
+  grid.refreshQuery = load;
+  $('bf_acct').onchange = $('bf_d1').onchange = $('bf_d2').onchange = load;
   await load();
   async function load() {
-    const rows = await api('/api/bankflow?account=' + encodeURIComponent($('bf_acct').value||'') + '&d1=' + ($('bf_d1').value||'') + '&d2=' + ($('bf_d2').value||''));
+    const qs = new URLSearchParams(filters()).toString();
+    const rows = await api('/api/bankflow?' + qs);
+    if (!$('bf_body') || qs!==new URLSearchParams(filters()).toString()) return;
     let h = '<table><tr><th>日期</th><th>账户</th><th>类型</th><th>单号</th><th>对方/摘要</th><th>借贷方式</th><th>收入(借方)</th><th>支出(贷方)</th><th>余额</th><th>操作员</th></tr>';
     const ti = jxcAmount.sumText(rows.map(r => r.inflow));
     const to = jxcAmount.sumText(rows.map(r => r.outflow));
@@ -334,11 +373,12 @@ async function fundBillPage(kind, bar, grid) {
   const isPre = kind === '预付';
   const btype = isPre ? '预付款' : '预收款';
   const label = isPre ? '供应商' : '客户';
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
-  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers'));
+  const today = jxcUI.today();
+  const monthStart = today.slice(0,8) + '01';
+  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers') + '?for_query=1');
+  const activeOpts = partners.filter(p=>!p.stop).map(p=>`<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
+  const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
 
   bar.innerHTML = '<b style="color:#2b528c">' + label + btype + '查询</b>' +
@@ -349,27 +389,39 @@ async function fundBillPage(kind, bar, grid) {
 
   grid.innerHTML = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">' +
     '<label>' + label + '名称</label><select id="fb_partner" style="width:150px"><option value="">全部</option>' + partOpts + '</select>' +
-    '<select id="fb_days"><option value="30">最近30天</option><option value="all">全部</option></select>' +
+    '<select id="fb_days"><option value="month">本月</option><option value="30">最近30天</option><option value="all">全部</option><option value="">自定义</option></select>' +
     '<label>日期</label><input id="fb_d1" type="date" value="' + monthStart + '" style="width:118px"> 至 <input id="fb_d2" type="date" value="' + today + '" style="width:118px">' +
     '<label>审核</label><select id="fb_audit"><option value="">全部</option><option>待审核</option><option>已审核</option></select>' +
     '<button class="btn" id="fb_go">查询(Q)</button></div><div id="fb_body"></div>';
 
   let SEL = null;
+  const controls = entryForms.listActions(bar,'/api/fundbill/');
+  grid.refreshQuery = load;
   $('fb_go').onclick = load;
-  ['fb_partner','fb_audit','fb_d1','fb_d2'].forEach(function(id2){ $(id2).onchange = load; });
+  $('fb_partner').onchange = $('fb_audit').onchange = load;
+  financeDates('fb', load);
   bar.querySelector('[data-act="add"]').onclick = function() {
     dlgOpen('<h3>新增' + btype + '</h3><div class="frm">' +
-      '<label>' + label + '</label><select id="fb_n_partner">' + partOpts + '</select>' +
+      '<label>' + label + '</label><select id="fb_n_partner">' + activeOpts + '</select>' +
       '<label>' + (isPre ? '付款' : '收款') + '日期</label><input id="fb_n_date" type="date" value="' + today + '">' +
       '<label>金额</label><input id="fb_n_amt" type="number" step="any" value="0">' +
       '<label>' + (isPre ? '付款' : '收款') + '账户</label><select id="fb_n_acct">' + acctOpts + '</select>' +
       '<label>经手人</label><input id="fb_n_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
       '<label>备注</label><input id="fb_n_memo"></div>' +
-      '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="fb_n_ok">保存</button></div>');
-    $('fb_n_ok').onclick = function() {
-      api('/api/fundbill', 'POST', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
-        amount: pageDecimal('fb_n_amt'), account: $('fb_n_acct').value, keyman: $('fb_n_keyman').value, memo: $('fb_n_memo').value, way: '' })
-        .then(function(){ dlgClose(); load(); }).catch(function(e){ alert(e.message); });
+      '<div class="dlgbtns entry-actions"><button class="el-button" onclick="dlgClose()">取消</button>'+entryForms.button('fb_n_ok','保存','Check',true)+'</div>');
+    $('fb_n_ok').onclick = async function() {
+      if (this.disabled) return;
+      this.disabled = true;
+      try {
+        const r = await api('/api/fundbill', 'POST', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
+          amount: pageDecimal('fb_n_amt'), account: $('fb_n_acct').value, keyman: $('fb_n_keyman').value, memo: $('fb_n_memo').value, way: '' });
+        if (!this.isConnected) return;
+        dlgClose();
+        SEL = r;
+        entryForms.success('已保存 ' + r.num);
+        await load();
+      } catch (e) { alert(e.message); }
+      finally { this.disabled = false; }
     };
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
@@ -377,16 +429,20 @@ async function fundBillPage(kind, bar, grid) {
     if (!confirm('删除 ' + SEL.num + ' ? 账户余额将回冲')) return;
     api('/api/fundbill/' + SEL.num, 'DELETE').then(function(){ SEL=null; load(); }).catch(function(e){ alert(e.message); });
   };
-  bar.querySelector('[data-act="exp"]').onclick = function(){ doExport('fundbill', label + btype + '查询.xlsx'); };
-  bar.querySelector('[data-act="close"]').onclick = function(){ nav('finance'); };
+  const filters = () => ({btype,partner:$('fb_partner').value,d1:$('fb_d1').value,d2:$('fb_d2').value,
+    audit:$('fb_audit').value});
+  financeExport(bar, 'fundbill', filters, label+btype+'查询');
 
   await load();
 
   async function load() {
-    const rows = await api('/api/fundbill?btype=' + encodeURIComponent(btype) + '&partner=' + encodeURIComponent($('fb_partner').value||'') +
-      '&d1=' + ($('fb_d1').value||'') + '&d2=' + ($('fb_d2').value||'') + '&audit=' + encodeURIComponent($('fb_audit').value||''));
+    const qs = new URLSearchParams(filters()).toString();
+    const rows = await api('/api/fundbill?' + qs);
+    if (!$('fb_body') || qs!==new URLSearchParams(filters()).toString()) return;
+    SEL = rows.find(r=>r.num===SEL?.num) || null;
+    controls.select(SEL);
     let total = 0;
-    let h = '<table><tr><th>单据编号</th><th>' + label + '</th><th>' + (isPre?'付款':'收款') + '日期</th><th>金额</th><th>余额</th><th>' + (isPre?'付款':'收款') + '账户</th><th>制单人</th><th>经手人</th><th>审核人</th><th>备注</th><th>状态</th></tr>';
+    let h = '<table><tr><th>单据编号</th><th>' + label + '</th><th>' + (isPre?'付款':'收款') + '日期</th><th>金额</th><th>列表累计</th><th>' + (isPre?'付款':'收款') + '账户</th><th>制单人</th><th>经手人</th><th>审核人</th><th>备注</th><th>状态</th></tr>';
     rows.forEach(function(r, i) {
       total = jxcAmount.moneySum(total, r.amount);
       const sel = (SEL && SEL.num === r.num) ? ' style="background:#dceafa"' : '';
@@ -398,8 +454,8 @@ async function fundBillPage(kind, bar, grid) {
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr>';
     $('fb_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     $('fb_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
-      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; $('fb_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
-      tr.ondblclick = function() { SEL = rows[parseInt(tr.dataset.i)]; const st = SEL.audit === '已审核' ? '待审核' : '已审核'; api('/api/fundbill/' + SEL.num + '/audit', 'POST', { status: st }).then(load); };
+      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); $('fb_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
+      tr.ondblclick = controls.toggle;
     });
     status(label + btype + '查询: ' + rows.length + ' 张 | 金额合计 ' + jxcUI.money(total));
   }

@@ -35,15 +35,17 @@ docker compose ps
 
 群晖可将完整项目放入持久共享文件夹，在 Container Manager 项目中使用项目根目录与对应 Compose 文件。若界面无法读取环境文件，请在该目录通过 SSH 使用 Compose。保持项目名稳定，避免误用其他项目的空卷。数据库、Redis 和应用备份分别使用命名卷 `jxc_pgdata`、`jxc_redisdata` 和 `jxc_backups`。若改为目录挂载，需保证容器内应用用户 UID 10001 可写备份目录。
 
-### 2.9.1 的多进程预算
+### 多进程预算
 
 当使用 PostgreSQL、Redis 和 JXC_DB_LOCK=0 且 WORKERS=auto 时，服务启动会按可用逻辑 CPU、可见内存和连接预算共同选择 Web 进程数。默认 Web 总预算 64，另需给任务进程、调度器、备份、数据库维护和其他应用留足连接。源码包默认使用 Python 计算，保留 Go 模块源码，可在构建镜像前为目标平台编译。
 
-### 从 2.8.0 或 2.9.0 升级
+### 从旧版升级至 2.9.6
+
+从 2.9.2 升级时数据库仍为 v32。先阅读[2.9.6 升级说明](docs/release-2.9.6.md)。原 PostgreSQL 和 Redis 实例健康且配置未变时，保留它们和原数据卷，只更新应用、后台任务和定时任务。
 
 1. 记录旧项目名、实际数据卷名和原始配置，保留旧代码。使用原项目的 `docker compose ps` 和 `docker volume ls` 进行核实。新版目录名发生变化时，使用 `docker compose -p 原项目名` 或保持目录名和项目名不变。默认方案设有固定容器名，在同一宿主机进行独立试升时需要调整这些名称和端口。
 2. 暂停开单并等队列完成。先在旧版界面导出数据及备份，停用应用、工作进程和定时器。保留数据库服务。额外保存一份 PostgreSQL 自定义归档到受保护的目录，并在隔离空库中验证可以恢复。旧备份可能含有旧版明文凭据，请加密保管。
-3. 在独立数据库副本先演练一次升级。升级时不要运行 `init-env.sh`。沿用原 `PG_PASSWORD`，补全 `REDIS_PASSWORD` 和 `JXC_ADMIN_PASSWORD`，三者须不同。若旧配置曾让 Redis 和数据库共用密码，请保留数据库原密码并更换 Redis 密码。检查旧 `APP_VERSION` 覆盖项，本地构建标签默认为 `2.9.1`。升级前后均执行 [库存核对](docs/upgrade-2.9.1.md)。
+3. 在独立数据库副本先演练一次升级。升级时不要运行 `init-env.sh`。沿用原 `PG_PASSWORD`，补全 `REDIS_PASSWORD` 和 `JXC_ADMIN_PASSWORD`，三者须不同。若旧配置曾让 Redis 和数据库共用密码，请保留数据库原密码并更换 Redis 密码。检查旧 `APP_VERSION` 覆盖项，新代码构建标签应为 `2.9.6`。升级前后均执行 [库存核对](docs/upgrade-2.9.1.md)。
 4. 在维护窗口更新代码并重建应用。以下示例按默认部署方式给出。第一组命令在旧项目目录执行，第二组在新代码所在的同一 Compose 项目下执行。停机前确认有足够空间保存备份和重写成本列。PostgreSQL 若需要转换旧的单精度字段，迁移会暂时锁表。
 
 ```sh
@@ -60,11 +62,13 @@ docker compose exec -T db pg_dump -U postgres -d jxc -Fc > "$dump" &&
 ```sh
 docker compose config --quiet
 docker compose build app
-docker compose up -d --force-recreate redis app worker scheduler
+docker compose up -d --no-deps --wait app worker scheduler
 docker compose ps
 ```
 
-5. 确认 `/api/health` 为 200，`/api/version` 为 `2.9.1`。复核商品数、各仓数量、批次余额、库存金额、最近月结凭证、应收应付和一笔测试导出。升级后先生成一份新版本备份。正式恢复写入前，核对用户与权限。重新登录时，已自定义管理员密码保持有效，旧版默认管理员使用新初始密码。普通用户若沿用旧共享初始密码或空密码，需要管理员重置。
+以上命令假定数据库和 Redis 已使用目标配置正常运行。若旧版需要增加 Redis 或变更其凭据，先单独核对原卷与连接配置，按新版配置启动 Redis 并确认健康，再启动应用和任务进程。
+
+5. 确认 `/api/health` 为 200，`/api/version` 为 `2.9.6`。复核商品数、各仓数量、批次余额、库存金额、最近月结凭证、应收应付和一笔测试导出。升级后先生成一份新版本备份。正式恢复写入前，核对用户与权限。重新登录时，已自定义管理员密码保持有效，旧版默认管理员使用新初始密码。普通用户若沿用旧共享初始密码或空密码，需要管理员重置。
 6. 若无法通过核对，保持停写，保留失败现场。用旧代码、旧配置和升级前已验证的副本恢复。不要执行 `docker compose down -v`，它会删除卷。旧版程序不能验证升级后的 Argon2id 密码。
 
 ## 备份与恢复
