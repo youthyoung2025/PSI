@@ -198,6 +198,7 @@ function mountBillVue(kind, bar, grid) {
       reset() { this.uncertain=false; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
       async save() {
         if (this.loading || this.locked) return;
+        if (!partners.has(this.h.partner)) { ElementPlus.ElMessage.warning('请选择在用' + cfg.partnerLabel); return; }
         if (this.uncertain && !window.confirm('请先查原单。已确认上次没有入账，要再次保存吗？')) return;
         const badFee = this.$el.querySelector('.vb-foot input:invalid');
         if (badFee) { badFee.reportValidity(); return; }

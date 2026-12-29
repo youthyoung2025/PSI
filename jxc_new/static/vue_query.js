@@ -310,7 +310,7 @@ function mountQueryVue(key, bar, grid) {
     },
     async mounted() {
       const loading = this.load();
-      if (cfg.partnerSrc) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc).catch(()=>[])).map(p => ({label:p.name,value:p.name})));
+      if (cfg.partnerSrc) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[])).map(p => ({label:p.name,value:p.name})));
       await loading;
     }
   });

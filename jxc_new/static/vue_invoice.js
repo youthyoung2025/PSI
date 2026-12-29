@@ -8,7 +8,7 @@
   <div class="vinv-head">
     <div class="entry-heading"><span class="vinv-title">{{ title }}</span></div>
     <div class="entry-actions">
-      <el-button icon="RefreshRight" @click="loadRows">刷新</el-button>
+      <el-button v-if="canQuery" icon="RefreshRight" @click="loadRows">刷新</el-button>
       <el-button icon="Refresh" :disabled="saving" @click="reset">重置</el-button>
       <el-button v-if="canQuery" icon="Search" @click="goQuery">单据查询</el-button>
       <el-button type="primary" icon="Check" :loading="saving" @click="save">保存</el-button>
@@ -25,7 +25,7 @@
     <el-form-item label="关联单号"><el-input v-model="form.billnum" placeholder="选填"/></el-form-item>
     <el-form-item label="备注"><el-input v-model="form.memo" placeholder="选填"/></el-form-item>
   </el-form>
-  <div class="vinv-table" v-loading="loading">
+  <div v-if="canQuery" class="vinv-table" v-loading="loading">
     <el-table :data="rows" border stripe size="small" height="100%" empty-text="暂无发票记录">
       <el-table-column prop="num" label="单号" width="150"/>
       <el-table-column prop="mdate" label="日期" width="120"/>
@@ -61,10 +61,11 @@
         goQuery() { entryForms.openQuery(query); },
         async loadPartners() {
           try {
-            this.partners = await apiGet(itype === '客户发票' ? '/api/customers' : '/api/suppliers');
+            this.partners = await apiGet((itype === '客户发票' ? '/api/customers' : '/api/suppliers') + '?for_bill=1');
           } catch (e) { ElementPlus.ElMessage.error('加载往来单位失败: ' + e.message); }
         },
         async loadRows() {
+          if (!this.canQuery) return;
           this.loading = true;
           try { this.rows = await apiGet('/api/invoices?itype=' + encodeURIComponent(this.itype)); }
           catch (e) { ElementPlus.ElMessage.error('加载发票失败: ' + e.message); }

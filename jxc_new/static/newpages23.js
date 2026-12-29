@@ -43,7 +43,7 @@ async function financeFlowPage(kind, bar, grid) {
   const isSup = kind === 'supplier';
   const src = isSup ? 'suppliers' : 'customers';
   const label = isSup ? '供应商' : '客户';
-  const partners = await api('/api/' + src);
+  const partners = await api('/api/' + src + '?for_query=1');
   const today = jxcUI.today();
   const opts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   FF_SEL = null;
@@ -145,7 +145,7 @@ async function financeSummaryPage(kind, title, bar, grid) {
     '<label>日期</label><input id="fs_d1" type="date" style="width:118px"> 至 <input id="fs_d2" type="date" value="' + today + '" style="width:118px">' +
     '<button class="btn" id="fs_go">查询(Q)</button></div><div id="fs_body"></div>';
 
-  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers') + '?for_query=1');
   $('fs_partner').innerHTML = '<option value="">全部</option>' + partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   $('fs_go').onclick = loadFS;
   $('fs_partner').onchange = loadFS;
@@ -180,7 +180,7 @@ async function financeSummaryPage(kind, title, bar, grid) {
 async function statementPage(kind, bar, grid) {
   const isSup = kind === 'supplier';
   const label = isSup ? '供应商' : '客户';
-  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers') + '?for_query=1');
   const today = jxcUI.today();
   const monthStart = today.slice(0,8) + '01';
   bar.innerHTML = '<b style="color:#2b528c">' + label + '对账单</b>' +
@@ -375,7 +375,8 @@ async function fundBillPage(kind, bar, grid) {
   const label = isPre ? '供应商' : '客户';
   const today = jxcUI.today();
   const monthStart = today.slice(0,8) + '01';
-  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers') + '?for_query=1');
+  const activeOpts = partners.filter(p=>!p.stop).map(p=>`<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
   const accounts = await api('/api/bank/accounts');
   const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
@@ -401,7 +402,7 @@ async function fundBillPage(kind, bar, grid) {
   financeDates('fb', load);
   bar.querySelector('[data-act="add"]').onclick = function() {
     dlgOpen('<h3>新增' + btype + '</h3><div class="frm">' +
-      '<label>' + label + '</label><select id="fb_n_partner">' + partOpts + '</select>' +
+      '<label>' + label + '</label><select id="fb_n_partner">' + activeOpts + '</select>' +
       '<label>' + (isPre ? '付款' : '收款') + '日期</label><input id="fb_n_date" type="date" value="' + today + '">' +
       '<label>金额</label><input id="fb_n_amt" type="number" step="any" value="0">' +
       '<label>' + (isPre ? '付款' : '收款') + '账户</label><select id="fb_n_acct">' + acctOpts + '</select>' +

@@ -63,19 +63,26 @@ async function main() {
     await api('warehouses',{name:'备用仓库',code:'ZZ'});
     await api('customers',{name:'试用客户'});
     await api('suppliers',{name:'试用供应商'});
+    await api('custprice',{customer:'试用客户',pid,price:0});
     await api('bank/accounts',{name:'备用金账户',balance:1000});
     await api('users',{username:'maker',password,realname:'制单员'});
+    await api('custauth',{username:'maker',customers:['试用客户']});
     const user = (await api('users')).find(r=>r.username==='maker');
     await api(`users/${user.id}/perms`,{perms:{customers:false,bank:false,'menu:q_qt_out':false,production:{
       prod_out:{scope:'self',create:true,edit:'self',audit:true,self_audit:false,reverse:false},
       prod_in:{scope:'self',create:true,audit:false,reverse:false}
     }}},'PUT');
     browser = await chromium.launch({channel:process.env.TEST_BROWSER || undefined,headless:true});
+    let scopeWarnings=0;
     const login = async username=>{
       const page = await browser.newPage({viewport:{width:1440,height:860}});
       page.setDefaultTimeout(7000);
       page.on('pageerror',e=>errors.push(e.message));
       page.on('dialog',async d=>{
+        if (d.type()==='confirm' && d.message().includes('接洽全部客户')) {
+          scopeWarnings++;
+          return d.dismiss();
+        }
         if (!/已保存|已修改|已提交|调拨完成/.test(d.message())) errors.push(d.message());
         await d.accept();
       });
@@ -130,6 +137,77 @@ async function main() {
       await f.locator('#be_quick').fill('RM-001');
       await f.locator('#be_quick').press('Enter');
       await f.locator('#be_items [data-line]').first().waitFor();
+    }
+    async function profile(table,kind,label,debt) {
+      const name='停用'+label;
+      await pc.evaluate(pg=>nav(pg),table);
+      const f=frame(pc,table), dlg=f.locator('.vcrud-dlg');
+      const input=key=>dlg.locator('.el-form-item').filter({hasText:key}).locator('input').first();
+      const save=()=>dlg.getByRole('button',{name:'保存',exact:true}).click();
+      await f.locator('.vcrud-toolbar button.el-button--primary').click();
+      await input(label+'名称').fill(name);
+      await input('期初'+debt).fill('5');
+      await save();
+      const row=f.locator('.vcrud-table .el-table__row').filter({hasText:name}).first();
+      await row.getByRole('button',{name:'修改',exact:true}).click();
+      const original=(await api(table)).find(p=>p.name===name);
+      const route=table+'/'+original.id;
+      assert.equal(original.money,5);
+      await dlg.waitFor();
+      const amount=input('当前'+debt);
+      assert.equal(await amount.isEditable(),false);
+      assert.equal(Number(await amount.inputValue()),5);
+      if (table==='customers') assert.equal(await input('信用额度').isEditable(),false);
+      await shot(pc,'profile-'+table);
+      const bill=await api(kind,{[table.slice(0,-1)]:name,mdate:new Date().toISOString().slice(0,10),wid:1,
+        items:[{pid,qty:1,price:10}]});
+      await api(route,{stop:1,address:'另一个窗口'},'PUT');
+      await input('电话').fill('0123');
+      const changed=pc.waitForResponse(r=>new URL(r.url()).pathname==='/api/'+route && r.request().method()==='PUT');
+      await save();
+      const result=await changed;
+      assert.deepEqual(result.request().postDataJSON(),{phone:'0123'});
+      await dlg.waitFor({state:'hidden'});
+      const updated=(await api(table)).find(p=>p.id===original.id);
+      assert.deepEqual([updated.phone,updated.stop,updated.address,updated.money],['0123',1,'另一个窗口',15]);
+      await api(kind+'/'+bill.num,null,'DELETE');
+      assert.equal((await api(table)).find(p=>p.name===name).money,5);
+      console.log('Verified profile edits and concurrent posting',table);
+    }
+    async function authorization() {
+      await pc.evaluate(()=>nav('custauth'));
+      const f=frame(pc,'custauth'), user=f.locator('#ca_user'), save=f.locator('#ca_save');
+      await user.waitFor();
+      let release, requested;
+      const pause=new Promise(resolve=>release=resolve);
+      const started=new Promise(resolve=>requested=resolve);
+      const url='**/api/custauth?username=maker';
+      await pc.route(url,async route=>{
+        requested();
+        await pause;
+        await route.continue();
+      },{times:1});
+      try {
+        await user.selectOption('maker');
+        await started;
+        assert.ok(await save.isDisabled());
+        await user.selectOption('admin');
+        await f.locator('#ca_save:enabled').waitFor();
+        const loaded=pc.waitForResponse(url);
+        release();
+        await (await loaded).finished();
+        await user.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        assert.equal(await f.locator('#ca_list input:checked').count(),0);
+      } finally { release(); }
+      await user.selectOption('maker');
+      const current=f.locator('#ca_list input:checked');
+      await current.waitFor();
+      assert.equal(await current.getAttribute('data-cust'),'试用客户');
+      await current.uncheck();
+      await save.click();
+      assert.equal(scopeWarnings,1);
+      assert.deepEqual((await api('custauth?username=maker')).map(r=>r.customer),['试用客户']);
+      console.log('Verified out-of-order authorization responses and cancelled access expansion');
     }
     const print = async (f,num)=>{
       const popup = pc.waitForEvent('popup');
@@ -274,6 +352,9 @@ async function main() {
       console.log('Verified document',key);
     }
     try {
+      await profile('customers','sale','客户','应收款');
+      await profile('suppliers','purchase','供应商','应付款');
+      await authorization();
       for (const key of Object.keys(queries).slice(0,8)) await cycle(key);
       const maker = await login('maker');
       let f = await open('prod_out',maker);
@@ -323,7 +404,24 @@ async function main() {
         if (['purchase_order','sale_order','quote','purchase_return','sale_return','baoyi','baosun','scrt','wailiao','watui','wairu'].includes(key)) {
           assert.equal(await btn(f,'审核').count(),0);
           assert.equal(await btn(f,'反审').count(),0);
+          const partner={purchase_order:'#be_partner',sale_order:'#be_partner',quote:'#qo_cust',sale_return:'#xt_partner'}[key];
+          if (partner) {
+            assert.equal(await f.locator(partner+' option[value^="停用"]').count(),0);
+            await f.locator(partner).selectOption(key==='purchase_order'?'试用供应商':'试用客户');
+          }
+          if (key==='purchase_return') {
+            assert.equal(await f.locator('#retlist option[value^="停用"]').count(),0);
+            await f.locator('#b_partner').fill('试用供应商');
+          }
           await add(f);
+          if (key==='quote') {
+            await f.locator('#be_pick').click();
+            await f.locator(`#dlg button[data-pid="${pid}"]`).click();
+            const prices=f.locator('#be_items input[data-field="price"]');
+            await prices.nth(1).waitFor();
+            assert.deepEqual(await prices.evaluateAll(inputs=>inputs.map(i=>i.valueAsNumber)),[0,0]);
+            console.log('Verified zero agreement price from both product selectors');
+          }
           await btn(f,'保存').click();
           await state(f,'已保存','打印');
           const num = await f.locator('#grid [id$="_num"]').first().inputValue();
@@ -363,6 +461,10 @@ async function main() {
         await layout(f,key,1440);
         assert.ok(await btn(f,'审核').isDisabled());
         await btn(f,'新增').click();
+        if (key.endsWith('prepaid')) {
+          assert.equal(await f.locator('#fb_n_partner option[value^="停用"]').count(),0);
+          assert.equal(await f.locator('#fb_partner option[value^="停用"]').count(),1);
+        }
         await f.locator('#dlg select[id$="_acct"]').selectOption('备用金账户');
         await f.locator('#dlg input[id$="_amt"]').fill('10');
         await f.locator('#dlg .entry-actions .el-button--primary').click();

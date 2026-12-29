@@ -1,10 +1,10 @@
-# JXC 进销存系统 · PSI 2.9.4
+# JXC 进销存系统 · PSI 2.9.5
 
 [![许可协议 MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 JXC 面向制造和商贸企业，管理采购、销售、生产、库存和资金往来。办公室可以用电脑建计划、分配权限、核对报表，仓库和车间可以用手机领料、审核、退料和入库。**电脑网页、手机网页和 Android App 共用同一套账号、单据和库存。**
 
-[下载 2.9.4 源码](https://github.com/youthyoung2025/PSI/archive/refs/tags/v2.9.4.zip) · [下载 Android 0.3.1 APK](https://github.com/youthyoung2025/PSI/releases/download/v2.9.0/JXC-Flutter-0.3.1-android.apk) · [Flutter 源码](jxc_flutter/) · [更新日志](CHANGELOG.md)
+[下载 2.9.5 源码](https://github.com/youthyoung2025/PSI/archive/refs/tags/v2.9.5.zip) · [下载 Android 0.3.1 APK](https://github.com/youthyoung2025/PSI/releases/download/v2.9.0/JXC-Flutter-0.3.1-android.apk) · [Flutter 源码](jxc_flutter/) · [更新日志](CHANGELOG.md)
 
 | 想做什么 | 从这里开始 |
 | --- | --- |
@@ -14,6 +14,7 @@ JXC 面向制造和商贸企业，管理采购、销售、生产、库存和资�
 | 验证领料和入库是否重复扣料 | [生产实例](#生产实例)，按一批周转箱核对每一步库存 |
 | 设置谁能查看、修改和审核单据 | [操作员权限](#操作员权限) |
 | 在电脑上开单、查询、审核和反审 | [单据操作](docs/entry-2.9.2.md) |
+| 核对往来余额保护、停用、授权和导入 | [2.9.5 验证记录](docs/verification-2.9.5.md) |
 | 核对月结、随单收付、财务权限和回归测试 | [2.9.4 验证记录](docs/verification-2.9.4.md) |
 | 核对订单转单、成本、基础资料及权限 | [2.9.3 验证记录](docs/verification-2.9.3.md) |
 | 从已有版本迁移业务数据 | [备份与升级](#备份与升级)，先在数据库副本试升至 v32 |
@@ -33,6 +34,8 @@ JXC 面向制造和商贸企业，管理采购、销售、生产、库存和资�
 | 财务与报表 | 应收应付、预收预付、发票、月结、凭证、销售利润、进销存汇总 | 收付款按往来单位入账，登记发票不改变往来余额 |
 
 数量计算支持十位小数。库存成本支持移动加权和先进先出（FIFO）。核对时按实际计价方式查看金额，分仓检查实存、批次及对应流水。
+
+**2.9.5 往来资料：** 新建客户或供应商时录入期初，之后应收、应付随单据变化，资料页只读。存在余额或关联记录时不能改名或删除，可以停用。停用后仍能查历史和撤销原单。开新单、收付款或转单前需启用。客户授权名单为空表示不限范围，信用额度从「业务增强中心 → 信用看板」维护。详见[往来资料核对](docs/verification-2.9.5.md)。
 
 **2.9.4 收付款变化：** 新开购销单时，填写「已收／已付」并指定账户，会按业务日期同步记入该账户。不要为同一笔款再开收付款单。未指定账户时仅冲减往来，月结列入「随单收付待核」。旧单不会因升级自动补记银行流水。详见[资金核对和升级注意事项](docs/verification-2.9.4.md)。
 
@@ -92,7 +95,7 @@ docker compose ps
 | `http://SERVER_IP:8899/` | 电脑端登录页 |
 | `http://SERVER_IP:8899/m` | 手机工作台登录页 |
 | `http://SERVER_IP:8899/api/health` | HTTP 200，`status` 为 `ok`，`db` 为 `true` |
-| `http://SERVER_IP:8899/api/version` | 当前源码构建的 `version` 为 `2.9.4`，`engine` 显示实际数据库类型 |
+| `http://SERVER_IP:8899/api/version` | 当前源码构建的 `version` 为 `2.9.5`，`engine` 显示实际数据库类型 |
 
 仅对可信网络开放服务。跨网访问请使用 HTTPS 或 VPN。群晖 Container Manager、Nginx 分离部署、数据卷、连接数和恢复步骤见 [DOCKER.md](DOCKER.md)。
 
@@ -100,7 +103,7 @@ docker compose ps
 
 **手机网页**适合 Android 和 iPhone。用浏览器打开服务地址加 `/m`，以操作员账号登录。工作台用于查询，开单页用于新建，待办页用于处理审批。详见[手机工作台操作说明](docs/mobile-2.6.0.md)。
 
-**Android App** 使用 Flutter 开发。服务端 2.9.4 沿用 2.9.0 发布的 **0.3.1+10**，因此 APK 下载链接位于 `v2.9.0`。已安装该版本无需重装，服务端升级后重新登录一次即可。
+**Android App** 使用 Flutter 开发。服务端 2.9.5 沿用 2.9.0 发布的 **0.3.1+10**，因此 APK 下载链接位于 `v2.9.0`。已安装该版本无需重装，服务端升级后重新登录一次即可。
 
 1. [下载 APK](https://github.com/youthyoung2025/PSI/releases/download/v2.9.0/JXC-Flutter-0.3.1-android.apk) 并[核对 SHA-256](releases/README.md)。当前包使用调试证书签名，仅供内部测试。正式分发请按[客户端说明](jxc_flutter/README.md)使用自己的发布证书构建。
 2. 首次登录填写服务器**根地址**，例如 `https://jxc.example.com`。不要加 `/m` 或 `/api`。在可信内网也可以填写服务器的私有 IPv4 地址和端口。
@@ -163,7 +166,7 @@ docker compose ps
 
 ## 备份与升级
 
-2.9.4 的数据库结构版本仍为 **v32**。旧分支中相同的版本号可能对应不同的表结构。请从原库副本直接试升，不要手工修改迁移版本号。
+2.9.5 的数据库结构版本仍为 **v32**。旧分支中相同的版本号可能对应不同的表结构。请从原库副本直接试升，不要手工修改迁移版本号。
 
 1. **停写与备份。** 等待队列完成，记录原代码、配置、项目名和数据卷。SQLite 停服后保留数据库及对应的 WAL、SHM 文件。默认 Docker 部署可执行 `sh backup.sh` 生成 `backups/*.dump`。将备份另存到其他设备，在独立空库验证恢复。
 2. **副本演练。** 隔离数据库和队列，保留已有 `.env` 及数据库密码。按[升级与核对](docs/upgrade-2.9.1.md)检查升级前后的库存、批次、成本层、流水、应收应付与最近月结。

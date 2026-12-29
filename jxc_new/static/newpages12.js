@@ -69,7 +69,7 @@ async function billEntryPage(kind, bar, grid) {
   beState(kind);
   if (!WAREHOUSES.length) await loadWarehouses();
   const [products, partners, accounts] = await Promise.all([
-    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc),
+    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc + '?for_bill=1'),
     navGuard(kind==='sale'?'shoukuan':'fukuan',true) ? apiGet('/api/bank/accounts') : []]);
   const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
@@ -294,6 +294,7 @@ async function billEntryPage(kind, bar, grid) {
   }
 
   function beSave() {
+    if (!$('be_partner').value) return alert('请选择' + cfg.partner);
     const body = beCollect();
     if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }
     if (jxcAmount.net(jxcUI.sum(body.items, pageLineTotal), body.freight, body.misc_fee, body.discount)<0) {

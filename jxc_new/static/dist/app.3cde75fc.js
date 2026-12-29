@@ -606,7 +606,7 @@ async function bankBillPage(kind, bar, grid) {
   let partnerHtml = '';
   if (info[1]) {
     const src = info[1] === '客户' ? 'customers' : 'suppliers';
-    const rows = await api('/api/' + src);
+    const rows = await api('/api/' + src + '?for_bill=1');
     partnerHtml = '<label>' + info[1] + '</label><select id="b_partner">' +
       rows.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + '</option>'; }).join('') + '</select>';
   }
@@ -2386,36 +2386,48 @@ async function custAuthPage(bar, grid) {
   const customers = await api('/api/customers');
   const userOpts = users.map(function(u2){ return '<option value="' + esc(u2.username) + '">' + esc(u2.username) + '(' + esc(u2.realname || '') + ')</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">客户资料授权</b>' +
-    ' <span style="font-size:12px;color:#888">给操作员分配可接洽的客户; 配置后该操作员只能看到名单内客户(管理员不受限)</span>';
+    ' <span style="font-size:12px;color:#888">未勾选客户表示不限范围，管理员不受限制</span>';
   grid.innerHTML = '<div style="display:flex;gap:14px;padding:12px;align-items:flex-start">' +
     '<div style="width:220px"><b style="color:#2b528c">操作员</b>' +
     '<select id="ca_user" style="width:100%;padding:6px;margin:8px 0"><option value="">选择操作员...</option>' + userOpts + '</select>' +
     '<div id="ca_current"></div></div>' +
     '<div style="flex:1"><b style="color:#2b528c">客户名单(勾选=授权)</b>' +
     '<div id="ca_list" style="max-height:400px;overflow:auto;border:1px solid #dde3ea;border-radius:4px;padding:8px;margin-top:8px"></div>' +
-    '<div class="dlgbtns"><button class="btn green" id="ca_save">保存授权</button></div></div></div>';
-  $('ca_user').onchange = loadAuth;
-  $('ca_save').onclick = function() {
-    const username = $('ca_user').value;
-    if (!username) { alert('先选择操作员'); return; }
-    const selected = [];
-    document.querySelectorAll('.ca_chk:checked').forEach(function(chk) { selected.push(chk.dataset.cust); });
-    api('/api/custauth', 'POST', { username: username, customers: selected })
-      .then(function(){ alert('授权已保存: ' + username + ' → ' + selected.length + ' 个客户'); loadAuth(); })
-      .catch(function(e) { alert(e.message); });
+    '<div class="dlgbtns"><button class="btn green" id="ca_save" disabled>保存授权</button></div></div></div>';
+  const user = $('ca_user'), save = $('ca_save'), list = $('ca_list'), current = $('ca_current');
+  let generation = 0, expected = null;
+  user.onchange = loadAuth;
+  save.onclick = async function() {
+    const username = user.value;
+    if (!username || !expected || save.disabled) return;
+    const selected = Array.from(list.querySelectorAll('.ca_chk:checked'), chk => chk.dataset.cust);
+    if (!selected.length && !confirm('不勾选客户将允许「' + username + '」接洽全部客户。确认保存？')) return;
+    save.disabled = user.disabled = true;
+    try {
+      await api('/api/custauth', 'POST', {username, customers:selected, expected});
+      alert('授权已保存：' + username + ' / ' + (selected.length ? selected.length + ' 个客户' : '不限客户'));
+    } catch(e) { alert(e.message); }
+    finally { user.disabled = false; await loadAuth(); }
   };
-  function loadAuth() {
-    const username = $('ca_user').value;
-    if (!username) { $('ca_list').innerHTML = ''; $('ca_current').innerHTML = ''; return; }
-    api('/api/custauth?username=' + encodeURIComponent(username)).then(function(authRows) {
-      const allowed = {};
-      authRows.forEach(function(r2){ allowed[r2.customer] = true; });
-      $('ca_list').innerHTML = customers.map(function(c2) {
+  async function loadAuth() {
+    const request = ++generation, username = user.value;
+    save.disabled = true;
+    expected = null;
+    list.innerHTML = '';
+    current.textContent = '';
+    if (!username) return;
+    try {
+      const authRows = await api('/api/custauth?username=' + encodeURIComponent(username));
+      if (request !== generation) return;
+      expected = authRows.map(r => r.customer);
+      const allowed = new Set(expected);
+      list.innerHTML = customers.map(function(c2) {
         return '<label style="display:block;padding:4px;font-size:13px"><input type="checkbox" class="ca_chk" data-cust="' + esc(c2.name) + '"' +
-          (allowed[c2.name] ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + jxcUI.money(c2.money) + ')</span>' : '') + '</label>';
+          (allowed.has(c2.name) ? ' checked' : '') + '> ' + esc(c2.name) + (c2.money ? ' <span style="color:#888">(应收' + jxcUI.money(c2.money) + ')</span>' : '') + '</label>';
       }).join('');
-      $('ca_current').innerHTML = '<div style="font-size:12px;color:#2b528c">已授权: ' + authRows.length + ' 个客户</div>';
-    });
+      current.textContent = allowed.size ? '已授权：' + allowed.size + ' 个客户' : '不限客户';
+      save.disabled = false;
+    } catch(e) { if (request === generation) current.textContent = e.message; }
   }
 }
 
@@ -2708,7 +2720,7 @@ async function billEntryPage(kind, bar, grid) {
   beState(kind);
   if (!WAREHOUSES.length) await loadWarehouses();
   const [products, partners, accounts] = await Promise.all([
-    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc),
+    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc + '?for_bill=1'),
     navGuard(kind==='sale'?'shoukuan':'fukuan',true) ? apiGet('/api/bank/accounts') : []]);
   const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
@@ -2933,6 +2945,7 @@ async function billEntryPage(kind, bar, grid) {
   }
 
   function beSave() {
+    if (!$('be_partner').value) return alert('请选择' + cfg.partner);
     const body = beCollect();
     if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }
     if (jxcAmount.net(jxcUI.sum(body.items, pageLineTotal), body.freight, body.misc_fee, body.discount)<0) {
@@ -3324,7 +3337,7 @@ async function porderPage(kind, a, b, c) {
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
 
-  const partners = await apiGet('/api/' + (isSale ? 'customers' : 'suppliers'));
+  const partners = await apiGet('/api/' + (isSale ? 'customers' : 'suppliers') + '?for_bill=1');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   const partnerLbl = isSale ? '客户' : '供应商';
 
@@ -3413,10 +3426,11 @@ async function porderPage(kind, a, b, c) {
   }
 
   $('po_save').onclick = function() {
+    if (!$('be_partner').value) return alert('请选择' + partnerLbl);
     const items = pageDocumentLines(PO_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/porder/' + kind, 'POST', { mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择',
+      const r = await api('/api/porder/' + kind, 'POST', { mdate: $('be_mdate').value, partner: $('be_partner').value,
       wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('be_memo').value,
       items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; }) });
       if (!tools.active()) return;
@@ -3799,7 +3813,7 @@ async function beQuotePage(bar, grid) {
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
-  const customers = await apiGet('/api/customers');
+  const customers = await apiGet('/api/customers?for_bill=1');
   QO_STATE = { items: [] };
   window.QO_ITEMS = QO_STATE.items;
 
@@ -3821,32 +3835,45 @@ async function beQuotePage(bar, grid) {
     entryForms.detail('qo');
 
   const hints = bindBillProductHints(products);
+  const customer = $('qo_cust');
+  let selected = '', pricing = 0;
+  customer.onchange = function() {
+    if (QO_STATE.items.length && !confirm('更换客户会清空当前报价明细，确认更换？')) {
+      customer.value = selected;
+      return;
+    }
+    selected = customer.value;
+    QO_STATE.items = [];
+    qoRender();
+  };
+  async function add(p) {
+    const cust = customer.value;
+    if (!cust) { customer.focus(); return alert('请先选择报价客户'); }
+    const qty = pageDecimal('be_qty', 1);
+    let price = p.price_sale;
+    pricing++;
+    try {
+      if (navGuard('custprice', true)) {
+        const agreement = await api('/api/custprice/get?customer=' + encodeURIComponent(cust) + '&pid=' + p.id);
+        price = agreement.price ?? price;
+      }
+      if (!tools.active() || customer.value !== cust) return;
+      QO_STATE.items.push({pid:p.id,pcode:p.code,pname:p.name,unit:p.unit || '',spec:p.spec || '',qty,price});
+      qoRender();
+      $('be_quick').value = '';
+      $('be_quick').focus();
+    } catch (e) {
+      if (tools.active()) alert('未能取得客户报价：' + e.message);
+    } finally { pricing--; }
+  }
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = pageDecimal('be_qty', 1);
-    const cust = $('qo_cust').value;
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
     });
-    const add = function(p) {
-      // 优先客户协议价
-      let price = p.price_sale;
-      const fin = function() {
-        const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: price };
-        QO_STATE.items.push(data);
-        qoRender();
-        $('be_quick').value = ''; $('be_quick').focus();
-      };
-      if (cust) {
-        api('/api/custprice/get?customer=' + encodeURIComponent(cust) + '&pid=' + p.id).then(function(r) {
-          if (r.price != null) price = r.price;
-          fin();
-        }).catch(fin);
-      } else fin();
-    };
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -3871,11 +3898,7 @@ async function beQuotePage(bar, grid) {
       b.onclick = function() {
         const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
-        if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_sale };
-          QO_STATE.items.push(data);
-          qoRender();
-        }
+        if (p) add(p);
       };
     });
   };
@@ -3889,10 +3912,12 @@ async function beQuotePage(bar, grid) {
   }
 
   $('qo_save').onclick = function() {
+    if (!customer.value) return alert('请选择客户');
+    if (pricing) return alert('正在核对报价，请稍后保存');
     const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: $('qo_cust').value || '未选择',
+      const r = await api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: customer.value,
         wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo').value, items });
       if (!tools.active()) return;
       $('qo_num').value = r.num;
@@ -3910,7 +3935,7 @@ async function saleReturnPage(bar, grid) {
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
-  const customers = await apiGet('/api/customers');
+  const customers = await apiGet('/api/customers?for_bill=1');
   XT_STATE = { items: [] };
   window.XT_ITEMS = XT_STATE.items;
 
@@ -3988,10 +4013,11 @@ async function saleReturnPage(bar, grid) {
   }
 
   $('xt_save').onclick = function() {
+    if (!$('xt_partner').value) return alert('请选择退货客户');
     const items = pageDocumentLines(XT_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value || '未选择',
+      const r = await api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value,
         wid: parseInt($('be_wid').value), items });
       if (!tools.active()) return;
       $('xt_num').value = r.num;
@@ -4593,7 +4619,7 @@ async function financeFlowPage(kind, bar, grid) {
   const isSup = kind === 'supplier';
   const src = isSup ? 'suppliers' : 'customers';
   const label = isSup ? '供应商' : '客户';
-  const partners = await api('/api/' + src);
+  const partners = await api('/api/' + src + '?for_query=1');
   const today = jxcUI.today();
   const opts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   FF_SEL = null;
@@ -4695,7 +4721,7 @@ async function financeSummaryPage(kind, title, bar, grid) {
     '<label>日期</label><input id="fs_d1" type="date" style="width:118px"> 至 <input id="fs_d2" type="date" value="' + today + '" style="width:118px">' +
     '<button class="btn" id="fs_go">查询(Q)</button></div><div id="fs_body"></div>';
 
-  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers') + '?for_query=1');
   $('fs_partner').innerHTML = '<option value="">全部</option>' + partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   $('fs_go').onclick = loadFS;
   $('fs_partner').onchange = loadFS;
@@ -4730,7 +4756,7 @@ async function financeSummaryPage(kind, title, bar, grid) {
 async function statementPage(kind, bar, grid) {
   const isSup = kind === 'supplier';
   const label = isSup ? '供应商' : '客户';
-  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isSup ? 'suppliers' : 'customers') + '?for_query=1');
   const today = jxcUI.today();
   const monthStart = today.slice(0,8) + '01';
   bar.innerHTML = '<b style="color:#2b528c">' + label + '对账单</b>' +
@@ -4925,7 +4951,8 @@ async function fundBillPage(kind, bar, grid) {
   const label = isPre ? '供应商' : '客户';
   const today = jxcUI.today();
   const monthStart = today.slice(0,8) + '01';
-  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers'));
+  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers') + '?for_query=1');
+  const activeOpts = partners.filter(p=>!p.stop).map(p=>`<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
   const accounts = await api('/api/bank/accounts');
   const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
@@ -4951,7 +4978,7 @@ async function fundBillPage(kind, bar, grid) {
   financeDates('fb', load);
   bar.querySelector('[data-act="add"]').onclick = function() {
     dlgOpen('<h3>新增' + btype + '</h3><div class="frm">' +
-      '<label>' + label + '</label><select id="fb_n_partner">' + partOpts + '</select>' +
+      '<label>' + label + '</label><select id="fb_n_partner">' + activeOpts + '</select>' +
       '<label>' + (isPre ? '付款' : '收款') + '日期</label><input id="fb_n_date" type="date" value="' + today + '">' +
       '<label>金额</label><input id="fb_n_amt" type="number" step="any" value="0">' +
       '<label>' + (isPre ? '付款' : '收款') + '账户</label><select id="fb_n_acct">' + acctOpts + '</select>' +
@@ -5974,6 +6001,7 @@ function mountBillVue(kind, bar, grid) {
       reset() { this.uncertain=false; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
       async save() {
         if (this.loading || this.locked) return;
+        if (!partners.has(this.h.partner)) { ElementPlus.ElMessage.warning('请选择在用' + cfg.partnerLabel); return; }
         if (this.uncertain && !window.confirm('请先查原单。已确认上次没有入账，要再次保存吗？')) return;
         const badFee = this.$el.querySelector('.vb-foot input:invalid');
         if (badFee) { badFee.reportValidity(); return; }
@@ -6747,7 +6775,7 @@ function mountQueryVue(key, bar, grid) {
     },
     async mounted() {
       const loading = this.load();
-      if (cfg.partnerSrc) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc).catch(()=>[])).map(p => ({label:p.name,value:p.name})));
+      if (cfg.partnerSrc) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[])).map(p => ({label:p.name,value:p.name})));
       await loading;
     }
   });

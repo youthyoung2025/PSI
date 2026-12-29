@@ -123,7 +123,7 @@ async function bankBillPage(kind, bar, grid) {
   let partnerHtml = '';
   if (info[1]) {
     const src = info[1] === '客户' ? 'customers' : 'suppliers';
-    const rows = await api('/api/' + src);
+    const rows = await api('/api/' + src + '?for_bill=1');
     partnerHtml = '<label>' + info[1] + '</label><select id="b_partner">' +
       rows.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + '</option>'; }).join('') + '</select>';
   }

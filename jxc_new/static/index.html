@@ -79,11 +79,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=294">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=294">
-<link rel="stylesheet" href="/static/forms.css?v=294">
-<link rel="stylesheet" href="/static/workspace.css?v=294">
-<link rel="stylesheet" href="/static/desktop280.css?v=294">
+<link rel="stylesheet" href="/static/theme.css?v=295">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=295">
+<link rel="stylesheet" href="/static/forms.css?v=295">
+<link rel="stylesheet" href="/static/workspace.css?v=295">
+<link rel="stylesheet" href="/static/desktop280.css?v=295">
 </head>
 <body>
 
@@ -453,7 +453,7 @@ function dlgClose() { $('dlg_bg').style.display = 'none'; }
 
 function api(path, method, body) {
   method = method || 'GET';
-  const opt = { method: method, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN } };
+  const opt = { method: method, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN, 'X-JXC-Client':'desktop-web' } };
   if (body) opt.body = JSON.stringify(body);
   const posting = (method === 'POST' || method === 'PUT') && /^\/api\/(sale|purchase)(?:\/[^/?]+)?$/.test(path);
   function unknown(error) {
@@ -568,7 +568,7 @@ var PAGE_MODULE = {
   stock: 'stock', check: 'stock', transfer: 'stock', moves: 'stock',
   purchase_order: 'purchase', sale_order: 'sale',
   payment: 'bank', receipt: 'bank',
-  quote: 'sale', custprice: 'customers',
+  quote: 'sale', custprice: 'customers', partno: 'customers',
   customers_sort: 'customers', suppliers_sort: 'suppliers', matplan: 'stock', wailiao: 'stock', watui: 'stock', wairu: 'stock',
   s_flow: 'bank', c_flow: 'bank', s_sum: 'bank', c_sum: 'bank', s_bal: 'bank', s_prepaid: 'bank', c_prepaid: 'bank', s_inv: 'bank', c_inv: 'bank', income: 'bank', expense: 'bank',
   misc_in: 'stock', misc_out: 'stock', baoyi: 'stock', baosun: 'stock',
@@ -588,9 +588,11 @@ function applyPerms() {
 }
 function navGuard(pg, silent) {
   if (pg === 'q_mobile_req' || pg === 'mobile_roles') return false;
-  if (['users','backup','custauth'].includes(pg) && !ME?.is_admin) return false;
+  if (['users','backup','custauth','migrate'].includes(pg) && !ME?.is_admin) return false;
   if (pg === 'prod_out' && window.__PROD_OUT_EDIT__ || pg === 'prod_in' && window.__PROD_IN_EDIT__) return true;
   if (ME && !ME.is_admin && ME.perms) {
+    if (ME.perms.customers === false && ['sale','sale_order','sale_return','quote','c_inv','c_prepaid','shoukuan','payment'].includes(pg)) return false;
+    if (ME.perms.suppliers === false && ['purchase','purchase_order','purchase_return','s_inv','s_prepaid','fukuan','receipt'].includes(pg)) return false;
     if (pg==='s_bal' && ME.perms['menu:s_sum']===false) return false;
     if (['prod_out','prod_in'].includes(pg) && (ME.perms.production?.[pg]?.create === false || ME.perms.products === false)) return false;
     if (pg && ME.perms['menu:' + pg] === false) { if (!silent) status('没有该菜单权限'); return false; }
@@ -877,7 +879,15 @@ function editDlg(apiName, id) {
 function dlgHtml(apiName, fields, r) {
   let h = '<h3>' + (EDIT_ID ? '修改' : '新增') + {products:'商品',customers:'客户',suppliers:'供应商'}[apiName] + '</h3><div class="frm" id="dlgfrm">';
   fields.forEach(function(f) {
+    if (f[0] === 'credit') {
+      h += '<label>信用额度</label><input readonly value="' + esc(r.credit_limit || '不限') + '">';
+      return;
+    }
     const v = r[f[0]] != null ? r[f[0]] : '';
+    if (EDIT_ID && f[0] === 'money') {
+      h += '<label>当前' + f[1] + '</label><input readonly value="' + esc(v) + '">';
+      return;
+    }
     const num = NUMF.indexOf(f[0]) !== -1;
     h += '<label>' + f[1] + '</label><input id="f_' + f[0] + '" type="' + (num ? 'number' : 'text') + '" step="any" value="' + esc(v) + '">';
   });
@@ -890,6 +900,7 @@ $('dlg').addEventListener('click', function(e) {
   if (!CUR_API) return;
   const body = {};
   document.querySelectorAll('#dlgfrm input').forEach(function(inp) {
+    if (inp.readOnly || (EDIT_ID && inp.value === inp.defaultValue && ['customers','suppliers'].includes(CUR_API))) return;
     const key = inp.id.slice(2);
     body[key] = NUMF.indexOf(key) !== -1 ? jxcAmount.check(inp.value || 0) : inp.value.trim();
   });
@@ -1227,7 +1238,7 @@ async function viewBill(kind, num) {
 /* ================= 退货/收付款 ================= */
 async function returnPage(kind, title, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const [partners,products] = await Promise.all([apiGet('/api/suppliers'),apiGet('/api/products')]);
+  const [partners,products] = await Promise.all([apiGet('/api/suppliers?for_bill=1'),apiGet('/api/products')]);
   const items = [];
   const tools = entryForms.toolbar(bar,grid,{prefix:'ret',title:'采购退货单',query:'q_cg_ret',path:'/api/purchase/'});
   grid.innerHTML = `<div><label>退货日期</label><input id="b_date" type="date" value="${new Date().toISOString().slice(0,10)}">
@@ -1255,9 +1266,10 @@ async function returnPage(kind, title, bar, grid) {
   $('be_addq').onclick=()=>$('be_quick').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
   $('be_pick').onclick=()=>pickProduct(add,products);
   $('ret_save').onclick=async function() {
+    if (!partners.some(p=>p.name===$('b_partner').value.trim())) return alert('请选择在用供应商');
     if (!items.length) return alert('请先选择商品');
     await tools.run(async () => {
-      const r=await api('/api/'+kind,'POST',{mdate:$('b_date').value,partner:$('b_partner').value.trim()||'未指定',
+      const r=await api('/api/'+kind,'POST',{mdate:$('b_date').value,partner:$('b_partner').value.trim(),
         wid:Number($('be_wid').value),memo:$('b_memo').value,items:items.map(({pid,qty,price})=>({pid,qty:jxcAmount.check(qty),price:jxcAmount.check(price)}))});
       if (!tools.active()) return;
       $('ret_num').value=r.num;
@@ -1615,22 +1627,22 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=294"></script>
-<script src="/static/vendor/vue.global.prod.js?v=294"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=294"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=294"></script>
-<script src="/static/forms.js?v=294"></script>
-<script src="/static/dist/app.0344837e.js?v=294"></script>
-<script src="/static/vue_menu.js?v=294"></script>
-<script src="/static/vue_warehouse.js?v=294"></script>
-<script src="/static/vue_crud.js?v=294"></script>
-<script src="/static/vue_bom_pages.js?v=294"></script>
-<script src="/static/vue_settings.js?v=294"></script>
-<script src="/static/vue_users.js?v=294"></script>
-<script src="/static/vue_invoice.js?v=294"></script>
-<script src="/static/vue_page_shell.js?v=294"></script>
-<script src="/static/workspace.js?v=294"></script>
-<script src="/static/desktop280.js?v=294"></script>
+<script src="/static/amounts.js?v=295"></script>
+<script src="/static/vendor/vue.global.prod.js?v=295"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=295"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=295"></script>
+<script src="/static/forms.js?v=295"></script>
+<script src="/static/dist/app.3cde75fc.js?v=295"></script>
+<script src="/static/vue_menu.js?v=295"></script>
+<script src="/static/vue_warehouse.js?v=295"></script>
+<script src="/static/vue_crud.js?v=295"></script>
+<script src="/static/vue_bom_pages.js?v=295"></script>
+<script src="/static/vue_settings.js?v=295"></script>
+<script src="/static/vue_users.js?v=295"></script>
+<script src="/static/vue_invoice.js?v=295"></script>
+<script src="/static/vue_page_shell.js?v=295"></script>
+<script src="/static/workspace.js?v=295"></script>
+<script src="/static/desktop280.js?v=295"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

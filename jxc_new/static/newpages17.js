@@ -13,7 +13,7 @@ async function porderPage(kind, a, b, c) {
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
 
-  const partners = await apiGet('/api/' + (isSale ? 'customers' : 'suppliers'));
+  const partners = await apiGet('/api/' + (isSale ? 'customers' : 'suppliers') + '?for_bill=1');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   const partnerLbl = isSale ? '客户' : '供应商';
 
@@ -102,10 +102,11 @@ async function porderPage(kind, a, b, c) {
   }
 
   $('po_save').onclick = function() {
+    if (!$('be_partner').value) return alert('请选择' + partnerLbl);
     const items = pageDocumentLines(PO_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/porder/' + kind, 'POST', { mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择',
+      const r = await api('/api/porder/' + kind, 'POST', { mdate: $('be_mdate').value, partner: $('be_partner').value,
       wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('be_memo').value,
       items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; }) });
       if (!tools.active()) return;

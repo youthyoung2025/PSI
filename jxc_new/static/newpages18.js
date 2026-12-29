@@ -9,7 +9,7 @@ async function beQuotePage(bar, grid) {
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
-  const customers = await apiGet('/api/customers');
+  const customers = await apiGet('/api/customers?for_bill=1');
   QO_STATE = { items: [] };
   window.QO_ITEMS = QO_STATE.items;
 
@@ -31,32 +31,45 @@ async function beQuotePage(bar, grid) {
     entryForms.detail('qo');
 
   const hints = bindBillProductHints(products);
+  const customer = $('qo_cust');
+  let selected = '', pricing = 0;
+  customer.onchange = function() {
+    if (QO_STATE.items.length && !confirm('更换客户会清空当前报价明细，确认更换？')) {
+      customer.value = selected;
+      return;
+    }
+    selected = customer.value;
+    QO_STATE.items = [];
+    qoRender();
+  };
+  async function add(p) {
+    const cust = customer.value;
+    if (!cust) { customer.focus(); return alert('请先选择报价客户'); }
+    const qty = pageDecimal('be_qty', 1);
+    let price = p.price_sale;
+    pricing++;
+    try {
+      if (navGuard('custprice', true)) {
+        const agreement = await api('/api/custprice/get?customer=' + encodeURIComponent(cust) + '&pid=' + p.id);
+        price = agreement.price ?? price;
+      }
+      if (!tools.active() || customer.value !== cust) return;
+      QO_STATE.items.push({pid:p.id,pcode:p.code,pname:p.name,unit:p.unit || '',spec:p.spec || '',qty,price});
+      qoRender();
+      $('be_quick').value = '';
+      $('be_quick').focus();
+    } catch (e) {
+      if (tools.active()) alert('未能取得客户报价：' + e.message);
+    } finally { pricing--; }
+  }
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
-    const qty = pageDecimal('be_qty', 1);
-    const cust = $('qo_cust').value;
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
     });
-    const add = function(p) {
-      // 优先客户协议价
-      let price = p.price_sale;
-      const fin = function() {
-        const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: price };
-        QO_STATE.items.push(data);
-        qoRender();
-        $('be_quick').value = ''; $('be_quick').focus();
-      };
-      if (cust) {
-        api('/api/custprice/get?customer=' + encodeURIComponent(cust) + '&pid=' + p.id).then(function(r) {
-          if (r.price != null) price = r.price;
-          fin();
-        }).catch(fin);
-      } else fin();
-    };
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -81,11 +94,7 @@ async function beQuotePage(bar, grid) {
       b.onclick = function() {
         const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
-        if (p) {
-          const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: pageDecimal('be_qty', 1), price: p.price_sale };
-          QO_STATE.items.push(data);
-          qoRender();
-        }
+        if (p) add(p);
       };
     });
   };
@@ -99,10 +108,12 @@ async function beQuotePage(bar, grid) {
   }
 
   $('qo_save').onclick = function() {
+    if (!customer.value) return alert('请选择客户');
+    if (pricing) return alert('正在核对报价，请稍后保存');
     const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: $('qo_cust').value || '未选择',
+      const r = await api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: customer.value,
         wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo').value, items });
       if (!tools.active()) return;
       $('qo_num').value = r.num;
@@ -120,7 +131,7 @@ async function saleReturnPage(bar, grid) {
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
-  const customers = await apiGet('/api/customers');
+  const customers = await apiGet('/api/customers?for_bill=1');
   XT_STATE = { items: [] };
   window.XT_ITEMS = XT_STATE.items;
 
@@ -198,10 +209,11 @@ async function saleReturnPage(bar, grid) {
   }
 
   $('xt_save').onclick = function() {
+    if (!$('xt_partner').value) return alert('请选择退货客户');
     const items = pageDocumentLines(XT_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value || '未选择',
+      const r = await api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value,
         wid: parseInt($('be_wid').value), items });
       if (!tools.active()) return;
       $('xt_num').value = r.num;

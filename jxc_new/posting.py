@@ -12,6 +12,7 @@ from fastapi import HTTPException
 import amounts as bill_amount
 import catalog_guard as catalog
 import funds
+import partner_guard as partners
 from bill_writer import Writer
 from capacity import detect, plan
 
@@ -63,7 +64,6 @@ class PostingService:
     reserve_number: Callable
     open_periods: Callable
     check_outgoing: Callable
-    locked_row: Callable
     setting_get: Callable
     reserve_sale_batches: Callable
     sale_line: Callable
@@ -93,9 +93,12 @@ class PostingService:
             c.commit()
             return result
 
-    def prepare(self, c, req, *, sale, auto_price=True):
+    def prepare(self, c, req, user, *, sale, auto_price=True):
         if not req.items:
             raise HTTPException(400, '明细为空')
+        partners.check_document(user, 'sale' if sale else 'purchase')
+        party = partners.entry(c, user, 'customers' if sale else 'suppliers',
+                               req.customer if sale else req.supplier, balance=True)
         catalog.warehouses(c, req.wid)
         products = catalog.products(c, (it.pid for it in req.items))
         if sale:
@@ -112,11 +115,10 @@ class PostingService:
         if bill_amount.net(total, req.freight, req.misc_fee, req.discount) < 0:
             raise HTTPException(400, '优惠不能超过本单金额')
         if sale:
-            self.check_credit(c, req, total)
+            self.check_credit(c, req, total, party)
         return products, lines, total
 
-    def check_credit(self, c, req, total):
-        cust = self.locked_row(c, 'SELECT money, credit_limit FROM customers WHERE name=?', (req.customer,))
+    def check_credit(self, c, req, total, cust):
         if not cust or (cust['credit_limit'] or 0) <= 0 or self.setting_get(c, 'credit_mode', 'warn') != 'block':
             return
         payable = bill_amount.net(total, req.freight, req.misc_fee, req.discount)
@@ -127,7 +129,7 @@ class PostingService:
 
     def sale(self, c, req, user, num, *, auto_price=True):
         self.open_periods(c, req.mdate)
-        products, lines, total = self.prepare(c, req, sale=True, auto_price=auto_price)
+        products, lines, total = self.prepare(c, req, user, sale=True, auto_price=auto_price)
         cur = c.cursor()
         cur.execute('INSERT INTO sale_orders(num,mdate,customer,wid,keyman,total,paid,paytype,memo,operator,custom_num,pay_date,invoice_type,deal_type,contact,mobile,pay_account,freight,misc_fee,discount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (num, req.mdate, req.customer, req.wid, req.keyman, total, req.paid, req.paytype, req.memo, user['username'],
@@ -145,7 +147,7 @@ class PostingService:
 
     def purchase(self, c, req, user, num):
         self.open_periods(c, req.mdate)
-        products, lines, total = self.prepare(c, req, sale=False)
+        products, lines, total = self.prepare(c, req, user, sale=False)
         cur = c.cursor()
         cur.execute('INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator,custom_num,pay_date,invoice_type,deal_type,contact,mobile,pay_account,freight,misc_fee,discount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (num, req.mdate, req.supplier, req.wid, req.keyman, total, req.paid, req.paytype, req.memo, user['username'],
