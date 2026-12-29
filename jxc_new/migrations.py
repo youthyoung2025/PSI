@@ -204,6 +204,13 @@ MIGRATIONS = [
              AND NOT EXISTS (SELECT 1 FROM inv_batches b WHERE b.pid=stock_moves.pid AND b.wid=stock_moves.wid)
              AND NOT EXISTS (SELECT 1 FROM cost_layers l WHERE l.pid=stock_moves.pid AND l.wid=stock_moves.wid)""",
      ]),
+    (33, '后台月结校验期间修订号', [
+        'ALTER TABLE periods ADD COLUMN revision BIGINT NOT NULL DEFAULT 0',
+     ]),
+    (34, '采购入库及销售出库开单请求回执', [
+        'CREATE TABLE trade_requests(user_id BIGINT NOT NULL, kind TEXT NOT NULL, request_id TEXT NOT NULL, '
+        'payload_hash TEXT NOT NULL, billnum TEXT UNIQUE, PRIMARY KEY(user_id,kind,request_id))',
+     ]),
 ]
 
 

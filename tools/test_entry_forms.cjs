@@ -328,6 +328,57 @@ async function main() {
       assert.deepEqual(await api(pathFor('采购单')),[{level:1,approver:'admin'}]);
       console.log('Verified late approval configuration response, guarded save and cancelled removal');
     }
+    async function loseReply(page,key,save) {
+      const target = `${url}/api/${key}`;
+      const attempts = [];
+      const discard = async route=>{
+        if (route.request().method()!=='POST') return route.continue();
+        const response = await route.fetch();
+        attempts.push({id:route.request().postDataJSON().request_id, num:(await response.json()).num});
+        await route.abort('connectionreset');
+      };
+      await page.route(target,discard);
+      try {
+        const [response] = await Promise.all([
+          page.waitForResponse(r=>new URL(r.url()).pathname===`/api/trade-receipt/${key}`),
+          save.click()
+        ]);
+        assert.equal(response.request().method(),'GET');
+        assert.equal(response.status(),200);
+        const receipt = await response.json();
+        assert.match(receipt.request_id,/^[a-f0-9]{32}$/);
+        assert.equal(receipt.replayed,true);
+        assert.deepEqual(attempts,[{id:receipt.request_id,num:receipt.num}]);
+        return receipt.num;
+      } finally {
+        await page.unroute(target,discard);
+      }
+    }
+    async function mobileLostReply(key) {
+      const page = await browser.newPage({viewport:{width:390,height:850},hasTouch:true});
+      page.setDefaultTimeout(9000);
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.goto(url+'/m');
+      await page.getByPlaceholder('请输入账号').fill('admin');
+      await page.getByPlaceholder('请输入密码').fill(password);
+      await page.getByRole('button',{name:'登录',exact:true}).click();
+      const sale = key==='sale';
+      await page.locator('.group').getByRole('button',{name:sale?'销售出库':'采购入库',exact:true}).click();
+      await page.getByRole('button',{name:'新建'}).click();
+      await page.locator('.party .choice').click();
+      await page.locator('.choices button').filter({hasText:sale?'试用客户':'试用供应商'}).click();
+      await page.locator('.doc-fields select').first().selectOption('1');
+      await page.getByRole('button',{name:'添加商品'}).click();
+      await page.locator('.choices button').filter({hasText:'RM-001'}).click();
+      await page.getByRole('button',{name:'确认保存'}).click();
+      const before = await stock();
+      const num = await loseReply(page,key,page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}));
+      await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
+      assert.equal(await stock(),before+(sale?-1:1));
+      await shot(page,'mobile-receipt-'+key);
+      await page.close();
+      console.log('Verified mobile receipt after lost reply',key);
+    }
     async function cycle(key) {
       const f = await open(key);
       const before = await stock();
@@ -356,11 +407,17 @@ async function main() {
         if (key==='transfer') await f.locator('#tr_to').selectOption({label:'备用仓库'});
         await add(f);
       }
-      await btn(f,'保存').click();
+      const trade = ['purchase','sale'].includes(key);
+      const recovered = trade ? await loseReply(pc,key,btn(f,'保存')) : await btn(f,'保存').click();
       await state(f,'待审核','审核');
       const number = async ()=>f.locator('.entry-heading').evaluate(()=>document.querySelector('.vb-num')?.textContent || document.querySelector('#grid [id$="_num"]')?.value);
       const num = await number();
       assert.ok(num);
+      if (trade) {
+        assert.equal(num,recovered);
+        assert.equal(await stock(),before+(key==='sale'?-1:1));
+        console.log('Verified desktop receipt after lost reply',key);
+      }
       if (['prod_out','prod_in','misc_out','misc_in','purchase','sale'].includes(key)) {
         const qty = f.locator('#be_items [data-field="qty"],.vb-table [aria-label="数量"]').first();
         await qty.fill('2');
@@ -447,6 +504,8 @@ async function main() {
         await list.locator('tr[data-i]').filter({hasText:num}).click();
         await btn(list,'审核').click();
         await list.locator('tr[data-i]').filter({hasText:'已审核'}).waitFor();
+        assert.ok(await list.locator('#mq_del').isDisabled());
+        await download(list,'miscq',{btype:key==='check'?'盘点':'调拨',audit:''});
         await open(key);
         await state(f,'已审核','反审');
         await btn(f,'单据查询').click();
@@ -480,6 +539,8 @@ async function main() {
       assert.equal(await btn(f,'审核').count(),0);
       f = await open('misc_out',maker);
       assert.equal(await btn(f,'单据查询').count(),0);
+      assert.equal(await btn(f,'审核').count(),0);
+      assert.equal(await btn(f,'反审').count(),0);
       for (const page of [maker, pc]) {
         await page.evaluate(()=>nav('bizcenter'));
         const center = frame(page,'bizcenter');
@@ -627,11 +688,36 @@ async function main() {
       console.log('Verified',Object.keys(queries).length,'query routes and four finance lists');
       await tradePermissions();
       await flowEditor();
+      await verifyReportExport();
+      for (const key of ['purchase','sale']) await mobileLostReply(key);
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');
       console.error(errors);
       throw e;
+    }
+    async function verifyReportExport() {
+      await api('users',{username:'reader',password,realname:'报表员'});
+      const reader = (await api('users')).find(r=>r.username==='reader');
+      const reports = await login('reader');
+      await reports.evaluate(()=>nav('r2_shoufacun'));
+      const report = frame(reports,'r2_shoufacun');
+      await report.locator('.el-table__row').first().waitFor();
+      const csv = report.getByRole('button',{name:'导出',exact:true});
+      const refreshed = r=>r.url().includes('/api/report2/shoufacun?') && r.url().includes('csv_export=1');
+      const [file,ok] = await Promise.all([reports.waitForEvent('download'),reports.waitForResponse(refreshed),csv.click()]);
+      assert.equal(ok.status(),200);
+      assert.ok(fs.readFileSync(await file.path(),'utf8').includes('RM-001'));
+      await api(`users/${reader.id}/perms`,{perms:{export:false}},'PUT');
+      const unexpected = [];
+      reports.on('download',d=>unexpected.push(d.suggestedFilename()));
+      const [denied] = await Promise.all([reports.waitForResponse(refreshed),csv.click()]);
+      assert.equal(denied.status(),403);
+      await report.getByText(/没有导出权限/).first().waitFor();
+      assert.equal(errors.pop(),'/api/report2/shoufacun 403');
+      assert.deepEqual(unexpected,[]);
+      await reports.close();
+      console.log('Verified filtered inventory downloads and live CSV revocation');
     }
   } finally {
     if (browser) await browser.close();

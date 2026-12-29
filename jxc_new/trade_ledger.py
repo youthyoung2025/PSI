@@ -34,6 +34,71 @@ def voucher_lines(c, period, *, sale):
                    name if label == main else label, r['num'], r['mdate'])
 
 
+def _verify_return_postings(c, period, table, prefix):
+    """按原始入出库记录核对跟踪单，不读取可能已被后续业务改变的批次余额。"""
+    if table == 'sale':
+        kind, direction = '采购退货', -1
+        # 出库单价是按实发成本倒算的，不能反乘单价，避免把分摊尾差判成错误。
+        cost_ok = 'i.cost=jxc_div(i.cost_amount,NULLIF(i.qty,0))'
+    else:
+        kind, direction = '销售退货', 1
+        cost_ok = """EXISTS (SELECT 1 FROM inv_batches b WHERE b.billnum=d.num AND b.batchno=i.batchno
+                    AND b.pid=i.pid AND b.wid=d.wid AND b.qty_in=i.qty AND b.price>=0
+                    AND i.cost_amount=jxc_mul(b.qty_in,b.price))"""
+    # 同一商品可以有多行完全相同的明细，逐组抵消行数才能发现缺失的零价行。
+    bad = c.execute(f"""WITH docs AS (
+            SELECT o.num,o.wid,o.mdate FROM {table}_orders o
+            JOIN inventory_reversals r ON r.billnum=o.num
+            WHERE o.num LIKE ? AND substr(o.mdate,1,7)=?
+        ), postings AS (
+            SELECT d.num,d.wid,d.mdate,i.pid,i.qty,i.price,? AS btype,? AS direction,1 AS delta,
+                   CASE WHEN i.qty>0 AND i.price>=0 AND i.total=jxc_mul(i.qty,i.price)
+                             AND i.cost_amount>=0 AND {cost_ok} THEN 1 ELSE 0 END AS valid
+              FROM docs d JOIN {table}_items i ON i.num=d.num
+            UNION ALL
+            SELECT m.billnum,m.wid,m.mdate,m.pid,m.qty,m.price,m.btype,m.direction,-1,1
+              FROM docs d JOIN stock_moves m ON m.billnum=d.num
+        ) SELECT num FROM postings GROUP BY num,wid,mdate,pid,qty,price,btype,direction
+          HAVING SUM(delta)<>0 OR MIN(valid)=0 ORDER BY num LIMIT 1""",
+                    (prefix, period, kind, direction)).fetchone()
+    if bad:
+        raise HTTPException(409, f'退货单 {bad[0]} 与库存流水、成本或结算明细不符，请核对原单')
+
+
+def return_voucher_lines(c, period):
+    """退货结算额与库存成本分别入账；沿用原单成本，不按月末成本重算。"""
+    for table, prefix in (('sale', 'CT%'), ('purchase', 'XT%')):
+        _verify_return_postings(c, period, table, prefix)
+        sql = f"""SELECT o.num,o.mdate,o.total,r.billnum AS tracked,COUNT(i.id) AS lines,
+                         COUNT(i.cost_amount) AS priced,COUNT(i.total) AS settled,MIN(i.cost_amount) AS lowest,
+                         jxc_sum(i.cost_amount) AS cost,jxc_sum(i.total) AS settlement
+                    FROM {table}_orders o LEFT JOIN {table}_items i ON i.num=o.num
+                    LEFT JOIN inventory_reversals r ON r.billnum=o.num
+                   WHERE o.num LIKE ? AND substr(o.mdate,1,7)=?
+                   GROUP BY o.num,o.mdate,o.total,r.billnum ORDER BY o.num"""
+        for row in c.execute(sql, (prefix, period)):
+            num, day, total = row['num'], row['mdate'], row['total']
+            if total is None or total < 0:
+                raise HTTPException(409, f'退货单 {num} 结算金额异常，请核对原单')
+            if not row['tracked'] and not row['priced']:
+                # 旧单无回冲快照且整单无历史成本，不能用今天的库存估值补算。
+                cost = total if table == 'sale' else 0
+            elif (not row['lines'] or row['lines'] != row['priced'] or row['lowest'] < 0
+                  or row['settled'] != row['lines'] or row['settlement'] != total):
+                raise HTTPException(409, f'退货单 {num} 成本或结算明细异常，请核对原单')
+            else:
+                cost = row['cost']
+            if table == 'purchase':
+                yield ('销售退货 ' + num, '主营业务收入', '应收账款', total, '销售退货', num, day)
+                yield ('退回销售成本 ' + num, '库存商品', '主营业务成本', cost, '退货成本', num, day)
+                continue
+            yield ('采购退货 ' + num, '应付账款', '库存商品', min(total, cost), '采购退货', num, day)
+            difference = money_sum(total, -cost)
+            if difference:
+                debit, credit = ('应付账款', '采购退货价差') if difference > 0 else ('采购退货价差', '库存商品')
+                yield ('采购退货价差 ' + num, debit, credit, abs(difference), '采购退货价差', num, day)
+
+
 def entries(c, kind, partner=''):
     if kind == 'supplier':
         view, account, payment, normal, returned = 'trade_purchases', 'suppliers', '付款单', '采购入库', '采购退货'

@@ -25,6 +25,66 @@ def body(receiver, dept='3'):
                 items=[dict(pid=1, qty=1)])
 
 
+@pytest.mark.parametrize('kind', ['out', 'in'])
+def test_production_maker_may_be_disabled_but_not_reassigned(app, kind):
+    client, server = app
+    uid, web, phone = account(client, server, 'maker')
+    path = f'/api/users/{uid}'
+    num = client.post(f'/api/production/{kind}_batch', headers=phone, json=body('recipient')).json()['num']
+    doc = '/api/production/' + num
+    if kind == 'in':
+        client.post(doc + '/audit', json=dict(status='已审核')).raise_for_status()
+    before = client.get(doc).json()
+    assert client.put(path, json=dict(username='renamed')).status_code == 409
+    assert client.delete(path).status_code == 409
+    client.put(path, json=dict(username='maker', realname='Former maker', stop=1)).raise_for_status()
+    assert client.get(doc, headers=web).status_code == 401
+    assert client.get('/api/mobile/workspace', headers=phone).status_code == 401
+    assert client.get(doc).json() == before
+
+
+@pytest.mark.parametrize('action', ['add', 'rename'])
+def test_orphaned_production_maker_cannot_be_claimed(app, action):
+    client, server = app
+    uid, web, phone = account(client, server, 'new-maker')
+    num = client.post('/api/production/out_batch', json=body('recipient')).json()['num']
+    with closing(server.db()) as c:
+        c.execute('UPDATE productions SET operator=? WHERE num=?', ('former', num))
+        c.commit()
+    if action == 'add':
+        response = client.post('/api/users', json=dict(username='former', password='test-pass-123'))
+    else:
+        response = client.put(f'/api/users/{uid}', json=dict(username='former'))
+    assert response.status_code == 409
+    assert not any(r['username'] == 'former' for r in client.get('/api/users').json())
+    assert client.get('/api/production/' + num, headers=web).status_code == 404
+    assert client.get('/api/mobile/document/prod_out/' + num, headers=phone).status_code == 404
+    assert client.get('/api/report2/production_out', headers=web).json()['rows'] == []
+
+
+@pytest.mark.parametrize('kind', ['out', 'in'])
+def test_production_maker_rechecked_before_saving(app, kind):
+    client, server = app
+    uid, _, _ = account(client, server, 'former')
+    identity = server._web_account('former')
+    # 请求通过登录校验后、开始建单事务前，同名账号已经换人。
+    client.delete(f'/api/users/{uid}').raise_for_status()
+    new_id, _, _ = account(client, server, 'former')
+    assert new_id != uid
+    previous = server._ctx_user.set(identity)
+    try:
+        create = server.production_out_batch if kind == 'out' else server.production_in_batch
+        with pytest.raises(HTTPException) as error:
+            create(dict(body('recipient'), request_id='late-request'))
+        assert error.value.status_code == 403
+    finally:
+        server._ctx_user.reset(previous)
+    with closing(server.db()) as c:
+        for table in ('productions', 'issue_requests', 'stock_moves'):
+            assert not c.execute('SELECT 1 FROM ' + table).fetchone()
+        assert c.execute('SELECT qty FROM stock WHERE pid=1').fetchone()[0] == 10
+
+
 def test_production_batches_follow_document_visibility(app):
     client, server = app
     uid, peer, _ = account(client, server, 'batchviewer')

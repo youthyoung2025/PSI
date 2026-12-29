@@ -22,6 +22,16 @@ const REP2_LIST = {
   r2_jingying: ['jingying', '经营分析'],
   r2_matplan: ['matplan', '材料领用计划报表']
 };
+function reportSourceAllowed(page, perms) {
+  const name = page.slice(3);
+  const query = {
+    sale_quote:'q_xs_quote', sale_order:'q_xs_order', sale_out:'q_xs_out',
+    purchase_order:'q_cg_order', purchase_in:'q_cg_in', production_in:'q_prod_in', production_out:'q_prod_out',
+    misc_in:'q_qt_in', misc_out:'q_qt_out', wailiao:'q_ww_ling', watui:'q_ww_tui', wairu:'q_ww_in', matplan:'q_plan'
+  }[name];
+  const module = name.startsWith('sale_') ? 'sale' : name.startsWith('purchase_') ? 'purchase' : 'stock';
+  return name==='jingying' || (perms[module]!==false && (!query || perms['menu:'+query]!==false));
+}
 async function rep2Page(kind, bar, grid) {
   const info = REP2_LIST[kind];
   const apiKind = info[0];

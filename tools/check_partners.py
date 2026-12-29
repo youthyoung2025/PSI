@@ -68,7 +68,7 @@ def main():
         with snapshot(args.sqlite, args.pg) as conn:
             findings = inspect(conn, args.pg)
     except Exception as error:
-        message = str(error) if isinstance(error, CheckError) else '无法读取往来资料，请检查连接、只读权限和 v32 表结构。'
+        message = str(error) if isinstance(error, CheckError) else '无法读取往来资料，请检查连接、只读权限和 v32 或更高版本的表结构。'
         if args.json:
             print(json.dumps({'error': message}, ensure_ascii=False))
         else:

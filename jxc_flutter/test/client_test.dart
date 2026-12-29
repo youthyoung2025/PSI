@@ -163,6 +163,52 @@ void main() {
     );
     expect(calls, 1);
   });
+  for (final kind in ['purchase', 'sale']) {
+    test('$kind 保存断线后只查自己的回执，不重发，不接受错号或未查到', () async {
+      final ids = <String>[];
+      final calls = <String>[];
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          calls.add(req.method);
+          if (req.method == 'POST') {
+            expect(req.url.path, '/api/$kind');
+            final id = jsonDecode(req.body)['request_id'] as String;
+            expect(id, matches(RegExp(r'^[A-Za-z0-9_-]{22}$')));
+            ids.add(id);
+            return http.Response('bad gateway', 502);
+          }
+          expect(req.url.path, '/api/trade-receipt/$kind');
+          expect(req.url.queryParameters['request_id'], ids.last);
+          if (ids.length == 3) return http.Response('{}', 404);
+          return http.Response(
+            jsonEncode({
+              'request_id': ids.length == 1 ? ids.last : 'other',
+              'num': 'saved',
+              'replayed': true,
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      api.user = {
+        'rights': {
+          kind: {'read': true, 'write': true},
+        },
+      };
+      expect((await api.post(kind, {}))['num'], 'saved');
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          api.post(kind, {}),
+          throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+        );
+      }
+      expect(ids.toSet(), hasLength(3));
+      expect(calls, ['POST', 'GET', 'POST', 'GET', 'POST', 'GET']);
+    });
+  }
   test('报表模块停用时限制四个报表查询，保留单独授予的开单权限', () async {
     for (final admin in [0, 1]) {
       final api = ServerApi(
@@ -274,7 +320,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.1'), findsOneWidget);
+    expect(find.text('0.3.2'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');

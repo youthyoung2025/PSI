@@ -142,7 +142,13 @@ class _EditorState extends State<Editor> {
       final num = first([result['num'], result['billnum']]);
       flash(
         context,
-        join([result['replayed'] == true ? '沿用已保存的领料单' : '已保存', num]),
+        join([
+          if (result['replayed'] == true)
+            d.key == 'prod_out' ? '沿用已保存的领料单' : '已核实原单'
+          else
+            '已保存',
+          num,
+        ]),
       );
       if (api.can(d.key) && num.isNotEmpty) {
         // Keep this route alive until any follow-up audit has finished.

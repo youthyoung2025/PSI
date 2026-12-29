@@ -136,8 +136,8 @@ const entryForms = (() => {
       ${!rule || rule.create ? button(prefix+'_reset','重置','Refresh') : ''}
       ${canQuery ? button(prefix+'_query','单据查询','Search') : ''}
       <div class="entry-commit">
-        ${audit && (!rule || rule.audit) ? button(prefix+'_audit','审核','CircleCheck') : ''}
-        ${audit && (!rule || rule.reverse) ? button(prefix+'_unaudit','反审','RefreshLeft') : ''}
+        ${audit && canQuery && (!rule || rule.audit) ? button(prefix+'_audit','审核','CircleCheck') : ''}
+        ${audit && canQuery && (!rule || rule.reverse) ? button(prefix+'_unaudit','反审','RefreshLeft') : ''}
         ${button(saveId,options.saveLabel || '保存','Check',true)}
       </div>
       </div>`;
@@ -188,7 +188,8 @@ const entryForms = (() => {
       num = number;
       state = status;
       if (!keepChanges) dirty = false;
-      if (rule || allowed) actions = allowed || [];
+      if (!canQuery && number) actions = [];
+      else if (rule || allowed) actions = allowed || [];
       else if (!audit) actions = options.editable ? ['edit'] : [];
       else actions = status==='待审核' ? ['edit','audit'] : status==='已审核' ? ['reverse'] : [];
       if (options.createOnly) actions = actions.filter(a=>a!=='edit');
@@ -279,7 +280,7 @@ const entryForms = (() => {
     let selected, busy = false;
     function select(row) {
       selected = row;
-      remove.disabled = busy || !row || (['/api/income_expense/','/api/fundbill/'].includes(path) && row.audit!=='待审核');
+      remove.disabled = busy || !row || (['/api/income_expense/','/api/fundbill/','/api/miscq/'].includes(path) && row.audit!=='待审核');
       if (approve) approve.disabled = busy || !row || (row.audit || '待审核')!=='待审核';
       if (reverse) reverse.disabled = busy || row?.audit!=='已审核';
     }

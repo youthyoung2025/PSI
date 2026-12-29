@@ -344,7 +344,7 @@ const app = createApp({
           body.revision=f.revision
           for(const item of body.items)if(item.memo===f.items[0].memo || !item.memo)item.memo=f.memo
         }
-        else if(d.key==='prod_out')body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
+        else if(d.key==='prod_out' || d.type==='bill')body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
         const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
           this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
@@ -373,6 +373,20 @@ const app = createApp({
       }[action]
       this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
     },
+    async createBill(d,body){
+      try{
+        const result=await this.api(d.path,'POST',body)
+        if(result?.num)return result
+        this.uncertain=true
+        throw new Error('保存结果待核对，请先查询原单。')
+      }catch(e){
+        if(!this.uncertain || !this.can(d.key))throw e
+        const receipt=await this.api(`trade-receipt/${d.key}?request_id=${body.request_id}`).catch(()=>null)
+        if(receipt?.request_id!==body.request_id || !receipt.num || !receipt.replayed)throw e
+        this.uncertain=false
+        return receipt
+      }
+    },
     async submit(){
       if(this.busy || !this.modal || this.uncertain)return
       const m=this.modal, d=this.d, a=m.action, id=encodeURIComponent(this.head.num)
@@ -387,8 +401,8 @@ const app = createApp({
             this.load()
             return
           }
-          result=await this.api(d.path,'POST',m.body)
-          message=result.replayed?'沿用已保存的领料单':'已保存'
+          result=d.type==='bill'?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
+          message=result.replayed?(d.type==='bill'?'已核实原单':'沿用已保存的领料单'):'已保存'
         }else if(a==='delete'){
           result=await this.api(`mobile/document/${d.key}/${id}`,'DELETE')
           if(result?.ok!==1)throw new Error('删除结果未确认，请刷新单据')

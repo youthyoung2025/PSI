@@ -7,7 +7,7 @@
 """
 import os, json, gzip, datetime, time, subprocess, shutil, re
 import secrets, sqlite3, stat, tempfile, threading, zlib
-from contextlib import closing, contextmanager
+from contextlib import closing
 from pathlib import Path
 
 BACKUP_DIR = (os.environ.get('BACKUP_DIR') or
@@ -17,53 +17,35 @@ BACKUP_DIR = (os.environ.get('BACKUP_DIR') or
 EXPORT_DIR = os.environ.get('EXPORT_DIR', os.path.join(BACKUP_DIR, 'exports'))
 
 
-@contextmanager
-def _sys_token():
-    import server
-    import secrets
-    tok = 'sysjob-' + secrets.token_urlsafe(32)
-    with closing(server.db()) as conn:
-        manager = conn.execute('SELECT username FROM users WHERE is_admin=1 AND stop=0 ORDER BY id LIMIT 1').fetchone()
-    if not manager:
-        raise RuntimeError('没有可用的管理员账号，无法执行后台任务')
-    server._token_put(tok, manager['username'], '系统任务', 1, {})
-    try:
-        yield tok
-    finally:
-        server._token_del(tok)
-
-
 def _collect(kind, params):
     """返回 (title, cols, rows)"""
     import server
-    d1 = params.get('d1', '') if params else ''
-    d2 = params.get('d2', '') if params else ''
-    if kind in server._SCOPED_EXPORTS:
-        if not params.get('requested_by'):
-            raise ValueError('缺少导出账号，请重新导出')
-        user = server._web_account(params['requested_by'])
-        if params.get('scope', params.get('production_scope')) != server._export_scope(user, kind, params.get('ftype', 'supplier')):
-            raise ValueError('报表权限已变更，请重新导出')
-        previous = server._ctx_user.set(user)
-        try:
-            return _collect_rows(server, kind, params, d1, d2, '')
-        finally:
-            server._ctx_user.reset(previous)
-    with _sys_token() as tok:
-        return _collect_rows(server, kind, params, d1, d2, tok)
+    if not params.get('requested_by') or not params.get('user_id'):
+        raise ValueError('缺少导出账号，请重新导出')
+    user = server._web_account(params['requested_by'])
+    if (user['id'] != params['user_id'] or
+            params.get('scope') != server._export_scope(user, kind, params.get('ftype', 'supplier'))):
+        raise ValueError('报表权限已变更，请重新导出')
+    previous = server._ctx_user.set(user)
+    web = server._ctx_web_user.set(None)
+    try:
+        return _collect_rows(server, kind, params, params.get('d1', ''), params.get('d2', ''))
+    finally:
+        server._ctx_web_user.reset(web)
+        server._ctx_user.reset(previous)
 
 
-def _collect_rows(server, kind, params, d1, d2, tok):
+def _collect_rows(server, kind, params, d1, d2):
     if kind.startswith('report2:'):
         rtype = kind.split(':', 1)[1]
-        d = server.report2(rtype, token=tok, d1=d1, d2=d2)
+        d = server.report2(rtype, d1=d1, d2=d2)
         return d['title'], d['cols'], d['rows']
     if kind == 'finance_summary':
-        rows = server.finance_summary2(kind=params.get('ftype', 'supplier'), token=tok, d1=d1, d2=d2)
+        rows = server.finance_summary2(kind=params.get('ftype', 'supplier'), d1=d1, d2=d2)
         cols = list(rows[0].keys()) if rows else []
         return '往来汇总', cols, rows
     if kind == 'customers_credit':
-        rows = server.customers_credit(token=tok)
+        rows = server.customers_credit()
         return '客户信用看板', list(rows[0].keys()) if rows else [], rows
     raise ValueError('未知导出类型: ' + kind)
 
@@ -72,10 +54,12 @@ def export_excel(kind, params=None):
     """生成 xlsx 到 EXPORT_DIR, 返回文件路径(结果)"""
     try:
         from rq import get_current_job
-        _job = get_current_job()
-        job_id = _job.id if _job else ('sync' + str(time.time_ns()))
-    except Exception:
-        job_id = 'sync' + str(time.time_ns())
+    except ImportError:
+        job = None
+    else:
+        job = get_current_job()
+    # 交给本人下载路径前，并发请求可能读到相同的系统时间，不能用时间戳共用文件。
+    job_id = job.id if job else 'sync-' + secrets.token_hex(16)
     import fast_sheet
     import native_core
     title, cols, rows = _collect(kind, params or {})
@@ -93,10 +77,16 @@ def export_excel(kind, params=None):
                 keys = ()
         if keys and len(keys) == len(cols):
             body = fast_sheet.xlsx(lib, rows, cols, title=sheet_name, columns=keys)
-    if body is not None:
-        Path(fn).write_bytes(body)
-    else:
-        _save_excel(fn, sheet_name, cols, rows)
+    fd, tmp = tempfile.mkstemp(prefix='.export-', suffix='.part', dir=EXPORT_DIR)
+    os.close(fd)
+    try:
+        if body is not None:
+            Path(tmp).write_bytes(body)
+        else:
+            _save_excel(tmp, sheet_name, cols, rows)
+        os.replace(tmp, fn)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
     return {'file': fn, 'rows': len(rows), 'title': title}
 
 
@@ -118,13 +108,11 @@ def _save_excel(fn, sheet_name, cols, rows):
     wb.save(fn)
 
 
-def month_close_job(period, requested_by):
+def month_close_job(period, requested_by, user_id=None, revision=None):
     import server
-    previous = server._ctx_user.set(server._web_account(requested_by))
-    try:
-        return server.month_close(period)
-    finally:
-        server._ctx_user.reset(previous)
+    if not user_id or revision is None:
+        raise ValueError('旧月结任务缺少账号或期间版本，请重新提交')
+    return server._close_period(period, queued=(requested_by, user_id, revision))
 
 
 def snapshot_db(prefix='snap'):

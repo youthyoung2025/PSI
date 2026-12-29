@@ -42,7 +42,7 @@ def order(tag, i):
     elif tag.startswith('buy'):
         lines = [item(2, 0.1234567891, 1.0050000001 if i % 2 else 2.6750000001, marker)]
     elif tag == 'invalid_buy':
-        # 第一行已能写入限量库存，第二行商品不存在。泄漏会改变限量抢购结果。
+        # 第二行商品不存在，整单应在商品校验时拒绝，第一行不得增加限量库存。
         lines = [item(3, 1, 99, marker), item(COUNT + 1, 1, 1)]
     elif tag == 'limited':
         lines = [item(3, 0.1, 8.200000001, 'limited')]
@@ -52,7 +52,7 @@ def order(tag, i):
         # 实物指定后到批，成本仍需先消耗早到层。无效单先预留有效批，第二批失败。
         lines = [item(1, 0.2, 10.1500000005, 'late'),
                  item(2, 0.1, 2.6750000009, 'missing' if tag == 'invalid_sale' else '')]
-    body = dict(mdate=DAY, wid=1, custom_num=marker, items=lines, paid=0.1000000001)
+    body = dict(mdate=DAY, wid=1, custom_num=marker, request_id='test-' + marker, items=lines, paid=0.1000000001)
     if tag.startswith('buy') or tag in ('seed', 'invalid_buy'):
         return 'purchase', dict(body, supplier=SUPPLIER)
     return 'sale', dict(body, customer=CUSTOMER)
@@ -95,7 +95,7 @@ def mixed_wave(pool, clients, db, receipts):
         return response.status_code, data, elapsed
 
     results = list(pool.map(send, range(USERS)))
-    errors = {'invalid_buy': '采购商品', 'invalid_sale': '指定批号', 'precision': '10', 'limited': '库存不足'}
+    errors = {'invalid_buy': '商品不存在', 'invalid_sale': '指定批号', 'precision': '小数最多支持 10 位', 'limited': '库存不足'}
     snapshots, counts = [], Counter()
     for i, (status, data, _) in enumerate(results):
         tag = tags[i]
@@ -136,6 +136,7 @@ def replay(db, receipts, snapshots):
         is_sale = kind == 'sale'
         marker, operator = body['custom_num'], f'qa{user:03}'
         paid = money(body['paid'])
+        rows['trade_requests'].append((operator, kind, body['request_id'], num))
         rows[kind + '_orders'].append((num, marker, operator, total, paid, 1, CUSTOMER if is_sale else SUPPLIER))
         if is_sale:
             sales += total
@@ -188,6 +189,7 @@ def replay(db, receipts, snapshots):
 
 
 SQL = {
+    'trade_requests': 'u.username,r.kind,r.request_id,r.billnum FROM trade_requests r LEFT JOIN users u ON u.id=r.user_id',
     'sale_orders': 'num,custom_num,operator,total,paid,wid,customer FROM sale_orders',
     'purchase_orders': 'num,custom_num,operator,total,paid,wid,supplier FROM purchase_orders',
     'sale_items': 'num,pid,qty,price,total,batchno,cost_amount,cost FROM sale_items',

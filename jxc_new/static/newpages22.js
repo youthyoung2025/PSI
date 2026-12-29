@@ -33,7 +33,7 @@ async function miscqPage(bname, bar, grid) {
     ' <button class="btn gray" data-act="close">关闭</button>';
   // 事件绑定(避免内联引号转义问题)
   bar.querySelector('[data-act="add"]').onclick = function(){ nav(cfg.addPage); };
-  bar.querySelector('[data-act="exp"]').onclick = function(){ doExport('miscq', cfg.title + '.xlsx'); };
+  financeExport(bar,'miscq',()=>({btype:bname, ...filters()}),cfg.title);
 
   let filterHtml = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">';
   if (cfg.masterFilter === 'transfer') {
@@ -59,8 +59,9 @@ async function miscqPage(bname, bar, grid) {
     if (!MQ_CUR) { alert('请先点击选择一张单据'); return; }
     if (!confirm('确定删除单据 ' + MQ_CUR.num + ' ? 库存将自动回冲')) return;
     const num = MQ_CUR.num;
-    api('/api/miscq/' + num, 'DELETE').then(function(){
-      entryForms.documentChanged('/api/miscq/',num,'delete');
+    const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
+    api(path + num, 'DELETE').then(function(){
+      entryForms.documentChanged(path,num,'delete');
       MQ_CUR=null; loadMQ(); $('mq_detail').innerHTML=''; status('已删除');
     }).catch(function(e){ alert(e.message); });
   };
@@ -74,11 +75,13 @@ async function miscqPage(bname, bar, grid) {
   }
   await loadMQ();
 
+  function filters() {
+    const fields = {d1:$('mq_d1').value, d2:$('mq_d2').value, audit:$('mq_audit').value};
+    if (cfg.masterFilter === 'transfer') return {...fields, wfrom:$('mq_wf').value, wto:$('mq_wt').value};
+    return {...fields, wid:$('mq_w').value};
+  }
   async function loadMQ() {
-    let qs = '?bname=' + encodeURIComponent(bname) + '&d1=' + ($('mq_d1').value||'') + '&d2=' + ($('mq_d2').value||'') + '&audit=' + encodeURIComponent($('mq_audit').value||'');
-    if (cfg.masterFilter === 'transfer') qs += '&wfrom=' + $('mq_wf').value + '&wto=' + $('mq_wt').value;
-    else qs += '&wid=' + $('mq_w').value;
-    const rows = await api('/api/miscq' + qs);
+    const rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()}));
     if (!$('mq_master')) return;
     MQ_CUR = rows.find(r=>r.num===MQ_CUR?.num) || null;
     controls.select(MQ_CUR);

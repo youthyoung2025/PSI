@@ -6,6 +6,14 @@ from amounts import check, money_sum
 from transfer_cost import valuation_sql
 
 
+def _quantity_sum(c, condition='', value='qty'):
+    # PostgreSQL 沿用 jxc_acc 的十进制转换和最终截断，避免每行调用自定义累加函数。
+    if c._is_pg:
+        where = f' FILTER (WHERE {condition})' if condition else ''
+        return f'jxc_finish(SUM(({value})::text::numeric){where})'
+    return f'jxc_sum(CASE WHEN {condition} THEN {value} END)' if condition else f'jxc_sum({value})'
+
+
 def period(c, start='', end=''):
     """从现存量扣除截止日后的净变动。无流水的导入库存视作期初余额。"""
     if start and end and start > end:
@@ -21,14 +29,16 @@ def period(c, start='', end=''):
         future = 'CASE WHEN substr(mdate,1,10)>? THEN 1 ELSE 0 END'
     else:
         future = '0'
+    # 刚导入时商品行数可能被严重低估，避免 PG 逐商品重算两组汇总。PG 12 之前默认物化。
+    materialized = 'MATERIALIZED ' if c._is_pg and c._raw.server_version >= 120000 else ''
     sql = f"""WITH changes AS (
               SELECT pid, direction, qty, {future} AS later FROM stock_moves {where}
-           ), flows AS (
-              SELECT pid, jxc_sum(CASE WHEN later=0 AND direction>0 THEN qty END) AS inbound,
-                     jxc_sum(CASE WHEN later=0 AND direction<0 THEN qty END) AS outbound,
-                     jxc_sum(CASE WHEN later=1 THEN jxc_mul(qty,direction) END) AS future_qty
+           ), flows AS {materialized}(
+              SELECT pid, {_quantity_sum(c, 'later=0 AND direction>0')} AS inbound,
+                     {_quantity_sum(c, 'later=0 AND direction<0')} AS outbound,
+                     {_quantity_sum(c, 'later=1', 'jxc_mul(qty,direction)')} AS future_qty
               FROM changes GROUP BY pid
-           ), balances AS (SELECT pid, jxc_sum(qty) AS qty FROM stock GROUP BY pid)
+           ), balances AS {materialized}(SELECT pid, {_quantity_sum(c)} AS qty FROM stock GROUP BY pid)
            SELECT p.code,p.name,p.unit,COALESCE(f.inbound,0) AS inq,COALESCE(f.outbound,0) AS outq,
                   jxc_sub(COALESCE(b.qty,0),COALESCE(f.future_qty,0)) AS ending
            FROM products p LEFT JOIN flows f ON p.id=f.pid LEFT JOIN balances b ON b.pid=p.id
@@ -54,8 +64,8 @@ def inout(c, start='', end=''):
         args.append(end)
     where = 'WHERE ' + ' AND '.join(conditions) if conditions else ''
     return [dict(r) for r in c.execute(f"""WITH movements AS (
-        SELECT pid, jxc_sum(CASE WHEN direction>0 THEN qty END) AS in_qty,
-                    jxc_sum(CASE WHEN direction<0 THEN qty END) AS out_qty
+        SELECT pid, {_quantity_sum(c, 'direction>0')} AS in_qty,
+                    {_quantity_sum(c, 'direction<0')} AS out_qty
         FROM stock_moves {where} GROUP BY pid)
         SELECT p.code,p.name,p.unit,COALESCE(m.in_qty,0) AS in_qty,COALESCE(m.out_qty,0) AS out_qty
         FROM movements m JOIN products p ON p.id=m.pid ORDER BY p.code""", args)]

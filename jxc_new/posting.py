@@ -2,6 +2,8 @@
 from contextlib import closing
 import ctypes as ct
 from functools import lru_cache
+import hashlib
+import json
 import native_core
 from dataclasses import dataclass
 import os
@@ -60,6 +62,7 @@ class PostingService:
     lock: object
     pg: bool
     writer: Writer | None
+    trade_maker: Callable
     new_number: Callable
     reserve_number: Callable
     open_periods: Callable
@@ -80,11 +83,29 @@ class PostingService:
     def add(self, req, user, prefix, insert):
         if not req.items:
             raise HTTPException(400, '明细为空')
+        kind = 'sale' if prefix == 'XS' else 'purchase'
+        if req.request_id:
+            # 自动带价会修改明细，摘要取开单前的规范化请求，不按内容合并独立交易。
+            payload = json.dumps(req.model_dump(exclude={'request_id'}), sort_keys=True, allow_nan=False)
+            digest = hashlib.sha256(payload.encode()).hexdigest()
+            key = (user['id'], kind, req.request_id)
         reserved = self.new_number(prefix) if self.pg else None
 
         def post(c):
+            actor = user
+            if req.request_id:
+                actor = self.trade_maker(c, user, req.mdate)
+                partners.check_document(actor, kind)
+                claim = c.execute('INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,?,?,?) '
+                                  'ON CONFLICT(user_id,kind,request_id) DO NOTHING', (*key, digest))
+                if not claim.rowcount:
+                    return self.receipt(c, actor, kind, req.request_id, digest)
             num = reserved or self.reserve_number(c, prefix)
-            return {'num': num, 'total': insert(c, req, user, num)}
+            total = insert(c, req, actor, num)
+            if req.request_id:
+                c.execute('UPDATE trade_requests SET billnum=? WHERE user_id=? AND kind=? AND request_id=?',
+                          (num, *key))
+            return {'num': num, 'total': total}
 
         if self.writer:
             return self.writer.write(self.connect, self.lock, post)
@@ -92,6 +113,27 @@ class PostingService:
             result = post(c)
             c.commit()
             return result
+
+    @staticmethod
+    def receipt(c, user, kind, request_id, digest=None):
+        # 只查本人的回执。查不到可能仍在提交，不能据此断定开单失败。
+        partners.check_document(user, kind, read=True)
+        table, party = ('sale_orders', 'customer') if kind == 'sale' else ('purchase_orders', 'supplier')
+        row = c.execute(f'SELECT r.payload_hash,b.num,b.total,b.audit,b.paid,b.{party} AS party FROM trade_requests r '
+                        f'LEFT JOIN {table} b ON b.num=r.billnum AND b.operator=? '
+                        'WHERE r.user_id=? AND r.kind=? AND r.request_id=?',
+                        (user['username'], user['id'], kind, request_id)).fetchone()
+        if not row:
+            raise HTTPException(404, '暂未查到开单回执，请核对原单')
+        if not row['num']:
+            raise HTTPException(409, '原单已变更或已删除，请核对原单，不能重复开单')
+        if kind == 'sale':
+            partners.check_contact(c, user, row['party'])
+        if row['paid']:
+            funds.require(user, '收款单' if kind == 'sale' else '付款单', 'write')
+        if digest is not None and row['payload_hash'] != digest:
+            raise HTTPException(409, '该请求已保存且内容不同，请先核对原单')
+        return {'num': row['num'], 'total': row['total'], 'audit': row['audit'] or '待审核', 'replayed': True}
 
     def prepare(self, c, req, user, *, sale, auto_price=True):
         if not req.items:

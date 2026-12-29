@@ -145,7 +145,7 @@ async function loadCpList() {
 
 /* ---- 材料领用计划 ---- */
 async function materialPlanField(id, receipt) {
-  const rows = await api('/api/matplan');
+  const rows = await api('/api/matplan/options');
   const opts = rows.map(p => `<option value="${esc(p.num)}">${esc([p.num,p.pname,p.warehouse,p.status].filter(Boolean).join(' · '))}</option>`);
   return `<label>材料领用计划</label><select id="${id}"><option value="">${receipt ? '有 BOM 的成品必选' : '未关联计划'}</option>${opts.join('')}</select>`;
 }
@@ -176,6 +176,11 @@ async function matplanPage(bar, grid) {
   loadMplList();
 }
 async function loadMplList() {
+  if (!navGuard('q_plan',true)) {
+    $('mpl_list')?.previousElementSibling?.remove();
+    $('mpl_list')?.remove();
+    return;
+  }
   const rows = await api('/api/matplan');
   const issue = (await apiGet('/api/production_permissions')).prod_out;
   const el = $('mpl_list');

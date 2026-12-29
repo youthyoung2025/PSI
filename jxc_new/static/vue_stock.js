@@ -49,6 +49,10 @@ function jxcPagedList(source) {
   };
 }
 
+function jxcCsvRows(path) {
+  return api(path + (path.includes('?') ? '&' : '?') + 'csv_export=1');
+}
+
 // Keep the CSV in bounded chunks instead of retaining both an array of all lines and one huge string.
 function jxcListCsv(title, head, rows, fields, read = (row,k) => row[k]) {
   const parts = ['\ufeff', head.join(',')];
@@ -75,7 +79,7 @@ const __VUE_STOCK_TPL = `
       <el-button :icon="icons.Money" :disabled="!cur" @click="openAdj('cost')">调整成本价</el-button>
       <el-button :icon="icons.Location" :disabled="!cur" @click="openAdj('pos')">调整库位</el-button>
       <el-button type="warning" plain :icon="icons.Warning" @click="showWarn">库存预警</el-button>
-      <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -158,7 +162,7 @@ function mountStockVue(bar, grid) {
     mixins: [jxcPagedList('rows')],
     template: __VUE_STOCK_TPL,
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), allRows: [], cats: [], whs: [], cat: '', wid: 0, kw: '', hide0: true, loading: false, cur: null,
-      dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnPage: 1, warnRows: [] }; },
+      canExport:navGuard('export_all',true), dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnPage: 1, warnRows: [] }; },
     watch: {
       cat() { this.pageNo = 1; },
       wid() { this.pageNo = 1; },
@@ -176,14 +180,16 @@ function mountStockVue(bar, grid) {
       adjTitle() { return this.adjKind === 'qty' ? '调整库存' : this.adjKind === 'cost' ? '调整成本价' : '调整库位'; }
     },
     methods: {
-      async load() {
+      async load(mode) {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
         try {
-          let rows = await api('/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0));
+          const path = '/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0);
+          const rows = await (mode==='csv' ? jxcCsvRows(path) : api(path));
           if (id !== request) return;
           this.allRows = Vue.markRaw(rows);
+          return true;
         } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
         finally { if (id === request) this.loading = false; }
       },
@@ -205,7 +211,8 @@ function mountStockVue(bar, grid) {
         } catch(e) { ElementPlus.ElMessage.error('失败: ' + e.message); }
       },
       showWarn() { this.warnPage = 1; this.warnRows = Vue.markRaw(this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty)); this.warnDlg = true; },
-      exportCsv() {
+      async exportCsv() {
+        if (!this.canExport || this.loading || !await this.load('csv')) return;
         const cols=['warehouse','code','name','unit','spec','color','brand','sort','price_in','qty','cost','amount','lowqty','maxqty'];
         const head=['仓库','商品编号','商品名称','单位','规格','颜色','品牌','类别','预设进价','库存数量','成本价','库存金额','库存下限','库存上限'];
         jxcListCsv('产品库存',head,this.orderedRows,cols);

@@ -7,7 +7,7 @@ const __VUE_REP_TPL = `
     <h2>{{title}}</h2><span class="list-count">共 {{rows.length}} 行</span>
     <div class="list-tools">
       <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
-      <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -38,7 +38,7 @@ function mountReportVue(kind, bar, grid) {
   const app = Vue.createApp({
     mixins: [jxcPagedList('rows')],
     template: __VUE_REP_TPL,
-    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), kind, apiKind, title, rows: [], cols: [], loading: false, d1: today.slice(0,8)+'01', d2: today }; },
+    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), kind, apiKind, title, canExport:navGuard('export_all',true), rows: [], cols: [], loading: false, d1: today.slice(0,8)+'01', d2: today }; },
     computed: {
       fullSummary() {
         return this.cols.map((c,i) => {
@@ -51,14 +51,18 @@ function mountReportVue(kind, bar, grid) {
     methods: {
       isNum(c) { return /金额|已付|已收|优惠|数量|单价|库存|期初|本期收入|本期发出|期末结存/.test(c); },
       colWidth(c) { return /单号|单据编号/.test(c) ? 158 : this.isNum(c) ? 142 : 110; },
-      async load() {
-        if (this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+      async load(mode) {
+        if (this.d1 && this.d2 && this.d1>this.d2) {
+          ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+          return;
+        }
         const id = ++request;
         this.loading = true;
         try {
-          const r = await api('/api/report2/' + this.apiKind + '?d1=' + (this.d1||'') + '&d2=' + (this.d2||''));
+          const path = '/api/report2/' + this.apiKind + '?d1=' + (this.d1||'') + '&d2=' + (this.d2||'');
+          const r = await (mode==='csv' ? jxcCsvRows(path) : api(path));
           if (id !== request) return;
-          this.pageNo = 1;
+          if (mode!=='csv') this.pageNo = 1;
           this.cols = Vue.markRaw(r.cols);
           // 部分统计接口返回英文键，列标题为中文。依照接口列序映射，保留原始数值。
           const keys = r.rows.length ? Object.keys(r.rows[0]) : [];
@@ -69,11 +73,18 @@ function mountReportVue(kind, bar, grid) {
             r.cols.forEach((label,i) => { out[label] = row[map[i]]; });
             return out;
           }) : r.rows);
-        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
+          return true;
+        } catch(e) {
+          if (id === request) {
+            this.rows = [];
+            ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          }
+        }
         finally { if (id === request) this.loading = false; }
       },
       summary() { return this.fullSummary; },
-      exportCsv() {
+      async exportCsv() {
+        if (!this.canExport || this.loading || !await this.load('csv')) return;
         if (!this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         jxcListCsv(this.title,this.cols,this.orderedRows,this.cols);
       },

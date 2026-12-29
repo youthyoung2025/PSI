@@ -13,7 +13,7 @@ const __VUE_PROD_TPL = `
     <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
     <el-button :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
     <input ref="file" type="file" accept=".csv,.xlsx" style="display:none" @change="doImport">
-    <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
+    <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
     <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
     </div>
   </div>
@@ -158,7 +158,7 @@ function mountProductsVue(bar, grid) {
     template: __VUE_PROD_TPL,
     data() {
       return {
-        icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true),
+        icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true), canExport:navGuard('export_all',true),
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
@@ -269,15 +269,13 @@ function mountProductsVue(bar, grid) {
       },
       async exportCsv() {
         // 用相同查询条件导出全部匹配结果，避免只导出当前页。
+        if (!this.canExport) return;
         let all;
-        try { all = await api(this.listPath(0)); }
+        try { all = await jxcCsvRows(this.listPath(0)); }
         catch (e) { ElementPlus.ElMessage.error('导出失败: ' + e.message); return; }
         const cols = ['code','name','pym','barcode','unit','spec','color','brand','sort','supplier','lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2','price_sale3','price_sale4','memo'];
         const head = ['产品编号','产品名称','拼音码','条形码','单位','规格','颜色','品牌','类别','默认供应商','库存下限','库存上限','预设进价','最高进价','最低售价','预设售价1','预设售价2','预设售价3','预设售价4','备注1'];
-        const lines = [head.join(',')].concat(all.map(r => cols.map(c => '"' + String(jxcUI.cell(r[c]) ?? '').replace(/"/g,'""') + '"').join(',')));
-        const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
-        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = '产品资料.csv'; a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        jxcListCsv('产品资料', head, all, cols);
       },
       async doImport(ev) {
         const f = ev.target.files[0]; if (!f) return;

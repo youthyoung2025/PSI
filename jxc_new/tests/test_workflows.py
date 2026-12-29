@@ -120,6 +120,7 @@ def test_blank_approver_admin_only_and_double_click(trade):
 
 def test_return_classification_and_vouchers(trade):
     client, server = trade
+    assert scalar(server, "SELECT cost FROM stock WHERE pid=1 AND wid=1") == 0
     ct = post(client, "purchase_return", partner="S", mdate=DAY, wid=1, items=[line(1)])["num"]
     assert client.get("/api/sale").json() == []
     assert client.get("/api/report/sales_summary").json() == []
@@ -136,8 +137,12 @@ def test_return_classification_and_vouchers(trade):
     assert not client.get("/api/purchase?numfilter=main").json()
     post(client, "month_close/" + MONTH)
     with closing(server.db()) as c:
-        rows = {r[0]: (r[1], r[2], r[3]) for r in c.execute("SELECT srcnum,debit_acct,credit_acct,amount FROM vouchers")}
-        assert rows == {ct: ("应付账款", "库存商品", 10), xt: ("主营业务收入", "应收账款", 20)}
+        # Zero-cost opening: the supplier refund cannot reduce inventory below its book value.
+        rows = [(r[0], r[1], r[2], r[3]) for r in c.execute("SELECT srcnum,debit_acct,credit_acct,amount FROM vouchers ORDER BY srcnum")]
+        assert rows == [(ct, "应付账款", "采购退货价差", 10), (xt, "主营业务收入", "应收账款", 20)]
+    assert scalar(server, "SELECT cost_amount FROM stock WHERE pid=1 AND wid=1") == 0
+    assert scalar(server, "SELECT money FROM suppliers") == -10
+    assert scalar(server, "SELECT money FROM customers") == -20
     post(client, "period_reopen/" + MONTH)
     for num in (ct, xt):
         assert client.delete("/api/purchase/" + num).is_success

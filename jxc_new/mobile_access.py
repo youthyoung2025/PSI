@@ -131,6 +131,9 @@ def allowed(pages, method, path, query, body, production=None):
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True
+        if route in ('trade-receipt/sale', 'trade-receipt/purchase'):
+            key = route.split('/')[1]
+            return can(key) and can(key, 'write')
         if route.startswith('mobile/options/'):
             key = route[15:].split('/')[0]
             return can(key, 'write') or editable(key)
@@ -178,7 +181,5 @@ def allowed(pages, method, path, query, body, production=None):
         key = route.split('/')[2]
         if production and key in production and method == 'POST':
             return can(key) and (production[key]['audit'] or production[key]['reverse'])
-        if key == 'prod_out' and method == 'POST' and not can(key):
-            return False
-        return can(key, 'write' if method == 'POST' else 'read')
+        return can(key) and (method == 'GET' or can(key, 'write'))
     return False

@@ -825,7 +825,7 @@ async function loadCpList() {
 
 /* ---- 材料领用计划 ---- */
 async function materialPlanField(id, receipt) {
-  const rows = await api('/api/matplan');
+  const rows = await api('/api/matplan/options');
   const opts = rows.map(p => `<option value="${esc(p.num)}">${esc([p.num,p.pname,p.warehouse,p.status].filter(Boolean).join(' · '))}</option>`);
   return `<label>材料领用计划</label><select id="${id}"><option value="">${receipt ? '有 BOM 的成品必选' : '未关联计划'}</option>${opts.join('')}</select>`;
 }
@@ -856,6 +856,11 @@ async function matplanPage(bar, grid) {
   loadMplList();
 }
 async function loadMplList() {
+  if (!navGuard('q_plan',true)) {
+    $('mpl_list')?.previousElementSibling?.remove();
+    $('mpl_list')?.remove();
+    return;
+  }
   const rows = await api('/api/matplan');
   const issue = (await apiGet('/api/production_permissions')).prod_out;
   const el = $('mpl_list');
@@ -1150,6 +1155,16 @@ const REP2_LIST = {
   r2_jingying: ['jingying', '经营分析'],
   r2_matplan: ['matplan', '材料领用计划报表']
 };
+function reportSourceAllowed(page, perms) {
+  const name = page.slice(3);
+  const query = {
+    sale_quote:'q_xs_quote', sale_order:'q_xs_order', sale_out:'q_xs_out',
+    purchase_order:'q_cg_order', purchase_in:'q_cg_in', production_in:'q_prod_in', production_out:'q_prod_out',
+    misc_in:'q_qt_in', misc_out:'q_qt_out', wailiao:'q_ww_ling', watui:'q_ww_tui', wairu:'q_ww_in', matplan:'q_plan'
+  }[name];
+  const module = name.startsWith('sale_') ? 'sale' : name.startsWith('purchase_') ? 'purchase' : 'stock';
+  return name==='jingying' || (perms[module]!==false && (!query || perms['menu:'+query]!==false));
+}
 async function rep2Page(kind, bar, grid) {
   const info = REP2_LIST[kind];
   const apiKind = info[0];
@@ -4477,7 +4492,7 @@ async function miscqPage(bname, bar, grid) {
     ' <button class="btn gray" data-act="close">关闭</button>';
   // 事件绑定(避免内联引号转义问题)
   bar.querySelector('[data-act="add"]').onclick = function(){ nav(cfg.addPage); };
-  bar.querySelector('[data-act="exp"]').onclick = function(){ doExport('miscq', cfg.title + '.xlsx'); };
+  financeExport(bar,'miscq',()=>({btype:bname, ...filters()}),cfg.title);
 
   let filterHtml = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">';
   if (cfg.masterFilter === 'transfer') {
@@ -4503,8 +4518,9 @@ async function miscqPage(bname, bar, grid) {
     if (!MQ_CUR) { alert('请先点击选择一张单据'); return; }
     if (!confirm('确定删除单据 ' + MQ_CUR.num + ' ? 库存将自动回冲')) return;
     const num = MQ_CUR.num;
-    api('/api/miscq/' + num, 'DELETE').then(function(){
-      entryForms.documentChanged('/api/miscq/',num,'delete');
+    const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
+    api(path + num, 'DELETE').then(function(){
+      entryForms.documentChanged(path,num,'delete');
       MQ_CUR=null; loadMQ(); $('mq_detail').innerHTML=''; status('已删除');
     }).catch(function(e){ alert(e.message); });
   };
@@ -4518,11 +4534,13 @@ async function miscqPage(bname, bar, grid) {
   }
   await loadMQ();
 
+  function filters() {
+    const fields = {d1:$('mq_d1').value, d2:$('mq_d2').value, audit:$('mq_audit').value};
+    if (cfg.masterFilter === 'transfer') return {...fields, wfrom:$('mq_wf').value, wto:$('mq_wt').value};
+    return {...fields, wid:$('mq_w').value};
+  }
   async function loadMQ() {
-    let qs = '?bname=' + encodeURIComponent(bname) + '&d1=' + ($('mq_d1').value||'') + '&d2=' + ($('mq_d2').value||'') + '&audit=' + encodeURIComponent($('mq_audit').value||'');
-    if (cfg.masterFilter === 'transfer') qs += '&wfrom=' + $('mq_wf').value + '&wto=' + $('mq_wt').value;
-    else qs += '&wid=' + $('mq_w').value;
-    const rows = await api('/api/miscq' + qs);
+    const rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()}));
     if (!$('mq_master')) return;
     MQ_CUR = rows.find(r=>r.num===MQ_CUR?.num) || null;
     controls.select(MQ_CUR);
@@ -5498,7 +5516,7 @@ const __VUE_PROD_TPL = `
     <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
     <el-button :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
     <input ref="file" type="file" accept=".csv,.xlsx" style="display:none" @change="doImport">
-    <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
+    <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
     <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
     </div>
   </div>
@@ -5643,7 +5661,7 @@ function mountProductsVue(bar, grid) {
     template: __VUE_PROD_TPL,
     data() {
       return {
-        icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true),
+        icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true), canExport:navGuard('export_all',true),
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
@@ -5754,15 +5772,13 @@ function mountProductsVue(bar, grid) {
       },
       async exportCsv() {
         // 用相同查询条件导出全部匹配结果，避免只导出当前页。
+        if (!this.canExport) return;
         let all;
-        try { all = await api(this.listPath(0)); }
+        try { all = await jxcCsvRows(this.listPath(0)); }
         catch (e) { ElementPlus.ElMessage.error('导出失败: ' + e.message); return; }
         const cols = ['code','name','pym','barcode','unit','spec','color','brand','sort','supplier','lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2','price_sale3','price_sale4','memo'];
         const head = ['产品编号','产品名称','拼音码','条形码','单位','规格','颜色','品牌','类别','默认供应商','库存下限','库存上限','预设进价','最高进价','最低售价','预设售价1','预设售价2','预设售价3','预设售价4','备注1'];
-        const lines = [head.join(',')].concat(all.map(r => cols.map(c => '"' + String(jxcUI.cell(r[c]) ?? '').replace(/"/g,'""') + '"').join(',')));
-        const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
-        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = '产品资料.csv'; a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        jxcListCsv('产品资料', head, all, cols);
       },
       async doImport(ev) {
         const f = ev.target.files[0]; if (!f) return;
@@ -5951,7 +5967,7 @@ function mountBillVue(kind, bar, grid) {
     components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, uncertain: false, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        cfg, kind, loading: true, uncertain: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
@@ -6004,7 +6020,28 @@ function mountBillVue(kind, bar, grid) {
         this.items.push(data);
       },
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
-      reset() { this.uncertain=false; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
+      reset() {
+        if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
+        this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
+      },
+      async createBill(body) {
+        const payload = JSON.stringify(body);
+        if (this.uncertain && this.attempt?.payload !== payload) throw new Error('内容已改变，请核对原单后重置。');
+        if (!this.attempt || this.attempt.payload!==payload) {
+          this.attempt = {payload, id:Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')};
+        }
+        body.request_id = this.attempt.id;
+        try {
+          const result = await api(cfg.api, 'POST', body);
+          if (!result?.num) throw Object.assign(new Error('保存结果待核对，请查询原单。'), {uncertain:true});
+          return result;
+        } catch(e) {
+          if (!e.uncertain || !this.canQuery) throw e;
+          const receipt = await api('/api/trade-receipt/'+kind+'?request_id='+body.request_id).catch(()=>null);
+          if (receipt?.request_id!==body.request_id || !receipt.num || !receipt.replayed) throw e;
+          return receipt;
+        }
+      },
       async save() {
         if (this.loading || this.locked) return;
         if (!partners.has(this.h.partner)) { ElementPlus.ElMessage.warning('请选择在用' + cfg.partnerLabel); return; }
@@ -6029,9 +6066,9 @@ function mountBillVue(kind, bar, grid) {
           const submitted = this.fields;
           let r;
           if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
-          else { r = await api(cfg.api, 'POST', body); }
-          this.uncertain = false; this.num = r.num || this.num; this.audit='待审核'; this.savedFields=submitted;
-          entryForms.success('已保存 ' + this.num);
+          else { r = await this.createBill(body); }
+          this.uncertain = false; this.attempt=null; this.num = r.num || this.num; this.audit=r.audit || '待审核'; this.savedFields=submitted;
+          entryForms.success((r.replayed ? '已核实原单 ' : '已保存 ') + this.num);
           await Promise.all([
             this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
             this.refreshBatchMoves()
@@ -6085,7 +6122,7 @@ function mountBillVue(kind, bar, grid) {
           this.loading = true;
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
-          this.uncertain = false; this.num = num; this.audit = hd.audit || '待审核';
+          this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
             mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',
@@ -6193,6 +6230,10 @@ function jxcPagedList(source) {
   };
 }
 
+function jxcCsvRows(path) {
+  return api(path + (path.includes('?') ? '&' : '?') + 'csv_export=1');
+}
+
 // Keep the CSV in bounded chunks instead of retaining both an array of all lines and one huge string.
 function jxcListCsv(title, head, rows, fields, read = (row,k) => row[k]) {
   const parts = ['\ufeff', head.join(',')];
@@ -6219,7 +6260,7 @@ const __VUE_STOCK_TPL = `
       <el-button :icon="icons.Money" :disabled="!cur" @click="openAdj('cost')">调整成本价</el-button>
       <el-button :icon="icons.Location" :disabled="!cur" @click="openAdj('pos')">调整库位</el-button>
       <el-button type="warning" plain :icon="icons.Warning" @click="showWarn">库存预警</el-button>
-      <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -6302,7 +6343,7 @@ function mountStockVue(bar, grid) {
     mixins: [jxcPagedList('rows')],
     template: __VUE_STOCK_TPL,
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), allRows: [], cats: [], whs: [], cat: '', wid: 0, kw: '', hide0: true, loading: false, cur: null,
-      dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnPage: 1, warnRows: [] }; },
+      canExport:navGuard('export_all',true), dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnPage: 1, warnRows: [] }; },
     watch: {
       cat() { this.pageNo = 1; },
       wid() { this.pageNo = 1; },
@@ -6320,14 +6361,16 @@ function mountStockVue(bar, grid) {
       adjTitle() { return this.adjKind === 'qty' ? '调整库存' : this.adjKind === 'cost' ? '调整成本价' : '调整库位'; }
     },
     methods: {
-      async load() {
+      async load(mode) {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
         try {
-          let rows = await api('/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0));
+          const path = '/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0);
+          const rows = await (mode==='csv' ? jxcCsvRows(path) : api(path));
           if (id !== request) return;
           this.allRows = Vue.markRaw(rows);
+          return true;
         } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
         finally { if (id === request) this.loading = false; }
       },
@@ -6349,7 +6392,8 @@ function mountStockVue(bar, grid) {
         } catch(e) { ElementPlus.ElMessage.error('失败: ' + e.message); }
       },
       showWarn() { this.warnPage = 1; this.warnRows = Vue.markRaw(this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty)); this.warnDlg = true; },
-      exportCsv() {
+      async exportCsv() {
+        if (!this.canExport || this.loading || !await this.load('csv')) return;
         const cols=['warehouse','code','name','unit','spec','color','brand','sort','price_in','qty','cost','amount','lowqty','maxqty'];
         const head=['仓库','商品编号','商品名称','单位','规格','颜色','品牌','类别','预设进价','库存数量','成本价','库存金额','库存下限','库存上限'];
         jxcListCsv('产品库存',head,this.orderedRows,cols);
@@ -6381,7 +6425,7 @@ const __VUE_REP_TPL = `
     <h2>{{title}}</h2><span class="list-count">共 {{rows.length}} 行</span>
     <div class="list-tools">
       <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
-      <el-button :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -6412,7 +6456,7 @@ function mountReportVue(kind, bar, grid) {
   const app = Vue.createApp({
     mixins: [jxcPagedList('rows')],
     template: __VUE_REP_TPL,
-    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), kind, apiKind, title, rows: [], cols: [], loading: false, d1: today.slice(0,8)+'01', d2: today }; },
+    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), kind, apiKind, title, canExport:navGuard('export_all',true), rows: [], cols: [], loading: false, d1: today.slice(0,8)+'01', d2: today }; },
     computed: {
       fullSummary() {
         return this.cols.map((c,i) => {
@@ -6425,14 +6469,18 @@ function mountReportVue(kind, bar, grid) {
     methods: {
       isNum(c) { return /金额|已付|已收|优惠|数量|单价|库存|期初|本期收入|本期发出|期末结存/.test(c); },
       colWidth(c) { return /单号|单据编号/.test(c) ? 158 : this.isNum(c) ? 142 : 110; },
-      async load() {
-        if (this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+      async load(mode) {
+        if (this.d1 && this.d2 && this.d1>this.d2) {
+          ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+          return;
+        }
         const id = ++request;
         this.loading = true;
         try {
-          const r = await api('/api/report2/' + this.apiKind + '?d1=' + (this.d1||'') + '&d2=' + (this.d2||''));
+          const path = '/api/report2/' + this.apiKind + '?d1=' + (this.d1||'') + '&d2=' + (this.d2||'');
+          const r = await (mode==='csv' ? jxcCsvRows(path) : api(path));
           if (id !== request) return;
-          this.pageNo = 1;
+          if (mode!=='csv') this.pageNo = 1;
           this.cols = Vue.markRaw(r.cols);
           // 部分统计接口返回英文键，列标题为中文。依照接口列序映射，保留原始数值。
           const keys = r.rows.length ? Object.keys(r.rows[0]) : [];
@@ -6443,11 +6491,18 @@ function mountReportVue(kind, bar, grid) {
             r.cols.forEach((label,i) => { out[label] = row[map[i]]; });
             return out;
           }) : r.rows);
-        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
+          return true;
+        } catch(e) {
+          if (id === request) {
+            this.rows = [];
+            ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          }
+        }
         finally { if (id === request) this.loading = false; }
       },
       summary() { return this.fullSummary; },
-      exportCsv() {
+      async exportCsv() {
+        if (!this.canExport || this.loading || !await this.load('csv')) return;
         if (!this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         jxcListCsv(this.title,this.cols,this.orderedRows,this.cols);
       },
@@ -6484,7 +6539,7 @@ const __VUE_Q_TPL = `
     </el-radio-group>
     <div class="list-tools">
       <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
-      <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -6664,8 +6719,11 @@ function mountQueryVue(key, bar, grid) {
         if (/(total|amount|paid|freight|discount|misc_fee)$/.test(k) && row[k] !== undefined && row[k] !== null && row[k] !== '') return jxcUI.money(row[k]);
         return jxcUI.cell(row[k]);
       },
-      async load() {
-        if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+      async load(mode) {
+        if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) {
+          ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+          return;
+        }
         const id = ++request;
         this.loading = true;
         try {
@@ -6679,11 +6737,12 @@ function mountQueryVue(key, bar, grid) {
           if (this.exactNum) params.push('num=' + encodeURIComponent(this.exactNum));
           let url = this.cfg.api;
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
-          const [rows, counts] = await Promise.all([api(url), this.production ? api('/api/production_pending') : null]);
+          const [rows, counts] = await Promise.all([mode==='csv' ? jxcCsvRows(url) : api(url), this.production ? api('/api/production_pending') : null]);
           if (id === request) {
             this.rows = Vue.markRaw(cfg.returned ? rows.map(returnSummary) : rows);
             this.counts = counts?.[key.slice(2)] || {};
             if (this.view==='review' && this.counts.review==null) this.view='list';
+            return true;
           }
         } catch(e) {
           if (id === request) {
@@ -6708,8 +6767,8 @@ function mountQueryVue(key, bar, grid) {
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
-      exportCsv() {
-        if (!this.canExport) return;
+      async exportCsv() {
+        if (!this.canExport || this.loading || !await this.load('csv')) return;
         if (!this.filtered.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const head = this.cfg.cols.map(c => c[1]), keys = this.cfg.cols.map(c => c[0]);
         jxcListCsv(this.cfg.title, head, this.orderedRows, keys, this.fmt);

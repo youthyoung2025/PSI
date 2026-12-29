@@ -142,7 +142,7 @@ function mountBillVue(kind, bar, grid) {
     components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, uncertain: false, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        cfg, kind, loading: true, uncertain: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
@@ -195,7 +195,28 @@ function mountBillVue(kind, bar, grid) {
         this.items.push(data);
       },
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
-      reset() { this.uncertain=false; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead}; },
+      reset() {
+        if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
+        this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
+      },
+      async createBill(body) {
+        const payload = JSON.stringify(body);
+        if (this.uncertain && this.attempt?.payload !== payload) throw new Error('内容已改变，请核对原单后重置。');
+        if (!this.attempt || this.attempt.payload!==payload) {
+          this.attempt = {payload, id:Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')};
+        }
+        body.request_id = this.attempt.id;
+        try {
+          const result = await api(cfg.api, 'POST', body);
+          if (!result?.num) throw Object.assign(new Error('保存结果待核对，请查询原单。'), {uncertain:true});
+          return result;
+        } catch(e) {
+          if (!e.uncertain || !this.canQuery) throw e;
+          const receipt = await api('/api/trade-receipt/'+kind+'?request_id='+body.request_id).catch(()=>null);
+          if (receipt?.request_id!==body.request_id || !receipt.num || !receipt.replayed) throw e;
+          return receipt;
+        }
+      },
       async save() {
         if (this.loading || this.locked) return;
         if (!partners.has(this.h.partner)) { ElementPlus.ElMessage.warning('请选择在用' + cfg.partnerLabel); return; }
@@ -220,9 +241,9 @@ function mountBillVue(kind, bar, grid) {
           const submitted = this.fields;
           let r;
           if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
-          else { r = await api(cfg.api, 'POST', body); }
-          this.uncertain = false; this.num = r.num || this.num; this.audit='待审核'; this.savedFields=submitted;
-          entryForms.success('已保存 ' + this.num);
+          else { r = await this.createBill(body); }
+          this.uncertain = false; this.attempt=null; this.num = r.num || this.num; this.audit=r.audit || '待审核'; this.savedFields=submitted;
+          entryForms.success((r.replayed ? '已核实原单 ' : '已保存 ') + this.num);
           await Promise.all([
             this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
             this.refreshBatchMoves()
@@ -276,7 +297,7 @@ function mountBillVue(kind, bar, grid) {
           this.loading = true;
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
-          this.uncertain = false; this.num = num; this.audit = hd.audit || '待审核';
+          this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
             mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',

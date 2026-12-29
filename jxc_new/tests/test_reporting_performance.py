@@ -30,13 +30,23 @@ def test_period_report_boundaries_and_single_statement(app):
         c.commit()
         statements = []
         class Counter:
+            _is_pg = c._is_pg
+            _raw = c._raw
+
             def execute(self, sql, params=()):
                 statements.append(sql)
                 return c.execute(sql, params)
-        a, b = server.inventory_reports.period(Counter(), '2025-01-01', '2025-01-31')
+        counter = Counter()
+        a, b = server.inventory_reports.period(counter, '2025-01-01', '2025-01-31')
         assert len(statements) == 1
+        expected_ctes = 2 if c._is_pg and c._raw.server_version >= 120000 else 0
+        assert statements[0].count('AS MATERIALIZED') == expected_ctes
         assert a['begin'] == a['end'] == 10
         assert [b[k] for k in ('begin','inq','outq','end')] == [2, 4, 1, 5]
+        statements.clear()
+        flow, = server.inventory_reports.inout(counter, '2025-01-01', '2025-01-31')
+        assert len(statements) == 1
+        assert (flow['in_qty'], flow['out_qty']) == (4, 1)
         assert server.inventory_reports.period(c)[1]['begin'] == 0
         assert server.inventory_reports.period(c, '', '2025-01-31')[1]['end'] == 5
         assert server.inventory_reports.period(c, '2025-02-01')[1]['begin'] == 5
@@ -44,6 +54,33 @@ def test_period_report_boundaries_and_single_statement(app):
         assert (changed[0]['in_qty'], changed[0]['out_qty']) == (4, 1)
         assert c.execute('SELECT COUNT(*) FROM stock_moves_daily').fetchone()[0] == 0
     assert client.get('/api/report2/shoufacun?d1=2025-02-01&d2=2025-01-01').status_code == 400
+
+
+def test_period_totals_preserve_legacy_rounding_and_null_groups(app):
+    _, server = app
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO warehouses(name) VALUES ('Other')")
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (2,1,0.1),(2,2,0.2)")
+        # 旧导入记录可能多于十位小数。本期合计后截断，期后流水先逐行算方向金额。
+        c.executemany("INSERT INTO stock_moves(pid,wid,mdate,direction,qty) VALUES (2,1,?,?,?)", [
+            ("2025-01-01", 1, 0.1), ("2025-01-02", 1, 0.2),
+            ("2025-01-02", 1, 0.00000000009), ("2025-01-02", 1, 0.00000000009),
+            ("2025-01-31 23:59:59", -1, 0.0000000001), ("2025-01-31", 1, None),
+            ("2025-02-01", 1, 0.00000000009), ("2025-02-01", 1, 0.00000000009)])
+        dates = ('2025-01-01', '2025-01-31')
+        a, b = server.inventory_reports.period(c, *dates)
+        assert [a[k] for k in ('begin', 'inq', 'outq', 'end')] == [10, 0, 0, 10]
+        assert [b[k] for k in ('begin', 'inq', 'outq', 'end')] == [0, 0.3000000001, 0.0000000001, 0.3]
+        flow, = server.inventory_reports.inout(c, *dates)
+        assert (flow['in_qty'], flow['out_qty']) == (b['inq'], b['outq'])
+        if c._is_pg:
+            class Original:
+                _is_pg = False  # 在同一个 PostgreSQL 快照上调用原有 jxc_sum。
+                execute = c.execute
+
+            for query in (server.inventory_reports.period, server.inventory_reports.inout):
+                for bounds in (('', ''), dates, ('', dates[1]), (dates[0], ''), ('2025-03-01', '')):
+                    assert query(c, *bounds) == query(Original(), *bounds)
 
 
 @pytest.mark.parametrize('method', ['fifo', 'moving'])
@@ -81,7 +118,9 @@ def test_async_headers_match_data(app, monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules,'server',server)
     monkeypatch.setattr(tasks,'EXPORT_DIR',str(tmp_path))
     put(client,'purchase',supplier='S',wid=1,mdate=date.today().isoformat(),items=[dict(pid=2,qty=3,price=20)])
-    exported = tasks.export_excel('report2:shoufacun')
+    user = server._web_account('admin')
+    kind = 'report2:shoufacun'
+    exported = tasks.export_excel(kind, dict(requested_by='admin', user_id=user['id'], scope=server._export_scope(user, kind)))
     path = Path(exported['file'])
     book = openpyxl.load_workbook(path, read_only=True)
     try:

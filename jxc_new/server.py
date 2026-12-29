@@ -17,13 +17,14 @@ from datetime import datetime, date, timedelta
 from decimal import Decimal
 from functools import wraps
 from io import BytesIO
+from pathlib import Path
 from urllib.parse import quote
-from typing import Optional
-from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form
+from typing import Literal, Optional
+from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from asset_cache import AssetCacheMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import dbcompat
 import catalog_guard as catalog
 import partner_guard as partners
@@ -77,24 +78,21 @@ def _ensure_auth_tokens():
         cc.commit()
 
 
-def _token_put(token, username, realname, is_admin, perms, *, verified=None, replacement=None):
+def _token_put(token, username, realname, is_admin, perms, *, verified, replacement=None):
     now = datetime.now()
     exp = now + timedelta(hours=TOKEN_TTL_HOURS)
     with DB_LOCK, closing(db()) as conn:
         # Do the expensive verification outside the lock, then rule out a concurrent password reset.
-        if verified is not None:
-            current = _locked_row(conn, 'SELECT password FROM users WHERE id=? AND username=? AND stop=0',
-                                  (verified['id'], username))
-            if not current or current['password'] != verified['password']:
-                raise HTTPException(400, '账号已变更，请重新登录')
-            if replacement:
-                conn.execute('UPDATE users SET password=? WHERE id=?', (replacement, verified['id']))
+        current = _locked_row(conn, 'SELECT password FROM users WHERE id=? AND username=? AND stop=0',
+                              (verified['id'], username))
+        if not current or current['password'] != verified['password']:
+            raise HTTPException(400, '账号已变更，请重新登录')
+        if replacement:
+            conn.execute('UPDATE users SET password=? WHERE id=?', (replacement, verified['id']))
         conn.execute('INSERT INTO auth_tokens(token,username,realname,is_admin,perms,created_at,expires_at) VALUES(?,?,?,?,?,?,?)',
                      (credentials.token_key(token), username, realname, 1 if is_admin else 0,
                       json.dumps(perms or {}, ensure_ascii=False), now.strftime('%Y-%m-%d %H:%M:%S'), exp.strftime('%Y-%m-%d %H:%M:%S')))
-        if verified is not None:
-            # 登录会话和审计记录必须同时提交。内部任务的临时令牌不记作人工登录。
-            conn.execute('INSERT INTO system_log(username,action,detail) VALUES(?,?,?)', (username, '登录', 'IP登录'))
+        conn.execute('INSERT INTO system_log(username,action,detail) VALUES(?,?,?)', (username, '登录', 'IP登录'))
         conn.commit()
 
 
@@ -103,7 +101,7 @@ def _token_get(token):
         return None
     with closing(db()) as conn:
         row = conn.execute(
-            'SELECT u.username,u.realname,u.is_admin,u.perms FROM auth_tokens t JOIN users u ON u.username=t.username '
+            'SELECT u.id,u.username,u.realname,u.is_admin,u.perms FROM auth_tokens t JOIN users u ON u.username=t.username '
             'WHERE t.token=? AND t.expires_at>=? AND u.stop=0',
             (credentials.token_key(token), datetime.now().strftime('%Y-%m-%d %H:%M:%S'))).fetchone()
         return _configure_account(conn, row) if row else None
@@ -112,9 +110,7 @@ def _token_get(token):
 def _configure_account(conn, row):
     user = dict(row)
     try:
-        user['perms'] = json.loads(user.get('perms') or '{}')
-        if not isinstance(user['perms'], dict):
-            return None
+        user['perms'] = _permission_flags(json.loads(user.get('perms') or '{}'))
         user['rights'] = mobile_access.rights(user['is_admin'], user['perms'])
         access.configure(conn, user)
     except (ValueError, TypeError, AttributeError):
@@ -124,14 +120,18 @@ def _configure_account(conn, row):
 
 def _web_account(username):
     with closing(db()) as c:
-        row = c.execute('SELECT username,realname,is_admin,perms FROM users WHERE username=? AND stop=0',
-                        (username,)).fetchone()
-        if not row:
-            raise HTTPException(401, '账号已停用，请重新登录')
-        account = _configure_account(c, row)
-        if not account:
-            raise HTTPException(403, '权限配置有误，请联系管理员')
-        return account
+        return _load_account(c, username)
+
+
+def _load_account(c, username, *, lock=False):
+    sql = 'SELECT id,username,realname,is_admin,perms FROM users WHERE username=? AND stop=0'
+    row = _locked_row(c, sql, (username,)) if lock else c.execute(sql, (username,)).fetchone()
+    if not row:
+        raise HTTPException(401, '账号已停用，请重新登录')
+    account = _configure_account(c, row)
+    if not account:
+        raise HTTPException(403, '权限配置有误，请联系管理员')
+    return account
 
 
 def _token_del(token):
@@ -286,6 +286,26 @@ PERM_ROUTES = [
     ('/api/templates', 'templates'), ('/api/company', 'products'), ('/api/bank', 'bank'), ('/api/misc', 'stock'),
     ('/api/users', 'admin'), ('/api/migrate', 'admin'),
 ]
+_MODULE_FLAGS = {module for _, module in PERM_ROUTES}
+
+
+def _permission_flags(perms, *, saving=False):
+    """旧版 0/1 与布尔开关等价。保留未配置项和独立的生产权限结构。"""
+    if not isinstance(perms, dict):
+        raise ValueError('权限配置格式无效')
+    for key, value in perms.items():
+        if key not in _MODULE_FLAGS and not key.startswith('menu:'):
+            continue
+        if type(value) is bool:
+            continue
+        if type(value) is int and value in (0, 1):
+            perms[key] = bool(value)
+        elif saving:
+            raise HTTPException(400, '模块和菜单权限必须为布尔值或整数 0、1')
+        else:
+            perms[key] = False
+    return perms
+
 
 @app.middleware('http')
 async def _token_mw(request, call_next):
@@ -312,6 +332,15 @@ async def _token_mw(request, call_next):
         _ctx_user.set(u)
         is_admin = u.get('is_admin')
         perms = u.get('perms') or {}
+        if request.method == 'GET' and request.query_params.get('csv_export') == '1':
+            try:
+                _check_export(u, '')
+                if path in ('/api/products', '/api/stock2'):
+                    key = 'products' if path == '/api/products' else 'stock'
+                    if not u['rights'].get(key, {}).get('read'):
+                        raise HTTPException(403, '没有该资料的查询权限')
+            except HTTPException as exc:
+                return JSONResponse({'detail': exc.detail}, status_code=exc.status_code)
         if tok.startswith('mw.'):
             try:
                 account = u
@@ -490,9 +519,7 @@ def login(req: LoginReq, request: Request = None):
         raise HTTPException(400, '用户名或密码错误')
     token = ('mw.' if request and request.headers.get('X-JXC-Client') == 'mobile-web' else '') + secrets.token_urlsafe(32)
     try:
-        perms = json.loads(row['perms'] or '{}')
-        if not isinstance(perms, dict):
-            raise ValueError
+        perms = _permission_flags(json.loads(row['perms'] or '{}'))
     except ValueError:
         raise HTTPException(403, '权限配置有误，请联系管理员')
     _token_put(token, row['username'], row['realname'], row['is_admin'], perms, verified=row, replacement=replacement)
@@ -573,7 +600,11 @@ def _rows_api(path):
                     or os.getenv('JXC_SNAPSHOT_REUSE', '1') != '1' or os.getenv('JXC_SQLITE_REUSE') != '1'
                     or any(isinstance(v, str) and len(v) > 256 for v in kwargs.values())):
                 return render()
-            auth(kwargs.get('token', ''))
+            user = auth(kwargs.get('token', ''))
+            if path == '/api/report2/{rtype}':
+                _require_report2(user, kwargs['rtype'])
+            elif path.startswith('/api/report/'):
+                _require_report_menu(user, _LEGACY_REPORTS[path.rsplit('/', 1)[1]])
             key = (path, date.today(), tuple(sorted((k, v) for k, v in kwargs.items() if k != 'token')))
             body = _snapshots.get(key, lambda: render().body)
             return Response(body, media_type='application/json')
@@ -833,9 +864,31 @@ def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = Fal
     return JSONResponse(rows) if for_bill else rows
 
 # ---------- 销售出库 ----------
+_TRADE_REQUEST_ID = r'^[A-Za-z0-9._:-]{1,128}$'
+
+class TradeRequest(BaseModel):
+    # 旧客户端可省略请求号。显式传入空号或无效值不能悄悄退回无保护的开单。
+    request_id: str = Field(default_factory=str, pattern=_TRADE_REQUEST_ID)
+
+def _trade_maker(c, user, day):
+    # 与队列月结、生产开单保持相同锁顺序。已结账月份仍可核对旧回执，只有新单才检查能否过账。
+    _period_lock(c, day[:7])
+    actor = _load_account(c, user['username'], lock=True)
+    if actor['id'] != user['id']:
+        raise HTTPException(403, '制单账号已变更，请重新登录')
+    actor['registered_partners'] = user.get('registered_partners', False)
+    return actor
+
+@app.get('/api/trade-receipt/{kind}')
+def trade_receipt(kind: Literal['sale', 'purchase'], request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        result = _posting.receipt(c, user, kind, request_id)
+    return dict(result, request_id=request_id)
+
 class SaleItem(BaseModel):
     pid: int; qty: Number; price: Number; discont: Number = 100; memo: str = ''; batchno: str = ''
-class SaleReq(BaseModel):
+class SaleReq(TradeRequest):
     mdate: str; customer: str; wid: int; keyman: str = ''; paytype: str = '现金'
     paid: Number = 0; memo: str = ''; items: list[SaleItem]
     custom_num: str = ''; pay_date: str = ''; invoice_type: str = '未开票'
@@ -877,7 +930,7 @@ def sale_add(req: SaleReq, token: str = ''):
 # ---------- 采购入库 ----------
 class PurchaseItem(BaseModel):
     pid: int; qty: Number; price: Number; memo: str = ''; batchno: str = ''
-class PurchaseReq(BaseModel):
+class PurchaseReq(TradeRequest):
     mdate: str; supplier: str; wid: int; keyman: str = ''; paytype: str = '现金'
     paid: Number = 0; memo: str = ''; items: list[PurchaseItem]
     custom_num: str = ''; pay_date: str = ''; invoice_type: str = '未开票'
@@ -1031,8 +1084,9 @@ def excel_response(rows, filename, headers=None, *, inventory=False):
 @app.get('/api/export/{table}')
 def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = '', d2: str = '',
            customer: str = '', partner: str = '', account: str = '', btype: str = '',
-           category: str = '', audit: str = ''):
+           category: str = '', audit: str = '', wfrom: int = 0, wto: int = 0):
     user = auth(token)
+    _check_export(user, '')
     if table in ('products', 'customers', 'suppliers', 'sale', 'purchase', 'stock', 'moves'):
         if not user['rights'].get(table, {}).get('read'):
             raise HTTPException(403, '没有该资料或单据的查询权限')
@@ -1085,10 +1139,24 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
     elif table == 'inventory_summary':
         rows = report_inventory(token); fn = '进销存汇总.xlsx'
     elif table == 'categories':
+        if not user['is_admin'] and (user['perms'].get('products') is False or
+                                     user['perms'].get('menu:categories') is False):
+            raise HTTPException(403, '没有商品分类的查询权限')
         rows = cat_list(token); fn = '商品分类.xlsx'
-    elif table in ('misc_in', 'misc_out', 'baoyi', 'baosun'):
-        info = MISC_TYPES.get(table); rows = misc_list(table, token, d1, d2)
-        fn = info[0] + '.xlsx'
+    elif table == 'miscq':
+        report = {'调拨': 'diaobo', '盘点': 'pandian', '报溢': 'baoyi', '报损': 'baosun'}.get(btype)
+        if not report or (d1 and d2 and d1 > d2):
+            raise HTTPException(400, '请核对库存查询类型和日期')
+        _require_report2(user, report)
+        data = miscq_list(btype, token, d1, d2, wfrom, wto, wid, audit, kw)
+        cols = {'num': '单据编号', 'mdate': '日期'}
+        if report == 'diaobo':
+            cols.update(custom_num='自定义单号', btype='类型', wname_from='调出仓库', wname_to='调入仓库', keyman='经手人')
+        else:
+            cols.update(warehouse='仓库', total='金额')
+        cols.update(reason='事由', operator='制单人', auditor='审核人', audit='状态')
+        rows = [{title: row[k] for k, title in cols.items()} for row in data]
+        fn = '库存' + btype + '查询.xlsx'
     elif table == 'bank_bills':
         rows = bank_bills('', token); fn = '银行流水账.xlsx'
     elif table == 'bank_accounts':
@@ -1113,7 +1181,7 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
                 'operator': '制单人', 'keyman': '经手人', 'auditor': '审核人', 'memo': '备注', 'audit': '状态'}
         rows = [{title: r[k] for k, title in cols.items()} for r in rows]
         fn = label + '查询.xlsx'
-    elif table in BILL_REPORTS or table in MISC_REPORTS or table in ('diaobo', 'pandian', 'sale_out', 'inout_summary', 'shoufacun', 'jingying', 'matplan'):
+    elif table in _REPORT_TYPES:
         d = report2(table, token, d1, d2)
         # 中文列名只写入首行，避免为每条记录复制一份完整字典。
         return excel_response(d['rows'], d['title'] + '.xlsx', headers=d['cols'],
@@ -1145,15 +1213,26 @@ def _account_admin(token):
 def users_list(token: str = ''):
     _account_admin(token)
     with closing(db()) as c:
-        return [dict(r) for r in c.execute('SELECT id,username,realname,is_admin,stop,perms FROM users ORDER BY id')]
+        users = [dict(r) for r in c.execute('SELECT id,username,realname,is_admin,stop,perms FROM users ORDER BY id')]
+    for user in users:
+        try:
+            perms = _permission_flags(json.loads(user['perms'] or '{}'))
+        except ValueError:
+            # 保留损坏配置供管理员核查，不影响其他账号的列表。
+            continue
+        user['perms'] = json.dumps(perms, ensure_ascii=False)
+    return users
 
 
-def _protect_approver(c, name, other=None):
+def _protect_linked_username(c, name, other=None):
     names = (name, other or name)
     if c.execute("SELECT 1 FROM approval_flows WHERE TRIM(approver) IN (?,?) "
                  "UNION ALL SELECT 1 FROM bill_approvals WHERE TRIM(approver) IN (?,?) "
                  "AND COALESCE(status,'')<>'已审批' LIMIT 1", names + names).fetchone():
         raise HTTPException(409, '用户名关联审批流程或在途审批，请先调整流程并处理在途单据，离岗可先停用')
+    # 本人制单、修改及删除权按原用户名判断。历史单据没有账号 ID，不能重分配该名称。
+    if c.execute('SELECT 1 FROM productions WHERE operator IN (?,?) LIMIT 1', names).fetchone():
+        raise HTTPException(409, '用户名关联生产单据，不能删除、改名或复用；离岗请停用原账号，新人请使用其他用户名')
 
 
 @app.post('/api/users')
@@ -1165,7 +1244,7 @@ def users_add(req: UserReq, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         if c.execute('SELECT 1 FROM customer_auth WHERE username=? LIMIT 1', (req.username.strip(),)).fetchone():
             raise HTTPException(409, '该用户名仍有关联的客户授权，请核对原账号')
-        _protect_approver(c, req.username.strip())
+        _protect_linked_username(c, req.username.strip())
         result = c.execute('INSERT INTO users(username,password,realname,is_admin,stop) VALUES(?,?,?,?,?) ON CONFLICT(username) DO NOTHING',
                            (req.username.strip(), password, req.realname, int(bool(req.is_admin)), int(bool(req.stop))))
         if result.rowcount == 0:
@@ -1206,7 +1285,7 @@ def users_upd(uid: int, req: UserReq, token: str = ''):
                                                  (name, old['username'])).fetchone():
             raise HTTPException(409, '账号关联客户授权，不能更改用户名')
         if name != old['username']:
-            _protect_approver(c, old['username'], name)
+            _protect_linked_username(c, old['username'], name)
         c.execute('UPDATE users SET username=?,password=COALESCE(?,password),realname=?,is_admin=?,stop=? WHERE id=?',
                   (name, password, req.realname, int(bool(req.is_admin)), int(bool(req.stop)), uid))
         if password or name != old['username'] or req.stop or bool(req.is_admin) != bool(old['is_admin']):
@@ -1223,7 +1302,7 @@ def users_del(uid: int, token: str = ''):
         _protect_last_admin(c, old)
         if c.execute('SELECT 1 FROM customer_auth WHERE username=? LIMIT 1', (old['username'],)).fetchone():
             raise HTTPException(409, '账号关联客户授权，请改为停用')
-        _protect_approver(c, old['username'])
+        _protect_linked_username(c, old['username'])
         c.execute('DELETE FROM auth_tokens WHERE username=?', (old['username'],))
         c.execute('DELETE FROM users WHERE id=?', (uid,))
         c.commit()
@@ -1245,6 +1324,7 @@ def _inventory(c, num, wid, day, user, pids):
 @app.post('/api/check')
 def check_add(req: CheckReq, token: str = ''):
     user = auth(token)
+    _require_stock_document(user, 'check', 'create')
     if not req.items:
         raise HTTPException(400, '明细为空')
     if len({i.pid for i in req.items}) != len(req.items) or any(
@@ -1284,11 +1364,12 @@ class TransferReq(BaseModel):
 @app.post('/api/transfer')
 def transfer_add(req: TransferReq, token: str = ''):
     user = auth(token)
+    _require_stock_document(user, 'transfer', 'create')
     if req.wid_from == req.wid_to: raise HTTPException(400, '调出/调入仓库相同')
     if not req.items: raise HTTPException(400, '明细为空')
-    num = new_num('DB')
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, req.mdate)
+        num = _reserve_number(c, 'DB')
         transfer_cost.post(c, num, req, cost_method_get(c), user['username'])
         c.commit()
     return {'num': num}
@@ -1683,12 +1764,16 @@ class PermsReq(BaseModel):
 def users_perms(uid: int, req: PermsReq, token: str = ''):
     u = auth(token)
     if not u.get('is_admin'): raise HTTPException(400, '仅管理员可设置权限')
+    _permission_flags(req.perms, saving=True)
     with DB_LOCK, closing(db()) as c:
         row = _locked_row(c, 'SELECT is_admin,perms FROM users WHERE id=?', (uid,))
         if not row or row[0]:
             raise HTTPException(400, '请选择普通操作员')
         if 'production' not in req.perms:
-            old = json.loads(row[1] or '{}')
+            try:
+                old = _permission_flags(json.loads(row[1] or '{}'))
+            except ValueError:
+                raise HTTPException(409, '原权限配置损坏，请核对并一并提交生产权限') from None
             if 'production' in old:
                 req.perms['production'] = old['production']
         access.validate(c, req.perms.get('production', {}))
@@ -1696,9 +1781,18 @@ def users_perms(uid: int, req: PermsReq, token: str = ''):
         c.commit()
     return {'ok': 1}
 
+_LEGACY_REPORTS = {'sales_summary': 'r_sales', 'product_rank': 'r_rank', 'profit': 'r_profit',
+                   'customer_account': 'r_customer', 'inventory_summary': 'r_inventory'}
+
+
+def _require_report_menu(user, menu):
+    if not user['is_admin'] and (user['perms'].get('reports') is False or user['perms'].get('menu:' + menu) is False):
+        raise HTTPException(403, '没有该报表的查看权限')
+
+
 @_rows_api('/api/report/sales_summary')
 def report_sales(token: str = '', d1: str = '', d2: str = ''):
-    auth(token)
+    _require_report_menu(auth(token), 'r_sales')
     c = db()
     sql = """SELECT mdate, COUNT(*) AS bills, jxc_sum(total) AS amount, jxc_sum(paid) AS paid,
              jxc_sum(jxc_sub(jxc_sub(jxc_add(jxc_add(total,COALESCE(freight,0)),COALESCE(misc_fee,0)),COALESCE(discount,0)),paid)) AS owe
@@ -1712,7 +1806,7 @@ def report_sales(token: str = '', d1: str = '', d2: str = ''):
 
 @_rows_api('/api/report/product_rank')
 def report_rank(token: str = '', d1: str = '', d2: str = ''):
-    auth(token)
+    _require_report_menu(auth(token), 'r_rank')
     c = db()
     sql = "SELECT si.pcode, si.pname, jxc_sum(si.qty) AS qty, jxc_sum(si.total) AS amount FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num WHERE 1=1"
     args = []
@@ -1724,14 +1818,16 @@ def report_rank(token: str = '', d1: str = '', d2: str = ''):
 
 @_rows_api('/api/report/profit')
 def report_profit(token: str = '', d1: str = '', d2: str = ''):
-    auth(token)
+    _require_report_menu(auth(token), 'r_profit')
     with closing(db()) as c:
         return profit_reports.detail(c, d1, d2)
 
 
 @_rows_api('/api/report/customer_account')
 def report_customer(token: str = '', customer: str = ''):
-    funds.require_report(auth(token), 'customer', 'flow')
+    user = auth(token)
+    _require_report_menu(user, 'r_customer')
+    funds.require_report(user, 'customer', 'flow')
     with closing(db()) as c:
         rows, opening = trade_ledger.window(c, 'customer', customer)
         for r in rows:
@@ -1741,7 +1837,7 @@ def report_customer(token: str = '', customer: str = ''):
 
 @_rows_api('/api/report/inventory_summary')
 def report_inventory(token: str = ''):
-    auth(token)
+    _require_report_menu(auth(token), 'r_inventory')
     with closing(db()) as c:
         return inventory_reports.summary(c, cost_method_get(c))
 
@@ -2211,6 +2307,29 @@ def _ensure_batch1():
 MISC_TYPES = {'misc_in': ('其它入库', +1), 'misc_out': ('其它出库', -1),
               'baoyi': ('报溢', +1), 'baosun': ('报损', -1), 'scrt': ('生产退料', +1)}
 
+_STOCK_QUERY_MENUS = {'matplan': 'q_plan', 'wailiao': 'q_ww_ling', 'watui': 'q_ww_tui', 'wairu': 'q_ww_in'}
+
+
+def _require_stock_document(user, key, action='read'):
+    if key in _STOCK_QUERY_MENUS:
+        perms = user['perms']
+        def enabled(name):
+            return user['is_admin'] or perms.get(name) is not False
+        read = enabled('stock') and enabled('menu:' + _STOCK_QUERY_MENUS[key])
+        write = enabled('stock') and enabled('products') and enabled('menu:' + key)
+    elif key in mobile_access.PAGES:
+        rights = user['rights'].get(key, {})
+        read, write = rights.get('read'), rights.get('write')
+    else:
+        raise HTTPException(400, '未知库存单据类型')
+    if (action != 'create' and not read) or (action != 'read' and not write):
+        raise HTTPException(403, '没有该库存单据的操作权限')
+
+
+def _require_stored_stock(user, bname, action='read'):
+    _require_stock_document(user, _MISC_KEYS.get(bname), action)
+
+
 class MiscItem(BaseModel):
     pid: int; qty: Number; price: Number = 0; memo: str = ''
 class MiscReq(BaseModel):
@@ -2219,9 +2338,9 @@ class MiscReq(BaseModel):
 
 @app.get('/api/misc/{btype}')
 def misc_list(btype: str, token: str = '', d1: str = '', d2: str = ''):
-    auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
+    _require_stock_document(auth(token), btype)
     c = db()
     conds, args = ['m.btype=?'], [info[0]]
     if d1: conds.append('substr(m.mdate,1,10)>=?'); args.append(d1)
@@ -2234,7 +2353,7 @@ def misc_list(btype: str, token: str = '', d1: str = '', d2: str = ''):
 
 @app.get('/api/misc/misc_in/items')
 def misc_in_items(token: str = '', d1: str = '', d2: str = ''):
-    auth(token)
+    _require_stock_document(auth(token), 'misc_in')
     c = db()
     conds, args = ["m.btype='其它入库'"], []
     if d1: conds.append('substr(m.mdate,1,10)>=?'); args.append(d1)
@@ -2251,14 +2370,9 @@ def misc_in_items(token: str = '', d1: str = '', d2: str = ''):
 
 @app.get('/api/misc/{btype}/{num}')
 def misc_detail(btype: str, num: str, token: str = ''):
-    auth(token)
-    c = db()
-    head = c.execute('SELECT * FROM misc_stock WHERE num=?', (num,)).fetchone()
-    if not head:
-        c.close(); raise HTTPException(404, '不存在')
-    items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=?', (num,))]
-    c.close()
-    return {'head': dict(head), 'items': items}
+    if btype not in MISC_TYPES:
+        raise HTTPException(400, '未知类型')
+    return _stock_detail(auth(token), num, expected=btype)
 
 def _assert_clear(c, num):
     for table in ('stock_moves', 'inventory_reversals', 'batch_moves', 'cost_moves', 'inv_batches', 'cost_layers'):
@@ -2383,6 +2497,7 @@ def misc_add(btype: str, req: MiscReq, token: str = ''):
     user = auth(token)
     if btype not in MISC_TYPES:
         raise HTTPException(400, '未知类型')
+    _require_stock_document(user, btype, 'create')
     prefixes = {'misc_in': 'QTR', 'misc_out': 'QTC', 'baoyi': 'BY', 'baosun': 'BS', 'scrt': 'TL', **MISC_PREFIX}
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, req.mdate)
@@ -2393,6 +2508,7 @@ def misc_upd(btype: str, num: str, req: MiscReq, token: str = ''):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
+    _require_stock_document(user, btype, 'change')
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
@@ -2401,6 +2517,7 @@ def misc_upd(btype: str, num: str, req: MiscReq, token: str = ''):
 
 
 def _audit_misc(c, head, status, user):
+    _require_stored_stock(user, head['btype'], 'change')
     if status not in ('已审核', '待审核'):
         raise HTTPException(400, '审核状态无效')
     num, kind = head['num'], head['btype']
@@ -2442,9 +2559,10 @@ def misc_audit(btype: str, num: str, req: dict, token: str = ''):
 
 @app.delete('/api/misc/{btype}/{num}')
 def misc_del(btype: str, num: str, token: str = ''):
-    auth(token)
+    user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
+    _require_stock_document(user, btype, 'change')
     direction = info[1]
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
@@ -2714,6 +2832,7 @@ class MatPlanReq(BaseModel):
 @app.post('/api/matplan')
 def matplan_add(req: MatPlanReq, token: str = ''):
     user = auth(token)
+    _require_stock_document(user, 'matplan', 'create')
     if not math.isfinite(req.qty) or req.qty <= 0:
         raise HTTPException(400, '生产数量必须大于零')
     with DB_LOCK:
@@ -2746,9 +2865,19 @@ def matplan_add(req: MatPlanReq, token: str = ''):
         c.close()
     return {'num': num, 'materials': len(bom)}
 
+@app.get('/api/matplan/options')
+def matplan_options(token: str = ''):
+    user = auth(token)
+    if not (user['rights'].get('scrt', {}).get('write') or
+            any(rule['create'] or rule['edit'] != 'none' for rule in user['production'].values())):
+        raise HTTPException(403, '没有使用材料计划的权限')
+    with closing(db()) as c:
+        return plans.choices(c)
+
+
 @app.get('/api/matplan')
 def matplan_list(token: str = ''):
-    auth(token)
+    _require_stock_document(auth(token), 'matplan')
     c = db()
     rows = [dict(r) for r in c.execute('SELECT m.*,p.name AS pname,w.name AS warehouse FROM material_plans m '
                                       'LEFT JOIN products p ON p.id=m.pid LEFT JOIN warehouses w ON w.id=m.wid '
@@ -2759,6 +2888,7 @@ def matplan_list(token: str = ''):
 @app.get('/api/matplan/{num}')
 def matplan_detail(num: str, token: str = ''):
     user = auth(token)
+    _require_stock_document(user, 'matplan')
     c = db()
     head = c.execute('SELECT * FROM material_plans WHERE num=?', (num,)).fetchone()
     if not head:
@@ -2773,7 +2903,7 @@ def matplan_detail(num: str, token: str = ''):
 
 @app.delete('/api/matplan/{num}')
 def matplan_del(num: str, token: str = ''):
-    auth(token)
+    _require_stock_document(auth(token), 'matplan', 'change')
     with DB_LOCK, closing(db()) as c:
         plan = plans.lock(c, num)
         if plan['status'] != '待领料' or plans.linked(c, num):
@@ -2792,7 +2922,9 @@ class ToLingReq(BaseModel):
 
 @app.post('/api/matplan/toling')
 def matplan_toling(req: ToLingReq, token: str = ''):
-    return _submit_issue(auth(token), dict(req), 'plan')
+    user = auth(token)
+    _require_stock_document(user, 'matplan')
+    return _submit_issue(user, dict(req), 'plan')
 
 
 class LinkIssue(BaseModel):
@@ -2828,6 +2960,8 @@ def link_issue(num: str, req: LinkIssue, token: str = ''):
 MISC_TYPES['wailiao'] = ('委外加工领料', -1)
 MISC_TYPES['watui'] = ('委外加工退料', +1)
 MISC_TYPES['wairu'] = ('委外加工入库', +1)
+_WEB_MISC = {'check': '盘点', 'transfer': '调拨', **{k: v[0] for k, v in MISC_TYPES.items()}}
+_MISC_KEYS = {name: key for key, name in _WEB_MISC.items()}
 MISC_PREFIX = {'wailiao': 'WL', 'watui': 'WT', 'wairu': 'WR'}
 
 
@@ -3043,19 +3177,28 @@ _TRADE_REPORTS = {
 }
 
 
-def _require_trade_report(user, rtype):
+_STOCK_REPORT_PAGES = {'diaobo': 'transfer', 'pandian': 'check', 'baoyi': 'baoyi', 'baosun': 'baosun',
+                       'misc_in': 'misc_in', 'misc_out': 'misc_out'}
+_REPORT_TYPES = {*BILL_REPORTS, *MISC_REPORTS, 'diaobo', 'pandian', 'inout_summary', 'shoufacun', 'jingying', 'matplan'}
+
+
+def _require_report2(user, rtype):
+    if rtype not in _REPORT_TYPES:
+        raise HTTPException(400, '不支持该报表')
+    _require_report_menu(user, 'r2_' + rtype)
     key = _TRADE_REPORTS.get(rtype)
-    if key and not user['is_admin'] and (not user['rights'].get(key, {}).get('read') or
-                                         user['perms'].get('reports') is False or
-                                         user['perms'].get('menu:r2_' + rtype) is False):
-        raise HTTPException(403, '没有该单据报表的查看权限')
+    if key and not user['rights'].get(key, {}).get('read'):
+        raise HTTPException(403, '没有来源单据的查询权限')
+    if rtype in _STOCK_QUERY_MENUS or rtype in _STOCK_REPORT_PAGES:
+        _require_stock_document(user, _STOCK_REPORT_PAGES.get(rtype, rtype))
+    if rtype in ('inout_summary', 'shoufacun') and not user['is_admin'] and user['perms'].get('stock') is False:
+        raise HTTPException(403, '没有该库存查询权限')
+    _production_report_key(user, rtype)
 
 
 def _production_report_key(user, rtype):
     key = {'production_out': 'prod_out', 'production_in': 'prod_in'}.get(rtype)
-    if key and (not user['production'][key]['read'] or
-                (not user['is_admin'] and (user['perms'].get('reports') is False or
-                                           user['perms'].get('menu:r2_' + rtype) is False))):
+    if key and not user['production'][key]['read']:
         raise HTTPException(403, '没有该生产报表的查看权限')
     return key
 
@@ -3063,7 +3206,7 @@ def _production_report_key(user, rtype):
 @_rows_api('/api/report2/{rtype}')
 def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
     user = auth(token)
-    _require_trade_report(user, rtype)
+    _require_report2(user, rtype)
     if d1 and d2 and d1 > d2:
         raise HTTPException(400, '开始日期不能晚于结束日期')
     with closing(db()) as c:
@@ -3164,7 +3307,7 @@ def refresh_summaries(d1: str = '', d2: str = '', token: str = ''):
 # ---------- 老板看板 ----------
 @app.get('/api/dashboard')
 def dashboard(token: str = ''):
-    auth(token)
+    _require_report_menu(auth(token), 'dashboard')
     with closing(db()) as c:
         _begin_snapshot(c)
         today = datetime.now().strftime('%Y-%m-%d')
@@ -3818,7 +3961,7 @@ _dashboard_cache = None
 
 @app.get('/api/dashboard2')
 def dashboard2(token: str = ''):
-    auth(token)
+    _require_report_menu(auth(token), 'dashboard')
     if not dbcompat._PG:
         if os.getenv('JXC_SQLITE_REUSE') != '1' or os.getenv('JXC_DASHBOARD_REUSE', '1') == '0':
             return _dashboard_snapshot()
@@ -4013,6 +4156,8 @@ def _editable_bill(c, btype, num, *new_dates):
     if (head['audit'] or '待审核') != '待审核':
         raise HTTPException(409, '请先反审或撤回审批，再修改或删除单据')
     c.execute('DELETE FROM bill_approvals WHERE billnum=? AND btype=?', (num, btype))
+    # 保留已用请求号，只有修改或删除真正提交后，原开单回执才失效。
+    c.execute('UPDATE trade_requests SET billnum=NULL WHERE billnum=?', (num,))
     return head
 
 
@@ -4428,6 +4573,16 @@ def _reverse_receipt(c, rows, num):
 class ProdItem(BaseModel):
     pid: int; qty: Number; price: Number = 0; memo: str = ''
 
+
+def _production_maker(c, user, key, dept):
+    # 和账号管理共用行锁，防止请求通过登录校验后、首次落单前账号被替换。
+    current = _load_account(c, user['username'], lock=True)
+    if current['id'] != user['id']:
+        raise HTTPException(403, '制单账号已变更，请重新登录')
+    access.require_entry(current, key, dept)
+    return current
+
+
 @app.post('/api/production/in_batch')
 def production_in_batch(req: dict, token: str = ''):
     user = auth(token)
@@ -4443,6 +4598,7 @@ def production_in_batch(req: dict, token: str = ''):
         total_amt = 0
         try:
             _open_periods(c, mdate)
+            user = _production_maker(c, user, 'prod_in', dept)
             plan = plans.lock(c, req.get('plan_num'))
             products = plans.validate(c, plan, '生产入库', wid, items)
             num = _next_production_num(c, 'SCR')
@@ -4718,6 +4874,9 @@ def _submit_issue(user, req, source):
                     raise HTTPException(409, '原领料单已删除，请重新开单')
                 return dict(result, audit=current[0], replayed=True)
         _open_periods(c, req.get('mdate'))
+        user = _production_maker(c, user, 'prod_out', req.get('dept'))
+        if source == 'plan':
+            _require_stock_document(user, 'matplan')
         plan = plans.lock(c, req.get('num') if source == 'plan' else req.get('plan_num'))
         if source == 'plan':
             if not plan or plan['status'] != '待领料':
@@ -4905,7 +5064,7 @@ def _ensure_misccols():
 @app.get('/api/miscq')
 def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: int = 0, wto: int = 0,
                wid: int = 0, audit: str = '', kw: str = ''):
-    auth(token)
+    _require_stored_stock(auth(token), bname)
     c = db()
     conds, args = ['ms.btype=?'], [bname]
     if d1: conds.append("substr(ms.mdate,1,10)>=?"); args.append(d1)
@@ -4929,16 +5088,20 @@ def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: i
 
 @app.get('/api/miscq/{num}')
 def miscq_detail(num: str, token: str = ''):
-    auth(token)
-    c = db()
-    head = c.execute('SELECT * FROM misc_stock WHERE num=?', (num,)).fetchone()
-    if not head:
-        c.close(); raise HTTPException(404, '不存在')
-    items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=?', (num,))]
-    c.close()
-    public_head = dict(head)
-    public_head.pop('transfer_state', None)
-    return {'head': public_head, 'items': items}
+    return _stock_detail(auth(token), num)
+
+
+def _stock_detail(user, num, expected=None):
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        head = c.execute('SELECT * FROM misc_stock WHERE num=?', (num,)).fetchone()
+        if not head or (expected and head['btype'] != _WEB_MISC[expected]):
+            raise HTTPException(404, '单据不存在或类型不匹配')
+        _require_stored_stock(user, head['btype'])
+        items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=? ORDER BY id', (num,))]
+        public_head = dict(head)
+        public_head.pop('transfer_state', None)
+        return {'head': public_head, 'items': items}
 
 class MiscqAuditReq(BaseModel):
     status: str
@@ -4953,6 +5116,9 @@ def miscq_audit(num: str, req: MiscqAuditReq, token: str = ''):
             return _audit_misc(c, head, req.status, user)
         if not head or head['btype'] not in ('调拨', '盘点') or req.status not in ('待审核', '已审核'):
             raise HTTPException(409, '单据不存在或不支持此审核操作')
+        _require_stored_stock(user, head['btype'], 'change')
+        if head['audit'] == req.status:
+            return {'ok': 1}
         _open_periods(c, head['mdate'])
         c.execute('UPDATE misc_stock SET audit=?,auditor=? WHERE num=?',
                   (req.status, user['realname'] or user['username'], num))
@@ -4982,17 +5148,17 @@ def _reverse_check(c, head, moves):
 
 @app.delete('/api/miscq/{num}')
 def miscq_del(num: str, token: str = ''):
-    auth(token)
-    return _delete_miscq(num)
+    return _delete_miscq(auth(token), num)
 
 
-def _delete_miscq(num, mobile_key=None):
+def _delete_miscq(user, num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=?', (num,))
         if not head:
             raise HTTPException(404, '不存在')
         if mobile_key:
             _check_pending_delete(head, 'btype', _WEB_MISC[mobile_key])
+        _require_stored_stock(user, head['btype'], 'change')
         if head['btype'] == '生产退料':
             raise HTTPException(409, '请从生产退料查询撤销退料单')
         moves = c.execute('SELECT btype,pid,wid,qty,direction FROM stock_moves WHERE billnum=?', (num,)).fetchall()
@@ -5898,11 +6064,28 @@ def _open_periods(c, *dates):
 def month_close(period: str, token: str = ''):
     """期末结账: 按期间生成凭证并锁定"""
     _require_biz(auth(token), 'bank')
+    return _close_period(period)
+
+
+def _open_revision(c, period):
+    row = c.execute('SELECT status,revision FROM periods WHERE period=?', (period,)).fetchone()
+    if row and row['status'] == '已结账':
+        raise HTTPException(400, '该期间已结账')
+    return row['revision'] if row else 0
+
+
+def _close_period(period, *, queued=None):
     with DB_LOCK, closing(db()) as c:
         _period_lock(c, period, exclusive=True)
-        st = c.execute('SELECT status FROM periods WHERE period=?', (period,)).fetchone()
-        if st and st['status'] == '已结账':
-            c.close(); raise HTTPException(400, '该期间已结账')
+        if queued is not None:
+            username, uid, expected = queued
+            account = _load_account(c, username, lock=True)
+            if account['id'] != uid:
+                raise HTTPException(403, '月结发起账号已变更')
+            _require_biz(account, 'bank')
+        revision = _open_revision(c, period)
+        if queued is not None and revision != expected:
+            raise HTTPException(409, '提交后期间已变更，请重新核对并提交月结')
         c.execute('DELETE FROM vouchers WHERE period=?', (period,))
         seq = 1
         # 1) 购销随保存记账，审核仅复核。退货与独立收付款另记。
@@ -5914,23 +6097,15 @@ def month_close(period: str, token: str = ''):
             if (r['cost'] or 0) > 0:
                 seq = _add_voucher(c, period, seq, '结转销售成本 ' + r['num'], '主营业务成本', '库存商品', r['cost'], '成本', r['num'], r['mdate'])
         # 3) 退货
-        for r in c.execute("SELECT num,mdate,total FROM sale_orders WHERE num LIKE 'CT%' AND substr(mdate,1,7)=?", (period,)):
-            seq = _add_voucher(c, period, seq, '采购退货 ' + r['num'], '应付账款', '库存商品', r['total'], '采购退货', r['num'], r['mdate'])
-        for r in c.execute("SELECT num,mdate,total FROM purchase_orders WHERE num LIKE 'XT%' AND substr(mdate,1,7)=?", (period,)):
-            seq = _add_voucher(c, period, seq, '销售退货 ' + r['num'], '主营业务收入', '应收账款', r['total'], '销售退货', r['num'], r['mdate'])
-        for r in c.execute("SELECT po.num,po.mdate,jxc_sum(pi.cost_amount) AS cost FROM purchase_orders po "
-                           "JOIN purchase_items pi ON pi.num=po.num WHERE po.num LIKE 'XT%' "
-                           "AND substr(po.mdate,1,7)=? GROUP BY po.num,po.mdate", (period,)):
-            if r['cost']:
-                seq = _add_voucher(c, period, seq, '退回销售成本 ' + r['num'], '库存商品', '主营业务成本', r['cost'], '退货成本', r['num'], r['mdate'])
+        for line in trade_ledger.return_voucher_lines(c, period):
+            seq = _add_voucher(c, period, seq, *line)
         # 4) 资金单据及其他收支
         for line in funds.voucher_lines(c, period):
             seq = _add_voucher(c, period, seq, *line)
         funds.verify_vouchers(c, period)
-        if c.execute('SELECT 1 FROM periods WHERE period=?', (period,)).fetchone():
-            c.execute("UPDATE periods SET status='已结账', closed_at=? WHERE period=?", (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), period))
-        else:
-            c.execute("INSERT INTO periods(period,status,closed_at) VALUES(?,'已结账',?)", (period, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+        c.execute("INSERT INTO periods(period,status,closed_at,revision) VALUES(?,'已结账',?,?) "
+                  "ON CONFLICT(period) DO UPDATE SET status=excluded.status,closed_at=excluded.closed_at,revision=excluded.revision",
+                  (period, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), revision + 1))
         n = c.execute('SELECT COUNT(*) AS n FROM vouchers WHERE period=?', (period,)).fetchone()['n']
         c.commit(); c.close()
     return {'ok': 1, 'period': period, 'vouchers': n}
@@ -5940,7 +6115,7 @@ def period_reopen(period: str, token: str = ''):
     _require_biz(auth(token), 'bank')
     with DB_LOCK, closing(db()) as c:
         _period_lock(c, period, exclusive=True)
-        c.execute("UPDATE periods SET status='未结账' WHERE period=?", (period,))
+        c.execute("UPDATE periods SET status='未结账',revision=revision+1 WHERE period=?", (period,))
         c.execute('DELETE FROM vouchers WHERE period=?', (period,))
         c.commit(); c.close()
     return {'ok': 1}
@@ -6161,6 +6336,8 @@ STATS = {'requests': 0, 'errors': 0, 'slow': 0, 'total_ms': 0.0}
 def health(response: Response):
     try:
         with closing(db()) as c:
+            c.execute('SELECT revision FROM periods WHERE 1=0')
+            c.execute('SELECT user_id,kind,request_id,payload_hash,billnum FROM trade_requests WHERE 1=0')
             c.execute('SELECT p.sortcode,p.discont_yn,w.code,w.person,w.phone,m.transfer_state,m.inventory_tracked,'
                       'x.custom_num,x.auditor,y.custom_num,y.auditor,q.custom_num '
                       'FROM products p, warehouses w, misc_stock m, purchase_porders x, sale_porders y, quote_orders q WHERE 1=0')
@@ -6209,10 +6386,25 @@ def _rq_queue():
         return None
     try:
         import redis as _redis
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
         from rq import Queue
-        return Queue('jxc', connection=_redis.Redis.from_url(url))
+        connection = _redis.Redis.from_url(url, socket_connect_timeout=3, socket_timeout=5,
+                                           retry=Retry(NoBackoff(), 0))
+        return Queue('jxc', connection=connection)
+    except (ImportError, ValueError, TypeError):
+        raise HTTPException(503, '任务队列配置不可用，请检查配置') from None
+
+
+def _enqueue(q, user, func, *args, timeout, **meta):
+    # A timeout can occur after Redis has accepted the job. Never submit a second copy.
+    jid = secrets.token_hex(16)
+    try:
+        job = q.enqueue(func, *args, job_id=jid, job_timeout=timeout, result_ttl=86400,
+                        meta=dict(meta, owner=user['username'], owner_id=user['id']))
     except Exception:
-        return None
+        raise HTTPException(503, f'入队结果未确认，请先核对任务 {jid}，勿重复提交') from None
+    return {'mode': 'async', 'job_id': job.id, 'status': 'queued'}
 
 class JobExportReq(BaseModel):
     kind: str
@@ -6221,18 +6413,15 @@ class JobExportReq(BaseModel):
     ftype: str = 'supplier'
 
 def _check_export(user, kind):
-    modules = ['export']
+    if not user['is_admin'] and (user['perms'].get('export') is False or user['perms'].get('menu:export_all') is False):
+        raise HTTPException(403, '没有导出权限')
     if kind.startswith('report2:'):
-        modules.append('reports')
-        _require_trade_report(user, kind.split(':', 1)[1])
+        _require_report2(user, kind.split(':', 1)[1])
     if kind == 'customers_credit':
         _require_biz(user, 'customers')
-    if not user['is_admin'] and any(user['perms'].get(key) is False for key in modules):
-        raise HTTPException(403, '没有该报表的导出权限')
 
 
-_SCOPED_EXPORTS = {'report2:production_in', 'report2:production_out', 'customers_credit', 'finance_summary',
-                   *('report2:' + name for name in _TRADE_REPORTS)}
+_EXPORT_KINDS = {'customers_credit', 'finance_summary', *('report2:' + name for name in _REPORT_TYPES)}
 
 
 def _contact_scope(user):
@@ -6244,8 +6433,8 @@ def _contact_scope(user):
 
 
 def _export_scope(user, kind, ftype='supplier'):
-    if kind not in _SCOPED_EXPORTS:
-        return None
+    if kind not in _EXPORT_KINDS:
+        raise HTTPException(400, '不支持该报表')
     _check_export(user, kind)
     if kind == 'finance_summary':
         funds.require_report(user, ftype, 'summary')
@@ -6256,18 +6445,16 @@ def _export_scope(user, kind, ftype='supplier'):
         policy = user['rights'][_TRADE_REPORTS[kind[8:]]]
     else:
         key = _production_report_key(user, kind.split(':')[1])
-        policy = user['production'][key]
-    scope = json.dumps([user['username'], kind, policy], sort_keys=True)
+        policy = user['production'][key] if key else None
+    scope = json.dumps([user['id'], user['username'], kind, policy], sort_keys=True)
     return hashlib.sha256(scope.encode()).hexdigest()
 
 
 def _check_export_job(user, job):
     args = getattr(job, 'args', ())
-    if not args or args[0] not in _SCOPED_EXPORTS:
-        return
-    params = args[1] if len(args) > 1 else {}
-    if (params.get('requested_by') != user['username'] or
-            _export_scope(user, args[0], params.get('ftype', 'supplier')) != params.get('scope', params.get('production_scope'))):
+    params = args[1] if len(args) == 2 and isinstance(args[1], dict) else {}
+    if (params.get('requested_by') != user['username'] or params.get('user_id') != user['id'] or
+            _export_scope(user, args[0], params.get('ftype', 'supplier')) != params.get('scope')):
         raise HTTPException(403, '当前账号无权访问此报表，请重新导出')
 
 
@@ -6276,23 +6463,34 @@ def _export_meta(result):
 
 
 def _job_visible(user, job):
-    return bool(user['is_admin'] or (job.meta or {}).get('owner') == user['username'])
+    meta = job.meta or {}
+    return meta.get('owner') == user['username'] and meta.get('owner_id') == user['id']
+
+
+def _check_job_access(user, job):
+    if not _job_visible(user, job):
+        raise HTTPException(404, '任务不存在或已过期')
+    if job.func_name == 'tasks.export_excel':
+        _check_export_job(user, job)
+    elif job.func_name == 'tasks.month_close_job':
+        _require_biz(user, 'bank')
+    else:
+        raise HTTPException(404, '任务不存在或已过期')
 
 
 def _job_lookup(user, job_id):
     q = _rq_queue()
     if q is not None:
+        from rq.exceptions import NoSuchJobError
+        from rq.job import Job
         try:
-            from rq.job import Job
             job = Job.fetch(job_id, connection=q.connection)
+        except (NoSuchJobError, ValueError):
+            raise HTTPException(404, '任务不存在或已过期') from None
         except Exception:
-            job = None
-        if job and _job_visible(user, job):
-            _check_export_job(user, job)
-            kind = (job.meta or {}).get('export_kind')
-            if kind:
-                _check_export(user, kind)
-            return job
+            raise HTTPException(503, '任务队列暂时不可用') from None
+        _check_job_access(user, job)
+        return job
     raise HTTPException(404, '任务不存在或已过期')
 
 
@@ -6303,7 +6501,7 @@ def _local_export(user, job_id):
         raise HTTPException(404, '任务不存在或已过期')
     _check_export(user, '')
     # 同步文件也绑定生成时的权限，改权后旧下载地址自动失效。
-    scope = json.dumps([user['username'], user['is_admin'], job_id, user['perms'], user['production'], _contact_scope(user)],
+    scope = json.dumps([user['id'], user['username'], user['is_admin'], job_id, user['perms'], user['production'], _contact_scope(user)],
                        sort_keys=True)
     key = hashlib.sha256(scope.encode()).hexdigest()
     return os.path.join(_backup_tasks.EXPORT_DIR, 'local-' + key + '.xlsx')
@@ -6312,27 +6510,22 @@ def _local_export(user, job_id):
 @app.post('/api/jobs/export')
 def job_export(req: JobExportReq, token: str = ''):
     user = auth(token)
-    _check_export(user, req.kind)
+    scope = _export_scope(user, req.kind, req.ftype)
     if req.d1 and req.d2 and req.d1 > req.d2:
         raise HTTPException(400, '开始日期不能晚于结束日期')
-    if req.kind not in ('finance_summary','customers_credit'):
-        reports = set(BILL_REPORTS) | set(MISC_REPORTS) | {'diaobo','pandian','inout_summary','shoufacun','jingying','matplan'}
-        if not req.kind.startswith('report2:') or req.kind[8:] not in reports:
-            raise HTTPException(400, '不支持该报表')
     q = _rq_queue()
-    params = {'d1': req.d1, 'd2': req.d2, 'ftype': req.ftype}
-    scope = _export_scope(user, req.kind, req.ftype)
-    if scope:
-        params.update(requested_by=user['username'], scope=scope)
+    params = dict(d1=req.d1, d2=req.d2, ftype=req.ftype,
+                  requested_by=user['username'], user_id=user['id'], scope=scope)
     if q is None:
         jid = 'sync-' + secrets.token_hex(16)
         destination = _local_export(user, jid)
         res = _backup_tasks.export_excel(req.kind, params)
-        os.replace(res['file'], destination)
+        try:
+            os.replace(res['file'], destination)
+        finally:
+            Path(res['file']).unlink(missing_ok=True)
         return {'mode': 'sync', 'job_id': jid, 'status': 'finished', 'result': _export_meta(res)}
-    job = q.enqueue('tasks.export_excel', req.kind, params, meta={'owner': user['username'], 'export_kind': req.kind},
-                    job_timeout=600, result_ttl=86400)
-    return {'mode': 'async', 'job_id': job.id, 'status': job.get_status(refresh=True)}
+    return _enqueue(q, user, 'tasks.export_excel', req.kind, params, export_kind=req.kind, timeout=600)
 
 
 class JobMonthReq(BaseModel):
@@ -6347,9 +6540,10 @@ def job_month_close(req: JobMonthReq, token: str = ''):
     if q is None:
         res = month_close(req.period, token=token)
         return {'mode': 'sync', 'status': 'finished', 'result': res}
-    job = q.enqueue('tasks.month_close_job', req.period, user['username'], meta={'owner': user['username']},
-                    job_timeout=900, result_ttl=86400)
-    return {'mode': 'async', 'job_id': job.id, 'status': job.get_status(refresh=True)}
+    with closing(db()) as c:
+        _period_lock(c, req.period)
+        revision = _open_revision(c, req.period)
+    return _enqueue(q, user, 'tasks.month_close_job', req.period, user['username'], user['id'], revision, timeout=900)
 
 
 def _local_ready(user, job_id):
@@ -6378,6 +6572,8 @@ def job_download(job_id: str, token: str = ''):
         fn = _local_ready(user, job_id)
     else:
         job = _job_lookup(user, job_id)
+        if job.func_name != 'tasks.export_excel' or not job.is_finished:
+            raise HTTPException(404, '文件不存在')
         res = job.result or {}
         fn = res.get('file') if isinstance(res, dict) else None
         if (not fn or os.path.basename(fn) != job.id + '.xlsx' or os.path.islink(fn)
@@ -6393,16 +6589,21 @@ def job_list(token: str = ''):
     q = _rq_queue()
     if q is None:
         return []
+    from rq.exceptions import NoSuchJobError
+    from rq.job import Job
     out = []
-    for jid in q.get_job_ids(offset=0, length=50):
+    try:
+        ids = q.get_job_ids(offset=0, length=50)
+    except Exception:
+        raise HTTPException(503, '任务队列暂时不可用') from None
+    for jid in ids:
         try:
-            from rq.job import Job
             j = Job.fetch(jid, connection=q.connection)
-            if _job_visible(user, j):
-                _check_export_job(user, j)
-                out.append({'job_id': jid, 'status': j.get_status(refresh=True), 'desc': j.description, 'enqueued': str(j.enqueued_at)})
-        except Exception:
-            pass
+            _check_job_access(user, j)
+            desc = j.meta.get('export_kind') or '月结 ' + j.args[0]
+            out.append({'job_id': jid, 'status': j.get_status(refresh=False), 'desc': desc, 'enqueued': str(j.enqueued_at)})
+        except (NoSuchJobError, HTTPException):
+            continue
     return out
 
 
@@ -6575,7 +6776,6 @@ def web_products(key: str, kw: str = '', wid: int = 0):
                                            args + [kw, kw])]
 
 
-_WEB_MISC = {'check': '盘点', 'transfer': '调拨', **{k: v[0] for k, v in MISC_TYPES.items()}}
 _WEB_PROD = {'prod_in': '生产入库', 'prod_out': '生产领料'}
 _WEB_FUNDS = {key: name for name, key in funds.FUNDS.items()}
 
@@ -6598,12 +6798,11 @@ def _web_document_type(key, num):
 
 @app.get('/api/mobile/document/{key}/{num}')
 def web_document(key: str, num: str):
-    _web_scope(key)
-    _web_document_type(key, num)
+    user = _web_scope(key)
     if key in _WEB_PROD:
-        return _get_production(_web_scope(key), num, key)
+        return _get_production(user, num, key)
     if key in _WEB_MISC:
-        return miscq_detail(num)
+        return _stock_detail(user, num, expected=key)
     raise HTTPException(404, '此单据无明细')
 
 
@@ -6638,7 +6837,7 @@ def web_document_delete(key: str, num: str):
     if key in ('misc_in', 'misc_out'):
         return misc_del(key, num)
     if key in ('transfer', 'check'):
-        return _delete_miscq(num, key)
+        return _delete_miscq(user, num, key)
     if key in ('income', 'expense'):
         return _delete_income_expense(user, num, key)
     if key in ('c_prepaid', 's_prepaid'):
@@ -6718,6 +6917,7 @@ def _initialize_database():
 
 _posting = PostingService(
     connect=db, lock=DB_LOCK, pg=dbcompat._PG, writer=local_writer(dbcompat._PG),
+    trade_maker=_trade_maker,
     new_number=new_num, reserve_number=_reserve_number, open_periods=_open_periods,
     check_outgoing=_check_outgoing, setting_get=_setting_get,
     reserve_sale_batches=_reserve_sale_batches, sale_line=_sale_line,

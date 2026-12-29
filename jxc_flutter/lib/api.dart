@@ -402,8 +402,40 @@ class ServerApi extends Api {
   Future<dynamic> get(String path, [Map<String, String> query = const {}]) =>
       _send('GET', path, query, null);
   @override
-  Future<Data> post(String path, Data body) async =>
-      await _send('POST', path, {}, body);
+  Future<Data> post(String path, Data body) async {
+    if (path != 'purchase' && path != 'sale') {
+      return await _send('POST', path, {}, body);
+    }
+    final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
+    try {
+      final Data result = await _send('POST', path, {}, {
+        ...body,
+        'request_id': id,
+      });
+      if (s(result['num']).isEmpty) {
+        throw const Problem('保存结果待核对，请先查询原单。', uncertain: true);
+      }
+      return result;
+    } on Problem catch (e) {
+      if (!e.uncertain || !can(path)) rethrow;
+      // 旧服务器可能没有回执接口。只查询，不能自动重发开单请求。
+      try {
+        final receipt = await get('trade-receipt/$path', {'request_id': id});
+        if (receipt is Data &&
+            receipt['request_id'] == id &&
+            receipt['replayed'] == true &&
+            s(receipt['num']).isNotEmpty) {
+          return receipt;
+        }
+      } on InvalidSession {
+        rethrow;
+      } on Problem {
+        throw e;
+      }
+      rethrow;
+    }
+  }
+
   @override
   Future<Data> put(String path, Data body) async =>
       await _send('PUT', path, {}, body);

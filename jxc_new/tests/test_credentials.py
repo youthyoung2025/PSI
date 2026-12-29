@@ -98,11 +98,17 @@ def test_operator_management(app):
     assert client.delete(path).is_success
 
 
-def test_background_token_lifetime(app, monkeypatch):
+def test_background_tasks_never_create_admin_tokens(app, monkeypatch):
     _, server = app
     import sys
     import tasks
     monkeypatch.setitem(sys.modules, 'server', server)
-    with tasks._sys_token() as token:
-        assert server.auth(token)['is_admin']
-    assert server._token_get(token) is None
+    monkeypatch.setattr(server, '_token_put', lambda *a, **kw: pytest.fail('unexpected login'))
+    with pytest.raises(ValueError):
+        tasks._collect('report2:shoufacun', {})
+    with pytest.raises(ValueError):
+        tasks.month_close_job('2025-03', 'admin')
+    user = server._web_account('admin')
+    kind = 'report2:shoufacun'
+    tasks._collect(kind, dict(requested_by='admin', user_id=user['id'], scope=server._export_scope(user, kind)))
+    assert server._ctx_user.get() is None

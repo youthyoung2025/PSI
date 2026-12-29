@@ -13,7 +13,7 @@ const __VUE_Q_TPL = `
     </el-radio-group>
     <div class="list-tools">
       <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
-      <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -193,8 +193,11 @@ function mountQueryVue(key, bar, grid) {
         if (/(total|amount|paid|freight|discount|misc_fee)$/.test(k) && row[k] !== undefined && row[k] !== null && row[k] !== '') return jxcUI.money(row[k]);
         return jxcUI.cell(row[k]);
       },
-      async load() {
-        if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) return ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+      async load(mode) {
+        if (!this.acrossDates && this.d1 && this.d2 && this.d1>this.d2) {
+          ElementPlus.ElMessage.warning('开始日期不能晚于结束日期');
+          return;
+        }
         const id = ++request;
         this.loading = true;
         try {
@@ -208,11 +211,12 @@ function mountQueryVue(key, bar, grid) {
           if (this.exactNum) params.push('num=' + encodeURIComponent(this.exactNum));
           let url = this.cfg.api;
           if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
-          const [rows, counts] = await Promise.all([api(url), this.production ? api('/api/production_pending') : null]);
+          const [rows, counts] = await Promise.all([mode==='csv' ? jxcCsvRows(url) : api(url), this.production ? api('/api/production_pending') : null]);
           if (id === request) {
             this.rows = Vue.markRaw(cfg.returned ? rows.map(returnSummary) : rows);
             this.counts = counts?.[key.slice(2)] || {};
             if (this.view==='review' && this.counts.review==null) this.view='list';
+            return true;
           }
         } catch(e) {
           if (id === request) {
@@ -237,8 +241,8 @@ function mountQueryVue(key, bar, grid) {
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
-      exportCsv() {
-        if (!this.canExport) return;
+      async exportCsv() {
+        if (!this.canExport || this.loading || !await this.load('csv')) return;
         if (!this.filtered.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const head = this.cfg.cols.map(c => c[1]), keys = this.cfg.cols.map(c => c[0]);
         jxcListCsv(this.cfg.title, head, this.orderedRows, keys, this.fmt);
