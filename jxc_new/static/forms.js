@@ -31,6 +31,11 @@ const jxcUI = (() => {
   function checkedFields(source, fields) {
     return Object.fromEntries(fields.map(k => [k, jxcAmount.check(source[k])]));
   }
+  function today(offset=0) {
+    const day = new Date();
+    day.setDate(day.getDate()+offset);
+    return new Date(day.getTime()-day.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  }
   function notify(event) {
     const err = event.reason || event.error;
     if (err?.name !== 'AmountError') return;
@@ -39,7 +44,7 @@ const jxcUI = (() => {
   }
   window.addEventListener('error',notify);
   window.addEventListener('unhandledrejection',notify);
-  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields});
+  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields, today});
 })();
 
 /* Shared line editor for the non-Vue document pages. */
@@ -273,7 +278,7 @@ const entryForms = (() => {
     let selected, busy = false;
     function select(row) {
       selected = row;
-      remove.disabled = busy || !row;
+      remove.disabled = busy || !row || (['/api/income_expense/','/api/fundbill/'].includes(path) && row.audit!=='待审核');
       if (approve) approve.disabled = busy || !row || (row.audit || '待审核')!=='待审核';
       if (reverse) reverse.disabled = busy || row?.audit!=='已审核';
     }

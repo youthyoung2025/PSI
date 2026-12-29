@@ -69,11 +69,12 @@ async function billEntryPage(kind, bar, grid) {
   beState(kind);
   if (!WAREHOUSES.length) await loadWarehouses();
   const [products, partners, accounts] = await Promise.all([
-    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc), apiGet('/api/bank/accounts')]);
-  const today = new Date().toISOString().slice(0, 10);
+    apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc),
+    navGuard(kind==='sale'?'shoukuan':'fukuan',true) ? apiGet('/api/bank/accounts') : []]);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
+  const acctOpts = '<option value="">未指定账户</option>'+accounts.map(a=>'<option '+(a.stop?'disabled ':'')+'value="'+esc(a.name)+'">'+esc(a.name)+'</option>').join('');
 
   bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
     ' <button class="btn green" id="be_save">保存</button>' +
@@ -103,7 +104,7 @@ async function billEntryPage(kind, bar, grid) {
     '<label style="text-align:right;color:#555">开票类型</label><select id="be_invtype"><option>未开票</option><option>已开票</option></select>' +
     '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
-    '<label style="text-align:right;color:#555">付款账户</label><select id="be_account">' + acctOpts + '</select>' +
+    '<label style="text-align:right;color:#555">' + (kind==='sale'?'收款':'付款') + '账户</label><select id="be_account">' + acctOpts + '</select>' +
     '<label style="text-align:right;color:#555">交易类型</label><select id="be_dealtype"><option>现结</option><option>赊账</option></select>' +
     '</div>' +
     '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:8px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
@@ -278,7 +279,7 @@ async function billEntryPage(kind, bar, grid) {
 
   function beCollect() {
     return {
-      mdate: $('be_mdate').value, partner: $('be_partner').value || '未选择', wid: parseInt($('be_wid').value),
+      mdate: $('be_mdate').value, [kind==='sale'?'customer':'supplier']: $('be_partner').value, wid: parseInt($('be_wid').value),
       keyman: $('be_keyman').value, paytype: $('be_dealtype').value === '赊账' ? '挂账' : $('be_way') ? '现金' : '现金',
       paid: pageDecimal('be_paid'), memo: $('be_memo').value,
       custom_num: $('be_custom').value, pay_date: $('be_paydate').value,
@@ -294,8 +295,12 @@ async function billEntryPage(kind, bar, grid) {
 
   function beSave() {
     const body = beCollect();
-    jxcAmount.net(jxcUI.sum(body.items, pageLineTotal), body.freight, body.misc_fee, body.discount);
+    if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }
+    if (jxcAmount.net(jxcUI.sum(body.items, pageLineTotal), body.freight, body.misc_fee, body.discount)<0) {
+      alert('优惠不能超过本单金额'); return;
+    }
     if (!body.items.length) { alert('没有有效明细行'); return; }
+    if (body.paid>0 && !body.pay_account && !confirm('未指定账户，'+jxcUI.money(body.paid)+' 元将记为随单收付待核。继续保存吗？')) return;
     const req = (BE.mode === 'edit') ? api(cfg.api + '/' + BE.num, 'PUT', body) : api(cfg.api, 'POST', body);
     req.then(function(r) {
       alert('已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total));

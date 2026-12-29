@@ -100,12 +100,12 @@ BQ_CFG.q_c_inv = { title: '客户发票查询', api: '/api/invoices?itype=' + en
 async function bankAccessPage(bar, grid) {
   const tools = entryForms.toolbar(bar,grid,{prefix:'ba',title:'银行存取款',query:'bank_flow',saveId:'ba_go',
     extra:entryForms.button('ba_export','全部流水导出','Download')});
-  $('ba_export').onclick = () => doExport('bank_bills','银行流水账.xlsx');
-  const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
+  financeExport($('ba_export'),'bankflow',()=>({}),'银行流水账');
+  const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
+  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>类型</label><select id="ba_type"><option>银行存款</option><option>银行取款</option></select>' +
-    '<label>日期</label><input id="b_date" type="date" value="' + new Date().toISOString().slice(0, 10) + '">' +
+    '<label>日期</label><input id="b_date" type="date" value="' + jxcUI.today() + '">' +
     '<label>账户</label><select id="b_account">' + acctOpts + '</select>' +
     '<label>金额</label><input id="b_amount" type="number" step="any" value="0">' +
     '<label>方式</label><select id="b_way"><option>现金</option><option>银行转账</option><option>微信</option><option>支付宝</option></select>' +
@@ -123,8 +123,8 @@ async function bankAccessPage(bar, grid) {
   };
   loadBA();
   async function loadBA() {
-    const rows = await api('/api/bank/bills');
-    const list = rows.filter(function(r){ return r.btype === '银行存款' || r.btype === '银行取款'; });
+    const rows = await Promise.all(['银行存款','银行取款'].map(type=>api('/api/bank/bills?btype='+encodeURIComponent(type))));
+    const list = rows.flat().sort((a,b)=>(b.makedate||'').localeCompare(a.makedate||''));
     const el = $('ba_list');
     if (!el) return;
     let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>类型</th><th>账户</th><th>金额</th><th>方式</th><th>操作员</th></tr>';

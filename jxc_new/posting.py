@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 import amounts as bill_amount
 import catalog_guard as catalog
+import funds
 from bill_writer import Writer
 from capacity import detect, plan
 
@@ -106,6 +107,10 @@ class PostingService:
             if it.qty <= 0 or it.price < 0 or (sale and it.discont < 0):
                 raise HTTPException(400, '数量必须大于零，单价和折扣不能为负数')
         lines, total = calculate(req.items, sale)
+        if min(req.freight, req.misc_fee, req.discount, req.paid) < 0:
+            raise HTTPException(400, '运费、杂费、优惠及已收付金额不能为负数')
+        if bill_amount.net(total, req.freight, req.misc_fee, req.discount) < 0:
+            raise HTTPException(400, '优惠不能超过本单金额')
         if sale:
             self.check_credit(c, req, total)
         return products, lines, total
@@ -135,6 +140,7 @@ class PostingService:
             cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
                         (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username'], req.mdate))
         cur.execute('UPDATE customers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(bill_amount.net(total, req.freight, req.misc_fee, req.discount), -req.paid), req.customer))
+        funds.settle_trade(c, user, num, sale=True, req=req)
         return total
 
     def purchase(self, c, req, user, num):
@@ -151,6 +157,7 @@ class PostingService:
         # 采购同步更新商品进价
         self.update_prices(c, req.items)
         cur.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(bill_amount.net(total, req.freight, req.misc_fee, req.discount), -req.paid), req.supplier))
+        funds.settle_trade(c, user, num, sale=False, req=req)
         return total
 
     @staticmethod

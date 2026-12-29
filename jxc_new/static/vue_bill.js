@@ -72,7 +72,7 @@ const __VUE_BILL_TPL = `
       <el-form-item label="手机"><el-input v-model="h.mobile" type="tel"/></el-form-item>
       <el-form-item label="自定义单号"><el-input v-model="h.custom_num" placeholder="选填"/></el-form-item>
       <el-form-item label="开票状态"><el-select v-model="h.invoice_type"><el-option label="未开票" value="未开票"/><el-option label="已开票" value="已开票"/></el-select></el-form-item>
-      <el-form-item :label="payment+'账户'"><el-select v-model="h.pay_account" clearable placeholder="选择账户"><el-option v-for="a in accounts" :key="a.name" :label="a.name" :value="a.name"/></el-select></el-form-item>
+      <el-form-item :label="payment+'账户'"><el-select v-model="h.pay_account" clearable :disabled="!canPay" placeholder="未指定账户"><el-option v-for="a in accounts" :key="a.name" :label="a.name" :value="a.name" :disabled="!!a.stop"/></el-select></el-form-item>
       <el-form-item :label="payment+'日期'"><el-date-picker v-model="h.pay_date" type="date" :clearable="false" value-format="YYYY-MM-DD"/></el-form-item>
       <el-form-item label="交易类型"><el-select v-model="h.deal_type"><el-option label="现结" value="现结"/><el-option label="赊账" value="赊账"/></el-select></el-form-item>
       <el-form-item label="备注"><el-input v-model="h.memo" placeholder="选填"/></el-form-item>
@@ -118,7 +118,7 @@ const __VUE_BILL_TPL = `
   <div class="vb-foot">
     <span>制单人　{{h.operator}}</span>
     <label v-for="(label,key) in {freight:'运费',misc_fee:'杂费',discount:'优惠',paid:'已'+direction}" :key="key">{{label}}
-      <input type="number" step="any" :value="$decimal.cell(h[key])" @input="h[key]=$event.target.value" :readonly="locked" @blur="!$event.target.validity.badInput && (h[key] ||= 0)">
+      <input type="number" min="0" step="any" :aria-label="label" :value="$decimal.cell(h[key])" @input="h[key]=$event.target.value" :readonly="locked || (key==='paid' && !canPay)" @blur="!$event.target.validity.badInput && (h[key] ||= 0)">
     </label>
     <div class="vb-balance">应{{direction}}金额 <b class="entry-money">¥ {{money(payable)}}</b></div>
   </div>
@@ -144,8 +144,9 @@ function mountBillVue(kind, bar, grid) {
       return {
         cfg, kind, loading: true, uncertain: false, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
+        canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
-        h: { mdate: new Date().toISOString().slice(0,10), pay_date: new Date().toISOString().slice(0,10), custom_num: '',
+        h: { mdate: jxcUI.today(), pay_date: jxcUI.today(), custom_num: '',
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
@@ -210,6 +211,8 @@ function mountBillVue(kind, bar, grid) {
           body = {...this.h, ...jxcUI.checkedFields(this.h,['freight','misc_fee','discount','paid']), items};
         } catch (e) { ElementPlus.ElMessage.error(e.message); return; }
         if (!Number.isFinite(this.payable)) { ElementPlus.ElMessage.error('请核对数量、单价和费用，合计无法无损表示'); return; }
+        if (this.payable<0) { ElementPlus.ElMessage.error('优惠不能超过本单金额'); return; }
+        if (body.paid>0 && !body.pay_account && !window.confirm('未指定'+this.payment+'账户，'+this.money(body.paid)+' 元将记为随单收付待核。继续保存吗？')) return;
         body[cfg.partnerLabel === '供应商' ? 'supplier' : 'customer'] = this.h.partner;
         try {
           this.loading = true;
@@ -293,7 +296,7 @@ function mountBillVue(kind, bar, grid) {
           api('/api/products?for_bill=1').catch(()=>[]),
           api('/api/' + cfg.partnerSrc + '?for_bill=1').catch(()=>[]),
           api('/api/warehouses').catch(()=>[]),
-          api('/api/bank/accounts').catch(()=>[]),
+          this.canPay ? api('/api/bank/accounts').catch(()=>[]) : [],
           this.loadBills().catch(e=>ElementPlus.ElMessage.error(e.message))
         ]);
         productOptions = Vue.markRaw(rows.map(p => {

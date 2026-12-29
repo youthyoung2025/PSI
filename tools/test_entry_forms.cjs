@@ -79,7 +79,7 @@ async function main() {
         if (!/已保存|已修改|已提交|调拨完成/.test(d.message())) errors.push(d.message());
         await d.accept();
       });
-      page.on('response',r=>{if (r.status()>=400) errors.push(r.url()+' '+r.status());});
+      page.on('response',r=>{if (r.status()>=400) errors.push(new URL(r.url()).pathname+' '+r.status());});
       await page.goto(url);
       await page.fill('#lg_user',username);
       await page.fill('#lg_pass',password);
@@ -108,6 +108,23 @@ async function main() {
       await page.screenshot({path:path.join(output,name+'.png'),animations:'disabled'});
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
+    async function download(f,table,filters) {
+      const [doc,res] = await Promise.all([
+        pc.waitForEvent('download',{timeout:15000}),
+        pc.waitForResponse(r=>new URL(r.url()).pathname==='/api/export/'+table,{timeout:15000}),
+        f.locator('[data-act="exp"]').click()
+      ]);
+      const target = new URL(res.url());
+      assert.equal(res.status(),200);
+      assert.equal(target.searchParams.has('token'),false);
+      for (const [key,value] of Object.entries(filters)) assert.equal(target.searchParams.get(key),value);
+      assert.match(doc.suggestedFilename(),/\.xlsx$/);
+      assert.equal(await doc.failure(),null);
+      const bytes = fs.readFileSync(await doc.path());
+      assert.equal(bytes.subarray(0,2).toString(),'PK');
+      assert.ok(bytes.equals(await res.body()));
+    }
     async function add(f) {
       await f.locator('.entry-fields').waitFor();
       await f.locator('#be_quick').fill('RM-001');
@@ -132,7 +149,12 @@ async function main() {
         await f.locator('#load_check').click();
         await f.locator('#bill_items input').first().fill(String(before+1));
       } else if (['purchase','sale'].includes(key)) {
-        await f.locator('.vb-wrap').evaluate((_,pid)=>window.__BILL_VM.onPick(pid),pid);
+        await f.locator('.vb-wrap').evaluate((_,pid)=>{
+          window.__BILL_VM.onPick(pid);
+          window.__BILL_VM.h.pay_account='备用金账户';
+          window.__BILL_VM.h.partner=window.__BILL_VM.kind==='sale'?'试用客户':'试用供应商';
+        },pid);
+        await f.locator('.vb-foot [aria-label="'+(key==='sale'?'已收':'已付')+'"]').fill('5');
       } else {
         if (key==='prod_out') {
           await f.locator('#po2_dept').selectOption(String(dept.id));
@@ -173,6 +195,7 @@ async function main() {
       if (key==='prod_out') await shot(pc,'prod-out-approved');
       await btn(f,'反审').click();
       await state(f,'待审核','审核');
+      if (['purchase','sale'].includes(key)) assert.equal(await cash(),key==='purchase'?995:1000);
       assert.equal(await stock(),pending);
       assert.equal(await number(),num);
       if (key==='purchase') {
@@ -340,17 +363,44 @@ async function main() {
         await layout(f,key,1440);
         assert.ok(await btn(f,'审核').isDisabled());
         await btn(f,'新增').click();
+        await f.locator('#dlg select[id$="_acct"]').selectOption('备用金账户');
         await f.locator('#dlg input[id$="_amt"]').fill('10');
         await f.locator('#dlg .entry-actions .el-button--primary').click();
         await f.locator('tr[data-i]').filter({hasText:'待审核'}).first().waitFor();
         await btn(f,'审核').click();
         await f.locator('tr[data-i]').filter({hasText:'已审核'}).first().waitFor();
+        assert.ok(await btn(f,'删除').isDisabled());
+        const pre = key.endsWith('prepaid');
+        const prefix = pre?'fb':'ie';
+        await f.locator(`#${prefix}_days`).selectOption('all');
+        assert.equal(await f.locator(`#${prefix}_d1`).inputValue(),'');
+        await f.locator(`#${prefix}_audit`).selectOption('已审核');
+        await download(f,pre?'fundbill':key,{audit:'已审核',d1:'',...(pre?{btype:key==='s_prepaid'?'预付款':'预收款'}:{})});
+        await f.locator(`#${prefix}_audit`).selectOption('');
+        await f.locator('tr[data-i]').first().click();
         await btn(f,'反审').click();
         await f.locator('tr[data-i]').filter({hasText:'待审核'}).first().waitFor();
+        assert.ok(await btn(f,'删除').isEnabled());
         if (key==='income') await shot(pc,'income');
         await btn(f,'关闭').click();
         await pc.locator(`iframe[src*="pg=${key}&"]`).waitFor({state:'detached'});
       }
+      assert.equal(await cash(),1000);
+      await pc.evaluate(()=>nav('bank_flow'));
+      const bank = frame(pc,'bank_flow');
+      const refreshed = pc.waitForResponse(r=>{
+        const u=new URL(r.url());
+        return u.pathname==='/api/bankflow' && u.searchParams.get('account')==='备用金账户';
+      });
+      await bank.locator('#bf_acct').selectOption('备用金账户');
+      await refreshed;
+      const flows = bank.locator('#bf_body tr');
+      await flows.nth(6).waitFor();
+      assert.equal(await flows.count(),8);
+      assert.equal(await flows.nth(6).locator('td').nth(8).innerText(),'1000.00');
+      await download(bank,'bankflow',{account:'备用金账户'});
+      await shot(pc,'bank-flow');
+      console.log('Verified inline payments, bank flow and five filtered downloads');
       console.log('Verified',Object.keys(queries).length,'query routes and four finance lists');
       assert.deepEqual(errors,[]);
     } catch (e) {

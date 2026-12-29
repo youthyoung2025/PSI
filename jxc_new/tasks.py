@@ -42,7 +42,7 @@ def _collect(kind, params):
         if not params.get('requested_by'):
             raise ValueError('缺少导出账号，请重新导出')
         user = server._web_account(params['requested_by'])
-        if params.get('scope', params.get('production_scope')) != server._export_scope(user, kind):
+        if params.get('scope', params.get('production_scope')) != server._export_scope(user, kind, params.get('ftype', 'supplier')):
             raise ValueError('报表权限已变更，请重新导出')
         previous = server._ctx_user.set(user)
         try:

@@ -115,9 +115,9 @@ const BANK_BILL_TYPES = {
 async function bankBillPage(kind, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const info = BANK_BILL_TYPES[kind];
-  const today = new Date().toISOString().slice(0, 10);
-  const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
+  const today = jxcUI.today();
+  const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
+  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
   const query = {shoukuan:'q_c_rec',fukuan:'q_s_pay'}[kind] || 'bank_flow';
   const tools = entryForms.toolbar(bar,grid,{prefix:'bb',title:info[0],query});
   let partnerHtml = '';
@@ -139,7 +139,8 @@ async function bankBillPage(kind, bar, grid) {
     '<label>方式</label><select id="b_way"><option>现金</option><option>银行转账</option><option>微信</option><option>支付宝</option><option>支票</option></select>' +
     '<label>备注</label><input id="b_memo"></div>' +
     '<div style="margin-top:16px"><b style="color:#2b528c">' + info[0] + '列表</b>' +
-    ' <button class="btn gray" onclick="doExport(\'bank_bills\',\'银行流水账.xlsx\')">全部流水导出</button></div><div id="bblist"></div>';
+    ' <button id="bb_export" class="btn gray">全部流水导出</button></div><div id="bblist"></div></div>';
+  financeExport($('bb_export'),'bankflow',()=>({}),'银行流水账');
   $('bb_save').onclick = function() {
     tools.run(async () => {
       const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
@@ -151,7 +152,9 @@ async function bankBillPage(kind, bar, grid) {
       nav(window.__JXC_CUR_PG);
     });
   };
-  loadBBList(info[0]);
+  if (kind==='zhuanzhang' && accounts.length>1) $('b_ato').selectedIndex=1;
+  if (['shoukuan','fukuan'].includes(kind) && !navGuard(query,true)) $('bblist').previousElementSibling.hidden=true;
+  else loadBBList(info[0]);
 }
 async function loadBBList(btype) {
   const rows = await api('/api/bank/bills?btype=' + encodeURIComponent(btype));
