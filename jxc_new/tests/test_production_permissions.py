@@ -285,12 +285,12 @@ def test_queued_production_report_rechecks_creator_and_scope(app, monkeypatch):
     client.post('/api/jobs/export', json={'kind':'report2:production_out'}, headers=headers).raise_for_status()
     _, _, rows = tasks._collect(*job.args)
     assert len(rows) == 1 and num in rows[0].values()
-    server._check_production_job(server._web_account('reporter'), job)
+    server._check_export_job(server._web_account('reporter'), job)
     with pytest.raises(HTTPException):
-        server._check_production_job(server._web_account('admin'), job)
+        server._check_export_job(server._web_account('admin'), job)
     grant(client, uid, 'prod_out', dict(scope='self'), **{'menu:q_prod_out': False})
     assert client.get('/api/current_user', headers=headers).json()['perms']['menu:q_prod_out'] is False
     with pytest.raises(HTTPException):
-        server._check_production_job(server._web_account('reporter'), job)
+        server._check_export_job(server._web_account('reporter'), job)
     with pytest.raises(HTTPException):
         tasks._collect(*job.args)

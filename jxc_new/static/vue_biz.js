@@ -77,7 +77,7 @@ const __VUE_BIZ_TPL = `
       </el-row>
     </el-tab-pane>
     <!-- 信用看板 -->
-    <el-tab-pane lazy label="信用看板" name="credit">
+    <el-tab-pane v-if="canCredit" lazy label="信用看板" name="credit">
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>管控模式</span>
         <el-select v-model="creditMode" style="width:150px" @change="saveCreditMode">
@@ -157,7 +157,7 @@ const __VUE_BIZ_TPL = `
       </el-table>
     </el-tab-pane>
     <!-- 月结凭证 -->
-    <el-tab-pane lazy label="月结凭证" name="gl">
+    <el-tab-pane v-if="canLedger" lazy label="月结凭证" name="gl">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>期间</span><el-input v-model="glPeriod" placeholder="2026-11" style="width:120px"/>
         <el-button type="success" @click="doClose">期末结账(生成凭证)</el-button>
@@ -214,6 +214,10 @@ function mountBizCenter(bar, grid) {
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
+    computed: {
+      canCredit() { return !!ME?.is_admin || ME?.perms?.customers !== false; },
+      canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; }
+    },
     components: {
       // 各表独立翻页，仅切分渲染数据。库存估值、试算等仍展示服务端全量合计。
       BizList: {
@@ -231,8 +235,10 @@ function mountBizCenter(bar, grid) {
         this.costMethod = (await api('/api/cost_method')).method;
         const v = await api('/api/cost/valuation'); this.valuation = v;
         this.layers = await api('/api/cost/layers').catch(()=>[]);
-        this.creditMode = (await api('/api/credit_mode')).mode;
-        this.credit = await api('/api/customers_credit').catch(()=>[]);
+        if (this.canCredit) {
+          this.creditMode = (await api('/api/credit_mode')).mode;
+          this.credit = await api('/api/customers_credit').catch(()=>[]);
+        }
         await this.loadFlow();
       },
       async approve(row) {
@@ -254,7 +260,15 @@ function mountBizCenter(bar, grid) {
         catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
       async saveCost(v) { await api('/api/cost_method','POST',{method:v}); ElementPlus.ElMessage.success('成本方法: ' + (v==='fifo'?'FIFO':'移动加权')); this.loadAll(); },
-      async saveCreditMode(v) { await api('/api/credit_mode','POST',{mode:v}); ElementPlus.ElMessage.success('信用模式已更新'); },
+      async saveCreditMode(v) {
+        try {
+          await api('/api/credit_mode','POST',{mode:v});
+          ElementPlus.ElMessage.success('信用模式已更新');
+        } catch (e) {
+          ElementPlus.ElMessage.error(e.message);
+          this.creditMode = (await api('/api/credit_mode')).mode;
+        }
+      },
       async loadTiers() {
         this.tiers = this.tierPid ? await api('/api/price_tiers?pid=' + this.tierPid).catch(()=>[]) : [];
       },
@@ -316,7 +330,7 @@ function mountBizCenter(bar, grid) {
       this.glPeriod = (new Date()).toISOString().slice(0,7);
       await this.loadAll();
       await this.loadBatches();
-      await this.loadGl();
+      if (this.canLedger) await this.loadGl();
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

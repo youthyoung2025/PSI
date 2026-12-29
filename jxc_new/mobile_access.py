@@ -25,7 +25,8 @@ PAGES = {
 READ_ONLY = {'stock', 'moves', 'c_sum', 's_sum'}
 DELETE_IMPACT = {
     **dict.fromkeys(('prod_out', 'prod_in', 'misc_in', 'misc_out'), '此单尚未执行库存，删除不会改变库存。'),
-    **dict.fromkeys(('purchase', 'sale'), '删除将撤销本单的库存变动和往来账款，并解除关联订单的转单状态。'),
+    'purchase': '删除将撤销本单的库存变动和往来账款，并解除关联订单的转单状态。',
+    'sale': '删除将撤销本单的库存变动和往来账款，并恢复关联订单或报价单的待转状态。',
     **dict.fromkeys(('check', 'transfer'), '删除将撤销本单已经执行的库存变动。'),
     **dict.fromkeys(('income', 'expense', 'c_prepaid', 's_prepaid'), '删除将撤销本单的资金记录及账户余额变动。'),
 }
@@ -66,12 +67,41 @@ def rights(admin, perms):
     return out
 
 
+ORDER_PATHS = {
+    '/api/quote': ('quote', 'tosale', 'sale'),
+    '/api/porder/sale': ('sale_order', 'tobill', 'sale'),
+    '/api/porder/purchase': ('purchase_order', 'tobill', 'purchase'),
+}
+
+
+def order_allowed(pages, method, path):
+    """Shared desktop/mobile policy. Conversion consumes an existing source document."""
+    base, _, suffix = path.rpartition('/')
+    if path in ORDER_PATHS:
+        base, suffix = path, ''
+    if base not in ORDER_PATHS:
+        return False
+    key, action, target = ORDER_PATHS[base]
+    source = pages.get(key, {})
+    if method == 'GET':
+        return source.get('read', False)
+    if method == 'POST' and not suffix:
+        return source.get('write', False)
+    if not (source.get('read') and source.get('write')):
+        return False
+    if method == 'DELETE':
+        return bool(suffix)
+    return method == 'POST' and suffix == action and pages.get(target, {}).get('write', False)
+
+
 def allowed(pages, method, path, query, body, production=None):
     def can(key, verb='read'):
         return pages.get(key, {}).get(verb, False)
 
     if not path.startswith('/api/') or 'token' in query:
         return False
+    if path.startswith(('/api/quote', '/api/porder/')):
+        return method in ('GET', 'POST') and order_allowed(pages, method, path)
     route = path[5:]
     def editable(key):
         return bool(production and key in production and can(key)
@@ -89,7 +119,7 @@ def allowed(pages, method, path, query, body, production=None):
         if route.startswith('mobile/options/'):
             key = route[15:].split('/')[0]
             return can(key, 'write') or editable(key)
-        if route in ('products', 'suppliers', 'customers', 'stock', 'moves', 'sale', 'quote'):
+        if route in ('products', 'suppliers', 'customers', 'stock', 'moves', 'sale'):
             return can(route)
         if route == 'purchase':
             return can({'XT': 'sale_return', 'CT': 'purchase_return'}.get(query.get('numfilter'), 'purchase'))
@@ -105,18 +135,16 @@ def allowed(pages, method, path, query, body, production=None):
             return route not in ('bank/bill', 'approve') and can(types.get(query.get(field)))
         if re.fullmatch('purchase/[^/]+', route):
             return can({'CT': 'purchase_return', 'XT': 'sale_return', 'PD': None}.get(route[9:11], 'purchase'))
-        if re.fullmatch('(sale|quote)/[^/]+', route):
-            return can(route.split('/')[0])
+        if re.fullmatch('sale/[^/]+', route):
+            return can('sale')
         if re.fullmatch('(approvals|approval/logs)/[^/]+', route) and not route.endswith('/pending'):
             return can({'XS': 'sale', 'CG': 'purchase'}.get(route.split('/')[-1][:2]))
-        if re.fullmatch('porder/(purchase|sale)(/[^/]+)?', route):
-            return can(route.split('/')[1] + '_order')
         if re.fullmatch('misc/(misc_in|misc_out|baoyi|baosun|scrt)', route):
             return can(route.split('/')[1])
     if method == 'POST':
         if route in ('logout', 'changepassword'):
             return True
-        if route in ('products', 'customers', 'suppliers', 'check', 'transfer', 'quote',
+        if route in ('products', 'customers', 'suppliers', 'check', 'transfer',
                      'purchase', 'sale', 'purchase_return', 'sale_return'):
             return can(route, 'write')
         if route.startswith('approve/'):
@@ -128,11 +156,6 @@ def allowed(pages, method, path, query, body, production=None):
             return can('prod_in', 'write')
         if route == 'production/out_batch':
             return can('prod_out', 'write')
-        if route == 'quote/tosale':
-            return can('quote', 'write') and can('sale', 'write')
-        if re.fullmatch('porder/(purchase|sale)(/tobill)?', route):
-            key = route.split('/')[1]
-            return can(key + '_order', 'write') and (not route.endswith('/tobill') or can(key, 'write'))
         if re.fullmatch('misc/(misc_in|misc_out|baoyi|baosun|scrt)', route):
             return can(route.split('/')[1], 'write')
         if re.fullmatch('(sale|purchase)/[^/]+/audit', route):

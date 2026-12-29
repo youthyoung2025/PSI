@@ -38,10 +38,12 @@ def _collect(kind, params):
     import server
     d1 = params.get('d1', '') if params else ''
     d2 = params.get('d2', '') if params else ''
-    if kind in ('report2:production_in', 'report2:production_out'):
+    if kind in server._SCOPED_EXPORTS:
+        if not params.get('requested_by'):
+            raise ValueError('缺少导出账号，请重新导出')
         user = server._web_account(params['requested_by'])
-        if params['production_scope'] != server._production_export_scope(user, kind):
-            raise ValueError('生产单据权限已变更，请重新导出')
+        if params.get('scope', params.get('production_scope')) != server._export_scope(user, kind):
+            raise ValueError('报表权限已变更，请重新导出')
         previous = server._ctx_user.set(user)
         try:
             return _collect_rows(server, kind, params, d1, d2, '')
@@ -116,10 +118,13 @@ def _save_excel(fn, sheet_name, cols, rows):
     wb.save(fn)
 
 
-def month_close_job(period):
+def month_close_job(period, requested_by):
     import server
-    with _sys_token() as tok:
-        return server.month_close(period, token=tok)
+    previous = server._ctx_user.set(server._web_account(requested_by))
+    try:
+        return server.month_close(period)
+    finally:
+        server._ctx_user.reset(previous)
 
 
 def snapshot_db(prefix='snap'):

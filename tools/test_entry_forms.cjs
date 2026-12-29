@@ -66,7 +66,7 @@ async function main() {
     await api('bank/accounts',{name:'备用金账户',balance:1000});
     await api('users',{username:'maker',password,realname:'制单员'});
     const user = (await api('users')).find(r=>r.username==='maker');
-    await api(`users/${user.id}/perms`,{perms:{'menu:q_qt_out':false,production:{
+    await api(`users/${user.id}/perms`,{perms:{customers:false,bank:false,'menu:q_qt_out':false,production:{
       prod_out:{scope:'self',create:true,edit:'self',audit:true,self_audit:false,reverse:false},
       prod_in:{scope:'self',create:true,audit:false,reverse:false}
     }}},'PUT');
@@ -265,6 +265,16 @@ async function main() {
       assert.equal(await btn(f,'审核').count(),0);
       f = await open('misc_out',maker);
       assert.equal(await btn(f,'单据查询').count(),0);
+      for (const page of [maker, pc]) {
+        await page.evaluate(()=>nav('bizcenter'));
+        const center = frame(page,'bizcenter');
+        await center.getByRole('tab',{name:'审批待办'}).waitFor();
+        for (const name of ['信用看板','月结凭证']) {
+          const tab = center.getByRole('tab',{name});
+          if (page === maker) assert.equal(await tab.count(),0);
+          else await tab.click();
+        }
+      }
       await maker.close();
       console.log('Verified restricted accounts');
       const layout = async (f,key,width)=>{
