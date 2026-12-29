@@ -65,7 +65,11 @@
   }
 
   window.nav = function (pg) {
+    if (!navGuard(pg)) return;
     cleanupShell();
+    const grid = document.getElementById('grid');
+    grid.oninput = grid.onchange = grid.onentrychange = grid.refreshQuery = null;
+    grid.canLeaveEntry = grid.onDocumentChange = null;
     var r = originalNav.apply(this, arguments);
     Promise.resolve(r).then(function () {
       setTimeout(wrapPage, 0);

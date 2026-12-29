@@ -65,6 +65,7 @@ async function bqPage(key, bar, grid) {
     ' <button class="btn" onclick="nav(\'' + key + '\')">刷新</button>' +
     ' <button class="btn gray" onclick="doExport(\'' + cfg.api.replace('/api/', '') + '\',\'' + cfg.title + '.xlsx\')">导出Excel</button>';
   $('bq_kw').oninput = loadBQ;
+  grid.refreshQuery = loadBQ;
   await loadBQ();
   async function loadBQ() {
     const kw = $('bq_kw') ? $('bq_kw').value.trim() : '';

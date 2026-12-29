@@ -35,18 +35,24 @@ const SaleBatchList = {
 const __VUE_BILL_TPL = `
 <div class="vb-wrap" v-loading="loading">
   <div class="vb-toolbar">
-    <strong>{{cfg.title}}</strong>
-    <el-tag :type="auditType">{{ audit }}</el-tag>
-    <span class="vb-num">{{ num }}</span>
+    <div class="entry-heading">
+      <strong>{{cfg.title}}</strong>
+      <span class="entry-state" role="status" :class="{approved:audit==='已审核'}">{{ dirty ? '未保存修改' : audit }}</span>
+      <span v-if="num" class="vb-num">{{ num }}</span>
+    </div>
     <div class="entry-actions">
-      <el-button icon="ArrowLeft" title="上一单" aria-label="上一单" :disabled="!bills.length" @click="navBill(-1)"/>
-      <el-button icon="ArrowRight" title="下一单" aria-label="下一单" :disabled="!bills.length" @click="navBill(1)"/>
-      <el-button icon="Printer" title="打印已保存单据" aria-label="打印" :disabled="!num" @click="doPrint"/>
-      <el-button icon="Refresh" title="重置" aria-label="重置" @click="reset"/>
-      <el-button icon="Search" @click="goQuery">单据查询</el-button>
-      <el-button :disabled="!num || audit==='待审核'" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
-      <el-button :disabled="!num || audit!=='待审核'" @click="setAudit('已审核')">审核</el-button>
-      <el-button type="primary" icon="Check" :disabled="locked" @click="save">保存</el-button>
+      <div v-if="canQuery" class="entry-pager">
+        <el-button icon="ArrowLeft" title="上一单" aria-label="上一单" :disabled="loading || !bills.length" @click="navBill(-1)"/>
+        <el-button icon="ArrowRight" title="下一单" aria-label="下一单" :disabled="loading || !bills.length" @click="navBill(1)"/>
+      </div>
+      <el-button v-if="canPrint" icon="Printer" :disabled="loading || !num || dirty" @click="doPrint">打印</el-button>
+      <el-button icon="Refresh" :disabled="loading" @click="reset">重置</el-button>
+      <el-button v-if="canQuery" icon="Search" @click="goQuery">单据查询</el-button>
+      <div class="entry-commit">
+        <el-button icon="CircleCheck" :disabled="loading || dirty || !num || audit!=='待审核'" @click="setAudit('已审核')">审核</el-button>
+        <el-button icon="RefreshLeft" :disabled="loading || !num || !locked" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
+        <el-button type="primary" icon="Check" :disabled="loading || locked" @click="save">保存</el-button>
+      </div>
     </div>
   </div>
 
@@ -137,6 +143,7 @@ function mountBillVue(kind, bar, grid) {
     data() {
       return {
         cfg, kind, loading: true, uncertain: false, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
         h: { mdate: new Date().toISOString().slice(0,10), pay_date: new Date().toISOString().slice(0,10), custom_num: '',
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
@@ -152,7 +159,8 @@ function mountBillVue(kind, bar, grid) {
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
       sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
       payable() { try { return jxcAmount.net(this.sumAmt,this.h.freight,this.h.misc_fee,this.h.discount); } catch { return NaN; } },
-      auditType() { return this.audit === '已审核' ? 'success' : (this.audit === '待审核' ? 'warning' : 'info'); }
+      fields() { return JSON.stringify([this.h,this.items]); },
+      dirty() { return !!this.num && this.fields!==this.savedFields; }
     },
     methods: {
       money(n) { return Number.isFinite(Number(n)) ? jxcUI.money(n) : '请核对金额'; },
@@ -205,11 +213,12 @@ function mountBillVue(kind, bar, grid) {
         body[cfg.partnerLabel === '供应商' ? 'supplier' : 'customer'] = this.h.partner;
         try {
           this.loading = true;
+          const submitted = this.fields;
           let r;
           if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
           else { r = await api(cfg.api, 'POST', body); }
-          this.uncertain = false; this.num = r.num || this.num; this.audit='待审核';
-          ElementPlus.ElMessage.success('保存成功: ' + this.num);
+          this.uncertain = false; this.num = r.num || this.num; this.audit='待审核'; this.savedFields=submitted;
+          entryForms.success('已保存 ' + this.num);
           await Promise.all([
             this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
             this.refreshBatchMoves()
@@ -233,12 +242,12 @@ function mountBillVue(kind, bar, grid) {
         if (this.num === num) this.batchMoves = d?.batch_moves || null;
       },
       async setAudit(st) {
-        if (!this.num || this.loading) return;
+        if (!this.num || this.loading || this.dirty) return;
         this.loading = true;
         try {
           const result = await api(cfg.api + '/' + this.num + '/audit', 'POST', { status: st });
           this.audit = result.status;
-          ElementPlus.ElMessage.success('单据状态为' + result.status);
+          entryForms.success('单据状态为' + result.status);
         }
         catch(e) { ElementPlus.ElMessage.error(e.message); }
         finally { this.loading = false; }
@@ -247,8 +256,12 @@ function mountBillVue(kind, bar, grid) {
         try { await printBill(kind, this.num); }
         catch(e) { ElementPlus.ElMessage.error('打印失败: '+e.message); }
       },
-      goQuery() { nav(cfg.queryPage); },
-      async loadBills() { this.bills = Vue.markRaw((await api(cfg.api + '?for_bill=1')).map(x => x.num)); this.idx=this.bills.indexOf(this.num); },
+      goQuery() { entryForms.openQuery(cfg.queryPage); },
+      async loadBills() {
+        if (!this.canQuery) return;
+        this.bills = Vue.markRaw((await api(cfg.api + '?for_bill=1')).map(x => x.num));
+        this.idx=this.bills.indexOf(this.num);
+      },
       async navBill(dir) {
         if (!this.bills.length) return;
         if (!this.num) this.idx = 0; else { this.idx += dir; if (this.idx < 0) this.idx = 0; if (this.idx >= this.bills.length) this.idx = this.bills.length - 1; }
@@ -256,6 +269,7 @@ function mountBillVue(kind, bar, grid) {
       },
       async loadBill(num) {
         try {
+          this.loading = true;
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
           this.uncertain = false; this.num = num; this.audit = hd.audit || '待审核';
@@ -268,7 +282,9 @@ function mountBillVue(kind, bar, grid) {
             paid: hd.paid||0, freight: hd.freight||0, misc_fee: hd.misc_fee||0, discount: hd.discount||0, operator: hd.operator||''
           });
           this.items = (d.items||[]).map(it => ({ pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit||'', spec: it.spec||'', qty: it.qty, price: it.price, memo: it.memo||'', batchno: it.batchno||'', discont: it.discont ?? 100 }));
+          this.savedFields = this.fields;
         } catch(e) { ElementPlus.ElMessage.error('载入失败: ' + e.message); }
+        finally { this.loading=false; }
       }
     },
     async mounted() {
@@ -303,7 +319,7 @@ function mountBillVue(kind, bar, grid) {
   });
   app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
-  for (const name of ['Check','ArrowLeft','ArrowRight','Printer','Refresh','Search','Delete','Box']) app.component(name,ElementPlusIconsVue[name]);
+  for (const name of ['Check','CircleCheck','RefreshLeft','ArrowLeft','ArrowRight','Printer','Refresh','Search','Delete','Box']) app.component(name,ElementPlusIconsVue[name]);
   const __vm = app.mount('#vue-bill-app');
   window.__BILL_VM = __vm;
   status(cfg.title);

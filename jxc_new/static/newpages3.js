@@ -154,8 +154,7 @@ async function matplanPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = new Date().toISOString().slice(0, 10);
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  bar.innerHTML = '<b style="color:#2b528c">材料领用计划</b> <span style="font-size:12px;color:#888">选成品+数量 → 按BOM自动生成材料需求 → 一键转生产领料</span>' +
-    ' <button class="btn gray" onclick="nav(\'matplan\')">重置</button>';
+  entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
   const products = await apiGet('/api/products');
   const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = `<div style="padding:16px;max-width:1200px">
@@ -165,14 +164,13 @@ async function matplanPage(bar, grid) {
       <label>生产数量<input style="display:block;width:100%;margin-top:6px" id="mp_qty" type="number" step="any" value="1"></label>
       <label>领料仓库<select style="display:block;width:100%;margin-top:6px" id="b_wid">${whOpts}</select></label>
       <label>备注<input style="display:block;width:100%;margin-top:6px" id="mp_memo"></label></div>
-    <div class="dlgbtns"><button class="btn green" id="mp_save">生成领料计划</button></div>
     <h3 style="margin:18px 0 12px">领料计划列表</h3><div id="mpl_list" style="overflow:auto"></div></div>`;
   $('mp_save').onclick = function() {
     if (!$('b_date').value || !(Number($('mp_qty').value) > 0)) return alert('请核对计划日期和生产数量');
     this.disabled = true;
     api('/api/matplan', 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value),
       pid: parseInt($('mp_pid').value), qty: pageDecimal('mp_qty', 1), memo: $('mp_memo').value })
-    .then(function(r) { alert('领料计划已生成!\n单号: ' + r.num + '\n材料: ' + r.materials + ' 种'); loadMplList(); })
+    .then(function(r) { entryForms.success('已生成 ' + r.num + '，材料 ' + r.materials + ' 种'); loadMplList(); })
     .catch(function(e) { alert(e.message); }).finally(()=>{this.disabled=false;});
   };
   loadMplList();

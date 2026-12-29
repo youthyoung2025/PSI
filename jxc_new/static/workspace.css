@@ -171,6 +171,22 @@ body.tabhost #content:has(#tabs:empty) #empty-tabs {
   .menu-finder {width:54%}
   body.et #menubar .topmenu {padding:0 6px;font-size:12px}
 }
+@media(max-width:600px) {
+  body.tabhost #menu {position:absolute;inset:0 auto 0 0;z-index:100;overflow-y:auto}
+  body.tabhost #main {position:relative}
+  body #topbar :is(.user-symbol,#verTag) {display:none}
+  body #topbar #who {max-width:68px}
+  .menu-finder:not(:focus-within) {width:34px;flex:none;padding:0;justify-content:center}
+  .menu-finder:not(:focus-within) #menu-search {position:absolute;inset:0;opacity:0;cursor:pointer}
+  #topbar b {font-size:14px;gap:6px}
+  #fold-menu {margin-inline:0}
+}
+@media(max-width:455px) {
+  body #topbar #who {display:none}
+}
+@media(max-width:350px) {
+  #topbar b {font-size:0;gap:0}
+}
 
 /* Lists and legacy report pages occupy the full tab. */
 #content:has(.vp-wrap,.vcrud-wrap,.vset-wrap,.vuser-wrap,.vw-wrap,.vcfg-wrap) #grid {padding:0!important}
@@ -180,7 +196,7 @@ body.tabhost #content:has(#tabs:empty) #empty-tabs {
   border-radius:0!important;box-shadow:none!important;color:var(--entry-ink);background:var(--c-white)
 }
 #vue-page-shell .vpage-head {padding:14px 20px;background:var(--c-white);border-bottom:1px solid var(--entry-line)}
-#vue-page-shell #bar:not(:has(+ #grid .entry-fields)) {gap:8px;padding:12px 18px!important}
+#vue-page-shell #bar:not(:has(>.entry-heading)) {gap:8px;padding:12px 18px!important}
 #grid :is(.list-head,.vw-toolbar,.vuser-toolbar,.vset-head,.vcfg-head) {
   min-height:58px;flex:none;padding:13px 20px;gap:10px;align-items:center;flex-wrap:wrap;
   border-color:var(--entry-line)

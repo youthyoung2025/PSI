@@ -98,8 +98,9 @@ BQ_CFG.q_c_inv = { title: '客户发票查询', api: '/api/invoices?itype=' + en
 
 /* ---- 银行存取款(合并页) ---- */
 async function bankAccessPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">银行存取款</b> <button class="btn gray" onclick="nav(\'bankaccess\')">重置</button>' +
-    ' <button class="btn gray" onclick="doExport(\'bank_bills\',\'银行流水账.xlsx\')">全部流水导出</button>';
+  const tools = entryForms.toolbar(bar,grid,{prefix:'ba',title:'银行存取款',query:'bank_flow',saveId:'ba_go',
+    extra:entryForms.button('ba_export','全部流水导出','Download')});
+  $('ba_export').onclick = () => doExport('bank_bills','银行流水账.xlsx');
   const accounts = await api('/api/bank/accounts');
   const acctOpts = accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + ' (余额' + jxcUI.money(a.balance) + ')</option>'; }).join('');
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
@@ -109,14 +110,16 @@ async function bankAccessPage(bar, grid) {
     '<label>金额</label><input id="b_amount" type="number" step="any" value="0">' +
     '<label>方式</label><select id="b_way"><option>现金</option><option>银行转账</option><option>微信</option><option>支付宝</option></select>' +
     '<label>备注</label><input id="b_memo"></div>' +
-    '<div class="dlgbtns"><button class="btn green" id="ba_go">保存</button></div>' +
     '<div style="margin-top:14px"><b style="color:#2b528c">存取款记录</b></div><div id="ba_list"></div></div>';
   $('ba_go').onclick = function() {
-    api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: $('ba_type').value,
+    tools.run(async () => {
+      const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: $('ba_type').value,
       account: $('b_account').value, amount: pageDecimal('b_amount'),
-      way: $('b_way').value, memo: $('b_memo').value })
-    .then(function(r) { alert('已保存! 单号: ' + r.num); loadBA(); })
-    .catch(function(e) { alert(e.message); });
+      way: $('b_way').value, memo: $('b_memo').value });
+      if (!tools.active()) return;
+      entryForms.success('已保存 ' + r.num);
+      await loadBA();
+    });
   };
   loadBA();
   async function loadBA() {

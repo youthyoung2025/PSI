@@ -30,6 +30,7 @@ function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = nu
   }
   function index(rows) {
     if (!input.isConnected || !Array.isArray(rows)) return;
+    byWarehouse.clear();
     for (const row of rows) {
       if (!byWarehouse.has(row.wid)) byWarehouse.set(row.wid, new Map());
       byWarehouse.get(row.wid).set(row.pid, row.qty);
@@ -46,7 +47,7 @@ function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = nu
       apiGet('/api/stock').then(index).catch(() => {});
     }
   }
-  return {byId, stock, quantity, refresh};
+  return {byId, stock, quantity, refresh, index};
 }
 
 const BE_CFG = {

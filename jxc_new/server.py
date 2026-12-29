@@ -202,7 +202,7 @@ def init_db():
         c.commit(); c.close()
 
 
-app = FastAPI(title='JXC 进销存系统', version='2.9.1')
+app = FastAPI(title='JXC 进销存系统', version='2.9.2')
 
 @app.exception_handler(bill_amount.AmountError)
 async def _amount_error(request, exc):

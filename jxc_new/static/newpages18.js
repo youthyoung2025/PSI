@@ -13,10 +13,7 @@ async function beQuotePage(bar, grid) {
   QO_STATE = { items: [] };
   window.QO_ITEMS = QO_STATE.items;
 
-  bar.innerHTML = '<b style="color:#2b528c">销售报价单</b>' +
-    ' <button class="btn green" id="qo_save">保存</button>' +
-    ' <button class="btn" onclick="nav(\'q_xs_quote\')">报价查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'quote\')">重置</button>';
+  const tools = entryForms.toolbar(bar,grid,{prefix:'qo',title:'销售报价单',query:'q_xs_quote',path:'/api/quote/'});
 
   grid.innerHTML =
     '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
@@ -104,10 +101,14 @@ async function beQuotePage(bar, grid) {
   $('qo_save').onclick = function() {
     const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
-    api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: $('qo_cust').value || '未选择',
-      wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo') ? $('qo_memo').value : '', items: items })
-    .then(function(r) { $('qo_num').value = r.num; alert('报价单已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total)); })
-    .catch(function(e) { alert(e.message); });
+    tools.run(async () => {
+      const r = await api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: $('qo_cust').value || '未选择',
+        wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo').value, items });
+      if (!tools.active()) return;
+      $('qo_num').value = r.num;
+      await tools.saved(r.num);
+      entryForms.success('已保存 ' + r.num);
+    });
   };
   status('销售报价单 — 保存后在 报价查询 里可【转销售订单】');
 }
@@ -123,10 +124,7 @@ async function saleReturnPage(bar, grid) {
   XT_STATE = { items: [] };
   window.XT_ITEMS = XT_STATE.items;
 
-  bar.innerHTML = '<b style="color:#2b528c">销售退货单</b>' +
-    ' <button class="btn green" id="xt_save">保存</button>' +
-    ' <button class="btn" onclick="nav(\'q_xs_ret\')">退货查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'sale_return\')">重置</button>';
+  const tools = entryForms.toolbar(bar,grid,{prefix:'xt',title:'销售退货单',query:'q_xs_ret',path:'/api/purchase/'});
 
   grid.innerHTML =
     '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
@@ -202,10 +200,14 @@ async function saleReturnPage(bar, grid) {
   $('xt_save').onclick = function() {
     const items = pageDocumentLines(XT_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
     if (!items.length) { alert('没有有效明细行'); return; }
-    api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value || '未选择',
-      wid: parseInt($('be_wid').value), items: items })
-    .then(function(r) { $('xt_num').value = r.num; alert('销售退货单已保存!\n单号: ' + r.num); })
-    .catch(function(e) { alert(e.message); });
+    tools.run(async () => {
+      const r = await api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value || '未选择',
+        wid: parseInt($('be_wid').value), items });
+      if (!tools.active()) return;
+      $('xt_num').value = r.num;
+      await tools.saved(r.num);
+      entryForms.success('已保存 ' + r.num);
+    });
   };
   status('销售退货单 — 库存自动增加, 客户应收自动减少');
 }
