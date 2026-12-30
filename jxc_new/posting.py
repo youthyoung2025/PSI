@@ -100,10 +100,8 @@ def local_writer(pg):
 class PostingService:
     connect: Callable
     lock: object
-    pg: bool
     writer: Writer | None
     trade_maker: Callable
-    new_number: Callable
     reserve_number: Callable
     open_periods: Callable
     check_outgoing: Callable
@@ -130,13 +128,11 @@ class PostingService:
             payload = json.dumps(req.model_dump(exclude={'request_id'}), sort_keys=True, allow_nan=False)
             digest = hashlib.sha256(payload.encode()).hexdigest()
             key = (user['id'], kind, req.request_id)
-        reserved = self.new_number(prefix) if self.pg and not returned else None
 
         def post(c):
-            actor = user
-            if req.request_id or returned:
-                actor = self.trade_maker(c, user, req.mdate)
-                partners.check_document(actor, kind)
+            # 请求号只决定是否核对回执，旧客户端同样需要在取号前复核写入权限。
+            actor = self.trade_maker(c, user, req.mdate)
+            partners.check_document(actor, kind)
             if req.request_id:
                 claim = c.execute('INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,?,?,?) '
                                   'ON CONFLICT(user_id,kind,request_id) DO NOTHING', (*key, digest))
@@ -144,7 +140,7 @@ class PostingService:
                     return self.receipt(c, actor, kind, req.request_id, digest)
             if returned:
                 self.open_periods(c, req.mdate)
-            num = reserved or self.reserve_number(c, prefix)
+            num = self.reserve_number(c, prefix)
             total = insert(c, req, actor, num)
             if req.request_id:
                 # 退货提交内容和实际过账各有一份摘要；同一事务提交，不增加历史表或补造旧回执。

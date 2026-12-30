@@ -147,6 +147,17 @@ def _load_account(c, username, *, lock=False):
     return account
 
 
+def _check_write_session(c, user):
+    # 已锁定操作账号。HTTP 请求还要核对本次登录，另一台设备的有效登录不能代替它。
+    _check_job_epoch(c, user.get('job_epoch'))
+    token = _ctx_token.get()
+    if token:
+        sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
+        args = (credentials.token_key(token), user['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        if not c.execute(sql + (' FOR SHARE' if c._is_pg else ''), args).fetchone():
+            raise HTTPException(401, '登录已失效，请重新登录')
+
+
 def _token_del(token):
     with DB_LOCK, closing(db()) as conn:
         conn.execute('DELETE FROM auth_tokens WHERE token=?', (credentials.token_key(token),))
@@ -338,10 +349,10 @@ async def _token_mw(request, call_next):
         if path.startswith(('/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
-        if request.method in ('POST', 'PUT', 'DELETE') and (
-                path in ('/api/matplan', '/api/check', '/api/transfer',
-                         '/api/stock/adjust', '/api/stock/adjcost', '/api/stock/adjpos') or
-                path.startswith(('/api/matplan/', '/api/mobile/document/check/', '/api/mobile/document/transfer/'))):
+        if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
+                'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
+                'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
+                'income_expense', 'invoices', 'approval_flow'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -471,12 +482,6 @@ def _reserve_number(c, prefix):
     c.execute('UPDATE production_sequences SET last_seq=? WHERE series=?', (seq, series))
     return f'{series}{seq:03d}'
 
-
-def new_num(prefix):
-    with DB_LOCK, closing(db()) as c:
-        num = _reserve_number(c, prefix)
-        c.commit()
-        return num
 
 def _production_num_used(c, num):
     return c.execute(
@@ -908,6 +913,8 @@ def _trade_actor(c, user, *, lock=False):
     actor = _load_account(c, user['username'], lock=lock)
     if actor['id'] != user['id']:
         raise HTTPException(403, '制单账号已变更，请重新登录')
+    if lock:
+        _check_write_session(c, user)
     return actor
 
 def _trade_maker(c, user, day):
@@ -2430,14 +2437,8 @@ def _inventory_actor(c, user):
     current = _load_account(c, user['username'], lock=True)
     if current['id'] != user['id']:
         raise HTTPException(403, '操作账号已变更，请重新登录')
-    _check_job_epoch(c, user.get('job_epoch'))
+    _check_write_session(c, user)
     current['job_epoch'] = user['job_epoch']
-    token = _ctx_token.get()
-    if token:
-        sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
-        args = (credentials.token_key(token), current['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-        if not c.execute(sql + (' FOR SHARE' if c._is_pg else ''), args).fetchone():
-            raise HTTPException(401, '登录已失效，请重新登录')
     return current
 
 
@@ -2757,10 +2758,12 @@ def bank_accounts(token: str = ''):
 
 @app.post('/api/bank/accounts')
 def bank_accounts_add(req: BankAcctReq, token: str = ''):
-    funds.require_menu(auth(token), 'bank_accounts')
+    user = auth(token)
+    funds.require_menu(user, 'bank_accounts')
     if not req.name.strip() or req.balance < 0:
         raise HTTPException(400, '账户名不能为空，期初余额不能为负数')
     with DB_LOCK, closing(db()) as c:
+        funds.require_menu(_trade_actor(c, user, lock=True), 'bank_accounts')
         data = req.model_dump() | {'name': req.name.strip()}
         inserted = c.execute('INSERT INTO bank_accounts(' + ','.join(data) + ') VALUES(' +
                              ','.join('?' for _ in data) + ') ON CONFLICT(name) DO NOTHING', tuple(data.values()))
@@ -2771,11 +2774,13 @@ def bank_accounts_add(req: BankAcctReq, token: str = ''):
 
 @app.put('/api/bank/accounts/{bid}')
 def bank_accounts_upd(bid: int, req: BankAcctReq, token: str = ''):
-    funds.require_menu(auth(token), 'bank_accounts')
+    user = auth(token)
+    funds.require_menu(user, 'bank_accounts')
     name = req.name.strip()
     if not name:
         raise HTTPException(400, '账户名不能为空')
     with DB_LOCK, closing(db()) as c:
+        funds.require_menu(_trade_actor(c, user, lock=True), 'bank_accounts')
         old = _locked_row(c, 'SELECT name,balance FROM bank_accounts WHERE id=?', (bid,))
         if not old:
             raise HTTPException(404, '账户不存在')
@@ -4444,7 +4449,6 @@ def _bill_review(c, user, btype, head, items, levels=None):
 
 def _bill_actor(c, user, btype, head, *new_dates, write=False):
     _open_periods(c, head['mdate'], *new_dates)
-    _check_job_epoch(c, user['job_epoch'])
     actor = _reviewer(c, user, lock=True)
     if not _bill_readable(actor, btype):
         raise HTTPException(403, '没有该单据的查询权限')
@@ -6197,7 +6201,7 @@ def approval_flow_set(btype: str, req: FlowReq, token: str = ''):
             c.execute('LOCK TABLE approval_flows IN SHARE ROW EXCLUSIVE MODE')
         elif not c._raw.in_transaction:
             c.execute('BEGIN IMMEDIATE')
-        if not _reviewer(c, user)['is_admin']:
+        if not _reviewer(c, user, lock=True)['is_admin']:
             raise HTTPException(403, '仅管理员可以配置审批流程')
         if btype not in _BILL_TABLES or [lv.level for lv in req.levels] != list(range(1, len(req.levels)+1)):
             raise HTTPException(400, '请检查单据类型和连续审批级别')
@@ -6218,6 +6222,8 @@ def _reviewer(c, user, *, lock=False):
     account = _configure_account(c, row) if row else None
     if not account or account['id'] != user['id']:
         raise HTTPException(403, '审批账号已变更或停用，请重新登录')
+    if lock:
+        _check_write_session(c, user)
     return account
 
 
@@ -7483,9 +7489,9 @@ def _initialize_database():
 
 
 _posting = PostingService(
-    connect=db, lock=DB_LOCK, pg=dbcompat._PG, writer=local_writer(dbcompat._PG),
+    connect=db, lock=DB_LOCK, writer=local_writer(dbcompat._PG),
     trade_maker=_trade_maker,
-    new_number=new_num, reserve_number=_reserve_number, open_periods=_open_periods,
+    reserve_number=_reserve_number, open_periods=_open_periods,
     check_outgoing=_check_outgoing, setting_get=_setting_get,
     reserve_sale_batches=_reserve_sale_batches, sale_line=_sale_line,
     stock_add=stock_add, purchase_line=_purchase_line,

@@ -57,6 +57,57 @@ def test_trade_retry_races_across_mobile_and_desktop(trade, kind):
     assert sorted(x.get("replayed", False) for x in (a, b)) == [False, True]
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
     assert scalar(server, "SELECT qty FROM stock") == (12 if kind == "purchase" else 8)
+    assert scalar(server, "SELECT last_seq FROM production_sequences") == 1
+
+
+def test_interleaved_purchase_and_sale_retries_only_number_posted_bills(trade):
+    client, server = trade
+    actors = [identity(client, "A"), identity(client, "B"), None]
+    jobs = [(kind, actor) for actor in actors for kind in ("sale", "purchase")]
+    start = Barrier(len(jobs))
+
+    def save(job):
+        kind, headers = job
+        payload = order(kind, line(1, 10 if kind == "sale" else 5), request_id="one")
+        start.wait(20)
+        result = client.post("/api/" + kind, headers=headers, json=payload)
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        first = list(pool.map(save, jobs))
+        retried = list(pool.map(save, jobs))
+    assert len({r["num"] for r in first}) == 6
+    assert all(not r.get("replayed") for r in first)
+    assert all(r["replayed"] and r["num"] == old["num"] for old, r in zip(first, retried, strict=True))
+    assert scalar(server, "SELECT SUM(last_seq) FROM production_sequences") == 6
+    assert scalar(server, "SELECT COUNT(*) FROM trade_requests") == 6
+    assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 6
+    assert scalar(server, "SELECT qty FROM stock") == 10
+    assert scalar(server, "SELECT money FROM customers") == 30
+    assert scalar(server, "SELECT money FROM suppliers") == 15
+
+
+def test_contended_stock_rejections_leave_no_numbers_or_receipts(trade):
+    client, server = trade
+    actors = [identity(client, "A"), identity(client, "B"), None]
+    start = Barrier(8)
+
+    def sell(i):
+        start.wait(20)
+        body = order("sale", line(2), request_id=f"sale-{i}")
+        return client.post("/api/sale", headers=actors[i % len(actors)], json=body)
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(sell, range(8)))
+    assert sorted(r.status_code for r in results) == [200] * 5 + [400] * 3
+    assert all("库存不足" in r.text for r in results if r.status_code == 400)
+    assert len({r.json()["num"] for r in results if r.is_success}) == 5
+    assert scalar(server, "SELECT SUM(last_seq) FROM production_sequences") == 5
+    assert scalar(server, "SELECT COUNT(*) FROM trade_requests") == 5
+    assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 5
+    assert scalar(server, "SELECT qty FROM stock") == 0
+    assert scalar(server, "SELECT money FROM customers") == 100
 
 
 @pytest.mark.parametrize("kind", ["purchase", "sale"])
@@ -67,12 +118,14 @@ def test_trade_request_identifies_attempt_not_content(trade, kind):
     body = order(kind, request_id="first")
     assert client.post(url, headers=a, json=body | dict(paid=1, pay_account="unknown")).status_code == 400
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 0
+    assert scalar(server, "SELECT COUNT(*) FROM production_sequences") == 0
     attempts = [(a, body), (b, body), (a, body | dict(request_id="second")),
                 (a, order(kind)), (a, order(kind))]
     numbers = [client.post(url, headers=h, json=data).json()["num"] for h, data in attempts]
     assert len(set(numbers)) == len(attempts)
     assert client.post(url, headers=a, json=body).json()["num"] == numbers[0]
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 5
+    assert scalar(server, "SELECT last_seq FROM production_sequences") == 5
 
 
 @pytest.mark.parametrize("kind", ["purchase", "sale"])
@@ -189,7 +242,7 @@ def test_trade_receipt_survives_process_interruption(trade, tmp_path, kind, comm
     env = dict(os.environ, SQL_PATH=str(tmp_path / "test.db"), BACKUP_DIR=str(tmp_path / "backups"),
                EXPORT_DIR=str(tmp_path / "exports"), REDIS_URL="", JXC_SQLITE_REUSE="0",
                JXC_DB_DSN=server.dbcompat.DSN if server.dbcompat._PG else "")
-    # 只中断临时子进程中已经写完单据与回执的交易，跳过独立的 PostgreSQL 预取号提交。
+    # 只中断临时子进程中已经写完单据与回执的交易。
     code = """
 import json, os, sys, dbcompat
 dbcompat.SQLITE_PATH = os.environ["SQL_PATH"]
