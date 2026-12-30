@@ -1,7 +1,7 @@
 name: jxc_mobile
 description: JXC inventory and production workspace
 publish_to: none
-version: 0.3.3+12
+version: 0.3.4+13
 environment:
   sdk: ^3.14.0
 dependencies:

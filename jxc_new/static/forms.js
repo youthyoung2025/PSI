@@ -118,9 +118,8 @@ const entryForms = (() => {
     }
   }
 
-  async function postFunds(path, body, canRead = true) {
+  async function postVerified(path, body, canRead, lookup, matches, warning) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
-    const btype = body.btype || body.ietype;
     try {
       const result = await api(path,'POST',{...body,request_id:id});
       if (typeof result?.num==='string' && result.num.trim()) return result;
@@ -129,12 +128,16 @@ const entryForms = (() => {
     }
     // 旧服务器可能忽略请求号，断线后只核对回执，绝不自动重发。
     if (canRead) {
-      const query = new URLSearchParams({btype,request_id:id});
-      const r = await api('/api/bank/receipt?'+query).catch(()=>null);
-      if (r?.request_id===id && r.btype===btype && r.amount===body.amount && r.replayed===true &&
-          typeof r.num==='string' && r.num.trim()) return r;
+      const r = await api(lookup+id).catch(()=>null);
+      if (r?.request_id===id && r.replayed===true && typeof r.num==='string' && r.num.trim() && matches(r)) return r;
     }
-    throw Object.assign(new Error('资金入账结果未确认，请先核对原单或银行流水，避免重复入账。'),{uncertain:true});
+    throw Object.assign(new Error(warning),{uncertain:true});
+  }
+
+  function postFunds(path, body, canRead = true) {
+    const btype = body.btype || body.ietype;
+    return postVerified(path,body,canRead,'/api/bank/receipt?btype='+encodeURIComponent(btype)+'&request_id=',
+      r=>r.btype===btype && r.amount===body.amount,'资金入账结果未确认，请先核对原单或银行流水，避免重复入账。');
   }
 
   // A saved production document is operable only after its own actions have loaded.
@@ -144,6 +147,14 @@ const entryForms = (() => {
     const returned = query==='q_xs_ret' || query==='q_cg_ret';
     const canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
+    function postReturn(body) {
+      const sale = query==='q_xs_ret';
+      const kind = sale ? 'sale_return' : 'purchase_return';
+      const total = jxcAmount.moneySumArray(body.items.map(lineTotal));
+      return postVerified('/api/'+kind,body,canQuery,'/api/trade-receipt/'+kind+'?request_id=',
+        r=>r.kind===kind && r.total===total && (sale ? /^XT\d{11,}$/ : /^CT\d{11,}$/).test(r.num),
+        '退货结果未确认，请先核对原单及库存流水，避免重复退货。');
+    }
     const saveId = options.saveId || prefix + '_save';
     const withState = !!path;
     bar.innerHTML = `<div class="entry-heading"><b>${esc(title)}</b>
@@ -193,8 +204,9 @@ const entryForms = (() => {
       sync();
       try { await fn(); }
       catch (e) {
-        if (e.uncertain && options.funds) {
+        if (e.uncertain && (options.funds || returned)) {
           uncertain = true;
+          state = '待核对';
           save.querySelector('span').textContent = '待核对';
         }
         if (state==='载入中') state = '载入失败';
@@ -251,7 +263,7 @@ const entryForms = (() => {
     }
     if (print) print.onclick = () => printDocument(title,path,num,returned);
     if (reset) reset.onclick = () => {
-      if (!uncertain || confirm('上次入账结果未确认。已核对原单或流水，仍要重置吗？')) nav(page);
+      if (!uncertain || confirm('上次提交结果未确认。已核对原单或流水，仍要重置吗？')) nav(page);
     };
     if (canQuery) get('query').onclick = () => openQuery(query);
     if (approve) approve.onclick = () => changeAudit('已审核');
@@ -273,7 +285,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active};
+    return {run, saved, setDocument, active, postReturn};
   }
 
   // The selected record may disappear when a status or date filter changes.

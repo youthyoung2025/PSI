@@ -386,6 +386,9 @@ const app = createApp({
         const receipt=await this.api(path+'request_id='+body.request_id).catch(()=>null)
         if(receipt?.request_id!==body.request_id || typeof receipt.num!=='string' || !receipt.num.trim() ||
            receipt.replayed!==true || (d.funds && (receipt.btype!==d.kind || receipt.amount!==body.amount)))throw e
+        if(d.type==='return' && (receipt.kind!==d.key ||
+           !(d.key==='sale_return'?/^XT\d{11,}$/:/^CT\d{11,}$/).test(receipt.num) ||
+           receipt.total!==jxcAmount.moneySumArray(body.items.map(lineTotal))))throw e
         this.uncertain=false
         return receipt
       }

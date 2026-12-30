@@ -73,9 +73,9 @@ async function main() {
       prod_in:{scope:'self',create:true,audit:false,reverse:false}
     }}},'PUT');
     browser = await chromium.launch({channel:process.env.TEST_BROWSER || undefined,headless:true});
-    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, reverseNum='';
-    const login = async username=>{
-      const page = await browser.newPage({viewport:{width:1440,height:860}});
+    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, returnWarnings=0, reverseNum='';
+    const login = async (username,options={})=>{
+      const page = await browser.newPage({viewport:{width:1440,height:860},...options});
       page.setDefaultTimeout(7000);
       page.on('pageerror',e=>errors.push(e.message));
       page.on('dialog',async d=>{
@@ -89,6 +89,10 @@ async function main() {
         }
         if (d.type()==='alert' && d.message().includes('资金入账结果未确认')) {
           fundsWarnings++;
+          return d.accept();
+        }
+        if (d.type()==='alert' && d.message().includes('退货结果未确认')) {
+          returnWarnings++;
           return d.accept();
         }
         if (d.type()==='confirm' && reverseNum && d.message().includes(reverseNum)) return d.accept();
@@ -441,11 +445,49 @@ async function main() {
         assert.match(receipt.request_id,/^[a-f0-9]{32}$/);
         assert.equal(receipt.replayed,true);
         assert.equal(receipt.btype,kind);
+        if (key.endsWith('_return')) {
+          assert.equal(receipt.kind,key);
+          assert.equal(receipt.total,(await api('purchase/'+receipt.num)).head.total);
+        }
         assert.deepEqual(attempts,[{id:receipt.request_id,num:receipt.num,amount:receipt.amount}]);
         return receipt.num;
       } finally {
         page.off('request',observe);
         await page.unroute(target,discard);
+      }
+    }
+    async function returnDateAndMismatch() {
+      const page = await login('admin',{timezoneId:'Asia/Shanghai'});
+      await page.clock.setFixedTime(new Date('2026-11-30T16:15:00Z'));
+      const before = await stock();
+      const attempts = [];
+      await page.route(/\/api\/(?:purchase_return$|trade-receipt\/purchase_return\?)/,async route=>{
+        const req = route.request();
+        attempts.push(req.method());
+        if (req.method()==='POST') return route.abort('connectionreset');
+        const id = new URL(req.url()).searchParams.get('request_id');
+        await route.fulfill({json:{num:'CT20261201001',total:99,kind:'purchase_return',request_id:id,replayed:true}});
+      });
+      try {
+        const sale = await open('sale_return',page);
+        assert.equal(await sale.locator('#be_mdate').inputValue(),'2026-12-01');
+        const f = await open('purchase_return',page);
+        assert.equal(await f.locator('#b_date').inputValue(),'2026-12-01');
+        await f.locator('#b_partner').fill('试用供应商');
+        await add(f);
+        await btn(f,'保存').click();
+        await state(f,'待核对','单据查询');
+        assert.equal(returnWarnings,1);
+        assert.ok(await f.locator('#ret_save').isDisabled());
+        await f.locator('#ret_save').evaluate(el=>el.click());
+        assert.deepEqual(attempts,['POST','GET']);
+        assert.equal(await f.locator('#ret_num').inputValue(),'');
+        assert.equal(await f.locator('#b_partner').inputValue(),'试用供应商');
+        assert.equal(await stock(),before);
+        await shot(page,'return-unconfirmed');
+        console.log('Verified local month boundary and mismatched return receipt lock');
+      } finally {
+        await page.close();
       }
     }
     const cashEntries = async ()=>api('bankflow?account='+encodeURIComponent('备用金账户'));
@@ -546,8 +588,9 @@ async function main() {
     }
     async function mobileLostReply(key) {
       const page = await mobileLogin();
-      const sale = key==='sale';
-      await page.locator('.group').getByRole('button',{name:sale?'销售出库':'采购入库',exact:true}).click();
+      const sale = key.startsWith('sale');
+      const labels = {sale:'销售出库',purchase:'采购入库',sale_return:'销售退货',purchase_return:'采购退货'};
+      await page.locator('.group').getByRole('button',{name:labels[key],exact:true}).click();
       await page.getByRole('button',{name:'新建'}).click();
       await page.locator('.party .choice').click();
       await page.locator('.choices button').filter({hasText:sale?'试用客户':'试用供应商'}).click();
@@ -558,7 +601,8 @@ async function main() {
       const before = await stock();
       const num = await loseReply(page,key,page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}));
       await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
-      assert.equal(await stock(),before+(sale?-1:1));
+      assert.equal(await stock(),before+(['sale','purchase_return'].includes(key)?-1:1));
+      await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
       await shot(page,'mobile-receipt-'+key);
       await page.close();
       console.log('Verified mobile receipt after lost reply',key);
@@ -793,11 +837,20 @@ async function main() {
             assert.deepEqual(await prices.evaluateAll(inputs=>inputs.map(i=>i.valueAsNumber)),[0,0]);
             console.log('Verified zero agreement price from both product selectors');
           }
-          await btn(f,'保存').click();
+          if (key.endsWith('_return')) {
+            const before = await stock();
+            await f.locator(key==='sale_return'?'#be_memo':'#b_memo').fill('退货核对');
+            if (key==='sale_return') await f.locator('#be_keyman').fill('退货经手人');
+            returnNum = await loseReply(pc,key,btn(f,'保存'));
+            assert.equal(await stock(),before+(key==='sale_return'?1:-1));
+            const {head} = await api('purchase/'+returnNum);
+            assert.equal(head.memo,'退货核对');
+            if (key==='sale_return') assert.equal(head.keyman,'退货经手人');
+          } else await btn(f,'保存').click();
           await state(f,key.endsWith('_return')?'已退货':'已保存','打印');
           const num = await f.locator('#grid [id$="_num"]').first().inputValue();
           assert.ok(num,key);
-          if (key.endsWith('_return')) returnNum = num;
+          if (key.endsWith('_return')) assert.equal(num,returnNum);
           assert.equal(await btn(f,'保存').isEnabled(),key==='scrt');
           await print(f,num);
           console.log('Verified save and print',key);
@@ -890,7 +943,8 @@ async function main() {
       await tradePermissions();
       await flowEditor();
       await verifyReportExport();
-      for (const key of ['purchase','sale']) await mobileLostReply(key);
+      await returnDateAndMismatch();
+      for (const key of ['purchase','sale','purchase_return','sale_return']) await mobileLostReply(key);
       for (const args of [['shoukuan','收款单',1],['fukuan','付款单',-1],['zhuanzhang','银行转账',-1],
                           ['bankaccess','银行存款',1],['bankaccess','银行取款',-1]]) await bankLostReply(...args);
       await wrongBankReceipt();

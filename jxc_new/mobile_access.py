@@ -131,7 +131,7 @@ def allowed(pages, method, path, query, body, production=None):
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True
-        if route in ('trade-receipt/sale', 'trade-receipt/purchase'):
+        if route in ('trade-receipt/sale', 'trade-receipt/purchase', 'trade-receipt/sale_return', 'trade-receipt/purchase_return'):
             key = route.split('/')[1]
             return can(key) and can(key, 'write')
         if route == 'bank/receipt':

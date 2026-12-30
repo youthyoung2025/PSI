@@ -399,7 +399,7 @@ class _RecordsState extends State<Records> {
                   join([
                     '共 ${result.length} 条',
                     if (d.type == 'summary')
-                      '余额合计 ${money(result.fold<num>(0, (n, r) => n + amount(r['owed'])))}',
+                      '余额合计 ${moneySum(result.map((r) => r['owed']))}',
                     if (d.key == 'moves' && all.length >= 1000)
                       '仅显示前 1000 条，请缩小范围',
                   ]),
@@ -607,7 +607,7 @@ class _DetailState extends State<Detail> {
         ? r['amount']
         : r['total'] != null
         ? total(r)
-        : items.fold<num>(0, (v, x) => v + subtotal(x));
+        : linesTotal(items);
     final title = first([r['num'], r['name'], r['billnum'], d.label]);
     return ColoredBox(
       color: Colors.white,

@@ -33,7 +33,7 @@ from admission import Admission
 from capacity import detect, plan
 import native_core
 import fast_sheet
-from posting import PostingService, local_writer
+from posting import PostingService, invalidate_return, local_writer
 from snapshot_cache import SnapshotCache
 import redisx as RX
 import tasks as _backup_tasks
@@ -896,9 +896,11 @@ def _trade_maker(c, user, day):
     return actor
 
 @app.get('/api/trade-receipt/{kind}')
-def trade_receipt(kind: Literal['sale', 'purchase'], request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+def trade_receipt(kind: Literal['sale', 'purchase', 'sale_return', 'purchase_return'],
+                  request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
     user = auth(token)
     with closing(db()) as c:
+        _begin_snapshot(c)
         result = _posting.receipt(c, user, kind, request_id)
     return dict(result, request_id=request_id)
 
@@ -1399,59 +1401,49 @@ def transfer_add(req: TransferReq, token: str = ''):
 # ---------- 退货 ----------
 class ReturnItem(BaseModel):
     pid: int; qty: Number; price: Number; memo: str = ''
-class ReturnReq(BaseModel):
-    mdate: str; partner: str; wid: int; memo: str = ''; items: list[ReturnItem]
+class ReturnReq(TradeRequest):
+    mdate: str; partner: str; wid: int; keyman: str = ''; memo: str = ''; items: list[ReturnItem]
 
 @app.post('/api/sale_return')
 def sale_return(req: ReturnReq, token: str = ''):
-    user = auth(token)
-    partners.check_document(user, 'sale_return')
+    return _posting.add(req, auth(token), 'XT', _insert_return)
+
+@app.post('/api/purchase_return')
+def purchase_return(req: ReturnReq, token: str = ''):
+    return _posting.add(req, auth(token), 'CT', _insert_return)
+
+
+def _insert_return(c, req, user, num):
     _validate_return(req)
-    amounts = [bill_amount.line(bill_amount.check(i.qty), bill_amount.check(i.price)) for i in req.items]
+    amounts = [bill_amount.line(i.qty, i.price) for i in req.items]
     total = bill_amount.money_sum(*amounts)
-    with DB_LOCK, closing(db()) as c:
-        _open_periods(c, req.mdate)
-        num = _reserve_number(c, 'XT')
-        partners.entry(c, user, 'customers', req.partner, balance=True)
-        book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+    inbound = num.startswith('XT')
+    party = 'customers' if inbound else 'suppliers'
+    keyman = req.keyman.strip() or user['realname']
+    partners.entry(c, user, party, req.partner, balance=True)
+    book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+    if inbound:
         c.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) "
                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                  (num, req.mdate, '销售退货:' + req.partner, req.wid, user['realname'], total, 0, '-', req.memo, user['username']))
-        for it, amount in zip(req.items, amounts):
+                  (num, req.mdate, '销售退货:' + req.partner, req.wid, keyman, total, 0, '-', req.memo, user['username']))
+        for it, amount in zip(req.items, amounts, strict=True):
             unit, cost, batch = book.move(it.pid, it.qty, '销售退货', it.price)
             c.execute("INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo,batchno,cost_amount) "
                       "SELECT ?,id,code,name,?,?,?,?,?,? FROM products WHERE id=?",
                       (num, it.qty, it.price, amount, it.memo, batch, cost, it.pid))
-        c.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (total, req.partner))
-        book.save()
-        c.commit()
-    return {'num': num}
-
-@app.post('/api/purchase_return')
-def purchase_return(req: ReturnReq, token: str = ''):
-    user = auth(token)
-    partners.check_document(user, 'purchase_return')
-    _validate_return(req)
-    amounts = [bill_amount.line(bill_amount.check(i.qty), bill_amount.check(i.price)) for i in req.items]
-    total = bill_amount.money_sum(*amounts)
-    with DB_LOCK, closing(db()) as c:
-        _open_periods(c, req.mdate)
-        num = _reserve_number(c, 'CT')
-        partners.entry(c, user, 'suppliers', req.partner, balance=True)
-        book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+    else:
         _check_outgoing(c, req.wid, req.items)
         c.execute("INSERT INTO sale_orders(num,mdate,customer,wid,keyman,total,paid,paytype,memo,operator) "
                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                  (num, req.mdate, '采购退货:' + req.partner, req.wid, user['realname'], total, 0, '-', req.memo, user['username']))
-        for it, amount in zip(req.items, amounts):
+                  (num, req.mdate, '采购退货:' + req.partner, req.wid, keyman, total, 0, '-', req.memo, user['username']))
+        for it, amount in zip(req.items, amounts, strict=True):
             unit, cost, batch = book.move(it.pid, -it.qty, '采购退货', it.price)
             c.execute("INSERT INTO sale_items(num,pid,pcode,pname,qty,price,total,memo,discont,cost,cost_amount) "
                       "SELECT ?,id,code,name,?,?,?,?,100,?,? FROM products WHERE id=?",
                       (num, it.qty, it.price, amount, it.memo, unit, cost, it.pid))
-        c.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (total, req.partner))
-        book.save()
-        c.commit()
-    return {'num': num}
+    c.execute(f'UPDATE {party} SET money=jxc_sub(money,?) WHERE name=?', (total, req.partner))
+    book.save()
+    return total
 
 def _validate_return(req):
     if not req.items or any(not math.isfinite(it.qty) or it.qty <= 0 or not math.isfinite(it.price) or it.price < 0 for it in req.items):
@@ -1485,7 +1477,10 @@ def purchase_return_del(num: str, token: str = ''):
         if not head:
             raise HTTPException(404, '退货单不存在')
         _open_periods(c, head['mdate'])
-        partners.lock_reversal(c, user, 'suppliers', head['customer'].removeprefix('采购退货:'))
+        actor = _trade_maker(c, user, head['mdate'])
+        partners.check_document(actor, 'purchase_return', read=True)
+        partners.lock_reversal(c, actor, 'suppliers', head['customer'].removeprefix('采购退货:'))
+        invalidate_return(c, 'purchase_return', num)
         reverse(c, head, cost_method_get(c))
         c.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?',
                   (head['total'], head['customer'].removeprefix('采购退货:')))
@@ -4488,7 +4483,10 @@ def sale_return_del(num: str, token: str = ''):
         if not head:
             raise HTTPException(404, '退货单不存在')
         _open_periods(c, head['mdate'])
-        partners.lock_reversal(c, user, 'customers', head['supplier'].removeprefix('销售退货:'))
+        actor = _trade_maker(c, user, head['mdate'])
+        partners.check_document(actor, 'sale_return', read=True)
+        partners.lock_reversal(c, actor, 'customers', head['supplier'].removeprefix('销售退货:'))
+        invalidate_return(c, 'sale_return', num)
         reverse(c, head, cost_method_get(c))
         c.execute('UPDATE customers SET money=jxc_add(money,?) WHERE name=?',
                   (head['total'], head['supplier'].removeprefix('销售退货:')))

@@ -1,4 +1,4 @@
-import 'package:intl/intl.dart';
+import 'amounts.dart';
 
 typedef Data = Map<String, dynamic>;
 typedef Rows = List<Data>;
@@ -15,24 +15,22 @@ String first(Iterable<dynamic> values) =>
 String join(Iterable<dynamic> values, [String sep = ' · ']) =>
     values.map(s).where((x) => x.isNotEmpty).join(sep);
 num amount(dynamic v) => num.tryParse(s(v)) ?? 0;
-final _money = NumberFormat('#,##0.00', 'zh_CN');
-final _qty = NumberFormat('0.######', 'zh_CN');
-String money(dynamic v) => '¥${_money.format(amount(v))}';
-String qty(dynamic v) => _qty.format(amount(v));
+String moneySum(Iterable<Object?> values) =>
+    decimalText(values, currency: true);
+String money(dynamic v) => moneySum([v]);
+String qty(dynamic v) => decimalText([v]);
 String partner(Data r) => first([r['customer'], r['supplier'], r['partner']]);
 String dateOf(Data r) =>
     first([r['mdate'], r['created_at'], r['makedate'], r['updated_at']])
         .split(RegExp('[ T]'))
         .first;
-num total(Data r, [num? base]) =>
-    (base ?? amount(r['total'])) +
-    amount(r['freight']) +
-    amount(r['misc_fee']) -
-    amount(r['discount']);
-num subtotal(Data x) {
-  final n = amount(x['qty']) * amount(x['price']) * amount(x['discont'] ?? 100);
-  return n.isFinite ? n.round() / 100 : 0;
-}
+num total(Data r, [num? base]) => sumAmounts([
+  base ?? r['total'],
+  r['freight'],
+  r['misc_fee'],
+], subtract: r['discount']);
+num subtotal(Data x) => lineAmount(x['qty'], x['price'], x['discont'] ?? 100);
+num linesTotal(Rows items) => sumAmounts(items.map(subtotal));
 
 class Problem implements Exception {
   const Problem(this.message, {this.uncertain = false});
@@ -294,7 +292,7 @@ Rows groupProductions(Rows list) {
       r['num'],
       () => {...r, 'total': 0, 'names': <String>[]},
     );
-    head['total'] += amount(r['qty']) * amount(r['price']);
+    head['total'] = sumAmounts([head['total'], subtotal(r)]);
     head['names'].add(join([r['pname'], r['pcode']]));
   }
   return heads.values.toList();
@@ -368,7 +366,7 @@ class Draft {
         .where((r) => r['id'] == fields[field])
         .firstOrNull?['name'],
   );
-  num get value => total(fields, items.fold<num>(0, (n, x) => n + subtotal(x)));
+  num get value => total(fields, linesTotal(items));
   void add(Data p) {
     if (doc.type != 'bill' && items.any((x) => x['pid'] == p['id'])) {
       throw const Problem('该商品已添加，请直接修改数量');
@@ -393,6 +391,9 @@ class Draft {
       final n = num.tryParse(s(raw));
       if (n == null || !n.isFinite || n < 0 || (positive && n == 0)) {
         throw Problem('$title${positive ? '须大于零' : '须为非负数'}');
+      }
+      if (!exactInput(raw, n)) {
+        throw Problem('$title最多支持 10 位小数，请核对数值精度');
       }
       return n;
     }
@@ -432,7 +433,7 @@ class Draft {
     }
     if (d.funds) {
       final n = valid(f['amount'], '金额', positive: true);
-      if ((n * 100 - (n * 100).round()).abs() > 1e-6) {
+      if (!exactInput(f['amount'], n, decimals: 2)) {
         throw const Problem('金额最多两位小数');
       }
       body['amount'] = n;
@@ -502,6 +503,9 @@ class Draft {
         'memo': s(x['memo']),
       };
     }).toList();
+    if (d.priced && !value.isFinite) {
+      throw const Problem('明细或合计金额无法精确保存，请核对数量和单价');
+    }
     if (d.type == 'production' && f.containsKey('revision')) {
       body['revision'] = f['revision'];
       for (final item in body['items']) {

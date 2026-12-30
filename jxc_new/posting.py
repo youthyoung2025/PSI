@@ -19,6 +19,46 @@ from bill_writer import Writer
 from capacity import detect, plan
 
 
+_KINDS = {'XS': 'sale', 'CG': 'purchase', 'XT': 'sale_return', 'CT': 'purchase_return'}
+# 退货沿用反方向的出入库表；权限、回执和往来单位始终按实际业务区分。
+_RETURNS = {'sale_return': ('XT', 'purchase', 'supplier', '销售退货:'),
+            'purchase_return': ('CT', 'sale', 'customer', '采购退货:')}
+
+
+def _return_stamp(c, kind, num):
+    """只核对本单原始记录，不把后续出库会变动的现存量、成本层余额当作回执。"""
+    prefix, table, party, label = _RETURNS[kind]
+    head = c.execute(f"SELECT o.num,o.wid,o.mdate,o.{party} AS party,o.total,o.paid,o.memo,o.operator,o.keyman,r.state "
+                     f"FROM {table}_orders o JOIN inventory_reversals r ON r.billnum=o.num WHERE o.num=?", (num,)).fetchone()
+    if not head or not num.startswith(prefix) or not (head['party'] or '').startswith(label):
+        raise HTTPException(409, '原退货单已变更或已删除，请核对原单')
+    digest = hashlib.sha256(json.dumps(dict(head), sort_keys=True).encode())
+    cost = ',cost,discont' if table == 'sale' else ''
+    for sql in (
+        f"SELECT id,pid,qty,price,total,cost_amount,batchno,memo{cost} FROM {table}_items WHERE num=? ORDER BY id",
+        "SELECT id,btype,pid,wid,qty,price,direction,operator,mdate FROM stock_moves WHERE billnum=? ORDER BY id",
+    ):
+        digest.update(b'|')
+        for row in c.execute(sql, (num,)):
+            digest.update(json.dumps(dict(row), sort_keys=True).encode())
+    return head, digest.hexdigest()
+
+
+def _verify_return(c, kind, saved):
+    head, stamp = _return_stamp(c, kind, saved['billnum'])
+    payload, _, original = saved['payload_hash'].partition(':')
+    if original != stamp:
+        raise HTTPException(409, '退货记录与原回执不符，请先核对原单')
+    return head, payload
+
+
+def invalidate_return(c, kind, num):
+    saved = c.execute('SELECT billnum,payload_hash FROM trade_requests WHERE kind=? AND billnum=?', (kind, num)).fetchone()
+    if saved:
+        _verify_return(c, kind, saved)
+        c.execute('UPDATE trade_requests SET billnum=NULL WHERE kind=? AND billnum=?', (kind, num))
+
+
 @lru_cache(maxsize=1)
 def _calculator():
     lib = native_core.library()
@@ -83,28 +123,36 @@ class PostingService:
     def add(self, req, user, prefix, insert):
         if not req.items:
             raise HTTPException(400, '明细为空')
-        kind = 'sale' if prefix == 'XS' else 'purchase'
+        kind = _KINDS[prefix]
+        returned = kind in _RETURNS
         if req.request_id:
             # 自动带价会修改明细，摘要取开单前的规范化请求，不按内容合并独立交易。
             payload = json.dumps(req.model_dump(exclude={'request_id'}), sort_keys=True, allow_nan=False)
             digest = hashlib.sha256(payload.encode()).hexdigest()
             key = (user['id'], kind, req.request_id)
-        reserved = self.new_number(prefix) if self.pg else None
+        reserved = self.new_number(prefix) if self.pg and not returned else None
 
         def post(c):
             actor = user
-            if req.request_id:
+            if req.request_id or returned:
                 actor = self.trade_maker(c, user, req.mdate)
                 partners.check_document(actor, kind)
+            if req.request_id:
                 claim = c.execute('INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,?,?,?) '
                                   'ON CONFLICT(user_id,kind,request_id) DO NOTHING', (*key, digest))
                 if not claim.rowcount:
                     return self.receipt(c, actor, kind, req.request_id, digest)
+            if returned:
+                self.open_periods(c, req.mdate)
             num = reserved or self.reserve_number(c, prefix)
             total = insert(c, req, actor, num)
             if req.request_id:
-                c.execute('UPDATE trade_requests SET billnum=? WHERE user_id=? AND kind=? AND request_id=?',
-                          (num, *key))
+                # 退货提交内容和实际过账各有一份摘要；同一事务提交，不增加历史表或补造旧回执。
+                proof = digest + ':' + _return_stamp(c, kind, num)[1] if returned else digest
+                c.execute('UPDATE trade_requests SET billnum=?,payload_hash=? WHERE user_id=? AND kind=? AND request_id=?',
+                          (num, proof, *key))
+            elif returned:
+                return {'num': num}
             return {'num': num, 'total': total}
 
         if self.writer:
@@ -118,6 +166,19 @@ class PostingService:
     def receipt(c, user, kind, request_id, digest=None):
         # 只查本人的回执。查不到可能仍在提交，不能据此断定开单失败。
         partners.check_document(user, kind, read=True)
+        if kind in _RETURNS:
+            saved = c.execute('SELECT billnum,payload_hash FROM trade_requests WHERE user_id=? AND kind=? AND request_id=?',
+                              (user['id'], kind, request_id)).fetchone()
+            if not saved:
+                raise HTTPException(404, '暂未查到退货回执，请核对原单')
+            head, payload = _verify_return(c, kind, saved)
+            if head['operator'] != user['username']:
+                raise HTTPException(409, '原退货单制单人已变更，请核对原单')
+            if kind == 'sale_return':
+                partners.check_contact(c, user, head['party'].removeprefix(_RETURNS[kind][3]))
+            if digest is not None and digest != payload:
+                raise HTTPException(409, '该退货请求已保存且内容不同，请先核对原单')
+            return dict(num=head['num'], total=head['total'], kind=kind, replayed=True)
         table, party = ('sale_orders', 'customer') if kind == 'sale' else ('purchase_orders', 'supplier')
         row = c.execute(f'SELECT r.payload_hash,b.num,b.total,b.audit,b.paid,b.{party} AS party FROM trade_requests r '
                         f'LEFT JOIN {table} b ON b.num=r.billnum AND b.operator=? '

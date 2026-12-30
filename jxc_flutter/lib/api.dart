@@ -408,7 +408,8 @@ class ServerApi extends Api {
       'fundbill',
       'income_expense',
     }.contains(path);
-    if (!funds && path != 'purchase' && path != 'sale') {
+    final returned = path == 'purchase_return' || path == 'sale_return';
+    if (!funds && !returned && path != 'purchase' && path != 'sale') {
       return await _send('POST', path, {}, body);
     }
     final kind = s(body[path == 'income_expense' ? 'ietype' : 'btype']);
@@ -419,6 +420,8 @@ class ServerApi extends Api {
               ?.key
         : path;
     if (key == null) throw const Problem('未知资金单据类型');
+    final expected = returned ? linesTotal(rows(body['items'])) : null;
+    final prefix = path == 'sale_return' ? 'XT' : 'CT';
     final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
     try {
       final Data result = await _send('POST', path, {}, {
@@ -445,6 +448,10 @@ class ServerApi extends Api {
                     receipt['amount'] is num &&
                     receipt['amount'] == body['amount'])) &&
             receipt['num'] is String &&
+            (!returned ||
+                (receipt['kind'] == path &&
+                    receipt['total'] == expected &&
+                    RegExp('^$prefix[0-9]{11,}\$').hasMatch(receipt['num']))) &&
             s(receipt['num']).isNotEmpty) {
           return receipt;
         }

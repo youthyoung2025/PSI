@@ -79,11 +79,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=299">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=299">
-<link rel="stylesheet" href="/static/forms.css?v=299">
-<link rel="stylesheet" href="/static/workspace.css?v=299">
-<link rel="stylesheet" href="/static/desktop280.css?v=299">
+<link rel="stylesheet" href="/static/theme.css?v=2910">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2910">
+<link rel="stylesheet" href="/static/forms.css?v=2910">
+<link rel="stylesheet" href="/static/workspace.css?v=2910">
+<link rel="stylesheet" href="/static/desktop280.css?v=2910">
 </head>
 <body>
 
@@ -456,7 +456,7 @@ function api(path, method, body) {
   const opt = { method: method, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN, 'X-JXC-Client':'desktop-web' } };
   if (body) opt.body = JSON.stringify(body);
   const posting = (method === 'POST' || method === 'PUT') && /^\/api\/(sale|purchase)(?:\/[^/?]+)?$/.test(path) ||
-    method === 'POST' && ['/api/bank/bill','/api/fundbill','/api/income_expense'].includes(path);
+    method === 'POST' && ['/api/bank/bill','/api/fundbill','/api/income_expense','/api/purchase_return','/api/sale_return'].includes(path);
   function unknown(error) {
     if (!posting) throw error;
     const problem = new Error('未确认保存结果，请先查原单，避免重复入账。');
@@ -1248,7 +1248,7 @@ async function returnPage(kind, title, bar, grid) {
   const [partners,products] = await Promise.all([apiGet('/api/suppliers?for_bill=1'),apiGet('/api/products')]);
   const items = [];
   const tools = entryForms.toolbar(bar,grid,{prefix:'ret',title:'采购退货单',query:'q_cg_ret',path:'/api/purchase/'});
-  grid.innerHTML = `<div><label>退货日期</label><input id="b_date" type="date" value="${new Date().toISOString().slice(0,10)}">
+  grid.innerHTML = `<div><label>退货日期</label><input id="b_date" type="date" value="${jxcUI.today()}">
     <label>单据编号</label><input id="ret_num" readonly placeholder="保存时生成"></div>
     <div><label>供应商</label><input id="b_partner" list="retlist" placeholder="选择供应商">
     <label>退货仓库</label><select id="be_wid">${WAREHOUSES.map(w=>`<option value="${w.id}">${esc(w.name)}</option>`).join('')}</select>
@@ -1276,12 +1276,12 @@ async function returnPage(kind, title, bar, grid) {
     if (!partners.some(p=>p.name===$('b_partner').value.trim())) return alert('请选择在用供应商');
     if (!items.length) return alert('请先选择商品');
     await tools.run(async () => {
-      const r=await api('/api/'+kind,'POST',{mdate:$('b_date').value,partner:$('b_partner').value.trim(),
+      const r=await tools.postReturn({mdate:$('b_date').value,partner:$('b_partner').value.trim(),
         wid:Number($('be_wid').value),memo:$('b_memo').value,items:items.map(({pid,qty,price})=>({pid,qty:jxcAmount.check(qty),price:jxcAmount.check(price)}))});
       if (!tools.active()) return;
       $('ret_num').value=r.num;
       await tools.saved(r.num);
-      entryForms.success('已保存 '+r.num);
+      entryForms.success((r.replayed?'已核实原单 ':'已保存 ')+r.num);
     });
   };
 }
@@ -1618,22 +1618,22 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=299"></script>
-<script src="/static/vendor/vue.global.prod.js?v=299"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=299"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=299"></script>
-<script src="/static/forms.js?v=299"></script>
-<script src="/static/dist/app.2af92e1b.js?v=299"></script>
-<script src="/static/vue_menu.js?v=299"></script>
-<script src="/static/vue_warehouse.js?v=299"></script>
-<script src="/static/vue_crud.js?v=299"></script>
-<script src="/static/vue_bom_pages.js?v=299"></script>
-<script src="/static/vue_settings.js?v=299"></script>
-<script src="/static/vue_users.js?v=299"></script>
-<script src="/static/vue_invoice.js?v=299"></script>
-<script src="/static/vue_page_shell.js?v=299"></script>
-<script src="/static/workspace.js?v=299"></script>
-<script src="/static/desktop280.js?v=299"></script>
+<script src="/static/amounts.js?v=2910"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2910"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2910"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2910"></script>
+<script src="/static/forms.js?v=2910"></script>
+<script src="/static/dist/app.25ebdad0.js?v=2910"></script>
+<script src="/static/vue_menu.js?v=2910"></script>
+<script src="/static/vue_warehouse.js?v=2910"></script>
+<script src="/static/vue_crud.js?v=2910"></script>
+<script src="/static/vue_bom_pages.js?v=2910"></script>
+<script src="/static/vue_settings.js?v=2910"></script>
+<script src="/static/vue_users.js?v=2910"></script>
+<script src="/static/vue_invoice.js?v=2910"></script>
+<script src="/static/vue_page_shell.js?v=2910"></script>
+<script src="/static/workspace.js?v=2910"></script>
+<script src="/static/desktop280.js?v=2910"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

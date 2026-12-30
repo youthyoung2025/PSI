@@ -128,7 +128,7 @@ async function beQuotePage(bar, grid) {
 let XT_STATE = null;
 async function saleReturnPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
@@ -210,15 +210,16 @@ async function saleReturnPage(bar, grid) {
 
   $('xt_save').onclick = function() {
     if (!$('xt_partner').value) return alert('请选择退货客户');
+    if (!$('be_keyman').value.trim()) return alert('请填写经手人');
     const items = pageDocumentLines(XT_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/sale_return', 'POST', { mdate: $('be_mdate').value, partner: $('xt_partner').value,
-        wid: parseInt($('be_wid').value), items });
+      const r = await tools.postReturn({mdate: $('be_mdate').value, partner: $('xt_partner').value,
+        wid: parseInt($('be_wid').value), keyman: $('be_keyman').value.trim(), memo: $('be_memo').value, items});
       if (!tools.active()) return;
       $('xt_num').value = r.num;
       await tools.saved(r.num);
-      entryForms.success('已保存 ' + r.num);
+      entryForms.success((r.replayed ? '已核实原单 ' : '已保存 ') + r.num);
     });
   };
   status('销售退货单 — 库存自动增加, 客户应收自动减少');

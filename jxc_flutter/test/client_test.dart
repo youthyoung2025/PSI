@@ -386,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.3'), findsOneWidget);
+    expect(find.text('0.3.4'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -827,6 +827,10 @@ void main() {
     expect(f.build()['amount'], 12.34);
     f.fields['amount'] = '12.345';
     expect(f.build, throwsA(isA<Problem>()));
+    f.fields['amount'] = '12.3400000001';
+    expect(f.build, throwsA(isA<Problem>()));
+    f.fields['amount'] = '12.3400';
+    expect(f.build()['amount'], 12.34);
   });
   testWidgets('示例模式浏览、领料、确认、退出', (t) async {
     size(t, 390, 844);

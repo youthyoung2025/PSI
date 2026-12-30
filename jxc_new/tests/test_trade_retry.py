@@ -178,11 +178,14 @@ def test_trade_receipt_migration_keeps_existing_orders(trade):
     assert scalar(server, "SELECT qty FROM stock") == 9
 
 
-@pytest.mark.parametrize("kind", ["purchase", "sale"])
+@pytest.mark.parametrize("kind", ["purchase", "sale", "purchase_return", "sale_return"])
 @pytest.mark.parametrize("committed", [False, True])
 def test_trade_receipt_survives_process_interruption(trade, tmp_path, kind, committed):
     client, server = trade
     body = order(kind, line(2), request_id="interrupted")
+    if kind.endswith("_return"):
+        del body["supplier"]
+        body["partner"] = "C" if kind == "sale_return" else "S"
     env = dict(os.environ, SQL_PATH=str(tmp_path / "test.db"), BACKUP_DIR=str(tmp_path / "backups"),
                EXPORT_DIR=str(tmp_path / "exports"), REDIS_URL="", JXC_SQLITE_REUSE="0",
                JXC_DB_DSN=server.dbcompat.DSN if server.dbcompat._PG else "")
@@ -203,7 +206,10 @@ def interrupt(c):
 dbcompat.Conn.commit = interrupt
 body = json.loads(sys.argv[2])
 user = server._web_account("admin")
-if sys.argv[1] == 'sale':
+if sys.argv[1].endswith('_return'):
+    prefix = 'XT' if sys.argv[1] == 'sale_return' else 'CT'
+    server._posting.add(server.ReturnReq(**body), user, prefix, server._insert_return)
+elif sys.argv[1] == 'sale':
     server._posting.add(server.SaleReq(**body), user, 'XS', server._insert_sale)
 else:
     server._posting.add(server.PurchaseReq(**body), user, 'CG', server._insert_purchase)
@@ -223,7 +229,11 @@ else:
     assert client.get(lookup).json()["num"] == post(client, kind, **body)["num"] == result["num"]
     assert scalar(server, "SELECT COUNT(*) FROM trade_requests") == 1
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
-    assert scalar(server, "SELECT qty FROM stock") == (12 if kind == "purchase" else 8)
+    assert scalar(server, "SELECT qty FROM stock") == (12 if kind in ("purchase", "sale_return") else 8)
+    if kind.endswith("_return"):
+        party = "customers" if kind == "sale_return" else "suppliers"
+        assert scalar(server, f"SELECT money FROM {party}") == -20
+        assert scalar(server, "SELECT COUNT(*) FROM inventory_reversals") == 1
 
 
 @pytest.mark.parametrize("kind", ["purchase", "sale"])
