@@ -15,6 +15,24 @@ def _quantity_sum(c, condition='', value='qty'):
     return f'jxc_sum(CASE WHEN {condition} THEN {value} END)' if condition else f'jxc_sum({value})'
 
 
+def history(c, day, wid=0):
+    """与收发存期末同口径：每个仓库的实存扣除指定日之后的净变动，保留无流水期初。"""
+    where = 'WHERE wid=?' if wid else ''
+    args = [wid, day, wid] if wid else [day]
+    sql = f"""WITH amounts AS (
+               SELECT pid,wid,qty FROM stock {where}
+               UNION ALL
+               SELECT pid,wid,jxc_mul(qty,-direction) AS qty FROM stock_moves
+               WHERE substr(mdate,1,10)>? {'AND wid=?' if wid else ''}
+           ), balances AS (
+               SELECT pid,wid,{_quantity_sum(c)} AS qty FROM amounts GROUP BY pid,wid
+           )
+           SELECT p.code,p.name,p.unit,p.spec,w.name AS warehouse,COALESCE(b.qty,0) AS qty
+           FROM balances b JOIN products p ON p.id=b.pid JOIN warehouses w ON w.id=b.wid
+           ORDER BY p.code,w.id"""
+    return [dict(r) for r in c.execute(sql, args)]
+
+
 def period(c, start='', end=''):
     """从现存量扣除截止日后的净变动。无流水的导入库存视作期初余额。"""
     if start and end and start > end:
@@ -43,7 +61,8 @@ def period(c, start='', end=''):
            SELECT p.code,p.name,p.unit,COALESCE(f.inbound,0) AS inq,COALESCE(f.outbound,0) AS outq,
                   jxc_sub(COALESCE(b.qty,0),COALESCE(f.future_qty,0)) AS ending
            FROM products p LEFT JOIN flows f ON p.id=f.pid LEFT JOIN balances b ON b.pid=p.id
-           WHERE p.stop=0 ORDER BY p.code"""
+           WHERE COALESCE(p.stop,0)=0 OR COALESCE(f.inbound,0)<>0 OR COALESCE(f.outbound,0)<>0
+                 OR COALESCE(b.qty,0)<>COALESCE(f.future_qty,0) ORDER BY p.code"""
     rows = []
     for r in c.execute(sql, args):
         begin = money_sum(r['ending'], -r['inq'], r['outq'])
@@ -92,7 +111,9 @@ def summary(c, method):
            SELECT p.code,p.name,p.sort,p.unit, COALESCE(b.qty,0) AS qty, COALESCE(b.amount,0) AS amount,
                   COALESCE(s.sold,0) AS sold, COALESCE(i.bought,0) AS bought
            FROM products p LEFT JOIN balances b ON p.id=b.pid LEFT JOIN sales s ON p.id=s.pid
-           LEFT JOIN purchases i ON p.id=i.pid WHERE p.stop=0 ORDER BY p.code"""
+           LEFT JOIN purchases i ON p.id=i.pid
+           WHERE COALESCE(p.stop,0)=0 OR b.pid IS NOT NULL OR i.pid IS NOT NULL OR s.pid IS NOT NULL
+           ORDER BY p.code"""
     return [dict(r) for r in c.execute(sql)]
 
 

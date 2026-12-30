@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--stock-history')) {
+      await stockHistory();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--stock-adjust')) {
       await stockAdjust();
       assert.deepEqual(errors,[]);
@@ -486,6 +491,51 @@ async function main() {
         await shot(pc,'count-desktop-uncertain');
       } finally { await phone.close(); }
       console.log('Verified stale desktop and phone counts, original inputs, refreshed quantities and lost save reply');
+    }
+    async function stockHistory() {
+      const route='**/api/stock_history?*';
+      await pc.evaluate(()=>nav('stock_query'));
+      assert.equal(await pc.locator('#tabs .jxc-tab[aria-current=true] [data-tab-go]').textContent(),'历史库存');
+      const f=frame(pc,'stock_query'), day=f.locator('#sh_date'), wh=f.locator('#sh_wid');
+      const row=f.locator('tr').filter({hasText:'RM-001'});
+      await day.fill('2099-12-31');
+      await wh.selectOption('1');
+      await row.filter({hasText:'100'}).waitFor();
+      await shot(pc,'history-warehouse');
+      let release;
+      const gate=new Promise(resolve=>{ release=resolve; });
+      await pc.route(route,async r=>{
+        const response=await r.fetch();
+        await gate;
+        await r.fulfill({response});
+      },{times:1});
+      try {
+        await Promise.all([pc.waitForRequest(route),f.locator('#sh_go').click()]);
+        assert.equal(await row.count(),0);
+        await wh.selectOption('2');
+        await f.getByText('无库存记录',{exact:true}).waitFor();
+        const done=pc.waitForResponse(route);
+        release();
+        await (await done).finished();
+        await shot(pc,'history-empty');
+        assert.equal(await row.count(),0);
+        assert.equal(await wh.inputValue(),'2');
+      } finally { release(); }
+      await wh.selectOption('1');
+      await row.filter({hasText:'100'}).waitFor();
+      await day.fill('');
+      await f.getByText('请填写有效的库存日期',{exact:true}).waitFor();
+      assert.equal(await row.count(),0);
+      await day.fill('2099-12-31');
+      await row.filter({hasText:'100'}).waitFor();
+      await pc.route(route,r=>r.fulfill({status:403,json:{detail:'无历史库存查询权限'}}),{times:1});
+      await f.locator('#sh_go').click();
+      await f.getByText('无历史库存查询权限',{exact:true}).waitFor();
+      assert.equal(errors.pop(),'/api/stock_history 403');
+      assert.equal(await row.count(),0);
+      await f.locator('#sh_go').click();
+      await row.filter({hasText:'100'}).waitFor();
+      console.log('Verified stock history date, late warehouse response, failed read and fresh retry');
     }
     async function stockRead() {
       const username='count-clerk', before=await stock();

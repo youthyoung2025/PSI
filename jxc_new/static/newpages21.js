@@ -206,16 +206,43 @@ async function stockHistoryPage(bar, grid) {
     ' <label style="font-size:13px">日期</label><input id="sh_date" type="date" value="' + today + '" style="width:130px">' +
     ' <select id="sh_wid" style="width:150px">' + whOpts + '</select>' +
     ' <button class="btn" id="sh_go">查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'moves\')">返回出入库明细</button>' +
-    ' <span style="font-size:12px;color:#888">按库存流水汇总指定日期库存</span>';
+    ' <button class="btn gray" onclick="nav(\'moves\')">返回出入库明细</button>';
+  const day = $('sh_date'), warehouse = $('sh_wid');
+  let request = 0;
   $('sh_go').onclick = load;
-  $('sh_wid').onchange = load;
+  warehouse.onchange = load;
+  day.oninput = () => {
+    ++request;
+    grid.replaceChildren();
+    status('历史库存');
+  };
+  day.onchange = load;
   await load();
   async function load() {
-    const rows = await api('/api/stock_history?date=' + encodeURIComponent($('sh_date').value || today) + '&wid=' + parseInt($('sh_wid').value || 0));
+    const id = ++request, date = day.value, wid = warehouse.value;
+    const current = () => id === request && grid.isConnected && day.isConnected &&
+      day.value === date && warehouse.value === wid;
+    grid.replaceChildren();
+    if (!date || !day.validity.valid) {
+      grid.textContent = '请填写有效的库存日期';
+      return;
+    }
+    status('正在查询历史库存');
+    let rows;
+    try {
+      rows = await api('/api/stock_history?' + new URLSearchParams({date,wid}));
+      if (!Array.isArray(rows)) throw new Error('未取得历史库存');
+    } catch (e) {
+      if (current()) {
+        grid.textContent = e.message || '历史库存查询失败';
+        status('历史库存查询失败');
+      }
+      return;
+    }
+    if (!current()) return;
     let h = '<table><tr><th>仓库</th><th>商品编号</th><th>商品名称</th><th>单位</th><th>规格</th><th>历史库存</th></tr>';
     rows.forEach(function(r){ h += '<tr><td>' + esc(r.warehouse) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td></tr>'; });
-    grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">该日期没有库存流水</div>');
+    grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无库存记录</div>');
     status('历史库存: ' + rows.length + ' 条');
   }
 }

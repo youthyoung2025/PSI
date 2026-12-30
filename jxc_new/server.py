@@ -866,25 +866,11 @@ partner_routes('suppliers', 'suppliers')
 @app.get('/api/stock_history')
 def stock_history(date: str = '', wid: int = 0, token: str = ''):
     _require_stock_document(auth(token), 'stock')
-    d = (date or datetime.now().strftime('%Y-%m-%d'))[:10]
-    today = datetime.now().strftime('%Y-%m-%d')
-    c = db()
-    if d >= today:
-        sql = """SELECT p.code,p.name,p.unit,p.spec,w.name AS warehouse,COALESCE(s.qty,0) AS qty
-                 FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id WHERE 1=1"""
-        args = []
-        if wid: sql += ' AND s.wid=?'; args.append(wid)
-        rows = [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
-    else:
-        sql = """SELECT p.code,p.name,p.unit,p.spec,w.name AS warehouse,
-                        COALESCE(jxc_sum(sm.qty*sm.direction),0) AS qty
-                 FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id
-                 WHERE substr(COALESCE(sm.mdate,''),1,10) <= ?"""
-        args = [d]
-        if wid: sql += ' AND sm.wid=?'; args.append(wid)
-        rows = [dict(r) for r in c.execute(sql + ' GROUP BY p.id,w.id ORDER BY p.code', args)]
-    c.close()
-    return rows
+    day = order_flow.validate_date(date or datetime.now().date().isoformat())
+    if not 0 <= wid <= 2**63-1:
+        raise HTTPException(400, '请核对仓库编号')
+    with closing(db()) as c:
+        return inventory_reports.history(c, day, wid)
 
 
 @_rows_api('/api/stock')

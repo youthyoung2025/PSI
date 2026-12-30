@@ -1,11 +1,84 @@
 """HTTP 快速编码与同步 Excel 导出必须保留账目、列序和权限。"""
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 from io import BytesIO
 
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 import openpyxl
+import pytest
+
+from test_reporting_performance import get, put
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('sold', [3, 10])
+def test_stop_does_not_remove_stock_or_activity_from_reports(app, method, sold):
+    client, _ = app
+    put(client, 'cost_method', method=method)
+    product = dict(code='ZZ', name='Stock test', pym='Z', sort='Parts', unit='pc')
+    pid = put(client, 'products', **product)['id']
+    put(client, 'products', **dict(product, code='EMPTY', stop=1))
+    put(client, 'purchase', wid=1, mdate='2025-02-05', supplier='S', items=[dict(pid=pid, qty=10, price=5)])
+    put(client, 'sale', wid=1, mdate='2025-02-07', customer='C', items=[dict(pid=pid, qty=sold, price=7)])
+    period = 'report2/shoufacun?d1=2025-02-01&d2=2025-02-28'
+    summary = 'report/inventory_summary'
+    before = get(client, period)['rows'], get(client, summary)
+    client.put('/api/products/' + str(pid), json=dict(product, stop=1)).raise_for_status()
+    assert all(r['id'] != pid for r in get(client, 'products?for_bill=1'))
+    assert get(client, period)['rows'] == before[0] and get(client, summary) == before[1]
+    assert not any(r['code'] == 'EMPTY' for rows in before for r in rows)
+    inventory = next(r for r in before[1] if r['code'] == 'ZZ')
+    assert [inventory[k] for k in ('bought', 'sold', 'qty', 'amount')] == [10, sold, 10 - sold, (10 - sold) * 5]
+    assert next(r for r in get(client, 'stock2') if r['pid'] == pid)['amount'] == inventory['amount']
+    for endpoint, expected in [('shoufacun?d1=2025-02-01&d2=2025-02-28', (0, 10, sold, 10 - sold)),
+                               ('inventory_summary', (10 - sold, inventory['amount'], sold, 10))]:
+        result = client.get('/api/export/' + endpoint)
+        result.raise_for_status()
+        with closing(openpyxl.load_workbook(BytesIO(result.content), read_only=True)) as book:
+            row, = [r for r in book.active.values if r[0] == 'ZZ']
+            assert row[-4:] == expected
+    for day, expected in [('2025-02-04', 0), ('2025-02-06', 10), ('2025-02-28', 10 - sold)]:
+        rows = get(client, f'report2/shoufacun?d1={day}&d2={day}')['rows']
+        assert [r['end'] for r in rows if r['code'] == 'ZZ'] == ([expected] if expected else [])
+        history = get(client, 'stock_history?date=' + day)
+        assert sum(r['qty'] for r in history if r['code'] == 'ZZ') == expected
+
+
+def test_history_keeps_unrecorded_opening_and_excludes_future_sales(app):
+    client, _ = app
+    today = date.today().isoformat()
+    future = (date.today() + timedelta(days=3)).isoformat()
+    put(client, 'sale', wid=1, mdate='2025-02-07', customer='C', items=[dict(pid=1, qty=2, price=3)])
+    put(client, 'sale', wid=1, mdate=future, customer='C', items=[dict(pid=1, qty=3, price=3)])
+    assert get(client, 'stock2')[0]['qty'] == 5
+    assert get(client, 'stock_history')[0]['qty'] == 8
+    for day, expected in [('2025-02-06', 10), ('2025-02-07', 8), (today, 8), (future, 5)]:
+        history = get(client, 'stock_history?date=' + day + '&wid=1')
+        report = get(client, 'report2/shoufacun?d2=' + day)['rows']
+        assert next(r for r in report if r['code'] == 'A')['end'] == expected
+        assert next(r for r in history if r['code'] == 'A')['qty'] == expected
+    for params in [{'date': '2025-02-29'}, {'date': '2025-02-01T00:00'}, {'wid': -1}, {'wid': 2**63}]:
+        assert client.get('/api/stock_history', params=params).status_code == 400
+
+
+def test_history_uses_one_cutoff_per_warehouse_and_handles_legacy_time(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO warehouses(name) VALUES ('Second')")
+        c.execute("UPDATE products SET stop=1 WHERE id=1")
+        c.execute("UPDATE stock SET qty=9.7 WHERE pid=1")
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,2,2.3)")
+        c.executemany("INSERT INTO stock_moves(pid,wid,mdate,direction,qty) VALUES (1,?,'2025-01-31 23:59:59',?,?)",
+                      [(1, -1, 0.1), (2, 1, 0.1), (1, -1, 0.2), (2, 1, 0.2)])
+        c.commit()
+    for day, expected in [('2025-01-30', [10, 2]), ('2025-01-31', [9.7, 2.3])]:
+        url = 'stock_history?date=' + day
+        assert [r['qty'] for r in get(client, url)] == expected
+        for wid, qty in enumerate(expected, 1):
+            assert [r['qty'] for r in get(client, url + '&wid=' + str(wid))] == [qty]
+        summary = get(client, f'report2/shoufacun?d1={day}&d2={day}')['rows']
+        assert next(r for r in summary if r['code'] == 'A')['end'] == 12
 
 
 def test_report_http_matches_original_rows(app):
