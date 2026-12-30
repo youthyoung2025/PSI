@@ -31,7 +31,7 @@ function pageLineEdit(input, row, recalc) {
 let PO_ITEMS = [];
 async function porderPage(kind, title, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const partnerLbl = kind === 'sale' ? '客户' : '供应商';
   const listId = kind + '_plist';
@@ -81,7 +81,23 @@ function renderPo() {
 function calcPo() {
   $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(PO_ITEMS, pageLineTotal)));
 }
+function bindOrderConversions(el, rows, flow, refresh) {
+  el.querySelectorAll('button[data-to]').forEach(b=>{
+    b.onclick = async () => {
+      const buttons = b.closest('tr').querySelectorAll('button');
+      buttons.forEach(button=>button.disabled=true);
+      try {
+        if (await entryForms.convertOrder(flow,rows.find(r=>r.num===b.dataset.to))) return refresh();
+      } catch (e) {
+        alert(e.message);
+        if (e.uncertain) return;
+      }
+      buttons.forEach(button=>button.disabled=false);
+    };
+  });
+}
 async function loadPoList(kind) {
+  const flow = entryForms.orderFlow(kind==='sale'?'q_xs_order':'q_cg_order');
   const rows = await api('/api/porder/' + kind);
   const el = $('polist');
   if (!el) return;
@@ -90,20 +106,13 @@ async function loadPoList(kind) {
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>' + pl + '</th><th>金额</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
-      (r.status === waitStatus ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转单</button> ' : '') +
-      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
+      (flow.convert && r.status === waitStatus ? '<button class="btn green" data-to="' + esc(r.num) + '">' + flow.label + '</button> ' : '') +
+      (flow.edit && r.status === waitStatus ? '<button class="btn red" data-del="' + esc(r.num) + '">删</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td>' +
       '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
-  el.querySelectorAll('button[data-to]').forEach(function(b) {
-    b.onclick = function() {
-      const today = new Date().toISOString().slice(0, 10);
-      api('/api/porder/' + kind + '/tobill', 'POST', { num: b.dataset.to, mdate: today })
-      .then(function(r) { alert('已生成' + (kind === 'sale' ? '出库单' : '入库单') + '!\n单号: ' + r.billnum); loadPoList(kind); })
-      .catch(function(e) { alert(e.message); });
-    };
-  });
+  bindOrderConversions(el,rows,flow,()=>loadPoList(kind));
   el.querySelectorAll('button[data-del]').forEach(function(b) {
     b.onclick = function() {
       if (!confirm('删除订单 ' + b.dataset.del + ' ?')) return;

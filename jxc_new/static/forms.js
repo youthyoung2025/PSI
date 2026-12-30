@@ -118,20 +118,47 @@ const entryForms = (() => {
     }
   }
 
-  async function postVerified(path, body, canRead, lookup, matches, warning, validNumber = () => true) {
+  async function postVerified(path, body, canRead, lookup, matches, warning, validNumber = () => true, field = 'num') {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
+    const valid = r => typeof r?.[field]==='string' && r[field].trim() && validNumber(r[field],r);
     try {
       const result = await api(path,'POST',{...body,request_id:id});
-      if (typeof result?.num==='string' && result.num.trim() && validNumber(result.num)) return result;
+      if (valid(result)) return result;
     } catch (e) {
       if (!e.uncertain) throw e;
     }
     // 旧服务器可能忽略请求号，断线后只核对回执，绝不自动重发。
     if (canRead) {
       const r = await api(lookup+id).catch(()=>null);
-      if (r?.request_id===id && r.replayed===true && typeof r.num==='string' && r.num.trim() && validNumber(r.num) && matches(r)) return r;
+      if (r?.request_id===id && r.replayed===true && valid(r) && matches(r)) return r;
     }
     throw Object.assign(new Error(warning),{uncertain:true});
+  }
+
+  function orderFlow(key) {
+    const kind = {q_cg_order:'purchase',q_xs_order:'sale',q_xs_quote:'quote'}[key];
+    if (!kind) return null;
+    const purchase = kind==='purchase', quote = kind==='quote';
+    const target = purchase?'purchase':'sale';
+    const edit = navGuard(key,true) && navGuard(quote?'quote':kind+'_order',true);
+    const label = purchase?'转采购入库':'转销售出库';
+    return {kind,edit,convert:edit && navGuard(target,true),label,
+      states:purchase?['待入库','已入库']:quote?['待下单','已下单']:['待出库','已出库']};
+  }
+
+  async function convertOrder(flow, row) {
+    if (!flow?.convert || row.status!==flow.states[0]) return;
+    const {kind,label} = flow, purchase = kind==='purchase';
+    const mdate = jxcUI.today(), party = purchase?row.supplier:row.customer;
+    if (!confirm(`${label}？\n${row.num} · ${party} · ${jxcUI.money(row.total)} 元\n${mdate} 整单转入，立即${purchase?'增加库存并记应付':'扣减库存并记应收'}。`)) return;
+    const number = purchase?/^CG\d{11,}$/:/^XS\d{11,}$/;
+    const path = kind==='quote'?'/api/quote/tosale':`/api/porder/${kind}/tobill`;
+    const saved = await postVerified(path,{num:row.num,mdate},navGuard(purchase?'q_cg_in':'q_xs_out',true),
+      `/api/order-receipt/${kind}?request_id=`,r=>r.kind===kind && r.order_num===row.num && r.mdate===mdate,
+      '转单结果未确认，请先核对来源单和出入库记录，避免重复过账。',
+      (num,r)=>number.test(num) && r.total===row.total,'billnum');
+    success((saved.replayed?'已核实原单 ':'已生成') + (purchase?'采购入库单 ':'销售出库单 ') + saved.billnum);
+    return saved;
   }
 
   function postFunds(path, body, canRead = true) {
@@ -495,5 +522,5 @@ const entryForms = (() => {
     const logo=document.getElementById(id);
     if (logo) logo.innerHTML=icon('Box');
   }
-  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds, postInvoice};
+  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds, postInvoice, orderFlow, convertOrder};
 })();

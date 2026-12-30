@@ -6,7 +6,7 @@ async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
 
 async function beQuotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
@@ -121,7 +121,7 @@ async function beQuotePage(bar, grid) {
       entryForms.success('已保存 ' + r.num);
     });
   };
-  status('销售报价单 — 保存后在 报价查询 里可【转销售订单】');
+  status('销售报价单 · 销售报价查询可转销售出库');
 }
 
 /* ---- 销售退货单 易特式开单页 ---- */

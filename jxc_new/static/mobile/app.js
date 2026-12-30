@@ -1,6 +1,7 @@
 /* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 const {createApp,h} = Vue
+const requestId = () => Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
 const app = createApp({
   data:()=>({
     groups,docs,money,qty,amount,dateOf,partner,actionLabels,lineTotal,sumRows,
@@ -346,7 +347,7 @@ const app = createApp({
           body.revision=f.revision
           for(const item of body.items)if(item.memo===f.items[0].memo || !item.memo)item.memo=f.memo
         }
-        else if(d.key==='prod_out' || d.receipt)body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
+        else if(d.key==='prod_out' || d.receipt)body.request_id=requestId()
         const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
           f.invoicenum, f.billnum,
@@ -366,7 +367,7 @@ const app = createApp({
         return this.go({view:'list',key:this.summaryKey,filters:{q:partner(r)}})
       }
       const text={
-        convert:`按 ${this.user.today} 整单转换，立即更新库存和往来余额。`,
+        convert:`按 ${this.user.today} 整单转换，金额 ${money(r.total)}，立即${this.target==='sale'?'扣减库存并记应收':'增加库存并记应付'}。`,
         recall:'当前审批步骤将失效，单据恢复待审核。',
         reverse:d.key==='prod_out'?'反审核将退回本单领用的原料，单据恢复待审核。':'反审核将撤销本单的库存变动，单据恢复待审核。',
         delete:this.user.delete_impact?.[d.key]+' 删除后不可恢复。',
@@ -375,6 +376,28 @@ const app = createApp({
           ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
       }[action]
       this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
+    },
+    async convertOrder(d,head,target){
+      const quote=d.key==='quote',kind=quote?'quote':target
+      const body={num:head.num,mdate:this.user.today,request_id:requestId()}
+      const pattern=target==='sale'?/^XS\d{11,}$/:/^CG\d{11,}$/
+      const valid=r=>typeof r?.billnum==='string' && pattern.test(r.billnum) && r.total===head.total
+      try{
+        const result=await this.api(d.path+(quote?'/tosale':'/tobill'),'POST',body)
+        if(valid(result))return result
+        this.uncertain=true
+      }catch(e){
+        if(!this.uncertain)throw e
+      }
+      if(this.can(d.key) && this.can(d.key,'write') && this.can(target) && this.can(target,'write')){
+        const r=await this.api(`order-receipt/${kind}?request_id=${body.request_id}`).catch(()=>null)
+        if(valid(r) && r.replayed===true && r.request_id===body.request_id && r.kind===kind &&
+           r.order_num===body.num && r.mdate===body.mdate){
+          this.uncertain=false
+          return r
+        }
+      }
+      throw new Error('转单结果未确认，请先核对来源单及出入库记录。')
     },
     async createBill(d,body){
       const invoice=d.type==='invoice'
@@ -426,8 +449,8 @@ const app = createApp({
           return
         }else if(a==='convert'){
           dest=this.target
-          result=await this.api(d.path+(d.key==='quote'?'/tosale':'/tobill'),'POST',{num:this.head.num,mdate:this.user.today})
-          message='已生成'+docs[dest].label
+          result=await this.convertOrder(d,this.head,dest)
+          message=result.replayed?'已核实原单':'已生成'+docs[dest].label
         }else if(a==='approve'){
           const {id:stepId,btype,level}=this.detail.step
           result=await this.api('approve/'+id,'POST',{id:stepId,btype,level})
@@ -449,7 +472,8 @@ const app = createApp({
           this.modal={...m,title:'可能重复领料',text:e.message,body:{...m.body,duplicate_confirmation:e.duplicate}}
           return
         }
-        this.close();this.flash(e.message)
+        this.close()
+        if(a!=='convert' || !this.uncertain)this.flash(e.message)
         if(a!=='save' && this.token && !this.uncertain)this.load()
       }finally{this.busy=false}
     }

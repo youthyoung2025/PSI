@@ -96,6 +96,8 @@ async function main() {
           return d.accept();
         }
         if (d.type()==='confirm' && reverseNum && d.message().includes(reverseNum)) return d.accept();
+        if (d.type()==='confirm' && /^转(销售出库|采购入库)？/.test(d.message()) &&
+            d.message().includes('2026-12-01 整单转入')) return d.accept();
         if (!/已保存|已修改|已提交|调拨完成|^初始化完成, 已清空: 库存$/.test(d.message())) errors.push(d.message());
         await d.accept();
       });
@@ -419,7 +421,10 @@ async function main() {
     }
     async function loseReply(page,key,save,kind) {
       const target = `${url}/api/${key}`;
-      const lookup = key==='invoices' ? '/api/invoices/receipt' : kind ? '/api/bank/receipt' : `/api/trade-receipt/${key}`;
+      const conversion = key.endsWith('/tobill') || key.endsWith('/tosale');
+      const field = conversion?'billnum':'num';
+      const lookup = conversion ? `/api/order-receipt/${kind}` :
+        key==='invoices' ? '/api/invoices/receipt' : kind ? '/api/bank/receipt' : `/api/trade-receipt/${key}`;
       const attempts = [];
       const reads = [];
       const observe = req=>{
@@ -429,7 +434,7 @@ async function main() {
         if (route.request().method()!=='POST') return route.continue();
         const response = await route.fetch();
         const body = route.request().postDataJSON();
-        attempts.push({id:body.request_id, num:(await response.json()).num, amount:body.amount});
+        attempts.push({id:body.request_id, num:(await response.json())[field], amount:body.amount});
         await route.abort('connectionreset');
       };
       page.on('request',observe);
@@ -444,16 +449,119 @@ async function main() {
         const receipt = await response.json();
         assert.match(receipt.request_id,/^[a-f0-9]{32}$/);
         assert.equal(receipt.replayed,true);
-        assert.equal(key==='invoices'?receipt.itype:receipt.btype,kind);
+        assert.equal(conversion?receipt.kind:key==='invoices'?receipt.itype:receipt.btype,kind);
         if (key.endsWith('_return')) {
           assert.equal(receipt.kind,key);
           assert.equal(receipt.total,(await api('purchase/'+receipt.num)).head.total);
         }
-        assert.deepEqual(attempts,[{id:receipt.request_id,num:receipt.num,amount:receipt.amount}]);
-        return receipt.num;
+        assert.deepEqual(attempts,[{id:receipt.request_id,num:receipt[field],amount:receipt.amount}]);
+        return receipt[field];
       } finally {
         page.off('request',observe);
         await page.unroute(target,discard);
+      }
+    }
+    async function checkConversion(kind,mobile=false,mismatch=false) {
+      const purchase=kind==='purchase', quote=kind==='quote';
+      const key=quote?'quote':kind+'_order', path=quote?'quote':'porder/'+kind;
+      const query=queries[key], route=path+(quote?'/tosale':'/tobill');
+      const party=purchase?'试用供应商':'试用客户', label=purchase?'转采购入库':'转销售出库';
+      const data={mdate:'2026-11-30',wid:1,[quote?'customer':'partner']:party,items:[{pid,qty:2,price:5}]};
+      const {num}=await api(path,data), before=await stock();
+      const page=mobile?await mobileLogin():await login('admin',{timezoneId:'Asia/Shanghai'});
+      try {
+        let submit,row;
+        if (mobile) {
+          const entry=quote?'销售报价':purchase?'采购订单':'销售订单';
+          await page.locator('.group').getByRole('button',{name:entry,exact:true}).click();
+          await page.locator('.rows .record').filter({hasText:num}).click();
+          await page.getByRole('button',{name:label}).click();
+          const dialog=page.getByRole('dialog');
+          assert.match(await dialog.innerText(),purchase?/增加库存并记应付/:/扣减库存并记应收/);
+          submit=dialog.getByRole('button',{name:'确认',exact:true});
+          if (!mismatch) await shot(page,'order-mobile-confirm-'+kind);
+        } else {
+          await page.clock.setFixedTime(new Date('2026-11-30T16:15:00Z'));
+          const editor=await open(key,page);
+          assert.equal(await editor.locator('#be_mdate').inputValue(),'2026-12-01');
+          await btn(editor,'单据查询').click();
+          const f=frame(page,query);
+          await f.getByLabel('搜索单据').fill(num);
+          row=f.locator('.el-table__row').filter({hasText:num}).first();
+          submit=row.getByRole('button',{name:label});
+          await submit.waitFor();
+          const checkLayout=async compact=>{
+            await row.locator(compact?'.ref-no + br + .state-label':'.cell > .state-label:first-child').waitFor();
+            await row.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+            assert.equal(await row.locator('.state-label').innerText(),purchase?'待入库':quote?'待下单':'待出库');
+            assert.ok(await row.evaluate(el=>{
+              const actions=el.querySelector('.query-actions').getBoundingClientRect();
+              const fields=[...el.querySelectorAll('.ref-no,.state-label')].map(e=>e.getBoundingClientRect());
+              const rects=[...el.querySelectorAll('.query-actions button')].map(b=>b.getBoundingClientRect());
+              return fields.length===2 && fields.every(r=>r.left>=0 && r.right<=actions.left) &&
+                rects.length===3 && rects.every((r,i)=>r.top===rects[0].top && r.left>=actions.left &&
+                  r.right<=innerWidth && (!i || rects[i-1].right<=r.left));
+            }));
+          };
+          await checkLayout(false);
+          if (!mismatch) await shot(page,'order-desktop-'+kind);
+          if (!mismatch) {
+            for (const width of [390,320]) {
+              await page.setViewportSize({width,height:850});
+              await checkLayout(true);
+              if (purchase) await shot(page,'order-small-purchase-'+width);
+            }
+            await page.setViewportSize({width:1440,height:860});
+            await checkLayout(false);
+          }
+        }
+        if (mismatch) {
+          const calls=[];
+          let body;
+          await page.route(`${url}/api/${route}`,async r=>{
+            body=r.request().postDataJSON();
+            calls.push(r.request().method());
+            return r.abort('connectionreset');
+          });
+          await page.route(`${url}/api/order-receipt/${kind}?*`,r=>{
+            calls.push(r.request().method());
+            return r.fulfill({json:{kind,order_num:'other',request_id:body.request_id,billnum:'XS20261201001',
+              total:10,mdate:body.mdate,replayed:true}});
+          });
+          await submit.click();
+          const locked=mobile?page.getByRole('button',{name:label}):row.getByRole('button',{name:'待核对'});
+          await locked.waitFor();
+          if (mobile) {
+            await page.getByRole('alert').filter({hasText:'转单结果未确认'}).waitFor();
+            assert.equal(await page.locator('.toast').count(),0);
+          }
+          assert.ok(await locked.isDisabled());
+          await locked.evaluate(b=>b.click());
+          assert.deepEqual(calls,['POST','GET']);
+          assert.equal(await stock(),before);
+          await shot(page,'order-mismatch-'+(mobile?'mobile':'desktop'));
+        } else {
+          const dest=await loseReply(page,route,submit,kind);
+          assert.match(dest,purchase?/^CG\d{11,}$/:/^XS\d{11,}$/);
+          const {head}=await api((purchase?'purchase/':'sale/')+dest);
+          if (mobile) {
+            await page.locator('main .panel b').filter({hasText:dest}).first().waitFor();
+            await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
+          } else {
+            assert.equal(head.mdate,'2026-12-01');
+            await row.locator('.state-label.complete').waitFor();
+            assert.equal(await row.locator('.query-actions button').count(),1);
+          }
+          assert.equal(head.total,10);
+          assert.equal(await stock(),before+(purchase?2:-2));
+          await shot(page,'order-recovered-'+(mobile?'mobile-':'desktop-')+kind);
+        }
+        console.log('Verified conversion',kind,mobile?'mobile':'desktop',mismatch?'mismatched receipt':'lost reply');
+      } catch (e) {
+        await shot(page,'order-check-failure');
+        throw e;
+      } finally {
+        await page.close();
       }
     }
     async function invoiceDesktop() {
@@ -1107,6 +1215,10 @@ async function main() {
       await invoiceMobile('purchase');
       await wrongMobileInvoice();
       await mobileInvoiceSummary();
+      for (const kind of ['purchase','sale','quote']) await checkConversion(kind);
+      await checkConversion('quote',true);
+      await checkConversion('sale',false,true);
+      await checkConversion('quote',true,true);
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

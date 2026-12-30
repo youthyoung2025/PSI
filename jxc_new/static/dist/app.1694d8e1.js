@@ -302,7 +302,7 @@ function pageLineEdit(input, row, recalc) {
 let PO_ITEMS = [];
 async function porderPage(kind, title, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const partnerLbl = kind === 'sale' ? '客户' : '供应商';
   const listId = kind + '_plist';
@@ -352,7 +352,23 @@ function renderPo() {
 function calcPo() {
   $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(PO_ITEMS, pageLineTotal)));
 }
+function bindOrderConversions(el, rows, flow, refresh) {
+  el.querySelectorAll('button[data-to]').forEach(b=>{
+    b.onclick = async () => {
+      const buttons = b.closest('tr').querySelectorAll('button');
+      buttons.forEach(button=>button.disabled=true);
+      try {
+        if (await entryForms.convertOrder(flow,rows.find(r=>r.num===b.dataset.to))) return refresh();
+      } catch (e) {
+        alert(e.message);
+        if (e.uncertain) return;
+      }
+      buttons.forEach(button=>button.disabled=false);
+    };
+  });
+}
 async function loadPoList(kind) {
+  const flow = entryForms.orderFlow(kind==='sale'?'q_xs_order':'q_cg_order');
   const rows = await api('/api/porder/' + kind);
   const el = $('polist');
   if (!el) return;
@@ -361,20 +377,13 @@ async function loadPoList(kind) {
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>' + pl + '</th><th>金额</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
-      (r.status === waitStatus ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转单</button> ' : '') +
-      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
+      (flow.convert && r.status === waitStatus ? '<button class="btn green" data-to="' + esc(r.num) + '">' + flow.label + '</button> ' : '') +
+      (flow.edit && r.status === waitStatus ? '<button class="btn red" data-del="' + esc(r.num) + '">删</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td>' +
       '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
-  el.querySelectorAll('button[data-to]').forEach(function(b) {
-    b.onclick = function() {
-      const today = new Date().toISOString().slice(0, 10);
-      api('/api/porder/' + kind + '/tobill', 'POST', { num: b.dataset.to, mdate: today })
-      .then(function(r) { alert('已生成' + (kind === 'sale' ? '出库单' : '入库单') + '!\n单号: ' + r.billnum); loadPoList(kind); })
-      .catch(function(e) { alert(e.message); });
-    };
-  });
+  bindOrderConversions(el,rows,flow,()=>loadPoList(kind));
   el.querySelectorAll('button[data-del]').forEach(function(b) {
     b.onclick = function() {
       if (!confirm('删除订单 ' + b.dataset.del + ' ?')) return;
@@ -725,7 +734,7 @@ if (typeof MISC_TYPES !== 'undefined') {
 let QO_ITEMS = [];
 async function quotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">销售报价单开单</b> <button class="btn gray" onclick="nav(\'quote\')">重置</button>';
   grid.innerHTML = '<div class="billhead"><label>日期</label><input id="b_date" type="date" value="' + today + '">' +
@@ -785,26 +794,20 @@ function calcQo() {
   $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(QO_ITEMS, pageLineTotal)));
 }
 async function loadQoList() {
+  const flow = entryForms.orderFlow('q_xs_quote');
   const rows = await api('/api/quote');
   const el = $('qolist');
   if (!el) return;
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>客户</th><th>金额</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
-      (r.status === '待下单' ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转销售订单</button> ' : '') +
-      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
+      (flow.convert && r.status === '待下单' ? '<button class="btn green" data-to="' + esc(r.num) + '">' + flow.label + '</button> ' : '') +
+      (flow.edit && r.status === '待下单' ? '<button class="btn red" data-del="' + esc(r.num) + '">删</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td>' +
       '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
-  el.querySelectorAll('button[data-to]').forEach(function(b) {
-    b.onclick = function() {
-      const today = new Date().toISOString().slice(0, 10);
-      api('/api/quote/tosale', 'POST', { num: b.dataset.to, mdate: today })
-      .then(function(r) { alert('已生成销售订单!\n单号: ' + r.billnum); loadQoList(); })
-      .catch(function(e) { alert(e.message); });
-    };
-  });
+  bindOrderConversions(el,rows,flow,loadQoList);
   el.querySelectorAll('button[data-del]').forEach(function(b) {
     b.onclick = function() {
       if (!confirm('删除报价单 ' + b.dataset.del + ' ?')) return;
@@ -1918,7 +1921,7 @@ function helpPage(bar, grid) {
     '<h3 style="color:#2b528c">快速上手</h3>' +
     '<b>1. 基础资料</b>: 先录 入产品资料(建议填拼音码方便检索)、客户、供应商、仓库。<br>' +
     '<b>2. 采购流程</b>: 采购订单 → 转采购入库单(库存自动增加、应付账款自动累计) → 付款单(银行账户扣款、应付减少)。<br>' +
-    '<b>3. 销售流程</b>: 销售报价单 → 转销售订单 → 转销售出库单(库存自动扣减、应收账款自动累计) → 收款单。<br>' +
+    '<b>3. 销售流程</b>: 销售报价单或销售订单 → 转销售出库单(库存自动扣减、应收账款自动累计) → 收款单。<br>' +
     '<b>4. 生产流程</b> 设置产品 BOM → 生成材料领用计划 → 审核生产领料扣减原料 → 关联同一计划审核入库，只增加成品。余料按原计划退回。<br>' +
     '<b>5. 库存</b>: 库存盘点(账面vs实盘)、调拨、报损报溢、其它出入库。<br>' +
     '<b>6. 打印</b>: 打印模板设计里拖拽字段设计单据样式 → 单据查询里点打印。<br>' +
@@ -3427,7 +3430,7 @@ async function porderPage(kind, a, b, c) {
   if (c !== undefined) { bar = b; grid = c; } else { bar = a; grid = b; }
   const isSale = kind === 'sale';
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
@@ -3534,7 +3537,7 @@ async function porderPage(kind, a, b, c) {
       entryForms.success('已保存 ' + r.num);
     });
   };
-  status((isSale ? '销售订单' : '采购订单') + ' — 保存后到订单查询里【转单】生成出入库单');
+  status(isSale ? '销售订单 · 销售订单查询可转销售出库' : '采购订单 · 采购订单查询可转采购入库');
 }
 
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };
@@ -3905,7 +3908,7 @@ async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
 
 async function beQuotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
@@ -4020,7 +4023,7 @@ async function beQuotePage(bar, grid) {
       entryForms.success('已保存 ' + r.num);
     });
   };
-  status('销售报价单 — 保存后在 报价查询 里可【转销售订单】');
+  status('销售报价单 · 销售报价查询可转销售出库');
 }
 
 /* ---- 销售退货单 易特式开单页 ---- */
@@ -5148,9 +5151,9 @@ async function fundBillPage(kind, bar, grid) {
 
 const Q2_CFG = {
   q_cg_order: { title: '采购订单查询', api: '/api/porder/purchase', partnerField: 'supplier', partnerSrc: 'suppliers',
-    dateKey: 'mdate', audit: true,
-    cols: [['num','单据编号'],['mdate','订货日期'],['supplier','供应商'],['custom_num','自定义单号'],['total','应付金额','r'],['keyman','经手人'],['memo','备注'],['operator','制单'],['audit','审核'],['status','状态']],
-    totals: [['total','应付金额']] },
+    dateKey: 'mdate', audit: false, statusField: 'status',
+    cols: [['num','单据编号'],['status','状态'],['mdate','订货日期'],['supplier','供应商'],['total','订单金额','r'],['keyman','经手人'],['operator','制单'],['custom_num','自定义单号'],['memo','备注']],
+    totals: [['total','订单金额']] },
   q_cg_in: { title: '采购入库查询', api: '/api/purchase?numfilter=main', partnerField: 'supplier', partnerSrc: 'suppliers',
     dateKey: 'mdate', audit: true,
     cols: [['num','单据编号'],['mdate','入库日期'],['supplier','供应商'],['custom_num','自定义单号'],['pay_account','付款银行'],['total','商品金额','r'],['freight','运费','r'],['discount','优惠','r'],['paid','已付','r'],['memo','备注'],['keyman','经手人'],['operator','制单'],['audit','审核']],
@@ -5161,10 +5164,10 @@ const Q2_CFG = {
     totals: [['total','退货金额']] },
   q_xs_quote: { title: '销售报价查询', api: '/api/quote', partnerField: 'customer', partnerSrc: 'customers',
     dateKey: 'mdate', audit: false, statusField: 'status',
-    cols: [['num','单据编号'],['mdate','日期'],['customer','客户'],['total','金额','r'],['keyman','经手人'],['memo','备注'],['operator','制单'],['status','状态']] },
+    cols: [['num','单据编号'],['status','状态'],['mdate','日期'],['customer','客户'],['total','金额','r'],['keyman','经手人'],['operator','制单'],['memo','备注']] },
   q_xs_order: { title: '销售订单查询', api: '/api/porder/sale', partnerField: 'customer', partnerSrc: 'customers',
-    dateKey: 'mdate', audit: true, statusField: 'status',
-    cols: [['num','单据编号'],['mdate','订货日期'],['customer','客户'],['custom_num','自定义单号'],['total','金额','r'],['keyman','经手人'],['memo','备注'],['operator','制单'],['audit','审核'],['status','状态']] },
+    dateKey: 'mdate', audit: false, statusField: 'status',
+    cols: [['num','单据编号'],['status','状态'],['mdate','订货日期'],['customer','客户'],['total','订单金额','r'],['keyman','经手人'],['operator','制单'],['custom_num','自定义单号'],['memo','备注']] },
   q_xs_out: { title: '销售出库查询', api: '/api/sale', partnerField: 'customer', partnerSrc: 'customers',
     dateKey: 'mdate', audit: true,
     cols: [['num','单据编号'],['mdate','出库日期'],['customer','客户'],['custom_num','自定义单号'],['pay_account','收款账户'],['total','商品金额','r'],['freight','运费','r'],['discount','优惠','r'],['paid','已收','r'],['memo','备注'],['keyman','经手人'],['operator','制单'],['audit','审核']],
@@ -6634,12 +6637,15 @@ const __VUE_Q_TPL = `
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
     <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners"
       :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load"/>
-    <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号 · 不限日期':'待审核 · 不限日期'}}</span>
+    <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号':flow?audit:'待审核'}} · 不限日期</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
       <span>至</span><el-date-picker v-model="d2" type="date" placeholder="结束日期" value-format="YYYY-MM-DD"/>
     </div>
-    <el-select v-if="cfg.audit && view==='list'" v-model="audit" clearable placeholder="审核状态" class="filter-status" @change="production && load()">
+    <el-select v-if="flow" v-model="audit" clearable placeholder="转单状态" class="filter-status" @change="load">
+      <el-option v-for="state in flow.states" :key="state" :label="state" :value="state"/>
+    </el-select>
+    <el-select v-else-if="cfg.audit && view==='list'" v-model="audit" clearable placeholder="审核状态" class="filter-status" @change="production && load()">
       <el-option label="待审核" value="待审核"/><el-option v-if="cfgKey==='q_cg_in' || cfgKey==='q_xs_out'" label="审批中" value="审批中"/><el-option label="已审核" value="已审核"/>
     </el-select>
     <div class="filter-actions">
@@ -6650,17 +6656,24 @@ const __VUE_Q_TPL = `
   <div class="vp-table" :class="{'issue-table':cfgKey==='q_prod_out'}" v-loading="loading">
     <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的单据</div></template>
-      <el-table-column v-if="cfgKey!=='q_prod_out'" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
-      <el-table-column v-for="c in cfg.cols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
-        :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num'?'left':false">
+      <el-table-column v-if="cfgKey!=='q_prod_out' && !flow" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
+      <el-table-column v-for="c in displayCols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
+        :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num' && !flow?'left':false">
         <template #default="{row}">
           <span v-if="(c[0]==='audit'||c[0]==='status') && row[c[0]]" class="state-label" :class="{complete:String(row[c[0]]).startsWith('已'),progress:row[c[0]]==='审批中'}">{{row[c[0]]}}</span>
           <span v-else :class="{'numeric-value':c[0]==='total'||c[0]==='amount','ref-no':c[0]==='num'}">{{fmt(row,c[0])}}</span>
+          <template v-if="compactOrder && c[0]==='num' && row.status">
+            <br><span class="state-label" :class="{complete:row.status===flow.states[1]}">{{row.status}}</span>
+          </template>
         </template>
       </el-table-column>
       <el-table-column label="操作" :width="actionWidth" fixed="right" class-name="query-actions" align="center">
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
+          <template v-if="flow?.edit && s.row.status===flow.states[0]">
+            <el-button v-if="flow.convert" size="small" type="success" plain :disabled="changing || unresolved.has(s.row.num)" @click="convertRow(s.row)">{{unresolved.has(s.row.num)?'待核对':flow.label}}</el-button>
+            <el-button size="small" type="danger" plain :disabled="changing || unresolved.has(s.row.num)" @click="deleteRow(s.row)">删除</el-button>
+          </template>
           <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
             <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
             <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
@@ -6716,6 +6729,7 @@ const __Q_DETAIL_API = {
 
 function mountQueryVue(key, bar, grid) {
   const cfg = {...Q2_CFG[key]};
+  const flow = entryForms.orderFlow(key);
   // 这里的总额包含运杂费并扣减优惠，不改动传统页面的商品金额列。
   if ((key === 'q_cg_in' || key === 'q_xs_out') && cfg.cols.some(([field]) => field === 'freight')) {
     const label = key === 'q_cg_in' ? '应付金额' : '应收金额';
@@ -6728,13 +6742,13 @@ function mountQueryVue(key, bar, grid) {
   const now = new Date();
   const today = new Date(now.getTime() - now.getTimezoneOffset()*60000).toISOString().slice(0,10);
   const searchFields = [...new Set([...cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
-  let request = 0, detailRequest = 0;
+  let request = 0, detailRequest = 0, orderResize;
   const app = Vue.createApp({
     mixins: [jxcPagedList('filtered')],
     template: __VUE_Q_TPL,
     components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
-      production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false,
+      production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
       canExport:navGuard('export_all',true),
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
@@ -6750,12 +6764,20 @@ function mountQueryVue(key, bar, grid) {
     computed: {
       exactNum() {
         const num = this.keyword.trim().toUpperCase();
+        if (flow) return /^(?:CGD|XSD|BJ)\d{11,}$/.test(num) ? num : '';
         return this.production && /^SC[QLR][0-9]{11,}$/.test(num) ? num : '';
       },
       acrossDates() {
+        if (flow) return this.audit===flow.states[0] || !!this.exactNum;
         return this.production && (this.view!=='list' || this.audit==='待审核' || !!this.exactNum);
       },
+      compactOrder() { return !!flow && this.orderWidth < 460; },
+      displayCols() {
+        return this.compactOrder ? this.cfg.cols.filter(c=>c[0]!=='status') : this.cfg.cols;
+      },
       actionWidth() {
+        if (this.compactOrder && flow.convert) return Math.min(195, Math.max(170, this.orderWidth - 160));
+        if (flow?.edit) return flow.convert ? 195 : 112;
         return this.production || this.canManageMisc ? 186 : 74;
       },
       filtered() {
@@ -6764,6 +6786,8 @@ function mountQueryVue(key, bar, grid) {
         return Vue.markRaw(this.rows.filter(row => {
           if (cfg.ptype && row.ptype !== cfg.ptype) return false;
           if (cfg.partnerField && partner && row[cfg.partnerField] !== partner) return false;
+          if (flow && audit && row.status!==audit) return false;
+          if (flow && this.exactNum && row.num!==this.exactNum) return false;
           if (cfg.audit && audit && (row.audit || '待审核') !== audit) return false;
           const day = String(row[cfg.dateKey] || '').slice(0,10);
           if (!this.acrossDates && ((d1 && day < d1) || (d2 && day > d2))) return false;
@@ -6780,6 +6804,8 @@ function mountQueryVue(key, bar, grid) {
     },
     methods: {
       colWidth(c) {
+        if (this.compactOrder && c[0]==='num') return Math.max(144, this.orderWidth - this.actionWidth);
+        if (flow) return {num:160,status:92,mdate:112,total:125,operator:88,keyman:95}[c[0]] || 120;
         if (c[0] === 'plan_num') return 150;
         if (this.cfgKey === 'q_prod_out') {
           return { num:150, mdate:112, audit:98, dept:78, receiver:84, pcode:104, pname:110, warehouse:80, qty:76, operator:84 }[c[0]] || 110;
@@ -6888,14 +6914,26 @@ function mountQueryVue(key, bar, grid) {
         else if (this.cfgKey === 'q_qt_in') editMisc('misc_in', row.num);
         else if (this.cfgKey === 'q_qt_out') editMisc('misc_out', row.num);
       },
-      deleteRow(row) {
-        if (!confirm('删除单据 ' + row.num + ' ?')) return;
-        const url = __Q_DETAIL_API[key] + encodeURIComponent(row.num);
-        api(url, 'DELETE').then(()=>{
+      async convertRow(row) {
+        if (this.changing || this.unresolved.has(row.num)) return;
+        this.changing=true;
+        try {
+          if (await entryForms.convertOrder(flow,row)) await this.load();
+        } catch(e) {
+          if (e.uncertain) this.unresolved.add(row.num);
+          ElementPlus.ElMessage.error(e.message);
+          await this.load();
+        } finally { this.changing=false; }
+      },
+      async deleteRow(row) {
+        if (this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
+        this.changing=true;
+        try {
+          await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num), 'DELETE');
           entryForms.documentChanged(__Q_DETAIL_API[key],row.num,'delete');
-          this.load();
           ElementPlus.ElMessage.success('已删除');
-        }).catch(e=>ElementPlus.ElMessage.error(e.message));
+        } catch(e) { ElementPlus.ElMessage.error(e.message); }
+        finally { await this.load(); this.changing=false; }
       },
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
@@ -6931,7 +6969,7 @@ function mountQueryVue(key, bar, grid) {
           this.curLogs = d.logs || [];
         } catch(e) {
           if (id !== detailRequest) return;
-          if (this.production || ['q_cg_in','q_cg_ret','q_xs_out','q_xs_ret'].includes(this.cfgKey)) {
+          if (flow || this.production || ['q_cg_in','q_cg_ret','q_xs_out','q_xs_ret'].includes(this.cfgKey)) {
             this.dlg=false; this.curHead=null; this.curItems=[]; this.curLogs=[];
             this.load();
             return ElementPlus.ElMessage.error(e.message);
@@ -6941,7 +6979,14 @@ function mountQueryVue(key, bar, grid) {
         this.dlg = true;
       }
     },
+    beforeUnmount() { orderResize?.disconnect(); },
     async mounted() {
+      if (flow) {
+        orderResize = new ResizeObserver(([entry])=>{
+          if (entry.contentRect.width) this.orderWidth = Math.floor(entry.contentRect.width);
+        });
+        orderResize.observe(this.$refs.listTable.$el.parentElement);
+      }
       const loading = this.load();
       if (this.canPickPartner) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[])).map(p => ({label:p.name,value:p.name})));
       await loading;

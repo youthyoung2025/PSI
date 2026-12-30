@@ -21,12 +21,15 @@ const __VUE_Q_TPL = `
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
     <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners"
       :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load"/>
-    <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号 · 不限日期':'待审核 · 不限日期'}}</span>
+    <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号':flow?audit:'待审核'}} · 不限日期</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
       <span>至</span><el-date-picker v-model="d2" type="date" placeholder="结束日期" value-format="YYYY-MM-DD"/>
     </div>
-    <el-select v-if="cfg.audit && view==='list'" v-model="audit" clearable placeholder="审核状态" class="filter-status" @change="production && load()">
+    <el-select v-if="flow" v-model="audit" clearable placeholder="转单状态" class="filter-status" @change="load">
+      <el-option v-for="state in flow.states" :key="state" :label="state" :value="state"/>
+    </el-select>
+    <el-select v-else-if="cfg.audit && view==='list'" v-model="audit" clearable placeholder="审核状态" class="filter-status" @change="production && load()">
       <el-option label="待审核" value="待审核"/><el-option v-if="cfgKey==='q_cg_in' || cfgKey==='q_xs_out'" label="审批中" value="审批中"/><el-option label="已审核" value="已审核"/>
     </el-select>
     <div class="filter-actions">
@@ -37,17 +40,24 @@ const __VUE_Q_TPL = `
   <div class="vp-table" :class="{'issue-table':cfgKey==='q_prod_out'}" v-loading="loading">
     <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的单据</div></template>
-      <el-table-column v-if="cfgKey!=='q_prod_out'" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
-      <el-table-column v-for="c in cfg.cols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
-        :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num'?'left':false">
+      <el-table-column v-if="cfgKey!=='q_prod_out' && !flow" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
+      <el-table-column v-for="c in displayCols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
+        :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num' && !flow?'left':false">
         <template #default="{row}">
           <span v-if="(c[0]==='audit'||c[0]==='status') && row[c[0]]" class="state-label" :class="{complete:String(row[c[0]]).startsWith('已'),progress:row[c[0]]==='审批中'}">{{row[c[0]]}}</span>
           <span v-else :class="{'numeric-value':c[0]==='total'||c[0]==='amount','ref-no':c[0]==='num'}">{{fmt(row,c[0])}}</span>
+          <template v-if="compactOrder && c[0]==='num' && row.status">
+            <br><span class="state-label" :class="{complete:row.status===flow.states[1]}">{{row.status}}</span>
+          </template>
         </template>
       </el-table-column>
       <el-table-column label="操作" :width="actionWidth" fixed="right" class-name="query-actions" align="center">
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
+          <template v-if="flow?.edit && s.row.status===flow.states[0]">
+            <el-button v-if="flow.convert" size="small" type="success" plain :disabled="changing || unresolved.has(s.row.num)" @click="convertRow(s.row)">{{unresolved.has(s.row.num)?'待核对':flow.label}}</el-button>
+            <el-button size="small" type="danger" plain :disabled="changing || unresolved.has(s.row.num)" @click="deleteRow(s.row)">删除</el-button>
+          </template>
           <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
             <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
             <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
@@ -103,6 +113,7 @@ const __Q_DETAIL_API = {
 
 function mountQueryVue(key, bar, grid) {
   const cfg = {...Q2_CFG[key]};
+  const flow = entryForms.orderFlow(key);
   // 这里的总额包含运杂费并扣减优惠，不改动传统页面的商品金额列。
   if ((key === 'q_cg_in' || key === 'q_xs_out') && cfg.cols.some(([field]) => field === 'freight')) {
     const label = key === 'q_cg_in' ? '应付金额' : '应收金额';
@@ -115,13 +126,13 @@ function mountQueryVue(key, bar, grid) {
   const now = new Date();
   const today = new Date(now.getTime() - now.getTimezoneOffset()*60000).toISOString().slice(0,10);
   const searchFields = [...new Set([...cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
-  let request = 0, detailRequest = 0;
+  let request = 0, detailRequest = 0, orderResize;
   const app = Vue.createApp({
     mixins: [jxcPagedList('filtered')],
     template: __VUE_Q_TPL,
     components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
-      production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false,
+      production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
       canExport:navGuard('export_all',true),
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
@@ -137,12 +148,20 @@ function mountQueryVue(key, bar, grid) {
     computed: {
       exactNum() {
         const num = this.keyword.trim().toUpperCase();
+        if (flow) return /^(?:CGD|XSD|BJ)\d{11,}$/.test(num) ? num : '';
         return this.production && /^SC[QLR][0-9]{11,}$/.test(num) ? num : '';
       },
       acrossDates() {
+        if (flow) return this.audit===flow.states[0] || !!this.exactNum;
         return this.production && (this.view!=='list' || this.audit==='待审核' || !!this.exactNum);
       },
+      compactOrder() { return !!flow && this.orderWidth < 460; },
+      displayCols() {
+        return this.compactOrder ? this.cfg.cols.filter(c=>c[0]!=='status') : this.cfg.cols;
+      },
       actionWidth() {
+        if (this.compactOrder && flow.convert) return Math.min(195, Math.max(170, this.orderWidth - 160));
+        if (flow?.edit) return flow.convert ? 195 : 112;
         return this.production || this.canManageMisc ? 186 : 74;
       },
       filtered() {
@@ -151,6 +170,8 @@ function mountQueryVue(key, bar, grid) {
         return Vue.markRaw(this.rows.filter(row => {
           if (cfg.ptype && row.ptype !== cfg.ptype) return false;
           if (cfg.partnerField && partner && row[cfg.partnerField] !== partner) return false;
+          if (flow && audit && row.status!==audit) return false;
+          if (flow && this.exactNum && row.num!==this.exactNum) return false;
           if (cfg.audit && audit && (row.audit || '待审核') !== audit) return false;
           const day = String(row[cfg.dateKey] || '').slice(0,10);
           if (!this.acrossDates && ((d1 && day < d1) || (d2 && day > d2))) return false;
@@ -167,6 +188,8 @@ function mountQueryVue(key, bar, grid) {
     },
     methods: {
       colWidth(c) {
+        if (this.compactOrder && c[0]==='num') return Math.max(144, this.orderWidth - this.actionWidth);
+        if (flow) return {num:160,status:92,mdate:112,total:125,operator:88,keyman:95}[c[0]] || 120;
         if (c[0] === 'plan_num') return 150;
         if (this.cfgKey === 'q_prod_out') {
           return { num:150, mdate:112, audit:98, dept:78, receiver:84, pcode:104, pname:110, warehouse:80, qty:76, operator:84 }[c[0]] || 110;
@@ -275,14 +298,26 @@ function mountQueryVue(key, bar, grid) {
         else if (this.cfgKey === 'q_qt_in') editMisc('misc_in', row.num);
         else if (this.cfgKey === 'q_qt_out') editMisc('misc_out', row.num);
       },
-      deleteRow(row) {
-        if (!confirm('删除单据 ' + row.num + ' ?')) return;
-        const url = __Q_DETAIL_API[key] + encodeURIComponent(row.num);
-        api(url, 'DELETE').then(()=>{
+      async convertRow(row) {
+        if (this.changing || this.unresolved.has(row.num)) return;
+        this.changing=true;
+        try {
+          if (await entryForms.convertOrder(flow,row)) await this.load();
+        } catch(e) {
+          if (e.uncertain) this.unresolved.add(row.num);
+          ElementPlus.ElMessage.error(e.message);
+          await this.load();
+        } finally { this.changing=false; }
+      },
+      async deleteRow(row) {
+        if (this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
+        this.changing=true;
+        try {
+          await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num), 'DELETE');
           entryForms.documentChanged(__Q_DETAIL_API[key],row.num,'delete');
-          this.load();
           ElementPlus.ElMessage.success('已删除');
-        }).catch(e=>ElementPlus.ElMessage.error(e.message));
+        } catch(e) { ElementPlus.ElMessage.error(e.message); }
+        finally { await this.load(); this.changing=false; }
       },
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
@@ -318,7 +353,7 @@ function mountQueryVue(key, bar, grid) {
           this.curLogs = d.logs || [];
         } catch(e) {
           if (id !== detailRequest) return;
-          if (this.production || ['q_cg_in','q_cg_ret','q_xs_out','q_xs_ret'].includes(this.cfgKey)) {
+          if (flow || this.production || ['q_cg_in','q_cg_ret','q_xs_out','q_xs_ret'].includes(this.cfgKey)) {
             this.dlg=false; this.curHead=null; this.curItems=[]; this.curLogs=[];
             this.load();
             return ElementPlus.ElMessage.error(e.message);
@@ -328,7 +363,14 @@ function mountQueryVue(key, bar, grid) {
         this.dlg = true;
       }
     },
+    beforeUnmount() { orderResize?.disconnect(); },
     async mounted() {
+      if (flow) {
+        orderResize = new ResizeObserver(([entry])=>{
+          if (entry.contentRect.width) this.orderWidth = Math.floor(entry.contentRect.width);
+        });
+        orderResize.observe(this.$refs.listTable.$el.parentElement);
+      }
       const loading = this.load();
       if (this.canPickPartner) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[])).map(p => ({label:p.name,value:p.name})));
       await loading;

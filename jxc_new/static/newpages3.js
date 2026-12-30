@@ -12,7 +12,7 @@ if (typeof MISC_TYPES !== 'undefined') {
 let QO_ITEMS = [];
 async function quotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">销售报价单开单</b> <button class="btn gray" onclick="nav(\'quote\')">重置</button>';
   grid.innerHTML = '<div class="billhead"><label>日期</label><input id="b_date" type="date" value="' + today + '">' +
@@ -72,26 +72,20 @@ function calcQo() {
   $('b_total').textContent = jxcUI.preview(() => jxcUI.money(jxcUI.sum(QO_ITEMS, pageLineTotal)));
 }
 async function loadQoList() {
+  const flow = entryForms.orderFlow('q_xs_quote');
   const rows = await api('/api/quote');
   const el = $('qolist');
   if (!el) return;
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>客户</th><th>金额</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
-      (r.status === '待下单' ? '<button class="btn green" style="padding:2px 8px;font-size:12px" data-to="' + esc(r.num) + '">转销售订单</button> ' : '') +
-      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
+      (flow.convert && r.status === '待下单' ? '<button class="btn green" data-to="' + esc(r.num) + '">' + flow.label + '</button> ' : '') +
+      (flow.edit && r.status === '待下单' ? '<button class="btn red" data-del="' + esc(r.num) + '">删</button>' : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.customer) + '</td>' +
       '<td style="text-align:right">' + jxcUI.money(r.total) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
-  el.querySelectorAll('button[data-to]').forEach(function(b) {
-    b.onclick = function() {
-      const today = new Date().toISOString().slice(0, 10);
-      api('/api/quote/tosale', 'POST', { num: b.dataset.to, mdate: today })
-      .then(function(r) { alert('已生成销售订单!\n单号: ' + r.billnum); loadQoList(); })
-      .catch(function(e) { alert(e.message); });
-    };
-  });
+  bindOrderConversions(el,rows,flow,loadQoList);
   el.querySelectorAll('button[data-del]').forEach(function(b) {
     b.onclick = function() {
       if (!confirm('删除报价单 ' + b.dataset.del + ' ?')) return;

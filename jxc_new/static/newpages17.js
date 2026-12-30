@@ -8,7 +8,7 @@ async function porderPage(kind, a, b, c) {
   if (c !== undefined) { bar = b; grid = c; } else { bar = a; grid = b; }
   const isSale = kind === 'sale';
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
@@ -115,7 +115,7 @@ async function porderPage(kind, a, b, c) {
       entryForms.success('已保存 ' + r.num);
     });
   };
-  status((isSale ? '销售订单' : '采购订单') + ' — 保存后到订单查询里【转单】生成出入库单');
+  status(isSale ? '销售订单 · 销售订单查询可转销售出库' : '采购订单 · 采购订单查询可转采购入库');
 }
 
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };

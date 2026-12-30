@@ -40,6 +40,7 @@ import tasks as _backup_tasks
 import migrations
 import funds
 import invoicing
+import order_flow
 import trade_ledger
 import transfer_cost
 from quantities import qadd, qsum
@@ -1932,15 +1933,9 @@ class QuoteReq(OrderBase):
     customer: str
 
 
-_ORDER_STATES = {'purchase': ('待入库', '已入库'), 'sale': ('待出库', '已出库'), 'quote': ('待下单', '已下单')}
-
-
-def _order_tables(kind):
-    return ('quote_orders', 'quote_order_items') if kind == 'quote' else (f'{kind}_porders', f'{kind}_porder_items')
-
-
 def _porder_add(kind, req, user):
-    table, itable = _order_tables(kind)
+    order_flow.validate_date(req.mdate)
+    table, itable = order_flow.tables(kind)
     prefix = {'quote': 'BJ', 'purchase': 'CGD', 'sale': 'XSD'}[kind]
     partner_col = 'supplier' if kind == 'purchase' else 'customer'
     partner = req.customer if kind == 'quote' else req.partner
@@ -1948,7 +1943,9 @@ def _porder_add(kind, req, user):
                             not math.isfinite(i.price) or i.price < 0 for i in req.items):
         raise HTTPException(400, '请检查订单数量和价格')
     with DB_LOCK, closing(db()) as c:
-        partners.entry(c, user, partner_col + 's', partner)
+        actor = _trade_actor(c, user, lock=True)
+        order_flow.require(actor, kind)
+        partners.entry(c, actor, partner_col + 's', partner, required=user.get('registered_partners', False))
         catalog.warehouses(c, req.wid)
         products = catalog.products(c, (it.pid for it in req.items))
         amounts = [bill_amount.line(it.qty, it.price) for it in req.items]
@@ -1956,7 +1953,7 @@ def _porder_add(kind, req, user):
         num = _reserve_number(c, prefix)
         c.execute(f'INSERT INTO {table}(num,mdate,{partner_col},wid,keyman,total,memo,operator,status) '
                   'VALUES(?,?,?,?,?,?,?,?,?)',
-                  (num, req.mdate, partner, req.wid, req.keyman, total, req.memo, user['username'], _ORDER_STATES[kind][0]))
+                  (num, req.mdate, partner, req.wid, req.keyman, total, req.memo, actor['username'], order_flow.STATES[kind][0]))
         c.executemany(f'INSERT INTO {itable}(num,pid,pcode,pname,qty,price,total) VALUES(?,?,?,?,?,?,?)',
                       [(num, it.pid, products[it.pid]['code'], products[it.pid]['name'], it.qty, it.price, amount)
                        for it, amount in zip(req.items, amounts, strict=True)])
@@ -1964,26 +1961,30 @@ def _porder_add(kind, req, user):
     return {'num': num, 'total': total}
 
 def _porder_list(kind, token):
-    auth(token)
-    table, _ = _order_tables(kind)
+    user = auth(token)
+    table, _ = order_flow.tables(kind)
+    scope, args = partners.customer_filter(user, 'customer') if kind != 'purchase' else ('1=1', ())
     with closing(db()) as c:
-        return [dict(r) for r in c.execute(f'SELECT * FROM {table} ORDER BY makedate DESC,num DESC')]
+        return [dict(r) for r in c.execute(f'SELECT * FROM {table} WHERE {scope} ORDER BY makedate DESC,num DESC', args)]
 
 def _porder_detail(kind, num, token):
-    auth(token)
-    table, itable = _order_tables(kind)
+    user = auth(token)
+    table, itable = order_flow.tables(kind)
     with closing(db()) as c:
+        _begin_snapshot(c)
         head = c.execute(f'SELECT * FROM {table} WHERE num=?', (num,)).fetchone()
-        if not head:
+        if not head or (kind != 'purchase' and not partners.can_contact(c, user, head['customer'])):
             raise HTTPException(404, '不存在')
         items = [dict(r) for r in c.execute(f'SELECT * FROM {itable} WHERE num=? ORDER BY id', (num,))]
     return {'head': dict(head), 'items': items}
 
 def _porder_del(kind, num, token):
     user = auth(token)
-    table, itable = _order_tables(kind)
-    waiting, _ = _ORDER_STATES[kind]
+    table, itable = order_flow.tables(kind)
+    waiting, _ = order_flow.STATES[kind]
     with DB_LOCK, closing(db()) as c:
+        user = _trade_actor(c, user, lock=True)
+        order_flow.require(user, kind, read=True)
         head = _locked_row(c, 'SELECT * FROM ' + table + ' WHERE num=?', (num,))
         if not head:
             raise HTTPException(404, '订单不存在')
@@ -2026,8 +2027,17 @@ def porder_sale_del(num: str, token: str = ''):
     return _porder_del('sale', num, token)
 
 # 订单转单: 采购订单→采购入库
-class ToBillReq(BaseModel):
+class ToBillReq(TradeRequest):
     num: str; mdate: str
+
+
+@app.get('/api/order-receipt/{kind}')
+def order_receipt(kind: Literal['purchase', 'sale', 'quote'],
+                  request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        return order_flow.receipt(c, _trade_actor(c, user), kind, request_id)
 
 
 def _restore_order(c, kind, num):
@@ -2037,8 +2047,8 @@ def _restore_order(c, kind, num):
     source = link['kind']
     if source != kind and not (kind == 'sale' and source == 'quote'):
         raise HTTPException(409, '来源单据类型不匹配，请核对原单')
-    table, _ = _order_tables(source)
-    waiting, done = _ORDER_STATES[source]
+    table, _ = order_flow.tables(source)
+    waiting, done = order_flow.STATES[source]
     changed = c.execute(f'UPDATE {table} SET status=? WHERE num=? AND status=?',
                         (waiting, link['order_num'], done))
     if changed.rowcount != 1:
@@ -2047,20 +2057,27 @@ def _restore_order(c, kind, num):
 
 
 def _convert_order(kind, req, user):
-    waiting, done = _ORDER_STATES[kind]
-    table, itable = _order_tables(kind)
+    order_flow.validate_date(req.mdate)
+    waiting, done = order_flow.STATES[kind]
+    table, _ = order_flow.tables(kind)
     label = '报价单' if kind == 'quote' else '订单'
     with DB_LOCK, closing(db()) as c:
+        # 先核对已用请求号。撤销后同一来源可以重新转单，但旧请求不能再次过账。
+        user = _trade_maker(c, user, req.mdate)
+        order_flow.require(user, kind, convert=True)
+        if req.request_id:
+            saved = order_flow.claim(c, user, kind, req)
+            if saved:
+                return saved
         head = _locked_row(c, f'SELECT * FROM {table} WHERE num=?', (req.num,))
         if not head:
             raise HTTPException(404, label + '不存在')
+        if kind != 'purchase':
+            partners.check_contact(c, user, head['customer'])
         if head['status'] != waiting or c.execute(
                 'SELECT 1 FROM order_links WHERE order_num=?', (req.num,)).fetchone():
             raise HTTPException(409, '该' + label + '已转单')
-        items = [dict(i) for i in c.execute(
-            f'SELECT pid,qty,price FROM {itable} WHERE num=? ORDER BY id', (req.num,))]
-        if not items or bill_amount.money_sum(*(bill_amount.line(i['qty'], i['price']) for i in items)) != head['total']:
-            raise HTTPException(409, label + '明细不完整，请核对原单')
+        items = order_flow.items(c, kind, head)
         memo = f'由报价单 {req.num} 转入' if kind == 'quote' else f'由订单 {req.num} 转入 | 订单{req.num}'
         data = dict(mdate=req.mdate, wid=head['wid'], keyman=head['keyman'] or '',
                     memo=memo, items=items)
@@ -2074,6 +2091,8 @@ def _convert_order(kind, req, user):
             raise HTTPException(409, '转单金额与原单不一致，请核对明细')
         c.execute('INSERT INTO order_links(order_num, bill_num, kind) VALUES(?,?,?)', (req.num, num, kind))
         c.execute(f'UPDATE {table} SET status=? WHERE num=?', (done, req.num))
+        if req.request_id:
+            order_flow.record(c, user, kind, req, num)
         c.commit()
     return {'billnum': num, 'total': total}
 
@@ -3256,12 +3275,14 @@ def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
 
 
 def _report_rows(c, rtype, d1, d2, user):
-    def dated(sql, field='mdate', args=()):
+    def dated(sql, field='mdate', args=(), scope=''):
         # 仅使用下方固定的单据 SQL 与日期字段，筛选值单独绑定。
         head, sep, order = sql.rpartition(' ORDER BY ')
         if not sep:
             raise ValueError('报表缺少排序规则')
         params = list(args)
+        if scope:
+            head += (' AND ' if ' WHERE ' in head else ' WHERE ') + scope
         for op, day in (('>=', d1), ('<=', d2)):
             if day:
                 head += (' AND ' if ' WHERE ' in head else ' WHERE ') + f'substr({field},1,10){op}?'
@@ -3275,6 +3296,9 @@ def _report_rows(c, rtype, d1, d2, user):
         if key:
             scope, args = access.condition(user, key)
             rows = dated(sql + ' WHERE ' + scope + ' ORDER BY pr.makedate DESC, pr.id', 'pr.mdate', args)
+        elif rtype in ('sale_order', 'sale_quote'):
+            scope, args = partners.customer_filter(user, 'o.customer')
+            rows = dated(sql, 'o.mdate', args, scope)
         else:
             rows = dated(sql, 'o.mdate')
     elif rtype in MISC_REPORTS:
@@ -4243,6 +4267,7 @@ def _editable_bill(c, btype, num, *new_dates):
     _open_periods(c, head['mdate'], *new_dates)
     if (head['audit'] or '待审核') != '待审核':
         raise HTTPException(409, '请先反审或撤回审批，再修改或删除单据')
+    order_flow.verify_original(c, num)
     c.execute('DELETE FROM bill_approvals WHERE billnum=? AND btype=?', (num, btype))
     # 保留已用请求号，只有修改或删除真正提交后，原开单回执才失效。
     c.execute('UPDATE trade_requests SET billnum=NULL WHERE billnum=?', (num,))
@@ -4296,6 +4321,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         old = _editable_bill(c, '采购单', num, req.mdate)
         partners.lock_reversal(c, user, 'suppliers', old['supplier'], req.supplier)
+        order_flow.check_edit(c, 'purchase', num, req)
         old_items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
         try:
@@ -4332,6 +4358,7 @@ def sale_upd(num: str, req: SaleReq, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         old = _editable_bill(c, '销售单', num, req.mdate)
         partners.lock_reversal(c, user, 'customers', old['customer'], req.customer)
+        agreed = order_flow.check_edit(c, 'sale', num, req)
         old_items = c.execute('SELECT pid,qty,price,discont,batchno,cost,cost_amount FROM sale_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
         try:
@@ -4342,8 +4369,6 @@ def sale_upd(num: str, req: SaleReq, token: str = ''):
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
             cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['customer']))
             # 原单应收已在本事务中撤销，按新建单据的相同规则核对本次额度。
-            agreed = any(not it.price for it in req.items) and c.execute(
-                'SELECT 1 FROM order_links WHERE bill_num=?', (num,)).fetchone()
             products, lines, total = _posting.prepare(c, req, user, sale=True, auto_price=not agreed)
             pay = _payable(total, req.freight, req.misc_fee, req.discount)
             invoicing.check_link(c, num, '客户发票', req.customer, pay)
@@ -6568,6 +6593,8 @@ def _export_scope(user, kind, ftype='supplier'):
         policy = _contact_scope(user)
     elif kind[8:] in _TRADE_REPORTS:
         policy = user['rights'][_TRADE_REPORTS[kind[8:]]]
+        if kind in ('report2:sale_quote', 'report2:sale_order'):
+            policy = dict(policy, customers=_contact_scope(user))
     else:
         key = _production_report_key(user, kind.split(':')[1])
         policy = user['production'][key] if key else None
@@ -6798,6 +6825,10 @@ def web_open_documents(include_created: bool = False):
                 sql += " AND num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
             if key == 'sale':
                 sql += " AND num NOT LIKE 'CT%'"
+            if key in ('sale_order', 'quote'):
+                scope, values = partners.customer_filter(user, 'customer')
+                sql += ' AND ' + scope
+                args.extend(values)
             n = c.execute(sql, args).fetchone()[0]
             if n:
                 queue.append(dict(key=key, status=state, count=n))

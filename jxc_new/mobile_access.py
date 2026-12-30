@@ -131,6 +131,11 @@ def allowed(pages, method, path, query, body, production=None):
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True
+        if route in ('order-receipt/purchase', 'order-receipt/sale', 'order-receipt/quote'):
+            source = route.split('/')[1]
+            key = 'quote' if source == 'quote' else source + '_order'
+            target = 'purchase' if source == 'purchase' else 'sale'
+            return can(key) and can(key, 'write') and can(target) and can(target, 'write')
         if route in ('trade-receipt/sale', 'trade-receipt/purchase', 'trade-receipt/sale_return', 'trade-receipt/purchase_return'):
             key = route.split('/')[1]
             return can(key) and can(key, 'write')

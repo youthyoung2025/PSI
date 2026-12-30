@@ -531,7 +531,9 @@ class _DetailState extends State<Detail> {
     }
     final message = switch (key) {
       'delete' => '${api.deleteImpact(d, head)}删除后不可恢复。',
-      'convert' => '按 ${api.user['today']} 整单转换，立即更新库存和往来余额。',
+      'convert' =>
+        '按 ${api.user['today']} 整单转换，金额 ${money(head['total'])}，'
+            '立即${d.target == 'sale' ? '扣减库存并记应收' : '增加库存并记应付'}。',
       'recall' => '当前审批步骤将失效，单据恢复待审核。',
       'reverse' =>
         d.key == 'prod_out'
@@ -579,7 +581,15 @@ class _DetailState extends State<Detail> {
       }
       final num = first([result['billnum'], result['num']]);
       if (key == 'convert') {
-        flash(context, join(['已生成${docs[d.target]!.label}', num]));
+        flash(
+          context,
+          join([
+            result['replayed'] == true
+                ? '已核实原单'
+                : '已生成${docs[d.target]!.label}',
+            num,
+          ]),
+        );
         if (api.can(d.target) && num.isNotEmpty) {
           await push(context, Detail(api, docs[d.target]!, {'num': num}));
         }

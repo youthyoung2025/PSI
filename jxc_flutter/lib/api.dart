@@ -308,6 +308,61 @@ abstract class Api {
         'd1': from,
         'd2': to,
       });
+
+  Future<Data> _convert(Doc d, Data head) async {
+    if (d.type != 'order' ||
+        !can(d.key) ||
+        !can(d.key, 'write') ||
+        !can(d.target, 'write')) {
+      throw const Problem('当前账号没有转单权限');
+    }
+    final kind = d.key == 'quote' ? 'quote' : d.target;
+    final source = head['num'], day = user['today'], expected = head['total'];
+    if (expected is! num || s(source).isEmpty || s(day).isEmpty) {
+      throw const Problem('来源单据不完整，请刷新后核对');
+    }
+    final id = issueRequestId().replaceAll('=', '');
+    final pattern = d.target == 'sale'
+        ? RegExp(r'^XS\d{11,}$')
+        : RegExp(r'^CG\d{11,}$');
+    bool valid(Data row) =>
+        row['billnum'] is String &&
+        pattern.hasMatch(row['billnum']) &&
+        row['total'] == expected;
+    const unknown = Problem('转单结果未确认，请核对来源单及出入库记录。', uncertain: true);
+    try {
+      final result = await post(
+        '${d.path}/${kind == 'quote' ? 'tosale' : 'tobill'}',
+        {'num': source, 'mdate': day, 'request_id': id},
+      );
+      if (valid(result)) return result;
+    } on Problem catch (e) {
+      if (!e.uncertain) rethrow;
+    }
+    if (can(d.target) &&
+        can(d.target, 'write') &&
+        can(d.key) &&
+        can(d.key, 'write')) {
+      try {
+        final row = await get('order-receipt/$kind', {'request_id': id});
+        if (row is Data &&
+            valid(row) &&
+            row['replayed'] == true &&
+            row['request_id'] == id &&
+            row['kind'] == kind &&
+            row['order_num'] == source &&
+            row['mdate'] == day) {
+          return row;
+        }
+      } on InvalidSession {
+        rethrow;
+      } on Problem {
+        throw unknown;
+      }
+    }
+    throw unknown;
+  }
+
   Future<Data> action(Doc d, Data detail, String action) {
     final num = detail['head']['num'];
     final id = Uri.encodeComponent(num);
@@ -319,10 +374,7 @@ abstract class Api {
         }
         return delete('mobile/document/${d.key}/$id');
       case 'convert':
-        return post('${d.path}/${d.key == 'quote' ? 'tosale' : 'tobill'}', {
-          'num': num,
-          'mdate': user['today'],
-        });
+        return _convert(d, detail['head']);
       case 'approve':
         if (step == null) throw const Problem('没有可处理的审批');
         return post('approve/$id', {
