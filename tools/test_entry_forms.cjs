@@ -222,6 +222,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--product-fields')) {
+      await productFields();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--product-opening')) {
       await productOpening();
       assert.deepEqual(errors,[]);
@@ -555,6 +560,38 @@ async function main() {
       assert.notEqual(await result.evaluate(el=>getComputedStyle(el).color),rejectedColor);
       await shot(pc,'catalog-csv-accepted');
       console.log('Verified exported CSV, reordered fields, quoted products, atomic rejection, UTF-8 and multiline customer');
+    }
+    async function productFields() {
+      const code='KEEP-047';
+      const product=(await api('products',{code,name:'停用套管',pym:'TYTG',sort:'耗材',unit:'件',stop:1,cas:'REF',
+        safeqty:7,price_member:8.3,price_sale:9.75,price_in:6.25,barcode:'003',lowqty:3,memo:'原备注'})).id;
+      const read=async()=>(await api('products?kw='+code))[0];
+      const before=await read();
+      const page=await login('admin'), f=frame(page,'products'), dialog=f.locator('.product-dialog');
+      const save=async button=>{
+        const [response]=await Promise.all([
+          page.waitForResponse(r=>r.url()===url+'/api/products/'+product && r.request().method()==='PUT'),
+          button.click()
+        ]);
+        assert.equal(response.status(),200);
+        return response.request().postDataJSON();
+      };
+      try {
+        await f.locator('.vp-row').filter({hasText:code}).first().dblclick();
+        await dialog.locator('.el-form-item').filter({hasText:'产品名称'}).locator('input').fill('新版套管');
+        await shot(page,'product-fields-main');
+        await save(dialog.getByRole('button',{name:'保存',exact:true}));
+        await dialog.waitFor({state:'hidden'});
+        assert.deepEqual(await read(),{...before,name:'新版套管'});
+        await f.locator('body').evaluate((_,id)=>prodDialog(id),product);
+        await f.locator('#pf_name').fill('旧版套管');
+        await shot(page,'product-fields-legacy');
+        const body=await save(f.locator('#pf_save_close'));
+        for (const k of ['cas','safeqty','price_member']) assert.ok(!(k in body));
+        assert.deepEqual(await read(),{...before,name:'旧版套管'});
+        assert.deepEqual(await api('products?for_bill=1&kw='+code),[]);
+        console.log('Verified both product editors preserve hidden prices, stock limits and stopped status');
+      } finally { await page.close(); }
     }
     async function productOpening() {
       await api('users',{username:'catalog',password,realname:'档案员'});

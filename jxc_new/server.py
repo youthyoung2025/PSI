@@ -767,16 +767,13 @@ def products_upd(pid: int, req: ProductReq, token: str = ''):
             raise HTTPException(404, '商品不存在，请刷新产品资料')
         if _check_unique(c, 'products', 'code', req.code, pid):
             raise HTTPException(400, f'商品编码 {req.code} 已存在')
-        d2 = req.model_dump()
-        if 'supplier' not in req.model_fields_set:
-            d2.pop('supplier')
-        elif req.supplier:
+        # 不同版本的编辑器显示的字段不同，未提交不能等同于主动清零或启用。
+        d2 = req.model_dump(exclude_unset=True, exclude={'init_wid', 'init_qty', 'init_price'})
+        if req.supplier:
             if old['supplier'] == req.supplier:
                 d2.pop('supplier')
             else:
                 partners.entry(c, user, 'suppliers', req.supplier, required=True)
-        for k2 in ('init_wid', 'init_qty', 'init_price'):
-            d2.pop(k2, None)
         _dyn_update(c, 'products', d2, pid)
         c.commit()
     return {'ok': 1}

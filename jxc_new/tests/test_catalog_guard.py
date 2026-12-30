@@ -13,6 +13,59 @@ PRODUCT = dict(code="OPEN", name="New", pym="N", unit="pc", sort="Parts")
 OPENING = dict(PRODUCT, init_wid=1, init_qty=3, init_price=5)
 
 
+@pytest.mark.parametrize("form", ["required", "legacy", "full"])
+def test_product_update_preserves_omitted_fields_and_accepts_explicit_clears(app, form):
+    client, _ = app
+    client.post("/api/suppliers", json=dict(name="Supplier")).raise_for_status()
+    hidden = dict(cas="REF", safeqty=7, price_member=8.3)
+    optional = dict(price_in=6.25, price_sale=9.75, price_sale2=8.0000000001, barcode="0301", lowqty=3,
+                    maxqty=30, stop=1, sortcode="8", supplier="Supplier", memo="keep", memo6="end", discont_yn=1)
+    data = dict(PRODUCT, **hidden, **optional)
+    product = client.post("/api/products", json=data).json()["id"]
+    url = "/api/products/" + str(product)
+    client.put("/api/suppliers/1", json=dict(stop=1)).raise_for_status()
+    before, = client.get("/api/products?kw=OPEN").json()
+    body = dict(PRODUCT, name="Renamed")
+    if form != "required":
+        body.update(optional)
+    if form == "full":
+        body.update(hidden)
+    client.put(url, json=body).raise_for_status()
+    assert client.get("/api/products?kw=OPEN").json() == [dict(before, name="Renamed")]
+    assert client.get("/api/products?kw=OPEN&for_bill=1").json() == []
+    clears = dict(stop=0, price_sale=0, lowqty=0, memo="", supplier="", barcode="")
+    client.put(url, json=dict(PRODUCT, **clears)).raise_for_status()
+    after, = client.get("/api/products?kw=OPEN").json()
+    assert after == dict(before, **clears)
+    choice, = client.get("/api/products?kw=OPEN&for_bill=1").json()
+    assert (choice["id"], choice["price_in"], choice["price_sale"]) == (product, 6.25, 0)
+
+
+def test_product_disjoint_edits_preserve_stock_and_each_other(app):
+    client, server = app
+    _, web, _ = account(client, server, "clerk")
+    pid = client.post("/api/products", json=dict(OPENING, price_sale=9, memo="old")).json()["id"]
+    stock = client.get("/api/stock2").json()
+    start = Barrier(2)
+
+    def save(i):
+        change = dict(stop=1, memo="closed") if i else dict(price_sale=8.125)
+        start.wait(timeout=15)
+        return client.put(f"/api/products/{pid}", json=dict(PRODUCT, **change), headers=web if i else {}).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(save, [0, 1])) == [200, 200]
+    row, = client.get("/api/products?kw=OPEN").json()
+    assert (row["price_sale"], row["stop"], row["memo"]) == (8.125, 1, "closed")
+    assert client.get("/api/products?kw=OPEN&for_bill=1").json() == []
+    with closing(server.db()) as c:
+        current, = c.execute("SELECT qty,cost_amount FROM stock WHERE pid=?", (pid,))
+        assert (current["qty"], current["cost_amount"]) == (3, 15)
+        assert c.execute("SELECT count(*) FROM stock_moves WHERE pid=?", (pid,)).fetchone()[0] == 1
+    client.put(f"/api/products/{pid}", json=dict(PRODUCT, stop=0)).raise_for_status()
+    assert client.get("/api/stock2").json() == stock
+
+
 @pytest.mark.parametrize("denied", ["products", "menu:products"])
 def test_product_write_requires_both_module_and_menu(app, denied):
     client, server = app
