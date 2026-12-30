@@ -53,6 +53,19 @@ function jxcCsvRows(path) {
   return api(path + (path.includes('?') ? '&' : '?') + 'csv_export=1');
 }
 
+// A contact reassignment can replace a list with a different one of the same size.
+async function jxcCheckPrintRows(vm, fields) {
+  const shown = vm.orderedRows, {d1,d2} = vm;
+  if (vm.loading || !await vm.load('print')) return false;
+  const current = vm.orderedRows;
+  if (vm.d1 !== d1 || vm.d2 !== d2 || shown.length !== current.length ||
+      shown.some((row,i)=>fields.some(field=>row[field] !== current[i][field]))) {
+    ElementPlus.ElMessage.warning('单据列表已变化，请核对后重新打印');
+    return false;
+  }
+  return true;
+}
+
 // Keep the CSV in bounded chunks instead of retaining both an array of all lines and one huge string.
 function jxcListCsv(title, head, rows, fields, read = (row,k) => row[k]) {
   const parts = ['\ufeff', head.join(',')];

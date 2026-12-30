@@ -208,8 +208,13 @@ async function main() {
       await page.close();
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
-    await settings();
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--sales-scope')) {
+      await salesScope();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    await settings();
     const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
     async function download(f,table,filters) {
       const [doc,res] = await Promise.all([
@@ -372,6 +377,114 @@ async function main() {
       assert.equal(await stock(),before);
       await page.close();
       console.log('Verified write-only sale and sales-only return, print and query');
+    }
+    async function salesScope() {
+      const username='regional', customers=['华东客户','华南客户'];
+      const grant=i=>api('custauth',{username,customers:[customers[i]]});
+      const today=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+      const docs=[], before=await stock();
+      await api('users',{username,password,realname:'区域销售'});
+      for (const customer of customers) {
+        await api('customers',{name:customer});
+        const data={wid:1,mdate:today,items:[{pid,qty:1,price:12}]};
+        const sale=await api('sale',{...data,customer});
+        const ret=await api('sale_return',{...data,partner:customer});
+        docs.push({sale:sale.num,ret:ret.num});
+      }
+      await grant(0);
+      const page=await login(username);
+      const phone=await mobileLogin(username);
+      try {
+        const bill=await open('sale',page);
+        await btn(bill,'上一单').click();
+        await bill.locator('.vb-num').filter({hasText:docs[0].sale}).waitFor();
+        await btn(bill,'单据查询').click();
+        const list=frame(page,'q_xs_out');
+        const record=(f,num)=>f.locator('.el-table__row').filter({hasText:num}).first();
+        async function checkPartners(i) {
+          await list.locator('.filter-party').click();
+          const menu=list.locator('.el-popper:visible');
+          await menu.getByText(customers[i],{exact:true}).waitFor();
+          assert.equal(await menu.getByText(customers[1-i],{exact:true}).count(),0);
+          await page.keyboard.press('Escape');
+        }
+        await record(list,docs[0].sale).waitFor();
+        assert.equal(await list.locator('.el-table__row').count(),1);
+        await checkPartners(0);
+        await phone.getByRole('button',{name:'我的待办'}).click();
+        const queue=phone.locator('button.record').filter({hasText:'销售出库'});
+        await queue.waitFor();
+        assert.match(await queue.innerText(),/待审核 · 1$/m);
+        await queue.click();
+        const cards=phone.locator('.rows button.record');
+        await cards.filter({hasText:docs[0].sale}).waitFor();
+        assert.equal(await cards.count(),1);
+        await grant(1);
+        await record(list,docs[0].sale).getByRole('button',{name:'查看'}).click();
+        await record(list,docs[1].sale).waitFor();
+        assert.equal(errors.pop(),`/api/sale/${docs[0].sale} 404`);
+        assert.equal(await list.getByRole('dialog').count(),0);
+        assert.equal(await record(list,docs[0].sale).count(),0);
+        await checkPartners(1);
+        await cards.filter({hasText:docs[0].sale}).click();
+        await phone.getByRole('alert').filter({hasText:'单据不存在'}).waitFor();
+        assert.equal(await phone.getByRole('button',{name:'提交审核'}).count(),0);
+        await phone.getByRole('button',{name:'返回'}).click();
+        await cards.filter({hasText:docs[1].sale}).waitFor();
+        assert.equal(await cards.count(),1);
+        await shot(phone,'contact-sale-mobile');
+        await phone.getByRole('button',{name:'返回'}).click();
+        await phone.getByRole('button',{name:'工作台',exact:true}).click();
+        await phone.locator('.group').getByRole('button',{name:'销售退货',exact:true}).click();
+        await cards.filter({hasText:docs[1].ret}).waitFor();
+        assert.equal(await cards.count(),1);
+        await shot(phone,'contact-return-mobile');
+
+        async function printAfterChange(f,key,visible) {
+          const old=docs[1-visible][key], current=docs[visible][key];
+          const button=f.getByRole('button',{name:'打印',exact:true});
+          await record(f,old).waitFor();
+          await grant(visible);
+          const stale=[];
+          const opened=popup=>stale.push(popup.url());
+          page.on('popup',opened);
+          try {
+            await button.click();
+            await f.getByText(/单据列表已变化/).waitFor();
+            await record(f,current).waitFor();
+            assert.equal(await record(f,old).count(),0);
+            assert.deepEqual(stale,[]);
+          } finally {
+            page.off('popup',opened);
+          }
+          const popup=page.waitForEvent('popup');
+          await button.click();
+          const preview=await popup;
+          await preview.getByText(current,{exact:true}).waitFor({timeout:5000});
+          const text=await preview.locator('body').innerText();
+          assert.ok(text.includes(customers[visible]) && !text.includes(customers[1-visible]) && !text.includes(old));
+          await preview.close();
+          const download=page.waitForEvent('download');
+          await f.getByRole('button',{name:'导出',exact:true}).click();
+          const csv=fs.readFileSync(await (await download).path(),'utf8');
+          assert.ok(csv.includes(current) && !csv.includes(old));
+        }
+        await printAfterChange(list,'sale',0);
+        await page.evaluate(()=>nav('q_xs_ret'));
+        await printAfterChange(frame(page,'q_xs_ret'),'ret',1);
+        await page.evaluate(()=>nav('r2_sale_out'));
+        await printAfterChange(frame(page,'r2_sale_out'),'sale',0);
+        await shot(page,'contact-sale-report');
+        assert.equal(await stock(),before);
+        console.log('Verified current contacts on desktop and mobile, live revocation, queue, CSV and print');
+      } catch (e) {
+        await shot(page,'contact-check-failure');
+        await shot(phone,'contact-mobile-failure');
+        throw e;
+      } finally {
+        await phone.close();
+        await page.close();
+      }
     }
     async function flowEditor() {
       const pathFor = kind=>'approval_flow/'+encodeURIComponent(kind);
@@ -808,12 +921,12 @@ async function main() {
         await pc.unroute(intercept,reject);
       }
     }
-    async function mobileLogin() {
+    async function mobileLogin(username='admin') {
       const page = await browser.newPage({viewport:{width:390,height:850},hasTouch:true});
       page.setDefaultTimeout(9000);
       page.on('pageerror',e=>errors.push(e.message));
       await page.goto(url+'/m');
-      await page.getByPlaceholder('请输入账号').fill('admin');
+      await page.getByPlaceholder('请输入账号').fill(username);
       await page.getByPlaceholder('请输入密码').fill(password);
       await page.getByRole('button',{name:'登录',exact:true}).click();
       return page;
@@ -1219,6 +1332,7 @@ async function main() {
       await checkConversion('quote',true);
       await checkConversion('sale',false,true);
       await checkConversion('quote',true,true);
+      await salesScope();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

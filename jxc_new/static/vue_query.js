@@ -12,7 +12,7 @@ const __VUE_Q_TPL = `
       <el-radio-button v-if="counts.review!=null" label="review">待我审核 · {{counts.review}}</el-radio-button>
     </el-radio-group>
     <div class="list-tools">
-      <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
+      <el-button :icon="icons.Printer" :disabled="loading" @click="doPrint">打印</el-button>
       <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
@@ -20,7 +20,7 @@ const __VUE_Q_TPL = `
     <el-input v-model="keyword" clearable :prefix-icon="icons.Search" @keyup.enter="load"
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
     <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners"
-      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @change="load"/>
+      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="saleQuery && $event && refreshPartners()" @change="load"/>
     <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号':flow?audit:'待审核'}} · 不限日期</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
@@ -126,14 +126,14 @@ function mountQueryVue(key, bar, grid) {
   const now = new Date();
   const today = new Date(now.getTime() - now.getTimezoneOffset()*60000).toISOString().slice(0,10);
   const searchFields = [...new Set([...cfg.cols.map(c=>c[0]),'num','pcode','pname','name','dept','receiver','warehouse','status','audit'])];
-  let request = 0, detailRequest = 0, orderResize;
+  let request = 0, detailRequest = 0, partnerRequest = 0, orderResize;
   const app = Vue.createApp({
     mixins: [jxcPagedList('filtered')],
     template: __VUE_Q_TPL,
     components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
-      canExport:navGuard('export_all',true),
+      canExport:navGuard('export_all',true), saleQuery:key.startsWith('q_xs_'),
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
       dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
@@ -187,6 +187,13 @@ function mountQueryVue(key, bar, grid) {
       }
     },
     methods: {
+      async refreshPartners() {
+        if (!this.canPickPartner) return;
+        const id = ++partnerRequest;
+        this.partners = [];
+        const rows = await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[]);
+        if (id === partnerRequest) this.partners = Vue.markRaw(rows.map(p=>({label:p.name,value:p.name})));
+      },
       colWidth(c) {
         if (this.compactOrder && c[0]==='num') return Math.max(144, this.orderWidth - this.actionWidth);
         if (flow) return {num:160,status:92,mdate:112,total:125,operator:88,keyman:95}[c[0]] || 120;
@@ -257,11 +264,12 @@ function mountQueryVue(key, bar, grid) {
         return key === 'total' ? perNum(row,key,cfg) : row[key];
       },
       async doPrint() {
-        const rows = this.orderedRows;
-        if (!rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
+        if (!this.orderedRows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
+        if (this.saleQuery && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
+        const rows = this.orderedRows;
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
       async exportCsv() {
@@ -371,9 +379,7 @@ function mountQueryVue(key, bar, grid) {
         });
         orderResize.observe(this.$refs.listTable.$el.parentElement);
       }
-      const loading = this.load();
-      if (this.canPickPartner) this.partners = Vue.markRaw((await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[])).map(p => ({label:p.name,value:p.name})));
-      await loading;
+      await Promise.all([this.load(), this.saleQuery ? null : this.refreshPartners()]);
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

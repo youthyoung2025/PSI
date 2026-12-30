@@ -1,7 +1,12 @@
 """Desktop and mobile must agree on trade queries and assigned approval steps."""
 from contextlib import closing
+from io import BytesIO
+import sys
+from types import SimpleNamespace
 
+import openpyxl
 import pytest
+from fastapi import HTTPException
 
 from test_production_permissions import account
 from test_workflows import DAY, line, order, post, scalar, trade
@@ -87,6 +92,167 @@ def test_shared_sales_number_cache_still_requires_query_permission(trade, monkey
     if not server.dbcompat._PG:
         assert server._snapshots.snapshot()["hits_total"] > 0
     assert client.get(url, headers=web).status_code == 403
+
+
+@pytest.fixture
+def sales_scope(trade):
+    client, server = trade
+    uid, web, phone = account(client, server, "seller")
+    post(client, "customers", name="D")
+    sales = {}
+    returns = {}
+    for name in ("C", "D"):
+        source = post(client, "porder/sale", partner=name, mdate=DAY, wid=1, items=[line(1)])
+        data = dict(num=source["num"], mdate=DAY, request_id="sale-" + name)
+        sales[name] = client.post("/api/porder/sale/tobill", headers=web, json=data).json()["billnum"]
+        returns[name] = post(client, "sale_return", partner=name, mdate=DAY, wid=1, items=[line(1, 3)])["num"]
+    post(client, "custauth", username="seller", customers=["D"])
+    return client, server, uid, web, phone, sales, returns
+
+
+@pytest.mark.parametrize("kind", ["sale", "sale_return"])
+@pytest.mark.parametrize("mobile", [False, True])
+def test_contact_scope_follows_converted_sales_and_returns(sales_scope, kind, mobile):
+    client, server, _, web, phone, sales, returns = sales_scope
+    headers = phone if mobile else web
+    nums = sales if kind == "sale" else returns
+    base = "/api/sale" if kind == "sale" else "/api/purchase"
+    params = {} if kind == "sale" else {"numfilter": "XT"}
+    key = "customer" if kind == "sale" else "supplier"
+    for visible, hidden in (("D", "C"), ("C", "D")):
+        if visible == "C":
+            post(client, "custauth", username="seller", customers=["C"])
+        rows = client.get(base, params=params, headers=headers).json()
+        assert [(r["num"], r[key]) for r in rows] == [(nums[visible], visible)]
+        for_bill = client.get(base, params=params | {"for_bill": 1}, headers=headers)
+        assert for_bill.json() == [{"num": nums[visible]}]
+        detail = client.get(base + "/" + nums[visible], headers=headers).json()
+        assert detail["head"][key] == visible and len(detail["items"]) == 1
+        assert client.get(base + "/" + nums[hidden], headers=headers).status_code == 404
+        if not mobile:
+            assert client.get(base, params=params | {"csv_export": 1}, headers=web).json() == rows
+        if kind == "sale_return":
+            assert client.get(base, params=params | {"kw": nums[hidden]}, headers=headers).json() == []
+    post(client, "custauth", username="seller", customers=[])
+    assert {r["num"] for r in client.get(base, params=params, headers=headers).json()} == set(nums.values())
+    assert scalar(server, "SELECT qty FROM stock") == 10
+    assert scalar(server, "SELECT jxc_sum(money) FROM customers") == 14
+
+
+def test_sale_numbers_never_cross_accounts_or_stale_contact_lists(sales_scope, monkeypatch):
+    client, server, _, web, _, sales, _ = sales_scope
+    _, other, _ = account(client, server, "other")
+    post(client, "custauth", username="other", customers=["C"])
+    monkeypatch.setenv("JXC_SQLITE_REUSE", "1")
+    monkeypatch.setenv("JXC_SNAPSHOT_REUSE", "1")
+    url = "/api/sale?for_bill=1"
+    try:
+        for names in ("D", "C", "CD", ""):
+            post(client, "custauth", username="seller", customers=list(names))
+            for actor, allowed in ((None, "CD"), (web, names or "CD"), (other, "C"), (web, names or "CD"), (None, "CD")):
+                rows = client.get(url, headers=actor).json()
+                assert {r["num"] for r in rows} == {sales[n] for n in allowed}
+    finally:
+        if not server.dbcompat._PG:
+            server.dbcompat.close_sqlite_pool()
+
+
+def test_legacy_return_prefix_and_same_named_supplier(sales_scope):
+    client, server, _, web, _, _, returns = sales_scope
+    post(client, "suppliers", name="C")
+    purchase = post(client, "purchase", **order("purchase", supplier="C"))["num"]
+    ct = post(client, "purchase_return", partner="C", mdate=DAY, wid=1, items=[line(1)])["num"]
+    with closing(server.db()) as c:
+        c.execute("UPDATE purchase_orders SET supplier='D' WHERE num=?", (returns["D"],))
+        c.commit()
+    for params, num, name in (({}, purchase, "C"), ({"numfilter": "CT"}, ct, "C"), ({"numfilter": "XT"}, returns["D"], "D")):
+        rows = client.get("/api/purchase", headers=web, params=params).json()
+        assert [(r["num"], r["supplier"]) for r in rows] == [(num, name)]
+        assert client.get("/api/purchase/" + num, headers=web).json()["head"]["supplier"] == name
+
+
+def test_sales_shared_queue_excludes_unavailable_customers(sales_scope):
+    client, _, _, _, phone, sales, _ = sales_scope
+    queue = "/api/mobile/queue"
+    assert [r["count"] for r in client.get(queue, headers=phone).json() if r["key"] == "sale"] == [1]
+    post(client, f"sale/{sales['D']}/audit", status="已审核")
+    assert not [r for r in client.get(queue, headers=phone).json() if r["key"] == "sale"]
+    post(client, "custauth", username="seller", customers=["C"])
+    assert [r["count"] for r in client.get(queue, headers=phone).json() if r["key"] == "sale"] == [1]
+
+
+@pytest.mark.parametrize("prefix", ["approvals", "approval/logs"])
+def test_sales_approval_history_follows_customer_changes(sales_scope, prefix):
+    client, _, _, web, phone, sales, _ = sales_scope
+    post(client, "approval_flow/销售单", levels=[dict(level=1, approver="A")])
+    post(client, f"sale/{sales['C']}/audit", status="已审核")
+    path = f"/api/{prefix}/{sales['C']}"
+    rows = client.get(path).json()
+    assert rows
+    for headers in (web, phone):
+        assert client.get(path, headers=headers).json() == []
+    post(client, "custauth", username="seller", customers=["C"])
+    for headers in (web, phone):
+        assert client.get(path, headers=headers).json() == rows
+    post(client, f"sale/{sales['C']}/audit", status="待审核")
+    client.delete("/api/sale/" + sales["C"]).raise_for_status()
+    assert client.get(path, headers=web).json() == []
+    if prefix == "approval/logs":
+        assert client.get(path).json()
+
+
+@pytest.mark.parametrize("denied", [None, "menu:q_xs_ret", "menu:q_xs_out", "sale"])
+def test_dashboard_recent_documents_respect_query_rights_not_aggregate(sales_scope, denied):
+    client, _, uid, web, _, sales, returns = sales_scope
+    if denied:
+        grant(client, uid, {denied: False})
+    dashboard = client.get("/api/dashboard", headers=web).json()
+    expected = set()
+    if denied not in ("menu:q_xs_out", "sale"):
+        expected.add(sales["D"])
+    if denied not in ("menu:q_xs_ret", "sale"):
+        expected.add(returns["D"])
+    assert {r["num"] for r in dashboard["recent_bills"]} == expected
+    assert dashboard["today_sale"] == client.get("/api/dashboard").json()["today_sale"] == 14
+
+
+@pytest.mark.parametrize("path", ["sale", "sale_out"])
+def test_sale_download_matches_visible_customer(sales_scope, path):
+    client, _, _, web, _, sales, _ = sales_scope
+    file = client.get("/api/export/" + path, headers=web)
+    file.raise_for_status()
+    with closing(openpyxl.load_workbook(BytesIO(file.content), read_only=True)) as book:
+        header, row = book.active.values
+        assert row[header.index("num" if path == "sale" else "单号")] == sales["D"]
+    report = client.get("/api/report2/sale_out", headers=web, params=dict(d1=DAY, d2=DAY)).json()
+    assert [r["单号"] for r in report["rows"]] == [sales["D"]]
+
+
+def test_sale_export_rechecks_contact_before_run_and_download(sales_scope, tmp_path, monkeypatch):
+    client, server, _, web, _, sales, _ = sales_scope
+    monkeypatch.setitem(sys.modules, "server", server)
+    monkeypatch.setattr(server._backup_tasks, "EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_rq_queue", lambda: None)
+    body = dict(kind="report2:sale_out")
+    result = client.post("/api/jobs/export", json=body, headers=web).json()
+    link = "/api/jobs/" + result["job_id"] + "/download"
+    assert client.get(link, headers=web).status_code == 200
+    job = SimpleNamespace(id="test")
+
+    def enqueue(func, *args, **kw):
+        job.args = args
+        return job
+
+    monkeypatch.setattr(server, "_rq_queue", lambda: SimpleNamespace(enqueue=enqueue))
+    client.post("/api/jobs/export", json=body, headers=web).raise_for_status()
+    rows = server._backup_tasks._collect(*job.args)[2]
+    post(client, "custauth", username="seller", customers=["C"])
+    assert client.get(link, headers=web).status_code == 404
+    with pytest.raises(HTTPException):
+        server._check_export_job(server._web_account("seller"), job)
+    with pytest.raises(ValueError):
+        server._backup_tasks._collect(*job.args)
+    assert [r["单号"] for r in rows] == [sales["D"]]
 
 
 @pytest.mark.parametrize("kind,query,btype", [

@@ -593,7 +593,7 @@ _PRODUCT_ORDER = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, 
 
 _snapshots = SnapshotCache()
 _snapshots.MAX_BYTES = plan(os.environ, detect()).cache_mib * 1024 * 1024
-_public_rows = frozenset(('/api/stock', '/api/stock2', '/api/products', '/api/sale',
+_public_rows = frozenset(('/api/stock', '/api/stock2', '/api/products',
                           '/api/report/profit', '/api/report/inventory_summary',
                           '/api/report/sales_summary', '/api/report/product_rank'))
 
@@ -611,8 +611,10 @@ def _rows_api(path):
             # stock lists and summary reports may share committed snapshots.
             if path in ('/api/products', '/api/sale') and not (kwargs.get('for_bill') or kwargs.get('page')):
                 return fn(*args, **kwargs)
-            allowed = path in _public_rows or (path == '/api/report2/{rtype}' and
-                                               kwargs.get('rtype') in ('shoufacun', 'inout_summary'))
+            # Only administrators always see the full sales number list.
+            allowed = (path in _public_rows or
+                       (path == '/api/sale' and (_ctx_user.get() or {}).get('is_admin')) or
+                       (path == '/api/report2/{rtype}' and kwargs.get('rtype') in ('shoufacun', 'inout_summary')))
             if (not allowed or dbcompat._PG or args or not _ctx_user.get() or _ctx_web_user.get()
                     or os.getenv('JXC_SNAPSHOT_REUSE', '1') != '1' or os.getenv('JXC_SQLITE_REUSE') != '1'
                     or any(isinstance(v, str) and len(v) > 256 for v in kwargs.values())):
@@ -921,18 +923,19 @@ class SaleReq(TradeRequest):
 
 @_rows_api('/api/sale')
 def sale_list(token: str = '', for_bill: bool = False):
-    auth(token)
+    scope, args = partners.customer_filter(auth(token), 'customer')
     fields = 'num' if for_bill else '*'
     with closing(db()) as c:
         rows = [dict(r) for r in c.execute(
-            f"SELECT {fields} FROM sale_orders WHERE num NOT LIKE 'CT%' ORDER BY makedate DESC, num DESC")]
+            f"SELECT {fields} FROM sale_orders WHERE num NOT LIKE 'CT%' AND {scope} ORDER BY makedate DESC, num DESC", args)]
     return JSONResponse(rows) if for_bill else rows
 
 @app.get('/api/sale/{num}')
 def sale_detail(num: str, token: str = ''):
-    auth(token)
+    scope, args = partners.customer_filter(auth(token), 'customer')
     with closing(db()) as c:
-        head = c.execute("SELECT * FROM sale_orders WHERE num=? AND num NOT LIKE 'CT%'", (num,)).fetchone()
+        _begin_snapshot(c)
+        head = c.execute(f"SELECT * FROM sale_orders WHERE num=? AND num NOT LIKE 'CT%' AND {scope}", (num, *args)).fetchone()
         if not head:
             raise HTTPException(404, '单据不存在')
         items = [dict(r) for r in c.execute(
@@ -961,22 +964,28 @@ class PurchaseReq(TradeRequest):
     deal_type: str = '现结'; contact: str = ''; mobile: str = ''
     pay_account: str = ''; freight: Number = 0; misc_fee: Number = 0; discount: Number = 0
 
+def _sale_return_scope(user):
+    # Match trade_sales, including older records saved without the return prefix.
+    return partners.customer_filter(user, "CASE WHEN supplier LIKE '销售退货:%' THEN substr(supplier,6) ELSE supplier END")
+
+
 @app.get('/api/purchase')
 def purchase_list(token: str = '', numfilter: str = '', kw: str = '', for_bill: bool = False):
-    auth(token)
-    c = db()
+    user = auth(token)
     sql = "SELECT * FROM purchase_orders WHERE num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
     args = []
     if numfilter == 'CT':
         sql = "SELECT * FROM trade_purchases WHERE num LIKE 'CT%'"
     elif numfilter == 'XT':
-        sql = "SELECT * FROM purchase_orders WHERE num LIKE 'XT%'"
+        scope, values = _sale_return_scope(user)
+        sql = f"SELECT * FROM purchase_orders WHERE num LIKE 'XT%' AND {scope}"
+        args.extend(values)
     if kw:
         sql += ' AND (num LIKE ? OR supplier LIKE ? OR memo LIKE ?)'
         args += ['%' + kw + '%'] * 3
     if for_bill:
         sql = sql.replace('SELECT * FROM', 'SELECT num FROM', 1)
-    with closing(c):
+    with closing(db()) as c:
         rows = [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)]
     if for_bill:
         return JSONResponse(rows)
@@ -989,20 +998,23 @@ def purchase_list(token: str = '', numfilter: str = '', kw: str = '', for_bill: 
 
 @app.get('/api/purchase/{num}')
 def purchase_detail(num: str, token: str = ''):
-    auth(token)
-    c = db()
+    user = auth(token)
     is_ct = num.startswith('CT')
-    head = c.execute('SELECT * FROM ' + ('trade_purchases' if is_ct else 'purchase_orders') + ' WHERE num=?', (num,)).fetchone()
-    if not head: c.close(); raise HTTPException(404, '单据不存在')
-    head = dict(head)
+    scope, args = _sale_return_scope(user) if num.startswith('XT') else ('1=1', ())
+    table = 'trade_purchases' if is_ct else 'purchase_orders'
+    detail = 'sale_items' if is_ct else 'purchase_items'
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        head = c.execute(f'SELECT * FROM {table} WHERE num=? AND {scope}', (num, *args)).fetchone()
+        if not head:
+            raise HTTPException(404, '单据不存在')
+        head = dict(head)
+        items = [dict(r) for r in c.execute(
+            f'SELECT pi.*, p.unit FROM {detail} pi LEFT JOIN products p ON pi.pid=p.id WHERE pi.num=? ORDER BY pi.id', (num,))]
     if is_ct:
         head['total'] = -head['total']
     elif num.startswith('XT'):
         head['supplier'] = (head['supplier'] or '').removeprefix('销售退货:')
-    table = 'sale_items' if is_ct else 'purchase_items'
-    items = [dict(r) for r in c.execute(
-        'SELECT pi.*, p.unit FROM ' + table + ' pi LEFT JOIN products p ON pi.pid=p.id WHERE pi.num=? ORDER BY pi.id', (num,))]
-    c.close()
     return {'head': dict(head), 'items': items}
 
 @app.post('/api/purchase')
@@ -3235,6 +3247,7 @@ _TRADE_REPORTS = {
     'sale_quote': 'quote', 'sale_order': 'sale_order', 'purchase_order': 'purchase_order',
     'sale_out': 'sale', 'purchase_in': 'purchase',
 }
+_CUSTOMER_REPORTS = {'sale_quote', 'sale_order', 'sale_out'}
 
 
 _STOCK_REPORT_PAGES = {'diaobo': 'transfer', 'pandian': 'check', 'baoyi': 'baoyi', 'baosun': 'baosun',
@@ -3296,7 +3309,7 @@ def _report_rows(c, rtype, d1, d2, user):
         if key:
             scope, args = access.condition(user, key)
             rows = dated(sql + ' WHERE ' + scope + ' ORDER BY pr.makedate DESC, pr.id', 'pr.mdate', args)
-        elif rtype in ('sale_order', 'sale_quote'):
+        elif rtype in _CUSTOMER_REPORTS:
             scope, args = partners.customer_filter(user, 'o.customer')
             rows = dated(sql, 'o.mdate', args, scope)
         else:
@@ -3370,9 +3383,24 @@ def refresh_summaries(d1: str = '', d2: str = '', token: str = ''):
     return {'ok': 1, 'd1': d1, 'd2': d2}
 
 # ---------- 老板看板 ----------
+def _recent_sales(c, user):
+    sale = user['rights'].get('sale', {}).get('read')
+    returns = user['rights'].get('sale_return', {}).get('read')
+    if not sale and not returns:
+        return []
+    scope, args = partners.customer_filter(user, 'customer')
+    if not sale:
+        scope += " AND num LIKE 'XT%'"
+    elif not returns:
+        scope += " AND num NOT LIKE 'XT%'"
+    return [dict(r) for r in c.execute(
+        f'SELECT num,mdate,customer,total,operator FROM trade_sales WHERE {scope} ORDER BY makedate DESC,num DESC LIMIT 8', args)]
+
+
 @app.get('/api/dashboard')
 def dashboard(token: str = ''):
-    _require_report_menu(auth(token), 'dashboard')
+    user = auth(token)
+    _require_report_menu(user, 'dashboard')
     with closing(db()) as c:
         _begin_snapshot(c)
         today = datetime.now().strftime('%Y-%m-%d')
@@ -3390,7 +3418,7 @@ def dashboard(token: str = ''):
         d['stock_value'] = transfer_cost.total(c, cost_method_get(c))
         d['cash_total'] = c.execute('SELECT COALESCE(jxc_sum(balance),0) FROM bank_accounts').fetchone()[0]
         d['low_stock'] = [dict(r) for r in c.execute('SELECT p.code, p.name, COALESCE(jxc_sum(s.qty),0) AS qty FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id HAVING COALESCE(jxc_sum(s.qty),0) <= 5 ORDER BY COALESCE(jxc_sum(s.qty),0) LIMIT 10')]
-        d['recent_bills'] = [dict(r) for r in c.execute('SELECT num, mdate, customer, total, operator FROM trade_sales ORDER BY makedate DESC LIMIT 8')]
+        d['recent_bills'] = _recent_sales(c, user)
     return d
 
 # ==================== 批次5: 系统管理补全 ====================
@@ -5564,9 +5592,15 @@ def approval_logs(num: str, token: str = ''):
 
 def _approval_history(user, num, table, sort):
     with closing(db()) as c:
+        _begin_snapshot(c)
         rows = [dict(r) for r in c.execute(f'SELECT * FROM {table} WHERE billnum=? ORDER BY {sort}', (num,))]
-    if any(not _bill_readable(user, row['btype']) for row in rows):
-        raise HTTPException(403, '没有该单据的查询权限')
+        if any(not _bill_readable(user, row['btype']) for row in rows):
+            raise HTTPException(403, '没有该单据的查询权限')
+        # Logs survive deletion. A restricted account needs a visible original bill.
+        if any(row['btype'] == '销售单' for row in rows) and partners.restricted(c, user):
+            head = c.execute('SELECT customer FROM sale_orders WHERE num=?', (num,)).fetchone()
+            if not head or not partners.can_contact(c, user, head['customer']):
+                return []
     return rows
 
 def _log_approval(c, num, btype, action, username, remark='', level=1):
@@ -6593,7 +6627,7 @@ def _export_scope(user, kind, ftype='supplier'):
         policy = _contact_scope(user)
     elif kind[8:] in _TRADE_REPORTS:
         policy = user['rights'][_TRADE_REPORTS[kind[8:]]]
-        if kind in ('report2:sale_quote', 'report2:sale_order'):
+        if kind[8:] in _CUSTOMER_REPORTS:
             policy = dict(policy, customers=_contact_scope(user))
     else:
         key = _production_report_key(user, kind.split(':')[1])
@@ -6657,9 +6691,13 @@ def _local_export(user, job_id):
         raise HTTPException(404, '任务不存在或已过期')
     _check_export(user, '')
     # 同步文件也绑定生成时的权限，改权后旧下载地址自动失效。
-    scope = json.dumps([user['job_epoch'], user['id'], user['username'], user['is_admin'], job_id,
-                        user['perms'], user['production'], _contact_scope(user)], sort_keys=True)
-    key = hashlib.sha256(scope.encode()).hexdigest()
+    contacts = _contact_scope(user)
+    scope = [user['job_epoch'], user['id'], user['username'], user['is_admin'], job_id,
+             user['perms'], user['production'], contacts]
+    # Old local files have no report metadata and may contain unfiltered sales.
+    if contacts:
+        scope.append('contact-filtered-sales-v1')
+    key = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
     return os.path.join(_backup_tasks.EXPORT_DIR, 'local-' + key + '.xlsx')
 
 
@@ -6825,7 +6863,7 @@ def web_open_documents(include_created: bool = False):
                 sql += " AND num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
             if key == 'sale':
                 sql += " AND num NOT LIKE 'CT%'"
-            if key in ('sale_order', 'quote'):
+            if key in ('sale', 'sale_order', 'quote'):
                 scope, values = partners.customer_filter(user, 'customer')
                 sql += ' AND ' + scope
                 args.extend(values)

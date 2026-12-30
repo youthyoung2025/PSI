@@ -6,7 +6,7 @@ const __VUE_REP_TPL = `
   <div class="vp-toolbar list-head">
     <h2>{{title}}</h2><span class="list-count">共 {{rows.length}} 行</span>
     <div class="list-tools">
-      <el-button :icon="icons.Printer" @click="doPrint">打印</el-button>
+      <el-button :icon="icons.Printer" :disabled="loading" @click="doPrint">打印</el-button>
       <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
@@ -62,7 +62,7 @@ function mountReportVue(kind, bar, grid) {
           const path = '/api/report2/' + this.apiKind + '?d1=' + (this.d1||'') + '&d2=' + (this.d2||'');
           const r = await (mode==='csv' ? jxcCsvRows(path) : api(path));
           if (id !== request) return;
-          if (mode!=='csv') this.pageNo = 1;
+          if (mode!=='csv' && mode!=='print') this.pageNo = 1;
           this.cols = Vue.markRaw(r.cols);
           // 部分统计接口返回英文键，列标题为中文。依照接口列序映射，保留原始数值。
           const keys = r.rows.length ? Object.keys(r.rows[0]) : [];
@@ -92,6 +92,7 @@ function mountReportVue(kind, bar, grid) {
         if (!this.rows || !this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         let tpl = {};
         try { tpl = await api('/api/report_tpl/report:' + this.apiKind) || {}; } catch (e) {}
+        if (['sale_order','sale_quote','sale_out'].includes(this.apiKind) && !await jxcCheckPrintRows(this,this.cols)) return;
         printGrid({ title: this.title, subtitle: '从 ' + this.d1 + ' 至 ' + this.d2, cols: this.cols, rows: this.orderedRows, numeric: (l) => this.isNum(l), tpl: tpl });
       }
     },
