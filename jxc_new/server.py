@@ -4908,10 +4908,14 @@ def cat_add2(req: CatUpdReq, token: str = ''):
 
 
 # ==================== BOM查询易特化 ====================
+def _require_bom_query(user):
+    if not user['is_admin'] and any(user['perms'].get(k) is False for k in ('products', 'menu:bom_query')):
+        raise HTTPException(403, '没有产品 BOM 查询权限')
+
+
 @app.get('/api/bom_query')
 def bom_query(kw: str = '', token: str = ''):
-    auth(token)
-    c = db()
+    _require_bom_query(auth(token))
     sql = ('SELECT p.id, p.code, p.name, p.pym, p.barcode, p.unit, p.spec, p.color, p.brand,'
            'p.sort, p.supplier, p.lowqty, p.maxqty, p.price_in, p.price_maxin, p.price_min,'
            'p.price_sale, p.price_sale2, p.price_sale3, p.price_sale4, p.memo,'
@@ -4924,32 +4928,29 @@ def bom_query(kw: str = '', token: str = ''):
     if kw:
         sql += ' AND (p.code LIKE ? OR p.name LIKE ? OR p.pym LIKE ? OR p.barcode LIKE ?)'
         args += ['%' + kw + '%'] * 4
-    rows = [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
 
 @app.get('/api/bom_cost/{pid}')
 def bom_cost_detail(pid: int, token: str = ''):
-    auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute(
-        'SELECT b.mid, p.code, p.name, p.unit, p.spec, p.color, p.brand, b.qty,'
-        ' COALESCE(p.price_in,0) AS costprice, jxc_mul(b.qty,COALESCE(p.price_in,0)) AS amount, '
-        ' COALESCE((SELECT jxc_sum(s.qty) FROM stock s WHERE s.pid=b.mid),0) AS stock '
-        ' FROM boms b JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (pid,))]
-    c.close()
-    return rows
+    user = auth(token)
+    _require_bom_query(user)
+    stock = ('COALESCE((SELECT jxc_sum(s.qty) FROM stock s WHERE s.pid=b.mid),0)'
+             if user['rights'].get('stock', {}).get('read') else 'NULL')
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(
+            'SELECT b.mid, p.code, p.name, p.unit, p.spec, p.color, p.brand, b.qty,'
+            ' COALESCE(p.price_in,0) AS costprice, jxc_mul(b.qty,COALESCE(p.price_in,0)) AS amount, '
+            f'{stock} AS stock FROM boms b JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (pid,))]
 
 @app.get('/api/bom_reverse')
 def bom_reverse(kw: str = '', token: str = ''):
-    auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute(
-        ' SELECT DISTINCT p.id, p.code, p.name, m.code AS mcode, m.name AS mname, b.qty '
-        ' FROM boms b JOIN products p ON b.pid=p.id JOIN products m ON b.mid=m.id '
-        ' WHERE m.code LIKE ? OR m.name LIKE ? ORDER BY p.code', ('%' + kw + '%', '%' + kw + '%'))]
-    c.close()
-    return rows
+    _require_bom_query(auth(token))
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(
+            ' SELECT DISTINCT p.id, p.code, p.name, m.code AS mcode, m.name AS mname, b.qty '
+            ' FROM boms b JOIN products p ON b.pid=p.id JOIN products m ON b.mid=m.id '
+            ' WHERE m.code LIKE ? OR m.name LIKE ? ORDER BY p.code', ('%' + kw + '%', '%' + kw + '%'))]
 
 
 
@@ -6720,37 +6721,12 @@ def _ensure_bomcols():
 @app.get('/api/bom_tree/{pid}')
 def bom_tree(pid: int, qty: Number = 1, depth: int = 6, token: str = ''):
     """多级 BOM 展开 + 齐套(缺口)分析"""
-    auth(token)
-    c = db()
-    root = c.execute('SELECT code, name FROM products WHERE id=?', (pid,)).fetchone()
-    if not root:
-        c.close(); raise HTTPException(404, '产品不存在')
-    out = []
-    def explode(parent_pid, need_qty, level, path):
-        if level > depth: return
-        rows = c.execute('SELECT b.mid, b.qty, COALESCE(b.scrap,0) AS scrap, COALESCE(b.substitute,"") AS substitute, '
-                         'p.code, p.name, p.unit FROM boms b JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (parent_pid,)).fetchall()
-        for r in rows:
-            rate = bill_amount.money_sum(100, r['scrap'])
-            per = bill_amount.line(r['qty'], 1, rate)
-            total = bill_amount.line(r['qty'], need_qty, rate)
-            st = c.execute('SELECT COALESCE(jxc_sum(qty),0) AS q FROM stock WHERE pid=?', (r['mid'],)).fetchone()['q']
-            out.append({'level': level, 'code': r['code'], 'name': r['name'], 'unit': r['unit'],
-                        'qty_per': per, 'total_qty': total, 'stock': st,
-                        'short': max(qadd(total, -st), 0), 'substitute': r['substitute'], 'path': path})
-            explode(r['mid'], total, level + 1, path + '/' + r['code'])
-    explode(pid, qty, 1, root['code'])
-    # 汇总(按编码合并)
-    agg = {}
-    for r in out:
-        k = r['code']
-        if k in agg:
-            agg[k]['total_qty'] = qadd(agg[k]['total_qty'], r['total_qty'])
-            agg[k]['short'] = max(qadd(agg[k]['total_qty'], -agg[k]['stock']), 0)
-        else:
-            agg[k] = dict(r)
-    c.close()
-    return {'root': root['code'] + ' ' + root['name'], 'qty': qty, 'details': out, 'summary': list(agg.values())}
+    user = auth(token)
+    _require_bom_query(user)
+    _require_biz_stock(user)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        return inventory_reports.bom_tree(c, pid, qty, depth)
 
 @app.get('/api/bom_version/{pid}')
 def bom_version_list(pid: int, token: str = ''):

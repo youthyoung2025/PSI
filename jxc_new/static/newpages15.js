@@ -35,7 +35,7 @@ async function bomQueryPage(bar, grid) {
       }
       let h='<h3>齐套计算 · '+esc(item.code)+' '+esc(item.name)+' · '+jxcUI.num(qty)+'</h3>'+mrpTable(rows);
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
-      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 全部仓库 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
+      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 不含损耗 · 全部仓库 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
       h += '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
     } catch (e) {
@@ -45,14 +45,19 @@ async function bomQueryPage(bar, grid) {
   $('bq_rev').onclick = function() {
     const kw = prompt('逆向查询: 输入材料名称/编码', '');
     if (!kw) return;
+    const id=queryId, reverse=$('bq_rev');
+    reverse.disabled=true;
     api('/api/bom_reverse?kw=' + encodeURIComponent(kw)).then(function(rows) {
+      if (id!==queryId || !reverse.isConnected) return;
       let h = '<h3>逆向查询: 使用 "' + esc(kw) + '" 的产品</h3><table><tr><th>产品编码</th><th>产品名称</th><th>材料编码</th><th>材料名称</th><th>单件用量</th></tr>';
       rows.forEach(function(r) {
         h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td style="text-align:right">' + jxcUI.num(r.qty) + '</td></tr>';
       });
       h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
-    });
+    }).catch(e=>{
+      if (id===queryId && reverse.isConnected) ElementPlus.ElMessage.error(e.message);
+    }).finally(()=>{ reverse.disabled=false; });
   };
 
   grid.innerHTML = '<div style="display:flex;flex-direction:column;height:100%">' +

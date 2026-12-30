@@ -145,24 +145,40 @@ const __VUE_BIZ_TPL = `
       </biz-list>
     </el-tab-pane>
     <!-- BOM树 -->
-    <el-tab-pane lazy label="BOM树/齐套" name="bom">
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+    <el-tab-pane v-if="canBom" lazy label="BOM树/齐套" name="bom">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
         <span>成品</span>
-        <el-select-v2 v-model="bomPid" filterable placeholder="选择产品" style="width:240px" :options="prods"/>
-        <span>数量</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(bomQty)" @update:model-value="bomQty=$event" style="width:90px"/>
-        <el-button type="primary" @click="loadBom">展开/齐套分析</el-button>
+        <el-select-v2 v-model="bomPid" filterable clearable placeholder="选择产品" style="width:240px" :options="prods" @change="clearBom"/>
+        <span>计划数量</span>
+        <el-input v-model="bomQty" aria-label="计划数量" inputmode="decimal" class="decimal-field" style="width:120px" @input="clearBom" @keyup.enter="loadBom"/>
+        <el-button type="primary" :loading="bomLoading" :disabled="!bomPid" @click="loadBom">齐套分析</el-button>
+        <span class="vb-tip">多级毛需求 · 含损耗 · 全部仓库</span>
       </div>
-      <div v-if="bomTree" class="vb-tip" style="margin-bottom:6px">根: {{bomTree.root}} × {{bomTree.qty}}</div>
-      <el-table v-if="bomTree" :data="bomTree.details" border size="small" max-height="420">
-        <el-table-column prop="level" label="层级" width="70" align="center"><template #default="s"><span :style="{paddingLeft:(s.row.level-1)*14+'px'}">L{{s.row.level}}</span></template></el-table-column>
+      <el-alert v-if="bomError" type="error" :closable="false" :title="bomError"/>
+      <el-alert v-else-if="bomTree && !bomTree.summary.length" type="warning" :closable="false" :title="bomTree.root+' 暂无 BOM'"/>
+      <template v-else-if="bomTree">
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:10px">
+        <el-radio-group v-model="bomView">
+          <el-radio-button value="summary">材料汇总</el-radio-button>
+          <el-radio-button value="details">展开明细</el-radio-button>
+        </el-radio-group>
+        <b>{{bomTree.root}} × {{$decimal.num(bomTree.qty)}}</b>
+        <el-tag :type="bomShort ? 'danger' : 'success'">{{bomShort ? '缺料 '+bomShort+' 种' : '无缺口'}}</el-tag>
+      </div>
+      <biz-list :key="bomView" :rows="bomTree[bomView]" max-height="420">
+        <el-table-column v-if="bomView==='details'" prop="level" label="层级" width="76" align="center"/>
+        <el-table-column v-if="bomView==='details'" prop="path" label="上级路径" min-width="140" show-overflow-tooltip/>
         <el-table-column prop="code" label="编码" width="105"/>
         <el-table-column prop="name" label="名称" min-width="130"/>
-        <el-table-column prop="qty_per" label="单耗" width="80" align="right" :formatter="$decimal.column"/>
-        <el-table-column prop="total_qty" label="总需求" width="95" align="right" :formatter="$decimal.column"/>
-        <el-table-column prop="stock" label="库存" width="80" align="right" :formatter="$decimal.column"/>
-        <el-table-column label="缺口" width="85" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#d9534f':'#2fa353',fontWeight:600}">{{$decimal.num(s.row.short)}}</span></template></el-table-column>
-        <el-table-column prop="substitute" label="替代料" width="100"/>
-      </el-table>
+        <el-table-column prop="unit" label="单位" width="65"/>
+        <el-table-column v-if="bomView==='details'" prop="qty_per" label="含损单耗" min-width="110" align="right" :formatter="$decimal.column"/>
+        <el-table-column v-else prop="occurrences" label="路径数" width="75" align="right"/>
+        <el-table-column prop="total_qty" :label="bomView==='details'?'本项需求':'总需求'" min-width="110" align="right" :formatter="$decimal.column"/>
+        <el-table-column v-if="bomView==='summary'" prop="stock" label="全仓库存" min-width="110" align="right" :formatter="$decimal.column"/>
+        <el-table-column :label="bomView==='details'?'新增缺口':'总缺口'" min-width="110" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#bf3c26':'#237452',fontWeight:600}">{{$decimal.num(s.row.short)}}</span></template></el-table-column>
+        <el-table-column v-if="bomView==='details'" prop="substitute" label="替代料" width="100"/>
+      </biz-list>
+      </template>
     </el-tab-pane>
     <!-- 月结凭证 -->
     <el-tab-pane v-if="canLedger" lazy label="月结凭证" name="gl">
@@ -236,7 +252,7 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0, serialRequest = 0, tierRequest = 0;
+  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0, serialRequest = 0, tierRequest = 0, bomRequest = 0;
   const modeState = () => ({ value:'', expected:'', notice:'', saving:false, request:0 });
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
@@ -244,6 +260,8 @@ function mountBizCenter(bar, grid) {
       canManageFlow() { return !!ME?.is_admin; },
       canCost() { return !!ME?.is_admin || (ME?.perms?.stock !== false && ME?.perms?.['menu:stock'] !== false && ME?.perms?.['menu:bizcenter'] !== false); },
       canSerial() { return this.canCost && (!!ME?.is_admin || ME?.perms?.products !== false); },
+      canBom() { return this.canCost && navGuard('bom_query',true); },
+      bomShort() { return this.bomTree?.summary.filter(r=>r.short>0).length || 0; },
       canTier() { return ['bizcenter','products','sale'].every(key=>navGuard(key,true)); },
       tierReady() { return !!this.tierReview?.expected && this.tierReview.pid===this.tierPid && !this.tierLoading && !this.tierSaving; },
       snReady() { return !!this.snExpected && !this.snSaving && !this.snLoading && !!this.snList.trim(); },
@@ -268,7 +286,7 @@ function mountBizCenter(bar, grid) {
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
       pendingLoading:true, pendingError:'', approving:false,
       modes: {cost:modeState(), credit:modeState()}, valuation: { rows: [] }, layers: [], credit: [], batchError:'',
-      prods: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
+      prods: [], batches: [], batchOnlyRemain: false, bomPid:null, bomQty:'1', bomTree:null, bomLoading:false, bomError:'', bomView:'summary',
       tierOptions:[], tierPid:null, tierQty:'1', tierPrice:'', tierReview:null, tierNotice:'', tierLoading:false, tierSaving:'',
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
       snPid: null, snWid:null, snWarehouses:[], snList:'', serials:[],
@@ -281,6 +299,7 @@ function mountBizCenter(bar, grid) {
         if (name==='tier' && !tierRequest) this.loadTiers(true);
       },
       refreshTab() {
+        if (this.tab==='bom') return this.loadBom();
         if (this.tab==='gl') return this.loadGl();
         if (this.tab==='serial') return this.loadSerials(true);
         if (this.tab==='tier') return this.loadTiers(true);
@@ -479,12 +498,31 @@ function mountBizCenter(bar, grid) {
           if (id === batchRequest) this.batchError = '批次台账查询失败：' + e.message;
         }
       },
+      clearBom() {
+        ++bomRequest;
+        this.bomTree=null;
+        this.bomError='';
+        this.bomLoading=false;
+      },
       async loadBom() {
-        if (!this.bomPid) { ElementPlus.ElMessage.warning('请选择成品'); return; }
+        if (!this.canBom || this.bomLoading) return;
+        this.clearBom();
+        const id=bomRequest;
+        if (!this.bomPid) { this.bomError='请选择成品'; return; }
         try {
-          const qty = jxcUI.atLeast(this.bomQty,1);
-          this.bomTree = await api('/api/bom_tree/' + this.bomPid + '?qty=' + jxcUI.num(qty));
-        } catch(e) { ElementPlus.ElMessage.error(e.message); }
+          const qty=jxcAmount.check(this.bomQty);
+          if (qty<=0) throw new Error('计划数量必须大于零');
+          this.bomLoading=true;
+          const tree=await api('/api/bom_tree/'+this.bomPid+'?qty='+encodeURIComponent(qty)+'&depth=32');
+          if (id!==bomRequest) return;
+          if (tree.qty!==qty || !Array.isArray(tree.summary) || !Array.isArray(tree.details)) throw new Error('未能核对齐套结果，请重新查询');
+          this.bomView='summary';
+          this.bomTree=Vue.markRaw(tree);
+        } catch(e) {
+          if (id===bomRequest) this.bomError=e.message;
+        } finally {
+          if (id===bomRequest) this.bomLoading=false;
+        }
       },
       async loadGl() {
         if (!this.canLedger || this.glSaving) return;

@@ -274,6 +274,103 @@ def test_mrp_delete_requires_original_operator_or_admin(app):
     assert client.delete('/api/mrp/runs/' + archived['num']).is_success
 
 
+@pytest.mark.parametrize('denied', ['products', 'menu:bom_query', 'stock', 'menu:stock', 'menu:bizcenter'])
+def test_bom_query_and_stock_are_separate_permissions(app, denied):
+    client, server = app
+    put(client, 'bom', pid=2, mid=1, qty=2)
+    _, headers, _ = account(client, server, 'reader', {denied: False})
+    assert client.get('/api/bom_tree/2', headers=headers).status_code == 403
+    for query in ('bom_query?kw=B', 'bom_reverse?kw=A', 'bom_cost/2'):
+        result = client.get('/api/' + query, headers=headers)
+        if denied in ('products', 'menu:bom_query'):
+            assert result.status_code == 403
+            continue
+        assert result.is_success
+        component, = result.json()
+        if query == 'bom_cost/2':
+            assert component['qty'] == 2
+            assert component['stock'] == (10 if denied == 'menu:bizcenter' else None)
+    assert get(client, 'bom_cost/2')[0]['stock'] == 10
+
+
+def _shared_material(server):
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO products(code,name) VALUES ('C','Case'),('D','Cover')")
+        c.execute("INSERT INTO boms(pid,mid,qty) VALUES (2,3,1),(2,4,1),(3,1,6),(4,1,7)")
+        c.commit()
+
+
+def test_bom_tree_reused_stock_is_counted_once(app):
+    client, server = app
+    _shared_material(server)
+    _, headers, _ = account(client, server, 'reader', {'menu:bom': False})
+    tree = client.get('/api/bom_tree/2?depth=2', headers=headers).json()
+    parts = [r for r in tree['details'] if r['code'] == 'A']
+    material, = [r for r in tree['summary'] if r['code'] == 'A']
+    assert (material['total_qty'], material['stock'], material['short'], material['occurrences']) == (13, 10, 3, 2)
+    assert [(r['path'], r['total_qty'], r['short']) for r in parts] == [('B/C', 6, 0), ('B/D', 7, 3)]
+    assert sum(r['short'] for r in parts) == material['short']
+    with closing(server.db()) as c:
+        assert c.execute("SELECT qty FROM stock WHERE pid=1").fetchone()[0] == 10
+        assert not c.execute("SELECT 1 FROM stock_moves").fetchone()
+        c.execute("INSERT INTO warehouses(name) VALUES ('Other')")
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,2,1.25)")
+        c.commit()
+        queries = []
+        class Counter:
+            def execute(self, sql, args=()):
+                queries.append(sql)
+                return c.execute(sql, args)
+        data = server.inventory_reports.bom_tree(Counter(), 2, 2, 6)
+        assert len(queries) == 2
+        assert [r['short'] for r in data['details'] if r['code'] == 'A'] == [0.75, 14]
+        assert next(r['short'] for r in data['summary'] if r['code'] == 'A') == 14.75
+
+
+def test_bom_tree_fractional_plan_and_compounded_scrap(app):
+    client, _ = app
+    pid = put(client, 'products', code='X', name='Part', sort='办公用品', pym='x', unit='件')['id']
+    put(client, 'bom_item', pid=2, mid=pid, qty=4, scrap=10)
+    put(client, 'bom_item', pid=pid, mid=1, qty=5, scrap=5, substitute='C')
+    tree = get(client, 'bom_tree/2?qty=0.5')
+    parent, leaf = tree['details']
+    assert tree['qty'] == 0.5 and (parent['qty_per'], parent['total_qty']) == (4.4, 2.2)
+    assert (leaf['qty_per'], leaf['total_qty'], leaf['short'], leaf['substitute']) == (5.25, 11.55, 1.55, 'C')
+    assert get(client, 'mrp?pid=2&qty=0.5')[0]['need'] == 2
+    assert get(client, 'bom_tree/1')['summary'] == []
+
+
+@pytest.mark.parametrize('params', ['qty=0', 'qty=-1', 'depth=0', 'depth=33', 'qty=0.00000000001'])
+def test_bom_tree_rejects_invalid_inputs(app, params):
+    client, _ = app
+    assert client.get('/api/bom_tree/2?' + params).status_code in (400, 422)
+    assert client.get('/api/bom_tree/999').status_code == 404
+
+
+@pytest.mark.parametrize('case', ['depth', 'cycle', 'orphan', 'inactive', 'root', 'zero', 'scrap', 'precision', 'limit'])
+def test_bom_tree_never_reports_incomplete_requirements(app, monkeypatch, case):
+    client, server = app
+    _shared_material(server)
+    changes = {
+        'cycle': 'INSERT INTO boms(pid,mid,qty) VALUES (1,2,1)',
+        'orphan': 'INSERT INTO boms(pid,mid,qty) VALUES (2,999,1)',
+        'inactive': 'UPDATE products SET stop=1 WHERE id=1',
+        'root': 'UPDATE products SET stop=1 WHERE id=2',
+        'zero': 'UPDATE boms SET qty=0 WHERE mid=1',
+        'scrap': 'UPDATE boms SET scrap=-1 WHERE mid=1',
+        'precision': 'UPDATE boms SET qty=0.0000000001 WHERE mid=1',
+    }
+    if case in changes:
+        with closing(server.db()) as c:
+            c.execute(changes[case])
+            c.commit()
+    if case == 'limit':
+        monkeypatch.setattr(server.inventory_reports, '_TREE_LIMIT', 3)
+    params = {'depth': dict(depth=1), 'precision': dict(qty=0.1)}.get(case, {})
+    result = client.get('/api/bom_tree/2', params=params)
+    assert result.status_code == 409 and 'summary' not in result.json()
+
+
 def test_async_headers_match_data(app, monkeypatch, tmp_path):
     client, server = app
     tasks = server._backup_tasks

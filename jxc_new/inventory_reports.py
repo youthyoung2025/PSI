@@ -1,8 +1,9 @@
 # Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md.
-"""库存统计在同一条 SQL 的一致性快照中完成。"""
+"""库存报表及同一查询快照中的物料需求分析。"""
 from fastapi import HTTPException
 
-from amounts import check, money_sum
+from amounts import check, line, money_sum
+from quantities import qadd
 from transfer_cost import valuation_sql
 
 
@@ -125,3 +126,72 @@ def requirements(c, pid, qty):
     for line in out.values():
         line['short'] = max(0, money_sum(line['need'], -line['stock']))
     return sorted(out.values(), key=lambda x: -x['short'])
+
+
+_TREE_LIMIT = 10000
+
+
+def bom_tree(c, pid, qty, depth):
+    """按路径展开含损耗的毛需求。同种材料的全仓库存只抵扣一次，不实际占用。"""
+    if not 0 < pid <= 2**63 - 1 or qty <= 0 or not 1 <= depth <= 32:
+        raise HTTPException(400, '请选择成品，计划数量须大于零，展开层数须为 1 至 32')
+    root = c.execute('SELECT code,name,stop FROM products WHERE id=?', (pid,)).fetchone()
+    if not root:
+        raise HTTPException(404, '产品不存在')
+    if root['stop'] or not root['code']:
+        raise HTTPException(409, '成品已停用或编码缺失，请先核对产品资料')
+
+    # UNION 按产品去重，旧数据有循环也能终止。原料复用时不重复查配方和库存。
+    sql = """WITH RECURSIVE nodes(pid) AS (
+                 SELECT CAST(? AS BIGINT)
+                 UNION SELECT CAST(b.mid AS BIGINT) FROM boms b JOIN nodes n ON n.pid=b.pid
+             ), balances AS (
+                 SELECT s.pid,jxc_sum(s.qty) AS qty FROM stock s JOIN nodes n ON n.pid=s.pid GROUP BY s.pid
+             )
+             SELECT b.pid,b.mid,b.qty,COALESCE(b.scrap,0) AS scrap,COALESCE(b.substitute,'') AS substitute,
+                    p.code,p.name,p.unit,p.stop,COALESCE(s.qty,0) AS stock
+             FROM boms b JOIN nodes n ON n.pid=b.pid
+             LEFT JOIN products p ON p.id=b.mid LEFT JOIN balances s ON s.pid=b.mid
+             ORDER BY b.pid,p.code,b.mid LIMIT ?"""
+    children = {}
+    for i, row in enumerate(c.execute(sql, (pid, _TREE_LIMIT + 1))):
+        if i >= _TREE_LIMIT:
+            raise HTTPException(409, 'BOM 材料项过多，请分成品核对')
+        children.setdefault(row['pid'], []).append(row)
+
+    details, summary = [], {}
+
+    def expand(parent, amount, ancestors, path):
+        if parent not in children:
+            return
+        if len(ancestors) > depth:
+            raise HTTPException(409, f'BOM 超过 {depth} 层，无法完整展开，请核对清单或增加展开层数')
+        for row in children[parent]:
+            mid = row['mid']
+            if len(details) >= _TREE_LIMIT:
+                raise HTTPException(409, 'BOM 展开明细过多，请分成品核对')
+            if mid in ancestors:
+                raise HTTPException(409, 'BOM 存在循环引用，请核对 ' + path)
+            if not row['code'] or row['stop']:
+                raise HTTPException(409, '材料缺失或已停用，请核对 ' + path)
+            if not row['qty'] or row['qty'] < 0 or row['scrap'] < 0:
+                raise HTTPException(409, '材料用量或损耗无效，请核对 ' + row['code'])
+            rate = money_sum(100, row['scrap'])
+            total = line(row['qty'], amount, rate)
+            if total <= 0:
+                raise HTTPException(409, '需求量小于最小计量精度，请核对 ' + row['code'])
+            detail = dict(level=len(ancestors), code=row['code'], name=row['name'], unit=row['unit'],
+                          qty_per=line(row['qty'], 1, rate), total_qty=total, stock=row['stock'],
+                          substitute=row['substitute'], path=path)
+            # 明细列只计本路径新增的缺口，避免重复使用其他路径已抵扣的库存。
+            item = summary.setdefault(mid, dict(detail, total_qty=0, short=0, occurrences=0))
+            item['occurrences'] += 1
+            item['total_qty'] = qadd(item['total_qty'], total)
+            shortage = max(qadd(item['total_qty'], -row['stock']), 0)
+            detail['short'] = qadd(shortage, -item['short'])
+            item['short'] = shortage
+            details.append(detail)
+            expand(mid, total, ancestors + (mid,), path + '/' + row['code'])
+
+    expand(pid, qty, (pid,), root['code'])
+    return dict(root=root['code'] + ' ' + (root['name'] or ''), qty=qty, details=details, summary=list(summary.values()))

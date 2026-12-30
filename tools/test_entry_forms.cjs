@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--bom-tree')) {
+      await bomTreeReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--mrp-review')) {
       await mrpReview();
       assert.deepEqual(errors,[]);
@@ -293,7 +298,90 @@ async function main() {
     await tierPrices();
     await bomReview();
     await mrpReview();
+    await bomTreeReview();
     await settings();
+    async function bomTreeReview() {
+      const before=await stock(), ids=[];
+      for (const [code,name] of [['FG-005','装配件'],['CP-006','左组件'],['CP-007','右组件']]) {
+        ids.push((await api('products',{code,name,pym:'ZJ',sort:'成品',unit:'套'})).id);
+      }
+      const [root,left,right]=ids;
+      for (const [parent,mid,qty] of [[root,left,1],[root,right,1],[left,pid,60],[right,pid,70]]) {
+        await api('bom',{pid:parent,mid,qty});
+      }
+      const username='component-reader';
+      await api('users',{username,password});
+      const operator=async ()=>(await api('users')).find(u=>u.username===username);
+      const editor=await operator();
+      await api(`users/${editor.id}/perms`,{perms:{'menu:stock':false}},'PUT',editor.expected);
+      const limited=await login(username);
+      try {
+        await limited.evaluate(()=>nav('bizcenter'));
+        const f=frame(limited,'bizcenter');
+        await f.getByRole('tab',{name:'审批待办'}).waitFor();
+        assert.equal(await f.getByRole('tab',{name:'BOM树/齐套'}).count(),0);
+        await limited.evaluate(()=>nav('bom_query'));
+        const b=frame(limited,'bom_query');
+        await b.locator(`tr[data-pid="${root}"]`).click();
+        await b.locator('#bq_detail').getByText('左组件',{exact:true}).waitFor();
+        assert.equal(await b.locator('#bq_qitao').count(),0);
+      } finally {
+        await limited.close();
+        await api('users/'+editor.id,null,'DELETE',(await operator()).expected);
+      }
+      const page=await login('admin'), f=frame(page,'bizcenter'), pane=f.locator('#pane-bom');
+      const qty=pane.getByRole('textbox',{name:'计划数量'}), go=pane.getByRole('button',{name:'齐套分析'});
+      const rows=pane.locator('.el-table__row').filter({hasText:'RM-001'});
+      const route=n=>url+'/api/bom_tree/'+root+'?qty='+n+'&depth=32';
+      let release;
+      const pause=new Promise(resolve=>release=resolve);
+      try {
+        await page.evaluate(()=>nav('bizcenter'));
+        await f.getByRole('tab',{name:'BOM树/齐套'}).click();
+        await pane.getByText('选择产品',{exact:true}).click();
+        await f.getByText('FG-005 装配件',{exact:true}).click();
+        await go.click();
+        await rows.getByText('130',{exact:true}).waitFor();
+        assert.equal(await rows.count(),1);
+        assert.equal(await rows.getByText('30',{exact:true}).count(),1);
+        await shot(page,'bom-tree-summary');
+        await pane.getByText('展开明细',{exact:true}).click();
+        await rows.filter({hasText:'FG-005/CP-007'}).getByText('30',{exact:true}).waitFor();
+        assert.equal(await rows.count(),2);
+        assert.equal(await rows.filter({hasText:'FG-005/CP-006'}).getByText('0',{exact:true}).count(),1);
+        await shot(page,'bom-tree-paths');
+        await qty.fill('0');
+        await go.click();
+        await pane.locator('.el-alert').filter({hasText:'计划数量必须大于零'}).waitFor();
+        assert.equal(await rows.count(),0);
+        await page.route(route(2),async r=>{
+          const response=await r.fetch();
+          await pause;
+          await r.fulfill({response});
+        },{times:1});
+        await qty.fill('2');
+        await Promise.all([page.waitForRequest(route(2)),go.click()]);
+        await qty.fill('0.5');
+        await go.click();
+        await rows.getByText('65',{exact:true}).waitFor();
+        const late=page.waitForResponse(route(2));
+        release();
+        await (await late).finished();
+        await pane.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        assert.equal(await rows.getByText('65',{exact:true}).count(),1);
+        await page.route(route(0.5),r=>r.fulfill({status:403,json:{detail:'无权查看齐套结果'}}),{times:1});
+        await f.locator('.vp-toolbar').getByRole('button',{name:'刷新'}).click();
+        await pane.locator('.el-alert').filter({hasText:'无权查看齐套结果'}).waitFor();
+        assert.equal(errors.pop(),'/api/bom_tree/'+root+' 403');
+        assert.equal(await rows.count(),0);
+        assert.equal(await stock(),before);
+        for (const parent of ids) {
+          for (const row of await api('bom/'+parent)) await api('bom/'+row.id,null,'DELETE');
+          await api('products/'+parent,null,'DELETE');
+        }
+        console.log('Verified BOM query permissions, shared stock, branch shortage, fractional plan and late reads');
+      } finally { release(); await page.close(); }
+    }
     async function mrpReview() {
       const before=await stock(), product=(await api('products',{name:'套件',code:'FG-004',pym:'TJ',sort:'成品',unit:'套'})).id;
       const bom={pid:product,mid:pid,qty:2};
