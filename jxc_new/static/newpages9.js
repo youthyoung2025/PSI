@@ -4,7 +4,6 @@
 let PROD_SELECTED = null;
 let PROD_TREE_FILTER = '';
 let PROD_SORT_MODE = false;
-let PROD_ROWS_CACHE = [];
 let PROD_COLS_CFG = null;   // [{field,label,width,align,show}]
 
 const PROD_DEFAULT_COLS = [
@@ -29,7 +28,24 @@ function prodCols() {
   return PROD_COLS_CFG;
 }
 
-async function productsPage(bar, grid) {
+async function changeProduct(row, data) {
+  if (!row?.id || !row.expected) {
+    throw Object.assign(new Error('产品资料版本缺失，请刷新后核对'), {stale:true});
+  }
+  try {
+    const result = await api('/api/products/'+row.id, data===null ? 'DELETE' : 'PUT', data, row.expected);
+    if (result?.ok!==1) throw Object.assign(new Error(), {uncertain:true});
+  } catch (e) {
+    if (e.uncertain) e.message = '产品'+(data===null ? '删除' : '保存')+'结果未确认，请重新查询并核对';
+    throw e;
+  }
+}
+
+async function productsPage(bar, grid) { return classicProductsPage(bar, grid); }
+
+async function classicProductsPage(bar, grid) {
+  let request = 0, busy = false;
+  PROD_SELECTED = null;
   const cats = await api('/api/categories');
   const catOpts = cats.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   const cfgResp = await api('/api/tblcfg?page=products');
@@ -62,15 +78,20 @@ async function productsPage(bar, grid) {
   grid.parentElement.style.overflow = 'hidden';
   const g2 = $('pp_grid');
 
-  $('pp_add').onclick = function(){ prodDialog(0); };
+  $('pp_add').onclick = function(){ prodDialog(0, loadProd); };
   $('pp_edit').onclick = function() {
     if (!PROD_SELECTED) { alert('请先在表格中点击选择一行'); return; }
     prodDialog(PROD_SELECTED.id);
   };
-  $('pp_del').onclick = function() {
-    if (!PROD_SELECTED) { alert('请先在表格中点击选择一行'); return; }
-    if (!confirm('删除产品 ' + PROD_SELECTED.code + ' ' + PROD_SELECTED.name + ' ?')) return;
-    api('/api/products/' + PROD_SELECTED.id, 'DELETE').then(function(){ PROD_SELECTED = null; loadProd(); }).catch(function(e){ alert(e.message); });
+  $('pp_del').onclick = async function() {
+    if (busy) return;
+    const row = PROD_SELECTED;
+    if (!row) { alert('请先在表格中点击选择一行'); return; }
+    if (!confirm('删除产品 ' + row.code + ' ' + row.name + ' ?')) return;
+    busy = true;
+    try { await changeProduct(row, null); }
+    catch (e) { alert(e.message); }
+    finally { await loadProd(); busy = false; }
   };
   $('pp_imp').hidden = !navGuard('dataimport',true);
   $('pp_imp').onclick = function(){ nav('dataimport'); };
@@ -103,17 +124,27 @@ async function productsPage(bar, grid) {
   loadProd();
 
   async function loadProd() {
-    if (!$('pp_grid')) return;
+    if ($('pp_grid')!==g2) return;
+    const id = ++request;
     const kw = ($('pp_kw') ? $('pp_kw').value : '').trim().toLowerCase();
     const sort = $('pp_sort') ? $('pp_sort').value : '';
-    let rows = await api('/api/products');
+    let rows;
+    try {
+      rows = await api('/api/products?review=1');
+    } catch (e) {
+      if (id!==request || $('pp_grid')!==g2) return;
+      PROD_SELECTED = null;
+      g2.textContent = '加载失败：'+e.message;
+      return;
+    }
+    if (id!==request || $('pp_grid')!==g2) return;
     if (PROD_TREE_FILTER) rows = rows.filter(function(r){ return r.sort === PROD_TREE_FILTER; });
     if (sort) rows = rows.filter(function(r){ return r.sort === sort; });
     if (kw) rows = rows.filter(function(r) {
       return (r.code || '').toLowerCase().indexOf(kw) !== -1 || (r.name || '').toLowerCase().indexOf(kw) !== -1 ||
              (r.pym || '').toLowerCase().indexOf(kw) !== -1 || (r.barcode || '').indexOf(kw) !== -1;
     });
-    PROD_ROWS_CACHE = rows;
+    PROD_SELECTED = rows.find(row=>row.id===PROD_SELECTED?.id) || null;
     const cols = prodCols().filter(function(c2){ return c2.show; }).sort(function(a, b){ return a.order - b.order; });
     let h = '<table><tr><th style="width:50px">操作</th>' + cols.map(function(c2) {
       return '<th' + (c2.align === 'right' ? ' style="text-align:right"' : '') + '>' + esc(c2.label) + '</th>';
@@ -149,24 +180,23 @@ async function productsPage(bar, grid) {
       };
     });
     $('pp_grid').querySelectorAll('button[data-up]').forEach(function(b) {
-      b.onclick = function(){ moveProd(parseInt(b.dataset.up), -1); };
+      b.onclick = function(){ moveProd(rows, parseInt(b.dataset.up), -1); };
     });
     $('pp_grid').querySelectorAll('button[data-dn]').forEach(function(b) {
-      b.onclick = function(){ moveProd(parseInt(b.dataset.dn), +1); };
+      b.onclick = function(){ moveProd(rows, parseInt(b.dataset.dn), +1); };
     });
   }
 
-  async function moveProd(idx, dir) {
-    const a = PROD_ROWS_CACHE[idx], b = PROD_ROWS_CACHE[idx + dir];
-    if (!a || !b) return;
-    const sa = a.sortcode || '', sb = b.sortcode || '';
-    const na = Object.assign({}, b, { sortcode: sa });
-    const nb = Object.assign({}, a, { sortcode: sb });
+  async function moveProd(rows, idx, dir) {
+    const a = rows[idx], b = rows[idx + dir];
+    if (busy || !a || !b) return;
+    busy = true;
     try {
-      await api('/api/products/' + na.id, 'PUT', na);
-      await api('/api/products/' + nb.id, 'PUT', nb);
-      await loadProd();
-    } catch(e) { alert(e.message); }
+      const pair = [a,b].map(({id,expected})=>({id,expected}));
+      const result = await api('/api/products/swap','POST',pair);
+      if (result?.ok!==1) throw Object.assign(new Error(), {uncertain:true});
+    } catch(e) { alert(e.uncertain ? '排序结果未确认，请刷新后核对' : e.message); }
+    finally { await loadProd(); busy = false; }
   }
 }
 
@@ -235,7 +265,7 @@ async function tblSettingsDialog() {
 
 
 /* ---- 新增/修改产品 对话框 (易特式两列) ---- */
-function prodDialog(pid) {
+function prodDialog(pid, refresh) {
   const isNew = !pid;
   const pid0 = pid || 0;
   // 加载字典 datalist
@@ -250,7 +280,9 @@ function prodDialog(pid) {
   });
   const loadAndShow = async function(r, img) {
     const cats = await api('/api/categories');
-    const suppliers = await api('/api/suppliers');
+    const suppliers = await api('/api/suppliers?for_bill=1');
+    if (r.supplier && !suppliers.some(s=>s.name===r.supplier)) suppliers.push({name:r.supplier});
+    if (r.sort && !cats.some(c=>c.name===r.sort)) cats.push({name:r.sort});
     const opening = isNew && navGuard('stock',true);
     const whs = opening ? (WAREHOUSES.length ? WAREHOUSES : await loadWarehouses()).filter(w=>!w.stop) : [];
     const catOpts = cats.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.sort === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
@@ -299,7 +331,7 @@ function prodDialog(pid) {
       '<button class="btn" style="flex:1;padding:5px" id="pf_img_up">上传</button>' +
       '<button class="btn red" style="flex:1;padding:5px" id="pf_img_del">删除</button></div>' +
       '<input type="file" id="pf_img_file" accept="image/*" style="display:none"></div></div>';
-    h += '<div class="dlgbtns" style="justify-content:center;gap:10px">' +
+    h += '<div id="pf_notice" role="alert"></div><div class="dlgbtns" style="justify-content:center;gap:10px">' +
       (isNew ? '<button class="btn green" id="pf_save_new">保存新增(S)</button>' : '') +
       '<button class="btn green" id="pf_save_close">保存关闭(O)</button>' +
       '<button class="btn gray" onclick="dlgClose()">关闭(E)</button></div>';
@@ -353,7 +385,12 @@ function prodDialog(pid) {
       if (!d.name) { alert('产品名称必填'); return false; }
       return true;
     }
+    const notice = $('pf_notice'), buttons = Array.from($('dlg').querySelectorAll('.dlgbtns button'));
+    let saving = false;
     async function save(keepOpen) {
+      if (saving || notice.textContent) return;
+      saving = true;
+      buttons.forEach(b=>b.disabled=true);
       try {
         const d = collect();
         if (!validate(d)) return;
@@ -367,7 +404,7 @@ function prodDialog(pid) {
           const r = await api('/api/products', 'POST', d);
           newId = r.id;
         } else {
-          await api('/api/products/' + pid0, 'PUT', d);
+          await changeProduct(r, d);
         }
         if (window._prodTempImg) {
           await api('/api/product_img/' + newId, 'POST', { img: window._prodTempImg });
@@ -379,13 +416,19 @@ function prodDialog(pid) {
           ['pf_price_in','pf_price_maxin','pf_price_sale','pf_price_sale2','pf_price_sale3','pf_price_sale4','pf_price_min','pf_lowqty','pf_maxqty','pf_init_qty','pf_init_price'].forEach(function(id2) { if ($(id2)) $(id2).value = '0'; });
           ['pf_memo','pf_memo2','pf_memo3','pf_memo4','pf_memo5','pf_memo6'].forEach(function(id2) { if ($(id2)) $(id2).value = ''; });
           $('pf_code').focus();
-          loadProd();
+          if (refresh) await refresh();
           status('已保存 ' + d.code);
         } else {
           dlgClose();
           nav('products');
         }
-      } catch(e) { alert(e.message); }
+      } catch(e) {
+        if (!isNew && (e.stale || e.uncertain)) notice.textContent = e.message;
+        else alert(e.message);
+      } finally {
+        saving = false;
+        buttons.forEach(b=>b.disabled=!!notice.textContent && b.id==='pf_save_close');
+      }
     }
     if ($('pf_save_new')) $('pf_save_new').onclick = function(){ save(true); };
     $('pf_save_close').onclick = function(){ save(false); };
@@ -393,12 +436,13 @@ function prodDialog(pid) {
 
   window._prodTempImg = '';
   if (pid) {
-    Promise.all([api('/api/products').then(function(rows) { return rows.find(function(x){ return x.id === pid; }) || {}; }),
-                 api('/api/product_img/' + pid).then(function(r){ return r.img; })]).then(function(res) {
-      loadAndShow(res[0], res[1]);
-    });
+    Promise.all([api('/api/products?review=1'),api('/api/product_img/' + pid)]).then(([rows, image])=>{
+      const row = rows.find(x=>x.id===pid);
+      if (!row?.expected) throw new Error('产品资料已变化，请刷新后核对');
+      return loadAndShow(row, image.img);
+    }).catch(e=>alert(e.message));
   } else {
-    loadAndShow({}, '');
+    loadAndShow({}, '').catch(e=>alert(e.message));
   }
 }
 

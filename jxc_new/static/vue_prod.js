@@ -9,8 +9,8 @@ const __VUE_PROD_TPL = `
     <h2>产品资料</h2><span class="list-count">共 {{total}} 个产品</span>
     <div class="list-tools">
     <el-button type="primary" :icon="icons.Plus" @click="openEdit()">新增</el-button>
-    <el-button :disabled="!current" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
-    <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
+    <el-button :disabled="!current || loading || deleting" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
+    <el-button type="danger" plain :disabled="!current || loading || deleting" :icon="icons.Delete" @click="delRow">删除</el-button>
     <el-button v-if="canImport" :icon="icons.Upload" :disabled="importing" @click="$refs.file.click()">导入</el-button>
     <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
@@ -63,7 +63,8 @@ const __VUE_PROD_TPL = `
 
   <el-dialog v-model="dlg" :title="form.id ? '修改产品' : '新增产品'" width="930px" class="product-dialog" destroy-on-close
              :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving">
-    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" class="vp-form" scroll-to-error :disabled="saving">
+    <el-alert v-if="notice" type="warning" :title="notice" :closable="false" show-icon/>
+    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" class="vp-form" scroll-to-error :disabled="saving || !!notice">
       <h3>基本信息</h3>
       <el-row :gutter="14">
         <el-col :span="8"><el-form-item label="产品编号" prop="code"><el-input v-model="form.code" placeholder="必填"/></el-form-item></el-col>
@@ -108,7 +109,7 @@ const __VUE_PROD_TPL = `
     <template #footer>
       <el-button :disabled="saving" @click="dlg=false">取消</el-button>
       <el-button v-if="!form.id" type="success" plain :disabled="saving" @click="save(true)">保存并继续新增</el-button>
-      <el-button type="primary" :disabled="saving" @click="save(false)">保存</el-button>
+      <el-button type="primary" :disabled="saving || !!notice" @click="save(false)">保存</el-button>
     </template>
   </el-dialog>
 </div>`;
@@ -126,7 +127,7 @@ function mountProductsVue(bar, grid) {
         canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false, importing:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
-        form: {},
+        form: {}, notice:'', deleting:false,
         rules: { code: [{ required: true, message: '产品编号必填', trigger: 'blur' }], name: [{ required: true, message: '产品名称必填', trigger: 'blur' }], pym: [{ required: true, message: '拼音码必填', trigger: 'blur' }], unit: [{ required: true, message: '计量单位必填', trigger: 'change' }], sort: [{ required: true, message: '产品类别必填', trigger: 'change' }] }
       };
     },
@@ -160,6 +161,7 @@ function mountProductsVue(bar, grid) {
         if (page) {
           params.set('page',page);
           params.set('page_size',this.pageSize);
+          params.set('review','1');
         }
         return '/api/products?' + params;
       },
@@ -174,7 +176,13 @@ function mountProductsVue(bar, grid) {
           this.total = data.total;
           this.page = data.page;
           this.rows = Vue.markRaw(data.rows);
-        } catch (e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
+        } catch (e) {
+          if (id !== request) return;
+          this.current = null;
+          this.rows = [];
+          this.total = 0;
+          ElementPlus.ElMessage.error('加载失败: ' + e.message);
+        }
         finally { if (id === request) this.loading = false; }
       },
       onKw() {
@@ -189,6 +197,7 @@ function mountProductsVue(bar, grid) {
           stop: 0, init_wid: this.whs[0]?.id, init_qty: 0, init_price: 0 };
       },
       async openEdit(r) {
+        if (this.dlg || this.saving || this.deleting || (r && this.loading)) return;
         // 列表和查询不依赖编辑器用的供应商、仓库和四类字典。
         if (!editorData) {
           const keys = ['unit','spec','color','brand'];
@@ -204,12 +213,14 @@ function mountProductsVue(bar, grid) {
         }
         try { await editorData; }
         catch (e) { editorData = null; ElementPlus.ElMessage.error('载入仓库失败，请重试'); return; }
+        if (this.dlg || this.deleting || (r && !this.rows.some(row=>row.id===r.id && row.expected===r.expected))) return;
+        this.notice = '';
         this.form = r ? Object.assign(this.emptyForm(), r) : this.emptyForm();
         this.dlg = true;
         this.$nextTick(() => this.$refs.fref && this.$refs.fref.clearValidate());
       },
       async save(keep) {
-        if (this.saving) return;
+        if (this.saving || this.notice) return;
         this.saving = true;
         try {
           if (!await this.$refs.fref.validate().catch(()=>false)) return;
@@ -221,22 +232,41 @@ function mountProductsVue(bar, grid) {
           } else if (+body.init_qty && !body.init_wid) {
             throw new Error('请选择可用的期初仓库');
           }
-          if (body.id) { await api('/api/products/' + body.id, 'PUT', body); }
+          if (body.id) {
+            delete body.expected;
+            await changeProduct(this.form, body);
+          }
           else { await api('/api/products', 'POST', body); }
           ElementPlus.ElMessage.success('保存成功');
           if (keep) { this.form = this.emptyForm(); }
           else { this.dlg = false; }
           await this.load();
-        } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
+        } catch (e) {
+          if (this.form.id && (e.stale || e.uncertain)) {
+            this.notice = e.message;
+            await this.load();
+          } else ElementPlus.ElMessage.error('保存失败: ' + e.message);
+        }
         finally { this.saving = false; }
       },
       async delRow() {
-        if (!this.current) return;
+        if (!this.current || this.loading || this.deleting) return;
+        const row = this.current;
+        this.deleting = true;
         try {
-          await ElementPlus.ElMessageBox.confirm('确定删除产品 ' + this.current.code + ' ?', '提示', { type: 'warning' });
-          await api('/api/products/' + this.current.id, 'DELETE');
-          this.current = null; ElementPlus.ElMessage.success('已删除'); this.load();
-        } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
+          await ElementPlus.ElMessageBox.confirm('确定删除产品 ' + row.code + ' ' + row.name + '？', '提示', {type:'warning'});
+          if (this.current?.id !== row.id || this.current.expected !== row.expected) {
+            ElementPlus.ElMessage.warning('选中产品已变化，未删除');
+            return;
+          }
+          await changeProduct(row, null);
+          ElementPlus.ElMessage.success('已删除');
+          await this.load();
+        } catch (e) {
+          if (e === 'cancel' || e === 'close') return;
+          ElementPlus.ElMessage.error(e.message || e);
+          if (e.stale || e.uncertain) await this.load();
+        } finally { this.deleting = false; }
       },
       async exportCsv() {
         // 用相同查询条件导出全部匹配结果，避免只导出当前页。

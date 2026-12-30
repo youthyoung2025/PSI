@@ -350,6 +350,8 @@ async def _token_mw(request, call_next):
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
+        if path == '/api/products' and 'review' in request.query_params:
+            with_epoch = True
         if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
                 'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
@@ -608,6 +610,9 @@ def _check_unique(cur, table, col, val, exclude_id=None):
     return r is not None
 
 # ---------- 商品 ----------
+StockId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
+
+
 class ProductReq(BaseModel):
     code: str; name: str; pym: str = ''; barcode: str = ''; cas: str = ''; sort: str = ''; spec: str = ''
     color: str = ''; brand: str = ''; unit: str = ''; position: str = ''
@@ -642,6 +647,8 @@ def _rows_api(path):
 
             # Direct calls keep their original return types. Desktop pagination,
             # stock lists and summary reports may share committed snapshots.
+            if path == '/api/products' and kwargs.get('review'):
+                return fn(*args, **kwargs)  # 编辑确认值绑定操作员和账套，不能共用分页缓存。
             if path in ('/api/products', '/api/sale') and not (kwargs.get('for_bill') or kwargs.get('page')):
                 return fn(*args, **kwargs)
             # Only administrators always see the full sales number list.
@@ -668,12 +675,31 @@ def _rows_api(path):
     return register
 
 
+def _product_stamp(user, row):
+    fields = ['products', user['job_epoch'], user['id'], dict(row)]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _product_order(c):
+    if not c._is_pg:
+        return _PRODUCT_ORDER
+    # 旧编码可能以字母开头，PostgreSQL 只转换前导数字。
+    return ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, "
+            "COALESCE(CAST(substring(left(trim(sortcode),32) FROM '^[+-]{0,1}[0-9]+') AS NUMERIC),0),id")
+
+
 @_rows_api('/api/products')
 def products_list(kw: str = '', token: str = '', for_bill: bool = False, category: str = '',
-                  page: int = 0, page_size: int = 50, order_by: str = '', descending: bool = False):
+                  page: int = 0, page_size: int = 50, order_by: str = '', descending: bool = False,
+                  review: bool = False):
     """旧接口默认返回完整列表。开单只读选品字段，产品资料页按需查询。"""
     if page < 0 or (page and not 1 <= page_size <= 500) or order_by not in ('', 'name', 'code'):
         raise HTTPException(400, '无效的分页或排序参数')
+    if review:
+        if for_bill:
+            raise HTTPException(400, '开单选品不能用于修改产品资料')
+        user = auth(token)
+        _require_product_write(user)
     columns = 'id,code,name,pym,barcode,spec,unit,price_in,price_sale' if for_bill else '*'
     base, args = ' FROM products WHERE 1=1', []
     if for_bill:
@@ -684,12 +710,8 @@ def products_list(kw: str = '', token: str = '', for_bill: bool = False, categor
     if category:
         base += ' AND sort=?'
         args.append(category)
-    order = (order_by + (' DESC' if descending else ' ASC') + ',id') if order_by else _PRODUCT_ORDER
     with closing(db()) as c:
-        if c._is_pg and not order_by:
-            # SQLite 允许编码以字母开头，PostgreSQL 只转换前导数字，防止旧编码导致整页失败。
-            order = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, "
-                     "COALESCE(CAST(substring(left(trim(sortcode),32) FROM '^[+-]{0,1}[0-9]+') AS NUMERIC),0),id")
+        order = (order_by + (' DESC' if descending else ' ASC') + ',id') if order_by else _product_order(c)
         sql = 'SELECT ' + columns + base + ' ORDER BY ' + order
         if page:
             # 总数与明细在同一快照中读取。删除最后一条后自动回退至有效页。
@@ -699,6 +721,9 @@ def products_list(kw: str = '', token: str = '', for_bill: bool = False, categor
             sql += ' LIMIT ? OFFSET ?'
             args += [page_size, (page - 1) * page_size]
         rows = [dict(r) for r in c.execute(sql, args)]
+    if review:
+        for row in rows:
+            row['expected'] = _product_stamp(user, row)
     if page:
         return JSONResponse({'rows': rows, 'total': count, 'page': page})
     return JSONResponse(rows) if for_bill else rows
@@ -752,8 +777,14 @@ def products_add(req: ProductReq, token: str = ''):
         c.commit()
     return {'id': pid}
 
+def _review_product(c, user, pid, request):
+    row = catalog.lock_product(c, pid)
+    _check_web_review(request, _product_stamp(user, row), '产品资料')
+    return row
+
+
 @app.put('/api/products/{pid}')
-def products_upd(pid: int, req: ProductReq, token: str = ''):
+def products_upd(pid: int, req: ProductReq, token: str = '', request: Request = None):
     user = auth(token)
     _require_product_write(user)
     if req.init_qty or req.init_price:
@@ -762,9 +793,7 @@ def products_upd(pid: int, req: ProductReq, token: str = ''):
         if not str(_v or '').strip(): raise HTTPException(400, _label + '必填')
     with DB_LOCK, closing(db()) as c:
         user = _product_writer(c, user)
-        old = _locked_row(c, 'SELECT supplier FROM products WHERE id=?', (pid,))
-        if not old:
-            raise HTTPException(404, '商品不存在，请刷新产品资料')
+        old = _review_product(c, user, pid, request)
         if _check_unique(c, 'products', 'code', req.code, pid):
             raise HTTPException(400, f'商品编码 {req.code} 已存在')
         # 不同版本的编辑器显示的字段不同，未提交不能等同于主动清零或启用。
@@ -779,13 +808,46 @@ def products_upd(pid: int, req: ProductReq, token: str = ''):
     return {'ok': 1}
 
 @app.delete('/api/products/{pid}')
-def products_del(pid: int, token: str = ''):
+def products_del(pid: int, token: str = '', request: Request = None):
     user = auth(token)
     with DB_LOCK, closing(db()) as c:
-        _product_writer(c, user)
-        catalog.delete_product(c, pid)
+        user = _product_writer(c, user)
+        row = _review_product(c, user, pid, request)
+        catalog.delete_locked_product(c, row)
         c.commit()
     return {'ok': 1}
+
+
+class ProductSortRef(BaseModel):
+    id: StockId
+    expected: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+@app.post('/api/products/swap')
+def products_swap(req: tuple[ProductSortRef, ProductSortRef], token: str = ''):
+    user = auth(token)
+    if req[0].id == req[1].id:
+        raise HTTPException(400, '请选择两件不同的商品')
+    with DB_LOCK, closing(db()) as c:
+        user = _product_writer(c, user)
+        rows = []
+        for ref in sorted(req, key=lambda item: item.id):
+            row = catalog.lock_product(c, ref.id)
+            if ref.expected != _product_stamp(user, row):
+                raise HTTPException(409, '产品资料、操作员或账套已变化，未交换排序，请刷新后核对')
+            rows.append(row)
+        a, b = rows
+        ids = (a['id'], b['id'])
+        # 空码或不同写法的同一序号仍按 id 排序，不能误报移动成功。
+        sql = 'SELECT id FROM products WHERE id IN (?,?) ORDER BY ' + _product_order(c)
+        first = c.execute(sql, ids).fetchone()[0]
+        c.execute('UPDATE products SET sortcode=CASE WHEN id=? THEN ? ELSE ? END WHERE id IN (?,?)',
+                  (a['id'], b['sortcode'], a['sortcode'], *ids))
+        if c.execute(sql, ids).fetchone()[0] == first:
+            raise HTTPException(400, '两个排序码顺序相同，请先设置不同的排序码')
+        c.commit()
+    return {'ok': 1}
+
 
 # ---------- 仓库 ----------
 class WHReq(BaseModel):
@@ -939,7 +1001,6 @@ def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = Fal
 
 # ---------- 销售出库 ----------
 _TRADE_REQUEST_ID = r'^[A-Za-z0-9._:-]{1,128}$'
-StockId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
 StockDay = Annotated[str, AfterValidator(order_flow.validate_date)]
 
 class TradeRequest(BaseModel):

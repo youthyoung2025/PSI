@@ -227,6 +227,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--product-review')) {
+      await productReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--product-opening')) {
       await productOpening();
       assert.deepEqual(errors,[]);
@@ -591,6 +596,107 @@ async function main() {
         assert.deepEqual(await read(),{...before,name:'旧版套管'});
         assert.deepEqual(await api('products?for_bill=1&kw='+code),[]);
         console.log('Verified both product editors preserve hidden prices, stock limits and stopped status');
+      } finally { await page.close(); }
+    }
+    async function productReview() {
+      const original={code:'RACE-048',name:'原套管',pym:'YTG',sort:'耗材',unit:'件',price_sale:9.75,sortcode:'1'};
+      const id=(await api('products',original)).id;
+      const other=(await api('products',{...original,code:'OTHER-048',name:'另一件商品',sortcode:'2'})).id;
+      const path='products/'+id, target=url+'/api/'+path;
+      const read=async()=>(await api('products?kw=RACE-048'))[0];
+      const page=await login('maker'), f=frame(page,'products'), dialog=f.locator('.product-dialog');
+      const row=code=>f.locator('.vp-row').filter({hasText:code}).first();
+      const name=dialog.locator('.el-form-item').filter({hasText:'产品名称'}).locator('input');
+      const save=dialog.getByRole('button',{name:'保存',exact:true});
+      const close=async()=>{
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+        await dialog.waitFor({state:'hidden'});
+        await f.locator('.vp-table .el-loading-mask').waitFor({state:'hidden'});
+      };
+      const writes=[];
+      page.on('request',r=>{
+        if (r.url()===target || r.url()===url+'/api/products/'+other) {
+          writes.push({method:r.method(),expected:r.headers()['x-jxc-expected'],url:r.url()});
+        }
+      });
+      try {
+        await row(original.code).dblclick();
+        await name.fill('旧表单草稿');
+        await api(path,{...original,name:'已停用套管',price_sale:12.5,stop:1},'PUT');
+        const current=await read();
+        await save.click();
+        await dialog.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+path+' 409');
+        assert.ok(await save.isDisabled());
+        assert.equal(await name.inputValue(),'旧表单草稿');
+        assert.deepEqual(await read(),current);
+        assert.deepEqual(await api('products?kw=RACE-048&for_bill=1'),[]);
+        await shot(page,'product-conflict');
+        await close();
+        await row('已停用套管').dblclick();
+        await name.fill('新名称');
+        await page.route(target,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await save.click();
+        await dialog.locator('.el-alert').filter({hasText:'保存结果未确认'}).waitFor();
+        assert.ok(await save.isDisabled());
+        await save.evaluate(b=>b.click());
+        assert.equal(writes.length,2);
+        assert.notEqual(writes[0].expected,writes[1].expected);
+        assert.deepEqual(await read(),{...current,name:'新名称'});
+        await shot(page,'product-lost-reply');
+        await close();
+
+        const ask=async()=>{
+          await row(original.code).click();
+          await f.getByRole('button',{name:'删除',exact:true}).click();
+          await f.locator('.el-message-box').filter({hasText:original.code}).waitFor();
+        };
+        const accept=f.locator('.el-message-box .el-button--primary');
+        await ask();
+        await row('OTHER-048').evaluate(tr=>tr.click());
+        await f.locator('.vp-sum').filter({hasText:'OTHER-048'}).waitFor();
+        await accept.click();
+        await f.locator('.el-message').filter({hasText:'未删除'}).waitFor();
+        assert.equal(writes.length,2);
+        await ask();
+        await api(path,{...current,name:'删除前改名'},'PUT');
+        const [rejected]=await Promise.all([page.waitForResponse(target),accept.click()]);
+        assert.equal(rejected.status(),409);
+        assert.equal(errors.pop(),'/api/'+path+' 409');
+        await row('删除前改名').waitFor();
+        assert.equal((await read()).name,'删除前改名');
+        assert.equal((await api('products?kw=OTHER-048'))[0].id,other);
+        await f.locator('body').evaluate((_,id)=>prodDialog(id),id);
+        await f.locator('#pf_name').fill('备用草稿');
+        await api(path,{...current,name:'最后改名',safeqty:17},'PUT');
+        await f.locator('#pf_save_close').click();
+        await f.locator('#pf_notice').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+path+' 409');
+        assert.equal(await f.locator('#pf_name').inputValue(),'备用草稿');
+        assert.ok(await f.locator('#pf_save_close').isDisabled());
+        assert.deepEqual(await read(),{...current,name:'最后改名',safeqty:17});
+        await shot(page,'product-legacy-conflict');
+        await f.locator('body').evaluate(()=>{
+          dlgClose();
+          PROD_SORT_MODE=true;
+          return classicProductsPage($('bar'),$('grid'));
+        });
+        const swap=url+'/api/products/swap';
+        const [response]=await Promise.all([page.waitForResponse(swap),
+          f.locator(`#pp_grid tr[data-pid="${id}"] [data-dn]`).click()]);
+        assert.equal(response.status(),200);
+        assert.deepEqual(response.request().postDataJSON().map(x=>Object.keys(x).sort()),[['expected','id'],['expected','id']]);
+        assert.equal((await read()).sortcode,'2');
+        assert.equal((await api('products?kw=OTHER-048'))[0].sortcode,'1');
+        assert.deepEqual(writes.map(r=>r.method),['PUT','PUT','DELETE','PUT']);
+        for (const r of writes) {
+          assert.equal(r.url,target);
+          assert.match(r.expected,/^[0-9a-f]{64}$/);
+        }
+        console.log('Verified product edit conflicts, lost reply, changed selection, stale delete, classic form and paired sort');
       } finally { await page.close(); }
     }
     async function productOpening() {

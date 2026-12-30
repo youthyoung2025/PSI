@@ -251,19 +251,30 @@ def test_outgoing_quantities_and_issue_edit(trade):
 
 def test_issue_edit_then_audit(trade):
     client, server = trade
+    with closing(server.db()) as c:
+        c.execute("UPDATE products SET price_in=6.25 WHERE id=1")
+        c.execute("UPDATE stock SET cost=4,cost_amount=40 WHERE pid=1 AND wid=1")
+        c.commit()
     data = dict(wid=1,mdate=DAY,dept="3",receiver="A",items=[line(3)],memo="head")
     num = post(client, "production/out_batch", **data)["num"]
     path = "production/" + num
+    assert client.get("/api/" + path).json()["items"][0]["price"] == 6.25
+    with closing(server.db()) as c:
+        c.execute("UPDATE products SET price_in=8 WHERE id=1")
+        c.commit()
     res = client.put("/api/" + path, headers=production_headers(client, "/api/" + path),
                      json={**data, "items": [line(2, 9, memo="line")]})
     assert res.is_success, res.text
     edited = client.get("/api/" + path).json()
     assert edited["head"]["audit"] == "待审核"
     item, = edited["items"]
-    assert (item["qty"], item["price"], item["memo"]) == (2, 9, "line")
+    assert (item["qty"], item["price"], item["memo"]) == (2, 6.25, "line")
     assert scalar(server, "SELECT qty FROM stock") == 10
+    assert scalar(server, "SELECT cost_amount FROM stock") == 40
     production_review(client, num).raise_for_status()
     assert scalar(server, "SELECT qty FROM stock") == 8
+    assert scalar(server, "SELECT cost_amount FROM stock") == 32
+    assert scalar(server, "SELECT price FROM stock_moves WHERE billnum=?", num) == 4
 
 
 def test_period_close_race_and_income(trade):

@@ -83,11 +83,17 @@ def _check_unused(c, column, key, label, tables, extra):
         raise HTTPException(400, f'该{label}已有单据、流水或资料引用，请改为停用')
 
 
-def delete_product(c, pid):
+def lock_product(c, pid):
     _write_transaction(c)
-    sql = 'SELECT id FROM products WHERE id=?'
-    if not c.execute(sql + (' FOR UPDATE' if c._is_pg else ''), (pid,)).fetchone():
-        raise HTTPException(404, '商品不存在')
+    sql = 'SELECT * FROM products WHERE id=?'
+    row = c.execute(sql + (' FOR UPDATE' if c._is_pg else ''), (pid,)).fetchone()
+    if not row:
+        raise HTTPException(404, '商品不存在，请刷新产品资料')
+    return row
+
+
+def delete_locked_product(c, row):
+    pid = row['id']
     _check_unused(c, 'pid', pid, '商品', _PRODUCT_REFS, [('boms', 'mid')])
     c.execute('DELETE FROM stock WHERE pid=?', (pid,))
     c.execute('DELETE FROM product_images WHERE pid=?', (pid,))

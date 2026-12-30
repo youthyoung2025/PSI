@@ -11,6 +11,155 @@ from test_stock_access import _before_write
 DAY = date.today().isoformat()
 PRODUCT = dict(code="OPEN", name="New", pym="N", unit="pc", sort="Parts")
 OPENING = dict(PRODUCT, init_wid=1, init_qty=3, init_price=5)
+PRODUCT_WEB = {"X-JXC-Client": "desktop-web"}
+
+
+def _product_list(client, headers=None):
+    response = client.get("/api/products?review=1&kw=OPEN&page=1", headers=headers)
+    response.raise_for_status()
+    return response.json()["rows"]
+
+
+def _product_headers(row, headers=None):
+    return {**PRODUCT_WEB, **(headers or {}), "X-JXC-Expected": row["expected"]}
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+def test_product_stale_browser_never_reopens_or_removes_changed_goods(app, action):
+    client, server = app
+    _, other, _ = account(client, server, "changer")
+    pid = client.post("/api/products", json=dict(PRODUCT, price_sale=9.75)).json()["id"]
+    url = f"/api/products/{pid}"
+    old, = _product_list(client)
+    fresh, = _product_list(client, other)
+    client.put(url, json=dict(PRODUCT, name="Changed", price_sale=12.5, stop=1),
+               headers=_product_headers(fresh, other)).raise_for_status()
+    current, = client.get("/api/products?kw=OPEN").json()
+    assert (current["name"], current["price_sale"], current["stop"]) == ("Changed", 12.5, 1)
+
+    def submit(headers):
+        if action == "update":
+            return client.put(url, json=dict(old, name="Renamed"), headers=headers)
+        return client.delete(url, headers=headers)
+
+    for headers in [PRODUCT_WEB, {"X-JXC-Client": "mobile-web"}, _product_headers(old),
+                    {"X-JXC-Expected": old["expected"]}, {"X-JXC-Expected": ""}]:
+        response = submit(headers)
+        assert response.status_code == 409 and "产品资料" in response.text
+    assert client.get("/api/products?kw=OPEN").json() == [current]
+    assert client.get("/api/products?kw=OPEN&for_bill=1").json() == []
+    latest, = _product_list(client)
+    headers = _product_headers(latest)
+    if action == "update":
+        client.put(url, json=dict(PRODUCT, name="Renamed"), headers=headers).raise_for_status()
+        assert client.get("/api/products?kw=OPEN").json() == [dict(current, name="Renamed")]
+        assert submit(headers).status_code == 409
+    else:
+        submit(headers).raise_for_status()
+        assert submit(headers).status_code == 404
+        assert client.get("/api/products?kw=OPEN").json() == []
+
+
+def test_product_review_cache_operator_epoch_and_hidden_fields(app, monkeypatch):
+    client, server = app
+    monkeypatch.setenv("JXC_SQLITE_REUSE", "1")
+    monkeypatch.setenv("JXC_SNAPSHOT_REUSE", "1")
+    _, other, _ = account(client, server, "changer")
+    _, limited, _ = account(client, server, "buyer", {"menu:products": False})
+    pid = client.post("/api/products", json=PRODUCT).json()["id"]
+    path = f"/api/products/{pid}"
+    for query in ["", "&page=1", "&for_bill=1", "&for_bill=1&page=1"]:
+        result = client.get("/api/products?kw=OPEN" + query, headers=limited).json()
+        row, = result["rows"] if "page" in query else result
+        assert "expected" not in row
+    assert client.get("/api/products?review=1&for_bill=1").status_code == 400
+    first, = _product_list(client)
+    second, = _product_list(client, other)
+    assert first["expected"] != second["expected"]
+    assert client.get("/api/products?review=1&kw=OPEN").json() == [first]
+    assert client.get("/api/products?review=1&kw=OPEN&page=1", headers=limited).status_code == 403
+    assert client.put(path, json=PRODUCT, headers=_product_headers(first, other)).status_code == 409
+    another = client.post("/api/products", json=dict(PRODUCT, code="OTHER")).json()["id"]
+    assert client.delete(f"/api/products/{another}", headers=_product_headers(first)).status_code == 409
+    assert client.delete(path, headers=list(_product_headers(first).items()) +
+                         [("X-JXC-Expected", first["expected"])]).status_code == 409
+    client.put(path, json=dict(PRODUCT, safeqty=7), headers=_product_headers(first)).raise_for_status()
+    assert client.delete(path, headers=_product_headers(first)).status_code == 409
+    current, = _product_list(client)
+    with closing(server.db()) as c:
+        c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        c.commit()
+    assert client.delete(path, headers=_product_headers(current)).status_code == 409
+    assert _product_list(client)[0]["safeqty"] == 7
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+def test_product_competing_full_forms(app, action):
+    client, server = app
+    _, other, _ = account(client, server, "changer")
+    pid = client.post("/api/products", json=PRODUCT).json()["id"]
+    users = [{}, other]
+    views = [_product_list(client, h)[0] for h in users]
+    start = Barrier(2)
+
+    def save(i):
+        path = f"/api/products/{pid}"
+        headers = _product_headers(views[i], users[i])
+        start.wait(timeout=15)
+        if i and action == "delete":
+            return client.delete(path, headers=headers).status_code
+        return client.put(path, json=dict(views[i], price_sale=9+i, stop=i), headers=headers).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(save, [0, 1]))
+    winner = results.index(200)
+    deleted = action == "delete" and winner == 1
+    assert results[1-winner] == (404 if deleted else 409)
+    assert [(r["price_sale"], r["stop"]) for r in _product_list(client)] == ([] if deleted else [(9+winner, winner)])
+
+
+@pytest.mark.parametrize("stale", [0, 1])
+def test_product_swap_checks_both_rows_and_only_moves_sort_codes(app, stale):
+    client, server = app
+    _, limited, _ = account(client, server, "buyer", {"menu:products": False})
+    for i in [0, 1]:
+        client.post("/api/products", json=dict(PRODUCT, code="OPEN"+str(i), sortcode=str(i+1),
+                                               price_sale=i+8, stop=i)).raise_for_status()
+    url = "/api/products/swap"
+
+    def refs(rows):
+        return [dict(id=r["id"], expected=r["expected"]) for r in rows]
+
+    rows = _product_list(client)
+    pair = refs(rows)
+    assert client.post(url, json=pair, headers=limited).status_code == 403
+    assert client.post(url, json=[pair[0]]*2).status_code == 400
+    for bad in [pair[:1], pair + pair[:1], [dict(pair[0], id=True), pair[1]], [pair[0], {"id": rows[1]["id"]}]]:
+        assert client.post(url, json=bad).status_code == 422
+    row = rows[stale]
+    client.put("/api/products/"+str(row["id"]), json=dict(row, memo="new"),
+               headers=_product_headers(row)).raise_for_status()
+    updated = _product_list(client)
+    assert client.post(url, json=pair).status_code == 409
+    assert _product_list(client) == updated
+    pair = refs(updated)
+    client.post(url, json=pair[::-1], headers=PRODUCT_WEB).raise_for_status()
+    assert client.post(url, json=pair).status_code == 409
+    after = client.get("/api/products?kw=OPEN").json()
+    for i, item in enumerate(after):
+        before = dict(updated[1-i])
+        before.pop("expected")
+        assert item == dict(before, sortcode=str(i+1))
+
+
+def test_product_swap_equal_sort_order_rolls_back(app):
+    client, _ = app
+    for i, code in enumerate(["01", "1"]):
+        client.post("/api/products", json=dict(PRODUCT, code="OPEN"+str(i), sortcode=code)).raise_for_status()
+    before = _product_list(client)
+    body = [dict(id=r["id"], expected=r["expected"]) for r in before]
+    assert client.post("/api/products/swap", json=body).status_code == 400
+    assert _product_list(client) == before
 
 
 @pytest.mark.parametrize("form", ["required", "legacy", "full"])
