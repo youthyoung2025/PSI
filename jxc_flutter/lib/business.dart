@@ -10,7 +10,7 @@ String productionNumber(String keyword) {
   return RegExp(r'^SC[QLR][0-9]{11,}$').hasMatch(number) ? number : '';
 }
 
-String? productionVersion(Data head) {
+String? inventoryVersion(Data head) {
   final value = head['expected'];
   return value is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(value)
       ? value
@@ -72,6 +72,13 @@ class Doc {
   bool get priced => lines && type != 'transfer' && type != 'check';
   bool get funds =>
       const {'bank', 'prepaid', 'invoice', 'expense'}.contains(type);
+  bool get reviewedMisc => key == 'misc_in' || key == 'misc_out';
+  bool get versionedInventory => type == 'production' || reviewedMisc;
+  String get miscLabel => switch (key) {
+    'misc_in' => '来源单位',
+    'misc_out' => '发往单位',
+    _ => '业务原因',
+  };
   bool get review =>
       const {
         'bill',
@@ -81,8 +88,7 @@ class Doc {
         'prepaid',
         'expense',
       }.contains(type) ||
-      key == 'misc_in' ||
-      key == 'misc_out';
+      reviewedMisc;
   bool get readOnly => const {'summary', 'stock', 'moves'}.contains(type);
   bool get hasDate => type != 'master' && type != 'stock';
   String get partyLabel => party == 'customer' ? '客户' : '供应商';

@@ -386,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.10'), findsOneWidget);
+    expect(find.text('0.3.11'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -1236,6 +1236,104 @@ void main() {
       );
     }
   });
+  for (final key in ['misc_in', 'misc_out']) {
+    final d = docs[key]!;
+    final head = <String, dynamic>{
+      'num': key == 'misc_in' ? 'QTR001' : 'QTC001',
+      'btype': d.label,
+      'partner': '装配车间',
+      'reason': '装配车间',
+      'audit': '待审核',
+      'stock_applied': 0,
+    };
+    final user = <String, dynamic>{
+      'username': 'reviewer',
+      'rights': {
+        key: {'read': true, 'write': true},
+      },
+      'delete_impact': {key: '未执行库存'},
+    };
+    testWidgets('${d.label}旧服务仅查看，来源和去向不重复', (t) async {
+      size(t, 320, 680);
+      final api = ServerApi(
+        'https://erp.example.org',
+        () {},
+        client: MockClient((req) async {
+          expect(req.method, 'GET');
+          final data = req.url.path.endsWith('workspace')
+              ? user
+              : {
+                  'head': head,
+                  'items': [
+                    {'pid': 1, 'pname': '材料', 'qty': 2, 'price': 1},
+                  ],
+                };
+          return http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+        }),
+      );
+      addTearDown(api.close);
+      await t.pumpWidget(MaterialApp(home: Detail(api, d, head)));
+      await t.pumpAndSettle();
+      expect(find.text('出入库单操作需升级服务器后再核对。'), findsOneWidget);
+      expect(find.text(key == 'misc_in' ? '来源单位' : '发往单位'), findsOneWidget);
+      expect(find.text('装配车间'), findsOneWidget);
+      expect(find.text('确认审核'), findsNothing);
+      expect(find.text('删除单据'), findsNothing);
+      expect(t.takeException(), isNull);
+    });
+    test('${d.label}只提交已打开的审核或删除版本，断线和冲突不重试', () async {
+      final current = {
+        ...head,
+        'actions': ['edit', 'audit', 'delete'],
+        'expected': 'a' * 64,
+      };
+      final path = '/api/mobile/document/$key/${head['num']}';
+      int writes = 0;
+      final api = ServerApi(
+        'https://erp.example.org',
+        () {},
+        client: MockClient((req) async {
+          writes++;
+          expect(req.headers['X-JXC-Expected'], 'a' * 64);
+          if (writes == 1) {
+            expect(req.method, 'POST');
+            expect(req.url.path, '$path/audit');
+            expect(jsonDecode(utf8.decode(req.bodyBytes)), {'status': '已审核'});
+            return http.Response('{"detail":"stale"}', 409);
+          }
+          expect(req.method, 'DELETE');
+          expect(req.url.path, path);
+          throw http.ClientException('lost');
+        }),
+      );
+      addTearDown(api.close);
+      api.user = user;
+      for (final change in <Data>[
+        {'expected': null},
+        {'expected': 'invalid'},
+        {'stock_applied': 1},
+        {'period_closed': true},
+        {'audit': '已审核'},
+        {'btype': '调拨'},
+        {'actions': []},
+      ]) {
+        final altered = {...current, ...change};
+        expect(api.canAct(d, altered, 'audit'), isFalse);
+        expect(api.deleteImpact(d, altered), isEmpty);
+      }
+      expect(api.canAct(d, current, 'edit'), isFalse);
+      expect(api.canAct(d, current, 'reverse'), isFalse);
+      await expectLater(
+        api.action(d, {'head': current}, 'audit'),
+        throwsA(isA<Problem>().having((e) => e.stale, 'stale', true)),
+      );
+      await expectLater(
+        api.action(d, {'head': current}, 'delete'),
+        throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+      );
+      expect(writes, 2);
+    });
+  }
   test('反审仅回传已核对的版本，冲突和断线不重试', () async {
     final d = docs['prod_in']!;
     final head = <String, dynamic>{

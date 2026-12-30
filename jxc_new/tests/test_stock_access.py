@@ -2,10 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
+from conftest import misc_headers
 from test_production_permissions import account
 
 
@@ -35,7 +36,7 @@ def snapshot(server):
                 for table in ("stock", "stock_moves", "inventory_reversals", "inv_batches", "cost_layers",
                               "misc_stock", "misc_stock_items", "purchase_orders", "purchase_items",
                               "batch_moves", "cost_moves", "production_sequences", "material_plans",
-                              "material_plan_items")}
+                              "material_plan_items", "approval_logs")}
 
 
 @pytest.mark.parametrize("key,route", [
@@ -83,7 +84,7 @@ def test_write_only_cannot_read_audit_or_delete(clerk, key, query, kind):
     assert snapshot(server) == before
     deny()
     assert any(row["key"] == key for row in client.get("/api/mobile/queue", headers=phone).json())
-    client.post(mobile + "/audit", headers=phone, json=APPROVE).raise_for_status()
+    client.post(mobile + "/audit", headers=misc_headers(client, mobile, phone), json=APPROVE).raise_for_status()
     applied = snapshot(server)
     deny("menu:" + key)
     client.get(mobile, headers=phone).raise_for_status()
@@ -188,8 +189,7 @@ def test_inventory_action_rechecks_entry_at_document_lock(clerk, monkeypatch, ke
     num, route = _seed_stock(client, key)
     if mobile:
         route = f"/api/mobile/document/{key}/{num}"
-    headers = phone if mobile else web
-    client.get(route, headers=headers).raise_for_status()
+    headers = misc_headers(client, route, phone if mobile else web)
     before = snapshot(server)
     _before_write(server, monkeypatch, _revoke("menu:" + key), document=True)
     if action == "audit":
@@ -229,6 +229,7 @@ def test_inventory_creation_rechecks_entry_before_numbering(clerk, monkeypatch, 
 def test_inventory_edit_rechecks_query_before_undo(clerk, monkeypatch, key, query):
     client, server, web, _, _ = clerk
     _, route = _seed_stock(client, key)
+    web = misc_headers(client, route, web)
     before = snapshot(server)
     _before_write(server, monkeypatch, _revoke("menu:" + query), document=True)
     result = client.put(route, headers=web, json=dict(BODY, items=[dict(pid=1, qty=3, price=8)]))
@@ -241,7 +242,8 @@ def test_inventory_edit_rechecks_query_before_undo(clerk, monkeypatch, key, quer
 def test_inventory_alias_reverse_rechecks_query(clerk, monkeypatch, key, query):
     client, server, web, _, _ = clerk
     num, route = _seed_stock(client, key)
-    client.post(route + "/audit", json=APPROVE).raise_for_status()
+    client.post(route + "/audit", json=APPROVE, headers=misc_headers(client, route)).raise_for_status()
+    web = misc_headers(client, route, web)
     before = snapshot(server)
     _before_write(server, monkeypatch, _revoke("menu:" + query), document=True)
     result = client.post(f"/api/miscq/{num}/audit", headers=web, json=REOPEN)
@@ -255,6 +257,7 @@ def test_inventory_alias_reverse_rechecks_query(clerk, monkeypatch, key, query):
 def test_waiting_inventory_request_cannot_change_identity_or_book(clerk, monkeypatch, case, code):
     client, server, _, phone, _ = clerk
     num, _ = _seed_stock(client, "misc_out")
+    phone = misc_headers(client, f"/api/mobile/document/misc_out/{num}", phone)
     before = snapshot(server)
 
     def change(c):
@@ -281,6 +284,7 @@ def test_waiting_inventory_request_cannot_change_identity_or_book(clerk, monkeyp
 def test_inventory_approval_uses_current_name_and_keeps_owner(clerk, monkeypatch, key):
     client, server, web, _, _ = clerk
     _, route = _seed_stock(client, key)
+    web = misc_headers(client, route, web)
     _before_write(server, monkeypatch, lambda c: c.execute(
         "UPDATE users SET realname='New' WHERE username='stock-clerk'"), document=True)
     client.post(route + "/audit", headers=web, json=APPROVE).raise_for_status()
@@ -334,6 +338,7 @@ def test_real_revocation_during_inventory_approval(clerk, monkeypatch):
     client, server, _, phone, deny = clerk
     num, _ = _seed_stock(client, "misc_out")
     path = f"/api/mobile/document/misc_out/{num}/audit"
+    phone = misc_headers(client, path, phone)
     before = snapshot(server)
     started, resume = Event(), Event()
     original = server._locked_row
@@ -365,3 +370,121 @@ def test_real_revocation_during_inventory_approval(clerk, monkeypatch):
     deny()
     client.post(path, json=APPROVE, headers=phone).raise_for_status()
     assert snapshot(server)["stock"][0]["qty"] == 8
+
+
+@pytest.mark.parametrize("key", ["misc_in", "misc_out"])
+@pytest.mark.parametrize("channel,action", [
+    ("web", "audit"), ("alias", "audit"), ("phone", "audit"), ("web", "edit"),
+    ("web", "delete"), ("phone", "delete"), ("web", "reverse"), ("alias", "reverse"),
+])
+def test_stale_misc_document_never_acts_on_replacement(clerk, key, channel, action):
+    client, server, web, phone, _ = clerk
+    num, path = _seed_stock(client, key)
+    alias = "/api/miscq/" + num
+    route = {"web": path, "alias": alias, "phone": f"/api/mobile/document/{key}/{num}"}[channel]
+    headers = phone if channel == "phone" else web
+
+    def review(body):
+        result = client.post(path + "/audit", json=body, headers=misc_headers(client, path)).json()
+        assert result["expected"] == client.get(alias).json()["head"]["expected"]
+
+    if action == "reverse":
+        review(APPROVE)
+    seen = client.get(route, headers=headers).json()
+    assert seen["items"][0]["qty"] == 2
+    old = {**headers, "X-JXC-Expected": seen["head"]["expected"]}
+    if action == "reverse":
+        review(REOPEN)
+    changed = dict(BODY, items=[dict(pid=1, qty=4, price=7)])
+    updated = client.put(path, json=changed, headers=misc_headers(client, path)).json()
+    assert updated["expected"] == client.get(path).json()["head"]["expected"]
+    if action == "reverse":
+        review(APPROVE)
+    before = snapshot(server)
+    if action == "delete":
+        result = client.delete(route, headers=old)
+    elif action == "edit":
+        result = client.put(route, json=BODY, headers=old)
+    else:
+        result = client.post(route + "/audit", headers=old, json=REOPEN if action == "reverse" else APPROVE)
+    assert result.status_code == 409 and result.headers.get("X-JXC-Conflict") == "misc-version", result.text
+    assert snapshot(server) == before
+    assert client.get(route, headers=headers).json()["items"][0]["qty"] == 4
+    if action == "audit":
+        current = misc_headers(client, route, headers)
+        client.post(route + "/audit", headers=current, json=APPROVE).raise_for_status()
+        assert snapshot(server)["stock"][0]["qty"] == (6 if key == "misc_out" else 14)
+
+
+@pytest.mark.parametrize("case", ["cycle", "missing", "other_user", "other_doc", "period", "restore", "last_line"])
+def test_misc_confirmation_checks_review_round_account_book_and_all_lines(clerk, case):
+    client, server, web, _, _ = clerk
+    body = dict(BODY, items=[dict(pid=1, qty=1), dict(pid=1, qty=2)])
+    base = "/api/misc/misc_out"
+    created = client.post(base, json=body).json()
+    url = base + "/" + created["num"]
+    old = misc_headers(client, url)
+    assert created["expected"] == old["X-JXC-Expected"]
+    if case == "cycle":
+        for _ in range(2):
+            for status in (APPROVE, REOPEN):
+                h = misc_headers(client, url)
+                client.post(url + "/audit", headers=h, json=status).raise_for_status()
+                before = snapshot(server)
+                retry = client.post(url + "/audit", headers=h, json=status)
+                assert retry.json()["unchanged"] and snapshot(server) == before
+            if len(snapshot(server)["approval_logs"]) == 2:
+                old = misc_headers(client, url)
+        assert [r["action"] for r in client.get(url).json()["logs"]] == ["审核", "反审核"] * 2
+    elif case == "missing":
+        old = {}
+    elif case == "other_user":
+        old.update(web)
+    elif case == "other_doc":
+        old = {"X-JXC-Expected": client.post(base, json=body).json()["expected"]}
+    elif case == "period":
+        client.post("/api/month_close/" + DAY[:7]).raise_for_status()
+        client.post("/api/period_reopen/" + DAY[:7]).raise_for_status()
+    else:
+        with closing(server.db()) as c:
+            if case == "restore":
+                c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+            else:
+                c.execute("UPDATE misc_stock_items SET memo='changed' WHERE id=(SELECT max(id) FROM misc_stock_items)")
+            c.commit()
+    before = snapshot(server)
+    for result in (client.put(url, headers=old, json=body), client.delete(url, headers=old),
+                   client.post(url + "/audit", headers=old, json=APPROVE)):
+        assert result.status_code == 409 and result.headers.get("X-JXC-Conflict") == "misc-version", result.text
+    assert before == snapshot(server)
+
+
+@pytest.mark.parametrize("other", ["edit", "audit", "delete"])
+def test_misc_concurrent_edit_and_second_operator(clerk, other):
+    client, server, web, _, _ = clerk
+    num, path = _seed_stock(client, "misc_out")
+    first = misc_headers(client, path)
+    second = misc_headers(client, path, web)
+    start = Barrier(2)
+
+    def change(action, headers, qty):
+        start.wait(20)
+        if action == "audit":
+            return client.post(f"/api/miscq/{num}/audit", headers=headers, json=APPROVE)
+        if action == "delete":
+            return client.delete(path, headers=headers)
+        return client.put(path, headers=headers, json=dict(BODY, items=[dict(pid=1, qty=qty, price=7)]))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.submit(change, "edit", first, 3), pool.submit(change, other, second, 4)
+        one, two = left.result(), right.result()
+    assert one.is_success != two.is_success
+    assert (two if one.is_success else one).status_code in (404, 409)
+    audited = two.is_success and other == "audit"
+    state = snapshot(server)
+    assert state["stock"][0]["qty"] == (8 if audited else 10)
+    assert len(state["approval_logs"]) == len(state["stock_moves"]) == int(audited)
+    if two.is_success and other == "delete":
+        assert client.get(path).status_code == 404 and not state["misc_stock_items"]
+    else:
+        assert client.get(path).json()["items"][0]["qty"] == (3 if one.is_success else 2 if audited else 4)

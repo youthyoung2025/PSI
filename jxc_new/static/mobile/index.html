@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2922">
-  <script defer src="/static/amounts.js?v=2922"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2922"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2922"></script>
-  <script defer src="/static/mobile/business.js?v=2922"></script>
-  <script defer src="/static/mobile/app.js?v=2922"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2923">
+  <script defer src="/static/amounts.js?v=2923"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2923"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2923"></script>
+  <script defer src="/static/mobile/business.js?v=2923"></script>
+  <script defer src="/static/mobile/app.js?v=2923"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -217,7 +217,7 @@
               <details v-if="d.type==='bill'"><summary>运费、杂费和优惠</summary>
                 <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="text" inputmode="decimal"></label></div>
               </details>
-              <label>{{d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" :readonly="lockedInvoice" rows="2" placeholder="选填"></textarea></label>
+              <label>{{reviewedMisc?d.partnerLabel:d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" :readonly="lockedInvoice" rows="2" placeholder="选填"></textarea></label>
             </section>
             <div class="bar">
               <div v-if="d.lines" class="doc-total" aria-live="polite">
@@ -225,7 +225,7 @@
                 <strong v-if="d.priced">{{money(total)}}</strong>
                 <strong v-else>数量 {{qty(sumRows(f.items,'qty'))}}</strong>
               </div>
-              <button class="primary" :disabled="busy || uncertain || !!route.edit && !productionVersion">确认保存</button>
+              <button class="primary" :disabled="busy || uncertain || !!route.edit && !inventoryVersion">确认保存</button>
             </div>
           </form>
         </template>
@@ -236,7 +236,8 @@
             <p v-if="uncertain && d.type==='order'" class="warning" role="alert">转单结果未确认，请先核对来源单及出入库记录。</p>
             <p v-if="uncertain && d.type==='bill'" class="warning" role="alert">提交结果未知，请先查询单据再操作。</p>
             <p v-else-if="reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
-            <p v-else-if="d.type==='production' && head.actions?.length && !productionVersion" class="warning" role="alert">生产单操作需升级服务器后再核对。</p>
+            <p v-else-if="d.type==='production' && head.actions?.length && !inventoryVersion" class="warning" role="alert">生产单操作需升级服务器后再核对。</p>
+            <p v-else-if="reviewedMisc && !head.period_closed && can(d.key,'write') && state==='待审核' && !inventoryVersion && !Array.isArray(head.actions)" class="warning" role="alert">出入库单操作需升级服务器后再核对。</p>
             <p v-else-if="d.type==='bill' && !head.period_closed && detail.review===undefined && can(d.key,'write') && ['待审核','审批中'].includes(state)" class="warning" role="alert">购销审核和撤回需升级服务器后操作。</p>
             <h2 class="balance" v-if="d.priced || d.funds">{{money(d.funds?head.amount:head.total!=null?amount(head):sumRows(detail.items))}}</h2>
             <h2 v-if="['stock','moves'].includes(d.type)" class="balance">{{qty(head.qty)}} {{head.unit}}</h2>

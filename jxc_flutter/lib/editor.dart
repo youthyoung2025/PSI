@@ -47,7 +47,7 @@ class _EditorState extends State<Editor> {
         existing = await api.detail(d, {'num': widget.editNum});
         final head = existing['head'];
         if (d.type != 'production' ||
-            productionVersion(head) == null ||
+            inventoryVersion(head) == null ||
             head['unposted'] != true ||
             !api.canAct(d, head, 'edit')) {
           throw const Problem('该单据已不可修改，请返回详情核对');
@@ -115,7 +115,7 @@ class _EditorState extends State<Editor> {
         await api.put(
           '${d.detailPath}/${Uri.encodeComponent(widget.editNum!)}',
           body,
-          expected: productionVersion(f)!,
+          expected: inventoryVersion(f)!,
         );
         if (mounted) {
           flash(context, '已修改 ${widget.editNum}');
@@ -562,7 +562,9 @@ class _EditorState extends State<Editor> {
                 ],
               ),
             ),
-          group([field('memo', d.type == 'misc' ? '业务原因' : '备注', hint: '选填')]),
+          group([
+            field('memo', d.type == 'misc' ? d.miscLabel : '备注', hint: '选填'),
+          ]),
           Padding(
             padding: const EdgeInsets.all(18),
             child: Text(d.impact, style: small),

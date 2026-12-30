@@ -226,7 +226,9 @@ def test_movements_live_menu_export_and_production_scope(app):
     other = client.post("/api/misc/misc_in", json=dict(wid=1, mdate="2026-11-30", reason="return",
                                                        items=[dict(pid=2, qty=1, price=8)])).json()["num"]
     assert client.get("/api/moves", params={"billnum": other}).json() == []
-    client.post(f"/api/misc/misc_in/{other}/audit", json=dict(status="已审核")).raise_for_status()
+    from conftest import misc_headers
+    url = f"/api/misc/misc_in/{other}/audit"
+    client.post(url, json=dict(status="已审核"), headers=misc_headers(client, url)).raise_for_status()
     assert client.get("/api/moves", params={"billnum": other}).json()[0]["auditor"]
     for key in ("menu:moves", "stock", "export", "menu:export_all", ""):
         perms = {"production": {"prod_out": {"scope": "self"}}}

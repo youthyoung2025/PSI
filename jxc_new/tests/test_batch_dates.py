@@ -108,7 +108,9 @@ def test_inventory_and_production_dates(app, path):
         from conftest import production_review
         production_review(client, num).raise_for_status()
     elif path.startswith("misc/misc_"):
-        submit(client, f"{path}/{num}/audit", {"status": "已审核"})
+        from conftest import misc_headers
+        url = f"/api/{path}/{num}/audit"
+        client.post(url, json={"status": "已审核"}, headers=misc_headers(client, url)).raise_for_status()
     else:
         data["mdate"] = "2025-02-01"
         submit(client, f"{path}/{num}", data, "PUT")

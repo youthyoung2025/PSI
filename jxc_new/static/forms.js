@@ -196,12 +196,12 @@ const entryForms = (() => {
       '发票登记结果未确认，请先核对发票记录，避免重复登记。',num=>number.test(num));
   }
 
-  // A saved production document is operable only after its own actions have loaded.
+  // Reviewed inventory documents are operable only after their own actions have loaded.
   function toolbar(bar, grid, options) {
     const {prefix, title, query, path, rule, audit, hint, onStockChange} = options;
     const page = window.__JXC_CUR_PG;
     const returned = query==='q_xs_ret' || query==='q_cg_ret';
-    const production = path==='/api/production/';
+    const versioned = path==='/api/production/' || ['q_qt_in','q_qt_out'].includes(query);
     const canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
     function postReturn(body) {
@@ -262,11 +262,11 @@ const entryForms = (() => {
       sync();
       try { await fn(); }
       catch (e) {
-        if (production && e.stale) expire();
-        if (e.uncertain && (options.funds || returned || production)) {
+        if (versioned && e.stale) expire();
+        if (e.uncertain && (options.funds || returned || versioned)) {
           uncertain = true;
           state = '待核对';
-          if (!production) save.querySelector('span').textContent = '待核对';
+          if (!versioned) save.querySelector('span').textContent = '待核对';
         }
         if (state==='载入中') state = '载入失败';
         if (active()) alert(e.message);
@@ -290,11 +290,11 @@ const entryForms = (() => {
       periodClosed = closed;
       if (!keepChanges) dirty = false;
       if (periodClosed || (!canQuery && number)) actions = [];
-      else if (rule || allowed) actions = allowed || [];
+      else if (rule || versioned || allowed) actions = allowed || [];
       else if (!audit) actions = options.editable ? ['edit'] : [];
       else actions = status==='待审核' ? ['edit','audit'] : status==='已审核' ? ['reverse'] : [];
       if (options.createOnly) actions = actions.filter(a=>a!=='edit');
-      if (production && actions.length && !/^[0-9a-f]{64}$/.test(expected)) return expire('缺少原单版本，请重新查询');
+      if (versioned && actions.length && !/^[0-9a-f]{64}$/.test(expected)) return expire('缺少原单版本，请重新查询');
       sync();
     }
     async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit', version) {
@@ -305,13 +305,14 @@ const entryForms = (() => {
       return !stale && state!=='载入失败';
     }
     async function refresh(number,fromQuery = true) {
-      if (rule?.read || fromQuery) {
+      if (rule?.read || (versioned && canQuery) || fromQuery) {
         try {
           const {head,items} = await apiGet(path + encodeURIComponent(number));
           if (!active() || stale) return;
           // A later read may already describe another edit. Never pair it with our old lines.
-          if (production) {
+          if (versioned) {
             if (head.num!==number || head.audit!==state || !Array.isArray(items) || !items.length ||
+                !Array.isArray(head.actions) ||
                 (head.actions?.length && (!expected || expected!==head.expected))) return expire();
             if (expected && expected===head.expected) options.onReadback(head,items);
           }
@@ -334,13 +335,13 @@ const entryForms = (() => {
         try { result = await api(path + encodeURIComponent(num) + '/audit','POST',{status:next},expected); }
         catch (e) {
           if (e.message.includes('已结账')) {
-            if (production) expire('已结账，请重新查询');
+            if (versioned) expire('已结账，请重新查询');
             else refreshPending = true;
           }
           throw e;
         }
         if (!active()) return;
-        if (production && (result?.ok!==1 || result.unchanged)) return expire('状态已变化，请重新查询');
+        if (versioned && (result?.ok!==1 || result.unchanged)) return expire('状态已变化，请重新查询');
         if (await saved(num,next,'audit',result?.expected) && active()) success(next==='已审核' ? '已审核' : '已反审');
       });
     }
@@ -357,10 +358,10 @@ const entryForms = (() => {
       grid.onentrychange = changed;
       grid.canLeaveEntry = () => !busy && (!(dirty || (!num && grid.querySelector('[data-line]'))) ||
         confirm('当前单据有未保存的修改，放弃修改并返回查询吗？'));
-      // Production review cycles also invalidate drafts, even after a reversal.
+      // A review cycle also invalidates drafts, even after a reversal.
       grid.onDocumentChange = (source,number,change) => {
         if (!active() || source!==path || number!==num || !num) return;
-        if (production || change==='delete' || change==='edit') {
+        if (versioned || change==='delete' || change==='edit') {
           expire(change==='delete' ? '已删除' : undefined);
         } else if (busy) refreshPending = true;
         else if (!stale) run(()=>refresh(num));

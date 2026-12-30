@@ -2,7 +2,7 @@
 from contextlib import closing
 from datetime import date
 import pytest
-from conftest import production_headers, production_review
+from conftest import misc_headers, production_headers, production_review
 
 DAY = date.today().isoformat()
 OK = {"status": "已审核"}
@@ -12,6 +12,8 @@ UNDO = {"status": "待审核"}
 def send(client, path, **body):
     url = "/api/" + path
     headers = production_headers(client, url) if path.startswith('production/') and path.endswith('/audit') else {}
+    if path.startswith(('misc/', 'miscq/')) and path.endswith('/audit'):
+        headers = misc_headers(client, url)
     resp = client.post(url, json=body, headers=headers)
     assert resp.is_success, (path, resp.status_code, resp.text[:250])
     return resp.json()
@@ -63,20 +65,18 @@ def test_combine_outgoing_rows(app):
     client, server = app
     r = client.post("/api/misc/misc_out", json=dict(wid=1, mdate=DAY, items=[line(6), line(6)]))
     if r.is_success:
-        r = client.post("/api/misc/misc_out/" + r.json()["num"] + "/audit", json=OK)
+        url = "/api/misc/misc_out/" + r.json()["num"] + "/audit"
+        r = client.post(url, json=OK, headers=misc_headers(client, url))
     assert (r.status_code, qty(server)) in [(400, 10), (409, 10), (422, 10)]
 
 
 def test_misc_state_agrees_with_posting(app):
     client, server = app
     n = send(client, "misc/misc_out", wid=1, mdate=DAY, items=[line(3)])["num"]
-    r = client.post(f"/api/miscq/{n}/audit", json=OK)
-    if r.is_success:
-        flag = scalar(server, "SELECT stock_applied FROM misc_stock WHERE num=?", n)
-        state = scalar(server, "SELECT audit FROM misc_stock WHERE num=?", n)
-        assert (state, flag, qty(server)) == ("已审核", 1, 7)
-    else:
-        assert r.status_code in (400, 404, 409) and qty(server) == 10
+    send(client, f"miscq/{n}/audit", **OK)
+    flag = scalar(server, "SELECT stock_applied FROM misc_stock WHERE num=?", n)
+    state = scalar(server, "SELECT audit FROM misc_stock WHERE num=?", n)
+    assert (state, flag, qty(server)) == ("已审核", 1, 7)
 
 
 def test_closed_month_transfer(app):
@@ -296,7 +296,8 @@ def test_misc_in_cannot_reverse_consumed_stock(app):
     send(client, f'miscq/{n}/audit', **OK)
     assert (qty(server, 2), valuation(client)) == (6, 30)
     audit(client, issue(client, line(2, 2)))
-    assert client.post(f'/api/miscq/{n}/audit', json=UNDO).status_code == 400
+    url = f'/api/miscq/{n}/audit'
+    assert client.post(url, json=UNDO, headers=misc_headers(client, url)).status_code == 400
     assert (qty(server, 2), valuation(client)) == (4, 20)
 
 

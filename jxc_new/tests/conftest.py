@@ -24,6 +24,16 @@ def production_review(client, num, status='已审核', headers=None):
     return client.post(url + '/audit', headers=production_headers(client, url, headers), json={'status': status})
 
 
+def misc_headers(client, url, headers=None):
+    """Only the two pending stock document types require a reviewed detail."""
+    response = client.get(url.removesuffix('/audit'), headers=headers)
+    response.raise_for_status()
+    head = response.json()['head']
+    if head['btype'] not in ('其它入库', '其它出库') or head['period_closed']:
+        return headers or {}
+    return {**(headers or {}), 'X-JXC-Expected': head['expected']}
+
+
 @pytest.fixture(scope="session")
 def pg(tmp_path_factory):
     if os.environ.get("JXC_TEST_TEMP_PG") != "1":

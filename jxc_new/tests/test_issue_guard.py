@@ -228,6 +228,9 @@ def test_delete_pending_documents(app, key, path, extra):
         phone = change_headers(client, url, 'delete', phone)
     if key == 'prod_in':
         phone = production_headers(client, url, phone)
+    if key in ('misc_in', 'misc_out'):
+        from conftest import misc_headers
+        phone = misc_headers(client, url, phone)
     result = client.delete(url, headers=phone)
     assert result.is_success, result.text
     assert client.delete(url, headers=phone).status_code == 404

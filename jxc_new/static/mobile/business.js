@@ -58,7 +58,8 @@ for (const [group, color, pages] of groups) {
     const review = ['bill','prepaid','expense','transfer','check','production'].includes(type) || ['misc_in','misc_out'].includes(key)
     const receipt = type === 'bill' || type === 'return' || funds
     docs[key] = {key, label, icon, color, group, path, party, type, kind, lines, priced, funds, review, receipt,
-      query:query || path, partnerLabel:party === 'customer' ? '客户' : '供应商'}
+      query:query || path, partnerLabel:key==='misc_in'?'来源单位':key==='misc_out'?'发往单位':
+        party === 'customer' ? '客户' : party === 'supplier' ? '供应商' : '往来单位'}
   }
 }
 const actionLabels = {

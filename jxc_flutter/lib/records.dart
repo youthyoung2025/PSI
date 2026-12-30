@@ -488,7 +488,7 @@ class _DetailState extends State<Detail> {
       api.deleteImpact(d, head, changes: data['changes']);
 
   bool get missingVersion =>
-      d.type == 'production' && productionVersion(head) == null;
+      d.versionedInventory && inventoryVersion(head) == null;
   Map<String, String> get actions => missingVersion
       ? {}
       : {
@@ -640,6 +640,7 @@ class _DetailState extends State<Detail> {
         ? total(r)
         : linesTotal(items);
     final title = first([r['num'], r['name'], r['billnum'], d.label]);
+    final party = first([partner(r), if (d.reviewedMisc) r['reason']]);
     return ColoredBox(
       color: Colors.white,
       child: Padding(
@@ -655,10 +656,18 @@ class _DetailState extends State<Detail> {
             ),
             if (r['period_closed'] == true)
               const Text('已结账 · 原单只读', style: small),
-            if (missingVersion &&
+            if (d.type == 'production' &&
+                missingVersion &&
                 r['actions'] is List &&
                 r['actions'].isNotEmpty)
               const Text('生产单操作需升级服务器后再核对。', style: small),
+            if (d.reviewedMisc &&
+                missingVersion &&
+                api.can(d.key, 'write') &&
+                state == '待审核' &&
+                r['period_closed'] != true &&
+                r['actions'] is! List)
+              const Text('出入库单操作需升级服务器后再核对。', style: small),
             if (d.priced || d.funds)
               Text(
                 money(value),
@@ -669,7 +678,14 @@ class _DetailState extends State<Detail> {
             const SizedBox(height: 6),
             info('日期', dateOf(r)),
             info('材料领用计划', r['plan_num']),
-            info(d.party.isEmpty ? '往来单位' : d.partyLabel, partner(r)),
+            info(
+              d.reviewedMisc
+                  ? d.miscLabel
+                  : d.party.isEmpty
+                  ? '往来单位'
+                  : d.partyLabel,
+              party,
+            ),
             info('产品编号', r['code']),
             info('条码', r['barcode']),
             info('规格', r['spec']),
@@ -725,7 +741,14 @@ class _DetailState extends State<Detail> {
               'paid': '随单收付',
             }.entries)
               if (amount(r[e.key]) != 0) info(e.value, money(r[e.key])),
-            info('备注', first([r['memo'], r['reason'], r['memo1']])),
+            info(
+              '备注',
+              first([
+                r['memo'],
+                if (!d.reviewedMisc || s(r['reason']) != party) r['reason'],
+                r['memo1'],
+              ]),
+            ),
             if (d.type == 'bill' && api.can(d.invoice, 'write'))
               TextButton.icon(
                 icon: const Icon(Icons.receipt_long_outlined),

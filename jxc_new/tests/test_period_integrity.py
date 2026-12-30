@@ -403,9 +403,13 @@ def test_shared_review_count_matches_open_documents_only(trade, key, query):
     def audit(num):
         base = "/api/" + key if key in ("sale", "purchase") else "/api/mobile/document/" + key
         body = {"status": "已审核"}
+        headers = phone
         if key in ("sale", "purchase"):
             body = client.get(base + "/" + num, headers=phone).json()["review"] or body
-        return client.post(base + "/" + num + "/audit", json=body, headers=phone)
+        elif key in ("misc_in", "misc_out"):
+            from conftest import misc_headers
+            headers = misc_headers(client, base + "/" + num, phone)
+        return client.post(base + "/" + num + "/audit", json=body, headers=headers)
     assert audit(closed).status_code == 409
     audit(active).raise_for_status()
     assert (key, False) not in work(client, phone)

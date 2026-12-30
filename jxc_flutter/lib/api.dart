@@ -160,6 +160,17 @@ abstract class Api {
     if (!can(d.key) || (d.review && head['period_closed'] == true)) {
       return false;
     }
+    if (d.reviewedMisc) {
+      final actions = head['actions'];
+      return can(d.key, 'write') &&
+          head['btype'] == d.label &&
+          head['audit'] == '待审核' &&
+          head['stock_applied'] == 0 &&
+          inventoryVersion(head) != null &&
+          const {'audit', 'delete'}.contains(action) &&
+          actions is List &&
+          actions.contains(action);
+    }
     if (d.type == 'bill' && action == 'delete') {
       return can(d.key, 'write') &&
           head['audit'] == '待审核' &&
@@ -208,9 +219,7 @@ abstract class Api {
         d.state(head) != '待审核' ||
         head['mobile_posted'] == true ||
         (d.type == 'production' &&
-            (head['unposted'] != true || productionVersion(head) == null)) ||
-        ({'misc_in', 'misc_out'}.contains(d.key) &&
-            head['stock_applied'] != 0)) {
+            (head['unposted'] != true || inventoryVersion(head) == null))) {
       return '';
     }
     return s(user['delete_impact']?[d.key]);
@@ -316,9 +325,11 @@ abstract class Api {
     final id = Uri.encodeComponent(s(row['num']));
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
-      if (d.type == 'production' &&
-          (out['head']?['num'] != row['num'] || rows(out['items']).isEmpty)) {
-        throw const Problem('生产单明细不匹配，请重新查询');
+      if (d.versionedInventory &&
+          (out['head']?['num'] != row['num'] ||
+              (d.reviewedMisc && out['head']?['btype'] != d.label) ||
+              rows(out['items']).isEmpty)) {
+        throw const Problem('原单明细不匹配，请重新查询');
       }
       if (d.type == 'bill') {
         if (out['head']?['num'] != row['num']) {
@@ -433,11 +444,11 @@ abstract class Api {
       throw const Problem('已结账，原单只读');
     }
     final num = detail['head']['num'];
-    final expected = d.type == 'production'
-        ? productionVersion(detail['head'])
+    final expected = d.versionedInventory
+        ? inventoryVersion(detail['head'])
         : null;
-    if (d.type == 'production' && expected == null) {
-      throw const Problem('请升级服务器后重新核对生产单');
+    if (d.versionedInventory && expected == null) {
+      throw const Problem('请升级服务器后重新核对原单');
     }
     final id = Uri.encodeComponent(num);
     final Data? step = detail['step'];
@@ -468,7 +479,7 @@ abstract class Api {
           return _reviewBill(d, id, detail['review']);
         }
         if (action == 'recall') throw const Problem('此单据不可撤回审批');
-        if (d.type == 'production' && !canAct(d, detail['head'], action)) {
+        if (d.versionedInventory && !canAct(d, detail['head'], action)) {
           throw const Problem('当前账号没有此单据的操作权限');
         }
         return post('${d.detailPath}/$id/audit', {

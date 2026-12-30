@@ -68,10 +68,10 @@ const __VUE_Q_TPL = `
           <template v-if="canManageMisc && !s.row.period_closed">
             <template v-if="s.row.audit==='待审核'">
               <el-button size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
-              <el-button size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
-              <el-button size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
+              <el-button size="small" type="danger" plain @click="showDetail(s.row)">删除</el-button>
+              <el-button size="small" type="success" plain @click="showDetail(s.row)">审核</el-button>
             </template>
-            <el-button v-else-if="s.row.audit==='已审核'" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
+            <el-button v-else-if="s.row.audit==='已审核'" size="small" type="warning" plain @click="showDetail(s.row)">反审</el-button>
           </template>
         </template>
       </el-table-column>
@@ -80,7 +80,7 @@ const __VUE_Q_TPL = `
   ${JXC_LIST_FOOT}
 </div>
 
-<el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" :width="production?'min(900px,96%)':'min(840px,96%)'">
+<el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" :width="production || misc?'min(900px,96%)':'min(840px,96%)'">
   <el-alert v-if="curHead?.period_closed" title="已结账 · 原单只读" type="info" :closable="false"/>
   <el-descriptions v-if="curHead" :column="detailColumns" border size="small">
     <el-descriptions-item v-for="k in headKeys()" :key="k" :label="headLabel(k)">{{ headValue(k, curHead[k]) }}</el-descriptions-item>
@@ -88,7 +88,7 @@ const __VUE_Q_TPL = `
   <el-table v-if="curItems.length" :data="curItems" size="small" border style="margin-top:10px" max-height="320">
     <el-table-column prop="pcode" label="编码" width="110"/>
     <el-table-column prop="pname" label="名称" min-width="140"/>
-    <el-table-column v-if="production" prop="unit" label="单位" width="78"/>
+    <el-table-column v-if="production || misc" prop="unit" label="单位" width="78"/>
     <el-table-column prop="qty" label="数量" width="135" align="right" :formatter="$decimal.column"/>
     <el-table-column prop="price" label="单价" width="135" align="right" :formatter="$decimal.column"/>
     <el-table-column prop="total" label="金额" width="135" align="right" :formatter="$decimal.column"/>
@@ -105,9 +105,9 @@ const __VUE_Q_TPL = `
     </el-table>
   </div>
   <template #footer>
-    <el-button v-if="productionActions.includes('delete')" type="danger" plain :disabled="changing" @click="changeProduction('delete')">删除单据</el-button>
-    <el-button v-if="productionActions.includes('audit')" type="success" :disabled="changing" @click="changeProduction('audit')">确认审核</el-button>
-    <el-button v-if="productionActions.includes('reverse')" type="warning" :disabled="changing" @click="changeProduction('reverse')">确认反审</el-button>
+    <el-button v-if="inventoryActions.includes('delete')" type="danger" plain :disabled="changing" @click="changeInventory('delete')">删除单据</el-button>
+    <el-button v-if="inventoryActions.includes('audit')" type="success" :disabled="changing" @click="changeInventory('audit')">确认审核</el-button>
+    <el-button v-if="inventoryActions.includes('reverse')" type="warning" :disabled="changing" @click="changeInventory('reverse')">确认反审</el-button>
     <el-button v-if="tradeDelete" type="danger" plain :disabled="changing" @click="removeTrade">删除单据</el-button>
     <el-button @click="dlg=false">关闭</el-button>
   </template>
@@ -144,7 +144,9 @@ function mountQueryVue(key, bar, grid) {
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
       canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
-      canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
+      misc: ['q_qt_in','q_qt_out'].includes(key),
+      canManageMisc: (ME?.is_admin || ME?.perms?.products!==false) &&
+        ((key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true))),
       dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [], tradeDelete:'' }; },
     watch: {
       exactNum() { this.load(); },
@@ -155,9 +157,9 @@ function mountQueryVue(key, bar, grid) {
       d2() { this.pageNo = 1; }
     },
     computed: {
-      productionActions() {
+      inventoryActions() {
         const h=this.curHead;
-        return this.production && this.dlg && h?.num===this.curNum && !h.period_closed && !h.mobile_posted &&
+        return (this.production || this.canManageMisc) && this.dlg && h?.num===this.curNum && !h.period_closed && !h.mobile_posted &&
           this.curItems.length && Array.isArray(h.actions) && /^[0-9a-f]{64}$/.test(h.expected) ? h.actions : [];
       },
       exactNum() {
@@ -297,6 +299,9 @@ function mountQueryVue(key, bar, grid) {
         if (k === 'plan_num') return '材料领用计划';
         if (cfg.returned && k === 'supplier') return cfg.partnerSrc==='customers' ? '客户' : '供应商';
         if (cfg.returned && k === 'total') return '退货金额';
+        if (this.misc && k==='btype') return '单据类型';
+        if (this.misc && k==='reason') return key==='q_qt_in'?'来源单位':'发往单位';
+        if (this.misc && k==='custom_num') return '自定义单号';
         if (key==='q_cg_in' || key==='q_xs_out') {
           const trade = {paid:key==='q_xs_out'?'已收':'已付',paytype:'结算方式',custom_num:'自定义单号',pay_date:'收付日期',
             invoice_type:'开票状态',deal_type:'交易类型',contact:'联系人',mobile:'手机',pay_account:'收付账户',
@@ -308,11 +313,16 @@ function mountQueryVue(key, bar, grid) {
       },
       headValue(k, v) {
         if (k === 'wid') return this.curHead?.wid_name || WAREHOUSES.find(w=>w.id===v)?.name || v;
-        if (cfg.returned && k === 'total') return jxcUI.money(v);
+        if ((cfg.returned || this.misc) && k === 'total') return jxcUI.money(v);
         return jxcUI.cell(v);
       },
       headKeys() {
         if (!this.curHead) return [];
+        if (this.misc) {
+          const h=this.curHead;
+          return ['num','mdate','btype','wid','reason','keyman','operator','audit','auditor','total',
+            ...(h.partner && h.partner!==h.reason?['partner']:[]),...(h.custom_num?['custom_num']:[])];
+        }
         return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','expected','inventory_tracked','period_closed'].indexOf(k) < 0; });
       },
       editRow(row) {
@@ -362,11 +372,11 @@ function mountQueryVue(key, bar, grid) {
           await this.load();
         }
       },
-      async changeProduction(action) {
-        if (this.changing || !this.productionActions.includes(action)) return;
+      async changeInventory(action) {
+        if (this.changing || !this.inventoryActions.includes(action)) return;
         const {num,expected}=this.curHead, base=__Q_DETAIL_API[key], path=base+encodeURIComponent(num);
         const remove=action==='delete', status=action==='audit'?'已审核':'待审核';
-        if (remove && !confirm('删除生产单 '+num+'？删除后不可恢复。')) return;
+        if (remove && !confirm('删除'+(this.production?'生产单':this.curHead.btype+'单')+' '+num+'？删除后不可恢复。')) return;
         this.changing=true;
         try {
           const result=remove ? await api(path,'DELETE',null,expected) :
@@ -383,18 +393,6 @@ function mountQueryVue(key, bar, grid) {
           this.changing=false;
           await this.load();
         }
-      },
-      auditRow(row) { return this.changeAudit(row,'已审核'); },
-      unauditRow(row) { return this.changeAudit(row,'待审核'); },
-      async changeAudit(row,status) {
-        if (row.period_closed || this.changing) return;
-        this.changing=true;
-        try {
-          await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num) + '/audit','POST',{status});
-          entryForms.documentChanged(__Q_DETAIL_API[key],row.num,'audit');
-          ElementPlus.ElMessage.success(status==='已审核' ? '已审核' : '已反审，库存已回冲');
-        } catch (e) { ElementPlus.ElMessage.error(e.message); }
-        finally { await this.load(); this.changing=false; }
       },
       async showDetail(row) {
         if (this.changing) return;
@@ -425,6 +423,8 @@ function mountQueryVue(key, bar, grid) {
           if (id !== detailRequest) return;
           if (this.production && (d.head?.num!==row.num || d.head.ptype!==(key==='q_prod_out'?'生产领料':'生产入库') ||
               !Array.isArray(d.items) || !d.items.length)) throw new Error('原单不匹配，请重新查询');
+          if (this.misc && (d.head?.num!==row.num || d.head.btype!==(key==='q_qt_in'?'其它入库':'其它出库') ||
+              !Array.isArray(d.items) || !d.items.length)) throw new Error('出入库原单不匹配，请重新查询');
           if (key==='q_cg_in' || key==='q_xs_out') {
             if (d.head?.num!==row.num || !Array.isArray(d.items)) throw new Error('原单不匹配，请重新查询');
             if (/^[0-9a-f]{64}$/.test(d.changes?.delete)) this.tradeDelete=d.changes.delete;
@@ -435,7 +435,7 @@ function mountQueryVue(key, bar, grid) {
           this.curLogs = d.logs || [];
         } catch(e) {
           if (id !== detailRequest) return;
-          if (flow || this.production || ['q_cg_in','q_cg_ret','q_xs_out','q_xs_ret'].includes(this.cfgKey)) {
+          if (flow || this.production || this.misc || ['q_cg_in','q_cg_ret','q_xs_out','q_xs_ret'].includes(this.cfgKey)) {
             this.dlg=false; this.curHead=null; this.curItems=[]; this.curLogs=[];
             this.load();
             return ElementPlus.ElMessage.error(e.message);

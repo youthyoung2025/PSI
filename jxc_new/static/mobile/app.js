@@ -67,9 +67,10 @@ const app = createApp({
     total(){try {return amount({...this.f,total:sumRows(this.f.items || [])})} catch {return NaN}},
     head(){return this.detail?.head || {}},
     state(){return stateOf(this.d,this.head)},
-    productionVersion(){
+    reviewedMisc(){return ['misc_in','misc_out'].includes(this.d?.key)},
+    inventoryVersion(){
       const expected=this.route.edit?this.f.expected:this.head.expected
-      return this.d.type==='production' && /^[0-9a-f]{64}$/.test(expected)?expected:''
+      return (this.d.type==='production' || this.reviewedMisc) && /^[0-9a-f]{64}$/.test(expected)?expected:''
     },
     billReview(){
       const r=this.detail?.review
@@ -88,13 +89,20 @@ const app = createApp({
       if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
       if (review && r.period_closed) return out
       if (type==='production') {
-        if (!this.can(key) || r.mobile_posted || !this.productionVersion) return out
+        if (!this.can(key) || r.mobile_posted || !this.inventoryVersion) return out
         const permitted = action => Array.isArray(r.actions) && r.actions.includes(action)
         if (this.state==='待审核' && r.unposted===true && permitted('edit')) out.push(['edit','修改'])
         if (this.state==='待审核' && permitted('audit')) out.push(['audit','确认审核'])
         if (this.state==='待审核' && r.unposted===true && this.user.delete_impact?.[key] && permitted('delete'))
           out.push(['delete','删除单据'])
         if (this.state==='已审核' && permitted('reverse')) out.push(['reverse','反审核'])
+        return out
+      }
+      if (this.reviewedMisc) {
+        if (!this.inventoryVersion || !this.can(key) || !this.can(key,'write') || this.state!=='待审核' ||
+            r.stock_applied!==0 || !Array.isArray(r.actions)) return out
+        if (r.actions.includes('audit')) out.push(['audit','确认审核'])
+        if (this.user.delete_impact?.[key] && r.actions.includes('delete')) out.push(['delete','删除单据'])
         return out
       }
       if (this.detail.step) out.push(['approve',`第 ${this.detail.step.level} 级审批通过`])
@@ -104,8 +112,7 @@ const app = createApp({
         if (review && this.state==='待审核' && !r.mobile_posted && (type!=='bill' || this.billReview?.action==='audit'))
           out.push(['audit',type==='bill'?'提交审核':'确认审核'])
         if (this.user.delete_impact?.[key] && this.can(key) && r.audit==='待审核' && this.state==='待审核' &&
-            !r.mobile_posted && (type!=='bill' || this.billDelete) &&
-            (!['misc_in','misc_out'].includes(key) || r.stock_applied===0)) out.push(['delete','删除单据'])
+            !r.mobile_posted && (type!=='bill' || this.billDelete)) out.push(['delete','删除单据'])
         if (type==='bill' && this.billReview?.action==='recall') out.push(['recall','撤回审批'])
       }
       return out
@@ -115,8 +122,9 @@ const app = createApp({
     settleKey(){return this.d.party==='supplier'?'fukuan':'shoukuan'},
     invoiceKey(){return this.d.party==='supplier'?'s_inv':'c_inv'},
     info(){
-      const r=this.head, d=this.d
-      return [['日期',dateOf(r) || r.makedate], [d.partnerLabel,partner(r)],['名称',r.name],['编码',r.code],
+      const r=this.head, d=this.d, party=partner(r) || (this.reviewedMisc && r.reason)
+      const reason=this.reviewedMisc && r.reason===party?'':r.reason
+      return [['日期',dateOf(r) || r.makedate], [d.partnerLabel,party],['名称',r.name],['编码',r.code],
         ['条码',r.barcode],['规格',r.spec],['单位',r.unit],['联系人',r.person],['电话',r.mobile || r.phone],['地址',r.address],
         ['材料领用计划',r.plan_num],
         ['仓库',r.warehouse || r.wid_name || this.user?.warehouses?.[r.wid] || (r.wid && `仓库 ${r.wid}`)],
@@ -124,7 +132,7 @@ const app = createApp({
         ['资金账户',r.account],['转入账户',r.account_to],['收付方式',r.way],
         ['发票号码',r.invoicenum],['关联单号',r.billnum],['类别',r.category || r.sort],['经办人',r.keyman],
         ['制单人',r.operator],['审核人',r.auditor],['运费',r.freight?money(r.freight):''],['杂费',r.misc_fee?money(r.misc_fee):''],
-        ['优惠',r.discount?money(r.discount):''],['随单收付',r.paid?money(r.paid):''],['备注',r.memo || r.reason || r.memo1]
+        ['优惠',r.discount?money(r.discount):''],['随单收付',r.paid?money(r.paid):''],['备注',r.memo || reason || r.memo1]
       ].filter(([,val])=>val)
     },
     choices(){
@@ -281,7 +289,9 @@ const app = createApp({
           if(d.lines){
             const path=d.type==='return'?'purchase':['bill','order'].includes(d.type)?d.path:'mobile/document/'+key
             data=await this.api(`${path}/${id}`)
-            if(d.type==='production' && (data.head?.num!==row.num || !data.items?.length))throw new Error('原单不匹配，请重新查询')
+            if((d.type==='production' || ['misc_in','misc_out'].includes(key)) &&
+              (data.head?.num!==row.num || !Array.isArray(data.items) || !data.items.length ||
+               (d.type==='misc' && data.head.btype!==d.label)))throw new Error('原单不匹配，请重新查询')
             if(key==='transfer') Object.assign(data.head,{wname_from:row.wname_from || user.warehouses?.[data.head.wid_from],
               wname_to:row.wname_to || user.warehouses?.[data.head.wid_to]})
             if(d.type==='bill'){
@@ -369,7 +379,7 @@ const app = createApp({
       this.$nextTick(()=>this.$refs.add?.scrollIntoView({block:'nearest'}))
     },
     save(){
-      if(this.busy || this.modal || this.uncertain || (this.route.edit && !this.productionVersion))return
+      if(this.busy || this.modal || this.uncertain || (this.route.edit && !this.inventoryVersion))return
       try{
         const d=this.d, f=this.f, body=buildBody(d,f,this.opts)
         if(this.route.edit){
@@ -385,7 +395,7 @@ const app = createApp({
         let text=messages[d.key] || messages[d.type]
         if(['misc_in','misc_out'].includes(d.key))text='保存为待审核，审核时变更库存。'
         this.modal={title:'保存'+d.label,summary:[this.route.edit,...summary].filter(Boolean).join(' · '),text,action:'save',body,
-          num:this.route.edit,expected:this.productionVersion}
+          num:this.route.edit,expected:this.inventoryVersion}
       }catch(e){this.flash(e.message)}
     },
     action([action,label]){
@@ -406,7 +416,7 @@ const app = createApp({
           ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
       }[action]
       const body=d.type==='bill' && ['audit','recall'].includes(action)?{...this.billReview}:null
-      const expected=action==='delete' && d.type==='bill'?this.billDelete:this.productionVersion
+      const expected=action==='delete' && d.type==='bill'?this.billDelete:this.inventoryVersion
       this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action,body,expected,num:r.num}
     },
     async convertOrder(d,head,target){
@@ -459,13 +469,13 @@ const app = createApp({
     async submit(){
       if(this.busy || !this.modal || this.uncertain)return
       const m=this.modal, d=this.d, a=m.action, id=encodeURIComponent(this.head.num)
-      const reviewing=['bill','production'].includes(d.type) && ['audit','recall','reverse','approve','delete'].includes(a)
+      const reviewing=(['bill','production'].includes(d.type) || this.reviewedMisc) && ['audit','recall','reverse','approve','delete'].includes(a)
       if(reviewing)this.reviewNotice=''
       this.busy=true
       try{
         let result, dest=d.key, message='操作成功'
-        if(d.type==='production' && (a!=='save' || this.route.edit) && (!m.expected ||
-          m.expected!==this.productionVersion || m.num!==(this.route.edit || this.head.num)))throw new Error('请刷新原单后重新核对')
+        if((d.type==='production' || this.reviewedMisc) && (a!=='save' || this.route.edit) && (!m.expected ||
+          m.expected!==this.inventoryVersion || m.num!==(this.route.edit || this.head.num)))throw new Error('请刷新原单后重新核对')
         if(a==='save'){
           if(this.route.edit){
             result=await this.api(`mobile/document/${d.key}/${encodeURIComponent(this.route.edit)}`,'PUT',m.body,m.expected)
@@ -504,7 +514,7 @@ const app = createApp({
           if(d.type==='bill' && (m.body?.action!==a || this.billReview?.expected!==m.body.expected))
             throw new Error('请刷新原单后重新核对')
           result=await this.api(`${base}/${id}/audit`,'POST',d.type==='bill'?m.body:{status:a==='audit'?'已审核':'待审核'},m.expected)
-          if(d.type==='production' && result?.unchanged)throw new Error('单据状态已变化，未重复操作')
+          if((d.type==='production' || this.reviewedMisc) && result?.unchanged)throw new Error('单据状态已变化，未重复操作')
           if(reviewing && (result?.ok!==1 || d.type==='bill' && !(a==='audit'?['审批中','已审核']:['待审核']).includes(result.status))){
             this.uncertain=true
             throw new Error('操作结果未确认，请核对原单')

@@ -335,14 +335,13 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
-        if path.startswith(('/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/')):
+        if path.startswith(('/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
+                            '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
         if request.method in ('POST', 'PUT', 'DELETE') and (
                 path in ('/api/matplan', '/api/check', '/api/transfer',
                          '/api/stock/adjust', '/api/stock/adjcost', '/api/stock/adjpos') or
-                path.startswith(('/api/matplan/', '/api/misc/', '/api/miscq/',
-                                 '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/',
-                                 '/api/mobile/document/check/', '/api/mobile/document/transfer/'))):
+                path.startswith(('/api/matplan/', '/api/mobile/document/check/', '/api/mobile/document/transfer/'))):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -2565,14 +2564,33 @@ def _misc_items(c, num):
     return [dict(r) for r in c.execute('SELECT pid,qty,price FROM misc_stock_items WHERE num=? ORDER BY id', (num,))]
 
 
-def _save_misc(c, btype, num, req, user, head=None):
+def _misc_version(c, user, num):
+    # 仅取原始单据字段，排除查询附带的仓库名称等信息。审核再反审时，日志行号仍会改变。
+    head = dict(c.execute('SELECT * FROM misc_stock WHERE num=?', (num,)).fetchone())
+    items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=? ORDER BY id', (num,))]
+    period = _period_state(c, (head['mdate'] or '')[:7])
+    last = c.execute('SELECT MAX(id) FROM approval_logs WHERE billnum=? AND btype=?', (num, head['btype'])).fetchone()[0]
+    fields = ['misc', user['job_epoch'], user['id'], period['revision'], last, head, items]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _check_misc_version(c, user, num, expected):
+    if not expected or expected != _misc_version(c, user, num):
+        detail = ('出入库单已变更，本次操作未执行，请重新核对原单' if expected else
+                  '出入库操作需要核对原单，请刷新页面或升级客户端')
+        raise HTTPException(409, detail, headers={'X-JXC-Conflict': 'misc-version'})
+
+
+def _save_misc(c, btype, num, req, user, head=None, expected=''):
     kind, direction = MISC_TYPES[btype]
     pending = btype in ('misc_in', 'misc_out')
-    if head and pending and (head['audit'] or '已审核') != '待审核':
-        raise HTTPException(400, '已审核单据请先反审后再修改')
     if head:
         _open_periods(c, req.mdate, head['mdate'])
         user = _stock_actor(c, user, btype, 'change')
+        if pending:
+            _check_misc_version(c, user, num, expected)
+            if head['audit'] != '待审核':
+                raise HTTPException(400, '已审核单据请先反审后再修改')
     plan = None
     if btype == 'scrt':
         old_plan = (head['plan_num'] or '') if head else ''
@@ -2612,8 +2630,11 @@ def _save_misc(c, btype, num, req, user, head=None):
     elif direction < 0:
         _check_outgoing(c, req.wid, items)
     plans.refresh(c, plan)
+    result = {'ok': 1, 'num': num, 'total': total, 'audit': audit}
+    if pending and user['rights'][btype]['read']:
+        result['expected'] = _misc_version(c, user, num)
     c.commit()
-    return {'ok': 1, 'num': num, 'total': total, 'audit': audit}
+    return result
 
 
 @app.post('/api/misc/{btype}')
@@ -2629,7 +2650,7 @@ def misc_add(btype: str, req: MiscReq, token: str = ''):
         return _save_misc(c, btype, _reserve_number(c, prefixes[btype]), req, user)
 
 @app.put('/api/misc/{btype}/{num}')
-def misc_upd(btype: str, num: str, req: MiscReq, token: str = ''):
+def misc_upd(btype: str, num: str, req: MiscReq, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
@@ -2638,10 +2659,10 @@ def misc_upd(btype: str, num: str, req: MiscReq, token: str = ''):
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
             raise HTTPException(404, '单据不存在')
-        return _save_misc(c, btype, num, req, user, head)
+        return _save_misc(c, btype, num, req, user, head, expected)
 
 
-def _audit_misc(c, head, status, user):
+def _audit_misc(c, head, status, user, expected):
     _require_stored_stock(user, head['btype'], 'change')
     if status not in ('已审核', '待审核'):
         raise HTTPException(400, '审核状态无效')
@@ -2659,7 +2680,8 @@ def _audit_misc(c, head, status, user):
         _open_periods(c, head['mdate'])
     user = _stock_actor(c, user, _MISC_KEYS[kind], 'change')
     if old == status:
-        return {'ok': 1}
+        return {'ok': 1, 'unchanged': True}
+    _check_misc_version(c, user, num, expected)
     if status == '已审核':
         plans.validate(c, None, kind, head['wid'], items)
         _post_document(c, num, kind, head['wid'], head['mdate'], items, direction, user)
@@ -2668,11 +2690,13 @@ def _audit_misc(c, head, status, user):
     posted = int(status == '已审核')
     c.execute('UPDATE misc_stock SET stock_applied=?,inventory_tracked=?,audit=?,auditor=? WHERE num=?',
               (posted, posted, status, user['realname'] or user['username'], num))
+    _log_approval(c, num, kind, '审核' if posted else '反审核', user['username'])
+    version = _misc_version(c, user, num)
     c.commit()
-    return {'ok': 1}
+    return {'ok': 1, 'expected': version}
 
 @app.post('/api/misc/{btype}/{num}/audit')
-def misc_audit(btype: str, num: str, req: dict, token: str = ''):
+def misc_audit(btype: str, num: str, req: dict, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
@@ -2682,10 +2706,10 @@ def misc_audit(btype: str, num: str, req: dict, token: str = ''):
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=? AND btype=?', (num, info[0]))
         if not head:
             raise HTTPException(404, '单据不存在')
-        return _audit_misc(c, head, req.get('status', '已审核'), user)
+        return _audit_misc(c, head, req.get('status', '已审核'), user, expected)
 
 @app.delete('/api/misc/{btype}/{num}')
-def misc_del(btype: str, num: str, token: str = ''):
+def misc_del(btype: str, num: str, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
@@ -2702,6 +2726,8 @@ def misc_del(btype: str, num: str, token: str = ''):
             c.close(); raise HTTPException(400, '已审核单据请先反审后再删除')
         _open_periods(c, head['mdate'])
         _stock_actor(c, user, btype, 'change')
+        if btype in ('misc_in', 'misc_out'):
+            _check_misc_version(c, user, num, expected)
         plan = plans.lock(c, head['plan_num'])
         cur = c.cursor()
         if btype in ('misc_in', 'misc_out'):
@@ -5521,27 +5547,42 @@ def _stock_detail(user, num, expected=None):
         if not head or (expected and head['btype'] != _WEB_MISC[expected]):
             raise HTTPException(404, '单据不存在或类型不匹配')
         _require_stored_stock(user, head['btype'])
-        items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=? ORDER BY id', (num,))]
+        items = [dict(r) for r in c.execute('SELECT i.*,p.unit FROM misc_stock_items i '
+                                             'LEFT JOIN products p ON p.id=i.pid WHERE i.num=? ORDER BY i.id', (num,))]
         public_head = period_read.record(head)
         public_head.pop('transfer_state', None)
-        return {'head': public_head, 'items': items}
+        result = {'head': public_head, 'items': items}
+        if head['btype'] in ('其它入库', '其它出库'):
+            result['logs'] = [dict(r) for r in c.execute(
+                'SELECT action,username,ts FROM approval_logs WHERE billnum=? AND btype=? ORDER BY id',
+                (num, head['btype']))]
+            actions = []
+            if not public_head['period_closed'] and user['rights'][_MISC_KEYS[head['btype']]]['write']:
+                if head['audit'] == '待审核' and head['stock_applied'] == 0:
+                    actions = ['edit', 'audit', 'delete']
+                elif head['audit'] == '已审核' and head['stock_applied'] == 1:
+                    actions = ['reverse']
+            public_head['actions'] = actions
+            if actions:
+                public_head['expected'] = _misc_version(c, user, num)
+        return result
 
 class MiscqAuditReq(BaseModel):
     status: str
     auditor: str = ''
 
 @app.post('/api/miscq/{num}/audit')
-def miscq_audit(num: str, req: MiscqAuditReq, token: str = ''):
-    return _audit_miscq(auth(token), num, req.status)
+def miscq_audit(num: str, req: MiscqAuditReq, token: str = '', expected: str = _BILL_EXPECTED):
+    return _audit_miscq(auth(token), num, req.status, expected)
 
 
-def _audit_miscq(user, num, status, mobile_key=None):
+def _audit_miscq(user, num, status, expected, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=?', (num,))
         if mobile_key and (not head or head['btype'] != _WEB_MISC[mobile_key]):
             raise HTTPException(404, '单据不存在或类型不匹配')
         if head and head['btype'] in ('其它入库', '其它出库'):
-            return _audit_misc(c, head, status, user)
+            return _audit_misc(c, head, status, user, expected)
         if not head or head['btype'] not in ('调拨', '盘点') or status not in ('待审核', '已审核'):
             raise HTTPException(409, '单据不存在或不支持此审核操作')
         _require_stored_stock(user, head['btype'], 'change')
@@ -6783,6 +6824,7 @@ INDEXES = [
     ('idx_productions_ptype_audit', 'productions(ptype, audit)'),
     ('idx_misc_stock_mdate_btype', 'misc_stock(mdate, btype)'),
     ('idx_misc_items_num', 'misc_stock_items(num)'),
+    ('idx_approval_logs_bill_type_id', 'approval_logs(billnum,btype,id)'),
     ('idx_latest_sale_day', "stock_moves(pid,wid,substr(mdate,1,10)) WHERE btype='销售出库' AND direction=-1"),
     ('idx_latest_check_day', "stock_moves(pid,wid,substr(mdate,1,10)) WHERE btype IN ('盘点','库存盘点')"),
     ('idx_stock_moves_daily_mdate', 'stock_moves_daily(mdate)'),
@@ -7359,7 +7401,7 @@ def web_document_delete(key: str, num: str, expected: str = _BILL_EXPECTED):
         return _delete_production(user, num, expected, key)
     _web_scope(key, 'write')
     if key in ('misc_in', 'misc_out'):
-        return misc_del(key, num)
+        return misc_del(key, num, expected=expected)
     if key in ('transfer', 'check'):
         return _delete_miscq(user, num, key)
     if key in ('income', 'expense'):
@@ -7385,9 +7427,9 @@ def web_document_audit(key: str, num: str, req: AuditReq, expected: str = _BILL_
     if key in _WEB_FUNDS:
         return _audit_fund(user, num, req.status, prepaid=key in ('c_prepaid', 's_prepaid'), mobile_key=key)
     if key in ('misc_in', 'misc_out'):
-        return misc_audit(key, num, {'status': req.status})
+        return misc_audit(key, num, {'status': req.status}, expected=expected)
     if key in ('transfer', 'check'):
-        return _audit_miscq(user, num, req.status, key)
+        return _audit_miscq(user, num, req.status, expected, key)
     if key not in _WEB_MISC:
         raise HTTPException(404, '无此单据类型')
     raise HTTPException(400, '该单据不支持审核')
