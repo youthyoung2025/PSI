@@ -173,25 +173,31 @@ async function billEntryPage(kind, bar, grid) {
 
   function updateMode() {
     $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
-    $('be_audit_badge').textContent = BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
-    $('be_audit').disabled = BE.review?.action!=='audit';
+    $('be_audit_badge').textContent = BE.stale ? '待核对' : BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
+    $('be_save').disabled = !!BE.busy || (BE.mode==='edit' && !BE.editExpected);
+    $('be_audit').disabled = !!BE.busy || BE.review?.action!=='audit';
     $('be_unaudit').textContent = BE.audit==='审批中'?'撤回审批':'反审';
-    $('be_unaudit').disabled = !['recall','reverse'].includes(BE.review?.action);
+    $('be_unaudit').disabled = !!BE.busy || !['recall','reverse'].includes(BE.review?.action);
   }
 
   function beNav(dir) {
+    if (BE.busy || (BE.stale && !confirm('放弃当前修改并重新读取单据？'))) return;
     if (!BE.bills.length) { alert('暂无已保存单据'); return; }
     if (BE.mode !== 'edit') { BE.idx = BE.bills.length - 1; }
     else { BE.idx += dir; if (BE.idx < 0) BE.idx = 0; if (BE.idx >= BE.bills.length) BE.idx = BE.bills.length - 1; }
-    beLoad(BE.bills[BE.idx]);
+    beLoad(BE.bills[BE.idx]).catch(e=>alert(e.message));
   }
 
   async function beLoad(num) {
-    BE.review=null;
+    BE.review=null; BE.editExpected=''; BE.busy=true;
     updateMode();
-    const d = await api(cfg.api + '/' + num);
+    let d;
+    try { d = await api(cfg.api + '/' + encodeURIComponent(num)); }
+    finally { BE.busy=false; updateMode(); }
     const head = d.head, items = d.items;
+    if (head?.num!==num || !Array.isArray(items)) throw new Error('原单不匹配，请重新查询');
     BE.mode = 'edit'; BE.num = num;
+    BE.stale=false; BE.editExpected=d.changes?.edit;
     BE.audit=head.audit || '待审核'; BE.review=d.review;
     $('be_num').value = head.num;
     $('be_mdate').value = head.mdate;
@@ -215,7 +221,7 @@ async function billEntryPage(kind, bar, grid) {
     BE.items = items.map(function(it) {
       return { pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit || '', spec: it.spec || '',
                color: it.color || '', brand: it.brand || '', qty: it.qty,
-               price: it.price, discont: it.discont ?? 100, memo: it.memo || '' };
+               price: it.price, discont: it.discont ?? 100, memo: it.memo || '', batchno:it.batchno || '' };
     });
     updateMode();
     beRender();
@@ -294,12 +300,13 @@ async function billEntryPage(kind, bar, grid) {
       freight: pageDecimal('be_freight'), misc_fee: pageDecimal('be_misc'),
       discount: pageDecimal('be_disc'),
       items: pageDocumentLines(BE.items).map(function(x) {
-        return { pid: x.pid, qty: x.qty, price: x.price, discont:x.discont ?? 100, memo: x.memo };
+        return { pid: x.pid, qty: x.qty, price: x.price, discont:x.discont ?? 100, memo: x.memo, batchno:x.batchno || '' };
       })
     };
   }
 
   function beSave() {
+    if (BE.busy || (BE.mode==='edit' && !BE.editExpected)) return;
     if (!$('be_partner').value) return alert('请选择' + cfg.partner);
     const body = beCollect();
     if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }
@@ -308,22 +315,29 @@ async function billEntryPage(kind, bar, grid) {
     }
     if (!body.items.length) { alert('没有有效明细行'); return; }
     if (body.paid>0 && !body.pay_account && !confirm('未指定账户，'+jxcUI.money(body.paid)+' 元将记为随单收付待核。继续保存吗？')) return;
-    const req = (BE.mode === 'edit') ? api(cfg.api + '/' + BE.num, 'PUT', body) : api(cfg.api, 'POST', body);
+    BE.busy=true;
+    updateMode();
+    const req = (BE.mode === 'edit') ? api(cfg.api + '/' + encodeURIComponent(BE.num), 'PUT', body, BE.editExpected) : api(cfg.api, 'POST', body);
     req.then(function(r) {
       alert('已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total));
       if (BE.mode !== 'edit') { BE.num = r.num; $('be_num').value = r.num; }
       BE.mode = 'edit';
       if (BE.bills.indexOf(BE.num) === -1) BE.bills.push(BE.num);
       updateMode();
-      beLoad(BE.num);
-    }).catch(function(e) { alert(e.message); });
+      return beLoad(BE.num);
+    }).catch(function(e) {
+      if (BE.mode==='edit' && (e.stale || e.uncertain)) {
+        BE.stale=true; BE.editExpected=''; BE.review=null;
+      }
+      alert(e.message);
+    }).finally(()=>{ BE.busy=false; updateMode(); });
   }
 
   async function beAudit(action) {
-    if (BE.mode !== 'edit' || BE.review?.action!==action) return;
+    if (BE.busy || BE.mode !== 'edit' || BE.review?.action!==action) return;
     const num=BE.num, body=BE.review;
     if (action!=='audit' && !confirm($('be_unaudit').textContent+' '+num+'？库存和往来不变。')) return;
-    BE.review=null;
+    BE.review=null; BE.editExpected=''; BE.busy=true;
     updateMode();
     try { await api(cfg.api + '/' + encodeURIComponent(num) + '/audit', 'POST', body); }
     catch(e) { alert(e.message); }

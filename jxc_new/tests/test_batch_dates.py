@@ -5,6 +5,8 @@ from threading import Barrier
 
 import pytest
 
+from test_workflows import delete_bill, edit_bill
+
 
 def item(qty, batch="", pid=2):
     return dict(pid=pid, qty=qty, batchno=batch, price=10)
@@ -15,7 +17,11 @@ def body(*lines, day="2025-01-01", **fields):
 
 
 def submit(client, path, data, method="POST"):
-    response = client.request(method, "/api/" + path, json=data)
+    url = "/api/" + path
+    if method == "PUT" and path.startswith(("sale/", "purchase/")):
+        response = edit_bill(client, url, json=data)
+    else:
+        response = client.request(method, url, json=data)
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -39,11 +45,11 @@ def test_named_batch_rejects_cross_batch_and_rolls_back_edits(app):
             assert c.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] == 0
         assert c.execute("SELECT qty FROM stock WHERE pid=2").fetchone()[0] == 10
     num = submit(client, "sale", body(item(2, "A"), customer="C"))["num"]
-    response = client.put("/api/sale/" + num, json=body(item(5, "A"), customer="C"))
+    response = edit_bill(client, "/api/sale/" + num, json=body(item(5, "A"), customer="C"))
     assert response.status_code == 400
     assert batches(server) == [("A", 0), ("B", 8)]
     assert client.get("/api/sale/" + num).json()["items"][0]["qty"] == 2
-    assert client.delete("/api/sale/" + num).is_success
+    assert delete_bill(client, "/api/sale/" + num).is_success
     assert batches(server) == [("A", 2), ("B", 8)]
 
 
@@ -55,7 +61,7 @@ def test_named_batches_precede_auto_and_span_multiple_receipts(app):
     assert batches(server) == [("A", 0), ("B", 4), ("A", 0)]
     actual = client.get("/api/sale/" + num).json()["batch_moves"]
     assert [(m["pcode"], m["batchno"], m["qty"]) for m in actual] == [("B", "A", 5), ("B", "B", 4)]
-    assert client.delete("/api/sale/" + num).is_success
+    assert delete_bill(client, "/api/sale/" + num).is_success
     assert batches(server) == [("A", 2), ("B", 8), ("A", 3)]
 
 

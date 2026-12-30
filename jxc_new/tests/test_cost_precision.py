@@ -4,6 +4,8 @@ from datetime import date
 
 import pytest
 
+from test_workflows import delete_bill
+
 
 def trade(client, kind, *lines, lot=''):
     party = {'customer': 'C'} if kind == 'sale' else {'supplier': 'S'}
@@ -33,12 +35,12 @@ def test_full_depletion_stores_unrounded_cost_and_undo(app, method):
     sale = trade(client, 'sale', (3, 4))
     assert values(server, 'SELECT cost,cost_amount FROM sale_items WHERE num=?', sale) == [(1.6666666666, 5)]
     assert stock(server)[2] == (None if method == 'fifo' else 0)
-    assert client.delete('/api/sale/' + sale).is_success
+    assert delete_bill(client, '/api/sale/' + sale).is_success
     if method == 'fifo':
         assert values(server, 'SELECT qty_remain,cost_amount FROM cost_layers ORDER BY id') == [(1, 1), (2, 4)]
     else:
         assert stock(server) == (3, 1.6666666666, 5)
-    assert client.delete('/api/purchase/' + second).is_success
+    assert delete_bill(client, '/api/purchase/' + second).is_success
     assert stock(server) == (1, 1, None if method == 'fifo' else 1)
 
 
@@ -49,7 +51,7 @@ def test_moving_partial_sales_and_undo_after_new_receipt(app):
     assert stock(server) == (1, 1.6666666667, 1.6666666667)
     assert values(server, 'SELECT cost_amount FROM sale_items ORDER BY id') == [(1.6666666666,), (1.6666666667,)]
     trade(client, 'purchase', (1, 3))
-    assert client.delete('/api/sale/' + sale).is_success
+    assert delete_bill(client, '/api/sale/' + sale).is_success
     assert stock(server) == (4, 2, 8)
 
 
@@ -59,10 +61,10 @@ def test_moving_purchase_undo_cannot_erase_residual(app, prices):
     trade(client, 'purchase', (1, prices[0]))
     second = trade(client, 'purchase', (1, prices[1]))
     sale = trade(client, 'sale', (1, 3))
-    assert client.delete('/api/purchase/' + second).status_code == 409
+    assert delete_bill(client, '/api/purchase/' + second).status_code == 409
     assert stock(server) == (1, 1.0000000001, 1.0000000001)
-    assert client.delete('/api/sale/' + sale).is_success
-    assert client.delete('/api/purchase/' + second).is_success
+    assert delete_bill(client, '/api/sale/' + sale).is_success
+    assert delete_bill(client, '/api/purchase/' + second).is_success
     assert stock(server) == (1, prices[0], prices[0])
 
 
@@ -83,7 +85,7 @@ def test_one_tenth_billionth_survives_split_and_restore(app, method):
         assert values(server, 'SELECT qty_remain,cost_amount FROM cost_layers') == [(1, 0.6)]
     else:
         assert stock(server) == (1, 0.6000000001, 0.6000000001)
-    assert client.delete('/api/sale/' + sale).is_success
+    assert delete_bill(client, '/api/sale/' + sale).is_success
     assert values(server, 'SELECT qty_remain FROM inv_batches WHERE pid=2') == [(1.0000000002,)]
     if method == 'fifo':
         assert values(server, 'SELECT qty_remain,cost_amount FROM cost_layers') == [(1.0000000002, 0.6000000001)]

@@ -484,6 +484,9 @@ class _DetailState extends State<Detail> {
     }
   }
 
+  String get deleteImpact =>
+      api.deleteImpact(d, head, changes: data['changes']);
+
   Map<String, String> get actions => {
     if (d.type == 'production' &&
         state == '待审核' &&
@@ -506,7 +509,7 @@ class _DetailState extends State<Detail> {
         head['mobile_posted'] != true &&
         api.canAct(d, head, 'audit', review: data['review']))
       'audit': d.type == 'bill' ? '提交审核' : '确认审核',
-    if (api.deleteImpact(d, head).isNotEmpty) 'delete': '删除单据',
+    if (deleteImpact.isNotEmpty) 'delete': '删除单据',
     if (d.type == 'production' &&
         state == '已审核' &&
         api.canAct(d, head, 'reverse'))
@@ -515,7 +518,7 @@ class _DetailState extends State<Detail> {
       'balance': '查看往来',
   };
   Future<void> act(String key, String title) async {
-    if (busy || uncertain || !actions.containsKey(key)) return;
+    if (loading || busy || uncertain || !actions.containsKey(key)) return;
     if (key == 'edit') {
       await push(context, Editor(api, d, editNum: s(head['num'])));
       if (mounted) await load();
@@ -535,8 +538,9 @@ class _DetailState extends State<Detail> {
       flash(context, '请先将服务端升级至 2.7.0，避免入库重复扣料');
       return;
     }
+    final opened = data;
     final message = switch (key) {
-      'delete' => '${api.deleteImpact(d, head)}删除后不可恢复。',
+      'delete' => '$deleteImpact删除后不可恢复。',
       'convert' =>
         '按 ${api.user['today']} 整单转换，金额 ${money(head['total'])}，'
             '立即${d.target == 'sale' ? '扣减库存并记应收' : '增加库存并记应付'}。',
@@ -577,7 +581,8 @@ class _DetailState extends State<Detail> {
     }
     bool deleted = false;
     try {
-      final result = await api.action(d, data, key);
+      if (!identical(opened, data)) throw const Problem('原单已更新，请重新核对');
+      final result = await api.action(d, opened, key);
       if (!mounted) return;
       if (key == 'delete') {
         deleted = true;

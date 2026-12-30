@@ -29,6 +29,20 @@ def review(client, path, action="audit", headers=None):
     return result.json()
 
 
+def change_headers(client, url, intent, headers=None):
+    detail = client.get(url.replace("/api/mobile/document/", "/api/"), headers=headers)
+    detail.raise_for_status()
+    return {**(headers or {}), "X-JXC-Expected": detail.json()["changes"][intent]}
+
+
+def edit_bill(client, url, *, json, headers=None):
+    return client.put(url, json=json, headers=change_headers(client, url, "edit", headers))
+
+
+def delete_bill(client, url, *, headers=None):
+    return client.delete(url, headers=change_headers(client, url, "delete", headers))
+
+
 def scalar(server, sql, *args):
     with closing(server.db()) as c:
         return c.execute(sql, args).fetchone()[0]
@@ -98,7 +112,7 @@ def test_approval_sequence_and_recall(trade, kind, label):
     review(client, path, "recall")
     assert not client.get(pending, headers=b).json()
     assert client.post(url, headers=b, json=second).status_code == 409
-    assert client.put("/api/" + path, json=order(kind, line(2))).is_success
+    assert edit_bill(client, "/api/" + path, json=order(kind, line(2))).is_success
     review(client, path)
     fresh = client.get(pending, headers=a).json()[0]
     assert fresh["id"] != step["id"]
@@ -206,12 +220,12 @@ def test_period_locks_both_dates_and_reopen(trade):
         assert result.status_code == 409 and "已结账" in result.text
     assert client.delete(f"/api/sale/{num}").status_code == 409
     assert client.put(f"/api/sale/{num}", json=order("sale", mdate="2020-01-01")).status_code == 409
-    assert client.put(f"/api/purchase/{other}", json=order("purchase")).status_code == 409
+    assert edit_bill(client, f"/api/purchase/{other}", json=order("purchase")).status_code == 409
     assert scalar(server, "SELECT COUNT(*) FROM sale_orders") == 1
     assert scalar(server, "SELECT COUNT(*) FROM vouchers WHERE srcnum=?", num) == 1
     post(client, "period_reopen/" + MONTH)
     assert scalar(server, "SELECT COUNT(*) FROM vouchers") == 0
-    assert client.delete(f"/api/sale/{num}").is_success
+    assert delete_bill(client, f"/api/sale/{num}").is_success
 
 
 def test_outgoing_quantities_and_issue_edit(trade):
@@ -286,20 +300,20 @@ def test_edit_restore_cost_and_batches(trade, method):
     post(client, "cost_method", method=method)
     purchase = post(client, "purchase", **order("purchase", line(10, 5, batchno="A")))["num"]
     sale = post(client, "sale", **order("sale", line(3)))["num"]
-    assert client.delete("/api/purchase/" + purchase).status_code == 409
-    assert client.put("/api/sale/" + sale, json=order("sale", line(4))).is_success
+    assert delete_bill(client, "/api/purchase/" + purchase).status_code == 409
+    assert edit_bill(client, "/api/sale/" + sale, json=order("sale", line(4))).is_success
     assert scalar(server, "SELECT cost FROM sale_items") == 5
     for expected in (6, 10):
         if expected == 10:
-            assert client.delete("/api/sale/" + sale).is_success
+            assert delete_bill(client, "/api/sale/" + sale).is_success
         assert scalar(server, "SELECT qty FROM stock") == expected
         assert scalar(server, "SELECT qty_remain FROM inv_batches") == expected
         if method == "fifo":
             assert scalar(server, "SELECT qty_remain FROM cost_layers") == expected
-    assert client.put("/api/purchase/" + purchase, json=order("purchase", line(5, 7))).is_success
+    assert edit_bill(client, "/api/purchase/" + purchase, json=order("purchase", line(5, 7))).is_success
     assert scalar(server, "SELECT qty_remain FROM inv_batches") == 5
     assert scalar(server, "SELECT cost FROM stock") == 7
-    assert client.delete("/api/purchase/" + purchase).is_success
+    assert delete_bill(client, "/api/purchase/" + purchase).is_success
     for table in ("inv_batches", "cost_layers", "batch_moves", "cost_moves"):
         assert not scalar(server, "SELECT COUNT(*) FROM " + table)
     assert scalar(server, "SELECT qty FROM stock") == 0
@@ -361,8 +375,8 @@ def test_order_conversion_and_restore(trade, kind, name, pending, done):
     assert client.delete("/api/" + path + "/" + num).status_code == 409
     bill = scalar(server, "SELECT bill_num FROM order_links WHERE order_num=?", num)
     target = "/api/" + kind + "/" + bill
-    assert client.put(target, json=order(kind, line(3), memo="edited")).is_success
-    assert client.delete(target).is_success
+    assert edit_bill(client, target, json=order(kind, line(3), memo="edited")).is_success
+    assert delete_bill(client, target).is_success
     assert scalar(server, status) == pending
     assert scalar(server, "SELECT qty FROM stock") == 10
     assert scalar(server, "SELECT COUNT(*) FROM order_links") == 0
@@ -392,7 +406,7 @@ def test_check_blocks_incomplete_or_spent_stock(trade):
     bill = post(client, "sale", **order("sale", line(11)))["num"]
     assert client.delete("/api/miscq/" + num).status_code == 409
     assert scalar(server, "SELECT qty FROM stock") == 1
-    assert client.delete("/api/sale/" + bill).is_success
+    assert delete_bill(client, "/api/sale/" + bill).is_success
     with closing(server.db()) as c:
         c.execute("DELETE FROM stock_moves WHERE billnum=?", (num,))
         c.commit()
@@ -408,10 +422,10 @@ def test_sale_edit_checks_net_credit_and_rolls_back(trade):
     num = post(client, "sale", **order("sale"))["num"]
     url = "/api/sale/" + num
     exact = order("sale", line(2), freight=3, misc_fee=2, discount=1, paid=4)
-    assert client.put(url, json=exact).is_success
+    assert edit_bill(client, url, json=exact).is_success
     assert scalar(server, "SELECT money FROM customers") == 20
     over = exact | {"paid": 3.9999999999}
-    result = client.put(url, json=over)
+    result = edit_bill(client, url, json=over)
     assert result.status_code == 400 and "信用超额" in result.text
     assert client.get(url).json()["head"]["paid"] == 4
     assert scalar(server, "SELECT money FROM customers") == 20
@@ -420,11 +434,11 @@ def test_sale_edit_checks_net_credit_and_rolls_back(trade):
     with closing(server.db()) as c:
         c.execute("INSERT INTO customers(name,money,credit_limit) VALUES('D',5,10)")
         c.commit()
-    assert client.put(url, json=order("sale", customer="D")).status_code == 400
+    assert edit_bill(client, url, json=order("sale", customer="D")).status_code == 400
     assert scalar(server, "SELECT money FROM customers WHERE name='C'") == 20
     assert scalar(server, "SELECT money FROM customers WHERE name='D'") == 5
     post(client, "credit_mode", mode="warn")
-    assert client.put(url, json=order("sale", customer="D")).is_success
+    assert edit_bill(client, url, json=order("sale", customer="D")).is_success
     assert scalar(server, "SELECT money FROM customers WHERE name='C'") == 0
     assert scalar(server, "SELECT money FROM customers WHERE name='D'") == 15
 
@@ -437,7 +451,7 @@ def test_sale_edit_uses_same_tier_price_as_creation(trade):
     bill = post(client, "sale", **order("sale", line(2, 0)))
     assert bill["total"] == 18
     url = "/api/sale/" + bill["num"]
-    result = client.put(url, json=order("sale", line(3, 0, discont=75)))
+    result = edit_bill(client, url, json=order("sale", line(3, 0, discont=75)))
     assert result.is_success and result.json()["total"] == 18
     assert client.get(url).json()["items"][0]["price"] == 8
     assert scalar(server, "SELECT money FROM customers") == 18
@@ -451,13 +465,13 @@ def test_quote_link_survives_edit_and_reopens_on_mobile_delete(trade):
     url = "/api/quote/" + quote
     bill = post(client, "quote/tosale", num=quote, mdate=DAY)["billnum"]
     assert client.delete(url).status_code == 409
-    assert client.put("/api/sale/" + bill, json=order("sale", line(3), memo="edited")).is_success
+    assert edit_bill(client, "/api/sale/" + bill, json=order("sale", line(3), memo="edited")).is_success
     review(client, f"sale/{bill}")
     target = "/api/mobile/document/sale/" + bill
     assert client.delete(target, headers=phone).status_code == 409
     assert client.get(url).json()["head"]["status"] == "已下单"
     review(client, f"sale/{bill}", "reverse")
-    assert client.delete(target, headers=phone).is_success
+    assert delete_bill(client, target, headers=phone).is_success
     assert client.get(url).json()["head"]["status"] == "待下单"
     assert scalar(server, "SELECT COUNT(*) FROM order_links") == 0
     assert scalar(server, "SELECT qty FROM stock") == 10
@@ -475,9 +489,9 @@ def test_quote_cannot_drop_invalid_lines_or_change_status_from_memo(trade):
     quote = post(client, "quote", **order("sale"))["num"]
     bill = post(client, "quote/tosale", num=quote, mdate=DAY)["billnum"]
     other = post(client, "sale", **order("sale", memo=f"由报价单 {quote} 转入"))["num"]
-    assert client.delete("/api/sale/" + other).is_success
+    assert delete_bill(client, "/api/sale/" + other).is_success
     assert scalar(server, "SELECT status FROM quote_orders") == "已下单"
-    assert client.delete("/api/sale/" + bill).is_success
+    assert delete_bill(client, "/api/sale/" + bill).is_success
     assert client.delete("/api/quote/" + quote).is_success
 
 
@@ -493,10 +507,10 @@ def test_order_conversion_preserves_agreed_zero_price(trade, path, action):
     assert bill["total"] == 10
     invoice = "/api/sale/" + bill["billnum"]
     edit = order("sale", line(1, 0), line(2, 5), memo="changed memo")
-    assert client.put(invoice, json=edit).json()["total"] == 10
+    assert edit_bill(client, invoice, json=edit).json()["total"] == 10
     assert scalar(server, "SELECT money FROM customers") == 10
     assert scalar(server, "SELECT qty FROM stock") == 7
-    assert client.delete(invoice).is_success
+    assert delete_bill(client, invoice).is_success
     assert scalar(server, "SELECT money FROM customers") == 0
     assert scalar(server, "SELECT qty FROM stock") == 10
 
@@ -511,18 +525,18 @@ def test_trade_warehouse_and_price_checks_apply_to_edits_and_conversions(trade, 
     before = scalar(server, "SELECT qty FROM stock")
     for body in (order(kind, line(1, -2)), order(kind, wid=999)):
         assert client.post(target, json=body).status_code == 400
-        assert client.put(target + "/" + old, json=body).status_code == 400
+        assert edit_bill(client, target + "/" + old, json=body).status_code == 400
     with closing(server.db()) as c:
         c.execute("UPDATE warehouses SET stop=1 WHERE id=1")
         c.commit()
     assert client.post(target, json=order(kind)).status_code == 400
-    assert client.put(target + "/" + old, json=order(kind, line(2))).status_code == 400
+    assert edit_bill(client, target + "/" + old, json=order(kind, line(2))).status_code == 400
     result = client.post(f"/api/porder/{kind}/tobill", json=dict(num=porder, mdate=DAY))
     assert result.status_code == 400 and "仓库" in result.text
     assert scalar(server, "SELECT COUNT(*) FROM order_links") == 0
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
     assert scalar(server, "SELECT qty FROM stock") == before
-    assert client.delete(target + "/" + old).is_success
+    assert delete_bill(client, target + "/" + old).is_success
     assert scalar(server, "SELECT qty FROM stock") == 10
 
 
@@ -573,8 +587,8 @@ def test_fifo_purchase_undo_preserves_unlayered_opening(trade, remaining):
     assert before == 70 + 13 * remaining
     bill = post(client, "purchase", **order("purchase", line(2, 8)))["num"]
     url = "/api/purchase/" + bill
-    assert client.put(url, json=order("purchase", line(3, 9))).is_success
+    assert edit_bill(client, url, json=order("purchase", line(3, 9))).is_success
     assert client.get("/api/cost/valuation").json()["total"] == before + 27
-    assert client.delete(url).is_success
+    assert delete_bill(client, url).is_success
     assert client.get("/api/cost/valuation").json()["total"] == before
     assert scalar(server, "SELECT cost FROM stock WHERE pid=1") == 7

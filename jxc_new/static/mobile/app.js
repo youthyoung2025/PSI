@@ -73,6 +73,10 @@ const app = createApp({
       return action && r?.action===action && r.status===(action==='audit'?'已审核':'待审核') &&
         /^[0-9a-f]{64}$/.test(r.expected) ? r : null
     },
+    billDelete(){
+      const expected=this.detail?.changes?.delete
+      return typeof expected==='string' && /^[0-9a-f]{64}$/.test(expected) ? expected : ''
+    },
     actions(){
       const {key,type,review} = this.d, r=this.head
       if (!this.detail || this.view!=='detail') return []
@@ -96,7 +100,7 @@ const app = createApp({
         if (review && this.state==='待审核' && !r.mobile_posted && (type!=='bill' || this.billReview?.action==='audit'))
           out.push(['audit',type==='bill'?'提交审核':'确认审核'])
         if (this.user.delete_impact?.[key] && this.can(key) && r.audit==='待审核' && this.state==='待审核' &&
-            !r.mobile_posted && (type!=='production' || r.unposted===true) &&
+            !r.mobile_posted && (type!=='bill' || this.billDelete) &&
             (!['misc_in','misc_out'].includes(key) || r.stock_applied===0)) out.push(['delete','删除单据'])
         if (type==='bill' && this.billReview?.action==='recall') out.push(['recall','撤回审批'])
       }
@@ -134,8 +138,9 @@ const app = createApp({
       this.trail=[]; this.route={view:'home'}; this.detail=null; this.rows=[]; this.queue=[]; this.opts={}; this.f={}; this.products=[]
       this.error='';this.note='';this.loading=false;this.taskFilter='';this.uncertain=false
     },
-    async api(path,method='GET',body){
+    async api(path,method='GET',body,expected){
       const headers={'X-JXC-Client':'mobile-web'}
+      if (expected) headers['X-JXC-Expected']=expected
       if (this.token) headers.Authorization='Bearer '+this.token
       if (body) headers['Content-Type']='application/json'
       const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),30000)
@@ -393,7 +398,8 @@ const app = createApp({
           ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
       }[action]
       const body=d.type==='bill' && ['audit','recall'].includes(action)?{...this.billReview}:null
-      this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action,body}
+      const expected=action==='delete' && d.type==='bill'?this.billDelete:null
+      this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action,body,expected}
     },
     async convertOrder(d,head,target){
       const quote=d.key==='quote',kind=quote?'quote':target
@@ -445,7 +451,8 @@ const app = createApp({
     async submit(){
       if(this.busy || !this.modal || this.uncertain)return
       const m=this.modal, d=this.d, a=m.action, id=encodeURIComponent(this.head.num)
-      const reviewing=d.type==='bill' && ['audit','recall','approve'].includes(a)
+      const reviewing=d.type==='bill' && ['audit','recall','approve','delete'].includes(a)
+      if(reviewing)this.reviewNotice=''
       this.busy=true
       try{
         let result, dest=d.key, message='操作成功'
@@ -460,8 +467,12 @@ const app = createApp({
           result=d.receipt?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
           message=result.replayed?(d.receipt?'已核实原单':'沿用已保存的领料单'):'已保存'
         }else if(a==='delete'){
-          result=await this.api(`mobile/document/${d.key}/${id}`,'DELETE')
-          if(result?.ok!==1)throw new Error('删除结果未确认，请刷新单据')
+          if(d.type==='bill' && (!m.expected || m.expected!==this.billDelete))throw new Error('请刷新原单后重新核对')
+          result=await this.api(`mobile/document/${d.key}/${id}`,'DELETE',null,m.expected)
+          if(result?.ok!==1){
+            this.uncertain=true
+            throw new Error('删除结果未确认，请刷新单据')
+          }
           this.flash('已删除 '+this.head.num)
           this.route=this.trail.pop() || {view:'list',key:d.key}
           this.load()

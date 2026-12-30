@@ -79,11 +79,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2917">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2917">
-<link rel="stylesheet" href="/static/forms.css?v=2917">
-<link rel="stylesheet" href="/static/workspace.css?v=2917">
-<link rel="stylesheet" href="/static/desktop280.css?v=2917">
+<link rel="stylesheet" href="/static/theme.css?v=2918">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2918">
+<link rel="stylesheet" href="/static/forms.css?v=2918">
+<link rel="stylesheet" href="/static/workspace.css?v=2918">
+<link rel="stylesheet" href="/static/desktop280.css?v=2918">
 </head>
 <body>
 
@@ -451,25 +451,27 @@ function status(s) { $('status').textContent = s; }
 function dlgOpen(html) { $('dlg').innerHTML = html; $('dlg_bg').style.display = 'flex'; }
 function dlgClose() { $('dlg_bg').style.display = 'none'; }
 
-function api(path, method, body) {
+function api(path, method, body, expected) {
   method = method || 'GET';
   const opt = { method: method, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN, 'X-JXC-Client':'desktop-web' } };
+  if (expected) opt.headers['X-JXC-Expected'] = expected;
   if (body) opt.body = JSON.stringify(body);
   const posting = (method === 'POST' || method === 'PUT') && /^\/api\/(sale|purchase)(?:\/[^/?]+)?$/.test(path) ||
     method === 'POST' && ['/api/bank/bill','/api/fundbill','/api/income_expense','/api/invoices','/api/purchase_return','/api/sale_return',
       '/api/porder/sale/tobill','/api/porder/purchase/tobill','/api/quote/tosale'].includes(path);
   function unknown(error) {
-    if (!posting) throw error;
-    const problem = new Error('未确认保存结果，请先查原单，避免重复入账。');
+    if (!posting && !expected) throw error;
+    const problem = new Error(method==='DELETE'?'删除结果未确认，请重新查单。':'未确认保存结果，请先查原单，避免重复入账。');
     problem.uncertain = true;
     throw problem;
   }
   return fetch(path, opt).catch(unknown).then(function(r) {
-    if (posting && (r.status >= 500 || r.status === 408)) unknown();
+    if ((posting || expected) && (r.status >= 500 || r.status === 408)) unknown();
     if (r.status === 401) { showLogin(); throw new Error('未登录'); }
     if (!r.ok) {
       return r.json().catch(function() { return {}; }).then(function(d) {
         const error = new Error(d.detail || ('请求失败 ' + r.status));
+        if (expected) error.stale = [403,404].includes(r.status) || r.headers.get('X-JXC-Conflict')==='bill-version';
         if (r.status === 409) error.duplicate = r.headers.get('X-JXC-Duplicate');
         throw error;
       });
@@ -1202,45 +1204,52 @@ async function billListPage(kind, title, bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">' + title + '</b>' +
     ' <button class="btn" onclick="nav(\'' + kind + '_list\')">刷新</button>' +
     ' <button class="btn gray" data-export="' + kind + '">导出Excel</button>';
-  grid.querySelector('button[data-export]').onclick = function(){ doExport(kind, title + '.xlsx'); };
+  bar.querySelector('button[data-export]').onclick = function(){ doExport(kind, title + '.xlsx'); };
   const rows = await api('/api/' + kind);
   const pl = kind === 'sale' ? '客户' : '供应商';
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>' + pl + '</th><th>经手人</th><th>金额</th><th>已收/付</th><th>方式</th><th>操作员</th><th>录单时间</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
       '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button> ' +
-      '<button class="btn green" style="padding:2px 8px;font-size:12px" data-print="' + esc(r.num) + '">打印</button> ' +
-      '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删除</button></td>' +
+      '<button class="btn green" style="padding:2px 8px;font-size:12px" data-print="' + esc(r.num) + '">打印</button></td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(kind === 'sale' ? r.customer : r.supplier) + '</td><td>' + esc(r.keyman) + '</td>' +
       '<td style="text-align:right">' + jxcUI.num(r.total) + '</td><td style="text-align:right">' + jxcUI.num(r.paid) + '</td><td>' + esc(r.paytype) + '</td><td>' + esc(r.operator) + '</td><td>' + esc(r.makedate) + '</td></tr>';
   });
   grid.innerHTML = h + '</table>';
   status('共 ' + rows.length + ' 张单据');
   grid.querySelectorAll('button[data-view]').forEach(function(b) {
-    b.onclick = function(){ viewBill(kind, b.dataset.view); };
+    b.onclick = function(){ viewBill(kind, b.dataset.view, ()=>nav(kind+'_list')).catch(e=>alert(e.message)); };
   });
   grid.querySelectorAll('button[data-print]').forEach(function(b) {
     b.onclick = function(){ printBill(kind, b.dataset.print); };
   });
-  grid.querySelectorAll('button[data-del]').forEach(function(b) {
-    b.onclick = function() {
-      if (!confirm('删除单据 ' + b.dataset.del + ' ?\n库存将自动回冲!')) return;
-      api('/api/' + kind + '/' + b.dataset.del, 'DELETE').then(function(){ nav(kind + '_list'); }).catch(function(e){ alert(e.message); });
-    };
-  });
 }
-async function viewBill(kind, num) {
-  const d = await api('/api/' + kind + '/' + num);
+async function viewBill(kind, num, refresh) {
+  const path = '/api/' + kind + '/' + encodeURIComponent(num);
+  const d = await api(path);
   const head = d.head;
-  let h = '<h3>单据 ' + num + '</h3><div class="billhead"><label>日期</label><span>' + esc(head.mdate) + '</span>' +
+  if (head.num!==num) throw new Error('原单不匹配，请重新查询');
+  let h = '<h3>单据 ' + esc(num) + '</h3><div class="billhead"><label>日期</label><span>' + esc(head.mdate) + '</span>' +
     '<label>' + (kind === 'sale' ? '客户' : '供应商') + '</label><span>' + esc(kind === 'sale' ? head.customer : head.supplier) + '</span>' +
     '<label>金额</label><span>' + jxcUI.num(head.total) + '</span><label>已收/付</label><span>' + jxcUI.num(head.paid) + '</span></div>' +
     '<table><tr><th>编码</th><th>名称</th><th>数量</th><th>单价</th><th>金额</th><th>单位</th></tr>';
   d.items.forEach(function(it) {
     h += '<tr><td>' + esc(it.pcode) + '</td><td>' + esc(it.pname) + '</td><td>' + jxcUI.num(it.qty) + '</td><td>' + jxcUI.num(it.price) + '</td><td style="text-align:right">' + jxcUI.num(it.total) + '</td><td>' + esc(it.unit || '') + '</td></tr>';
   });
-  h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
+  h += '</table><div class="dlgbtns">' + (d.changes?.delete && refresh ? '<button class="btn red" id="removeTrade">删除单据</button>' : '') +
+    '<button class="btn gray" onclick="dlgClose()">关闭</button></div>';
   dlgOpen(h);
+  const remove = $('removeTrade');
+  if (remove) remove.onclick = async () => {
+    if (!confirm('删除单据 '+num+'？库存、往来和随单收付将回冲。')) return;
+    remove.disabled = true;
+    try {
+      const result = await api(path,'DELETE',null,d.changes.delete);
+      if (result?.ok!==1) throw new Error('删除结果未确认，请重新查单');
+      dlgClose();
+      refresh();
+    } catch(e) { alert(e.message); }
+  };
 }
 
 /* ================= 退货/收付款 ================= */
@@ -1619,22 +1628,22 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=2917"></script>
-<script src="/static/vendor/vue.global.prod.js?v=2917"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=2917"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=2917"></script>
-<script src="/static/forms.js?v=2917"></script>
-<script src="/static/dist/app.28ff0fe4.js?v=2917"></script>
-<script src="/static/vue_menu.js?v=2917"></script>
-<script src="/static/vue_warehouse.js?v=2917"></script>
-<script src="/static/vue_crud.js?v=2917"></script>
-<script src="/static/vue_bom_pages.js?v=2917"></script>
-<script src="/static/vue_settings.js?v=2917"></script>
-<script src="/static/vue_users.js?v=2917"></script>
-<script src="/static/vue_invoice.js?v=2917"></script>
-<script src="/static/vue_page_shell.js?v=2917"></script>
-<script src="/static/workspace.js?v=2917"></script>
-<script src="/static/desktop280.js?v=2917"></script>
+<script src="/static/amounts.js?v=2918"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2918"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2918"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2918"></script>
+<script src="/static/forms.js?v=2918"></script>
+<script src="/static/dist/app.2875e780.js?v=2918"></script>
+<script src="/static/vue_menu.js?v=2918"></script>
+<script src="/static/vue_warehouse.js?v=2918"></script>
+<script src="/static/vue_crud.js?v=2918"></script>
+<script src="/static/vue_bom_pages.js?v=2918"></script>
+<script src="/static/vue_settings.js?v=2918"></script>
+<script src="/static/vue_users.js?v=2918"></script>
+<script src="/static/vue_invoice.js?v=2918"></script>
+<script src="/static/vue_page_shell.js?v=2918"></script>
+<script src="/static/workspace.js?v=2918"></script>
+<script src="/static/desktop280.js?v=2918"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

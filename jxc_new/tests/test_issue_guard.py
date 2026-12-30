@@ -10,6 +10,7 @@ import pytest
 from test_mobile_web import mobile
 from test_production_permissions import account
 from test_production_plan import plan_for
+from test_workflows import change_headers
 
 PATH = '/api/production/out_batch'
 DAY = date.today().isoformat()
@@ -218,6 +219,8 @@ def test_delete_pending_documents(app, key, path, extra):
     num = client.post('/api/'+path, json=data).json()['num']
     url = f'/api/mobile/document/{key}/{num}'
     assert key in client.get('/api/mobile/workspace', headers=phone).json()['delete_impact']
+    if key in ('purchase', 'sale'):
+        phone = change_headers(client, url, 'delete', phone)
     result = client.delete(url, headers=phone)
     assert result.is_success, result.text
     assert client.delete(url, headers=phone).status_code == 404

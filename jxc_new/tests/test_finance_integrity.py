@@ -11,7 +11,7 @@ from fastapi import HTTPException
 
 from amounts import money_sum
 from test_mobile_web import mobile
-from test_workflows import DAY, MONTH, identity, line, order, parallel, post, scalar, trade
+from test_workflows import DAY, MONTH, delete_bill, edit_bill, identity, line, order, parallel, post, scalar, trade
 
 
 def opening(server, cash=100, bank=0):
@@ -76,7 +76,7 @@ def test_bad_adjustments_rejected_without_reposting(trade, kind):
                 dict(discount="12.0000000001", freight=2)]:
         body = order(kind, **bad)
         assert client.post("/api/" + kind, json=body).status_code == 400
-        assert client.put(f"/api/{kind}/{num}", json=body).status_code == 400
+        assert edit_bill(client, f"/api/{kind}/{num}", json=body).status_code == 400
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
     assert scalar(server, "SELECT qty FROM stock") == (9 if kind == "sale" else 11)
     assert scalar(server, "SELECT money FROM " + ("customers" if kind == "sale" else "suppliers")) == 10
@@ -350,12 +350,12 @@ def test_inline_paid_moves_bank_once_through_edit_reopen_and_delete(trade, kind,
     url = f"/api/{kind}/{num}"
     assert balance(server) == 100 + sign * 10
     assert client.delete("/api/bank/bill/" + num).status_code == 409
-    assert client.put(url, json=body | dict(paid=20)).is_success
+    assert edit_bill(client, url, json=body | dict(paid=20)).is_success
     assert balance(server) == 100 + sign * 20
-    assert client.put(url, json=body | dict(pay_account="未建档")).status_code == 400
+    assert edit_bill(client, url, json=body | dict(pay_account="未建档")).status_code == 400
     assert balance(server) == 100 + sign * 20
     assert scalar(server, "SELECT money FROM " + party) == 30
-    assert client.put(url, json=body | dict(paid=15, pay_account="银行账户")).is_success
+    assert edit_bill(client, url, json=body | dict(paid=15, pay_account="银行账户")).is_success
     assert balance(server) == 100
     assert balance(server, "银行账户") == 30 + sign * 15
     row, = client.get("/api/bankflow").json()
@@ -366,7 +366,7 @@ def test_inline_paid_moves_bank_once_through_edit_reopen_and_delete(trade, kind,
     assert sign * net_debit(client, account) == 35
     assert client.delete(url).status_code == 409
     post(client, "period_reopen/" + MONTH)
-    assert client.delete("/api/mobile/document/" + kind + "/" + num, headers=mobile(client)).is_success
+    assert delete_bill(client, "/api/mobile/document/" + kind + "/" + num, headers=mobile(client)).is_success
     assert balance(server, "银行账户") == 30
     assert scalar(server, "SELECT COUNT(*) FROM bank_bills") == 0
     assert scalar(server, "SELECT money FROM " + party) == 0
@@ -380,9 +380,9 @@ def test_inline_insufficient_funds_and_failed_reversal_restore_all(trade):
     num = post(client, "sale", **order("sale", **terms))["num"]
     post(client, "income_expense", ietype="支出", account="现金账户", amount=10, mdate=DAY)
     url = f"/api/sale/{num}"
-    assert client.put(url, json=order("sale", memo="备注", **terms)).is_success
-    assert client.put(url, json=order("sale", paid=9, pay_account="现金账户")).status_code == 400
-    assert client.delete(url).status_code == 400
+    assert edit_bill(client, url, json=order("sale", memo="备注", **terms)).is_success
+    assert edit_bill(client, url, json=order("sale", paid=9, pay_account="现金账户")).status_code == 400
+    assert delete_bill(client, url).status_code == 400
     assert balance(server) == 0
     assert scalar(server, "SELECT qty FROM stock") == 9
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
@@ -400,14 +400,14 @@ def test_unposted_legacy_inline_amount_is_not_moved_on_edit_or_delete(trade):
         c.execute("UPDATE sale_orders SET pay_account='现金账户' WHERE num=?", (num,))
         c.commit()
     url = "/api/sale/" + num
-    assert client.put(url, json=body | dict(pay_account="现金账户", memo="旧单")).is_success
+    assert edit_bill(client, url, json=body | dict(pay_account="现金账户", memo="旧单")).is_success
     post(client, "month_close/" + MONTH)
     assert net_debit(client, "应收账款") == 6
     assert net_debit(client, "随单收付待核") == 4
     post(client, "period_reopen/" + MONTH)
     assert balance(server) == 100
     assert client.get("/api/bankflow").json() == []
-    assert client.delete(url).is_success
+    assert delete_bill(client, url).is_success
     assert balance(server) == 100
 
 
@@ -421,8 +421,8 @@ def test_inline_payment_requires_funds_access(trade):
         c.commit()
     assert client.post("/api/sale", headers=a, json=body).status_code == 403
     assert client.post("/api/sale", headers=a, json=body | {"pay_account": ""}).status_code == 403
-    assert client.put("/api/sale/" + num, headers=a, json=order("sale")).status_code == 403
-    assert client.delete("/api/sale/" + num, headers=a).status_code == 403
+    assert edit_bill(client, "/api/sale/" + num, headers=a, json=order("sale")).status_code == 403
+    assert delete_bill(client, "/api/sale/" + num, headers=a).status_code == 403
     assert client.post("/api/sale", headers=a, json=order("sale")).is_success
     assert balance(server) == 10
 

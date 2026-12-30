@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from test_workflows import line, order, post, scalar, trade
+from test_workflows import change_headers, edit_bill, line, order, post, scalar, trade
 
 
 def test_tier_lookup_is_same_as_posting(app):
@@ -34,6 +34,7 @@ def test_web_sale_does_not_post_a_price_above_the_preview(trade, mode, tier):
     if mode == 'edit':
         original = post(client, 'sale', **order('sale', line(1, 6), request_id='old-sale'))
         url += '/' + original['num']
+        headers = change_headers(client, url, 'edit', headers)
     send = client.put if mode == 'edit' else client.post
     body = order('sale', line(1, 3), line(2, 0), paid=1, pay_account='现金账户', request_id='web-price')
 
@@ -70,7 +71,7 @@ def test_web_sale_zero_autoprice_and_converted_agreement_still_work(trade):
     assert client.post('/api/sale', json=data, headers=headers).json() == dict(first, replayed=True, audit='待审核')
     quote = post(client, 'quote', **order('sale', line(1, 0)))
     number = post(client, 'quote/tosale', num=quote['num'], mdate=data['mdate'])['billnum']
-    updated = client.put('/api/sale/' + number, json=order('sale', line(1, 0), memo='ok'), headers=headers)
+    updated = edit_bill(client, '/api/sale/' + number, json=order('sale', line(1, 0), memo='ok'), headers=headers)
     assert updated.is_success and updated.json()['total'] == 0
     assert scalar(server, 'SELECT money FROM customers') == 0
     assert scalar(server, 'SELECT qty FROM stock') == 8

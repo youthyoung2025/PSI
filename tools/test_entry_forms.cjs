@@ -48,9 +48,10 @@ async function main() {
       setTimeout(()=>reject(new Error('Server startup timed out')),30000).unref();
     });
     let token;
-    async function api(route,body,method=body?'POST':'GET') {
+    async function api(route,body,method=body?'POST':'GET',expected) {
       const headers = {'Content-Type':'application/json'};
       if (token) headers.Authorization=`Bearer ${token}`;
+      if (expected) headers['X-JXC-Expected']=expected;
       const res = await fetch(url+'/api/'+route,{method,headers,body:body && JSON.stringify(body)});
       if (!res.ok) throw new Error(`${route} ${res.status} ${await res.text()}`);
       return res.json();
@@ -73,7 +74,7 @@ async function main() {
       prod_in:{scope:'self',create:true,audit:false,reverse:false}
     }}},'PUT');
     browser = await chromium.launch({channel:process.env.TEST_BROWSER || undefined,headless:true});
-    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, returnWarnings=0, reverseNum='';
+    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, returnWarnings=0, reverseNum='', discardDraft=null;
     const login = async (username,options={})=>{
       const page = await browser.newPage({viewport:{width:1440,height:860},...options});
       page.setDefaultTimeout(7000);
@@ -96,6 +97,11 @@ async function main() {
           return d.accept();
         }
         if (d.type()==='confirm' && reverseNum && d.message().includes(reverseNum)) return d.accept();
+        if (d.type()==='confirm' && discardDraft!==null && d.message()==='放弃当前单据未保存的修改？') {
+          const accept=discardDraft;
+          discardDraft=null;
+          return accept?d.accept():d.dismiss();
+        }
         if (d.type()==='confirm' && /^(撤回当前审批|反审已审核单据) (XS|CG)\d+？单据将恢复待审核，库存和往来不变。$/.test(d.message())) return d.accept();
         if (d.type()==='confirm' && /^转(销售出库|采购入库)？/.test(d.message()) &&
             d.message().includes('2026-12-01 整单转入')) return d.accept();
@@ -210,6 +216,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--trade-edit')) {
+      await tradeEdit();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--approval')) {
       await approvalConflict();
       assert.deepEqual(errors,[]);
@@ -286,7 +297,8 @@ async function main() {
       await dlg.waitFor({state:'hidden'});
       const updated=(await api(table)).find(p=>p.id===original.id);
       assert.deepEqual([updated.phone,updated.stop,updated.address,updated.money],['0123',1,'另一个窗口',15]);
-      await api(kind+'/'+bill.num,null,'DELETE');
+      const path=kind+'/'+bill.num;
+      await api(path,null,'DELETE',(await api(path)).changes.delete);
       assert.equal((await api(table)).find(p=>p.name===name).money,5);
       console.log('Verified profile edits and concurrent posting',table);
     }
@@ -592,6 +604,139 @@ async function main() {
       } finally {
         await phone.close();
         await page.close();
+      }
+    }
+    async function tradeEdit() {
+      for (const key of ['sale','purchase']) {
+        const sale=key==='sale', sign=sale?-1:1, label=sale?'销售出库':'采购入库';
+        const queryKey=sale?'q_xs_out':'q_cg_in';
+        const page=await login('admin',{timezoneId:'Asia/Shanghai'}), phone=await mobileLogin();
+        try {
+          const before=await stock();
+          await page.clock.setFixedTime(new Date('2021-05-21T05:00:00Z'));
+          const body=qty=>({mdate:'2021-05-12',wid:1,[sale?'customer':'supplier']:sale?'试用客户':'试用供应商',
+            items:[{pid,qty,price:10}]});
+          const num=(await api(key,body(1))).num, path=key+'/'+num, target=url+'/api/'+path;
+          const initial=await api(path), writes=[], deletes=[];
+          page.on('request',r=>{
+            if (r.url()===target && r.method()==='PUT') writes.push(r.headers()['x-jxc-expected']);
+          });
+          const mobileTarget=url+'/api/mobile/document/'+path;
+          phone.on('request',r=>{
+            if (r.url()===mobileTarget && r.method()==='DELETE') deletes.push(r.headers()['x-jxc-expected']);
+          });
+          const f=await open(key,page);
+          await f.locator('.vb-wrap').evaluate((_,num)=>window.__BILL_VM.loadBill(num),num);
+          await state(f,'待审核','保存');
+          const qty=f.locator('.vb-table [aria-label="数量"]').first();
+          const alert=f.locator('.el-alert');
+          const retry=f.getByRole('button',{name:'重新读取'});
+          await qty.fill('2');
+          await phone.locator('.group').getByRole('button',{name:label,exact:true}).click();
+          await phone.locator('button.record').filter({hasText:num}).click();
+          const remove=phone.getByRole('button',{name:'删除单据',exact:true});
+          const accept=phone.getByRole('dialog').getByRole('button',{name:'确认删除'});
+          await remove.click();
+          await accept.waitFor();
+          await api(path,{...body(3),memo:'另一位操作员已核对'},'PUT',initial.changes.edit);
+          const updated=await api(path);
+          await btn(f,'保存').click();
+          await alert.filter({hasText:'保留草稿'}).waitFor();
+          assert.equal(errors.pop(),'/api/'+path+' 409');
+          assert.equal(await qty.inputValue(),'2');
+          assert.deepEqual(writes,[initial.changes.edit]);
+          for (const name of ['保存','打印','审核']) assert.ok(await btn(f,name).isDisabled());
+          await shot(page,'edit-conflict-'+key);
+          const [response]=await Promise.all([phone.waitForResponse(mobileTarget),accept.click()]);
+          assert.equal(response.status(),409);
+          await phone.getByRole('alert').filter({hasText:'单据已变更'}).waitFor();
+          await phone.getByText('另一位操作员已核对').waitFor();
+          assert.equal(await phone.locator('.toast').count(),0);
+          assert.deepEqual(deletes,[initial.changes.delete]);
+          assert.deepEqual(await api(path),updated);
+          assert.equal(await stock(),before+sign*3);
+          await shot(phone,'delete-conflict-'+key);
+          discardDraft=false;
+          await retry.click();
+          assert.equal(discardDraft,null);
+          assert.equal(await qty.inputValue(),'2');
+          discardDraft=true;
+          await retry.click();
+          await state(f,'待审核','保存');
+          assert.equal(await qty.inputValue(),'3');
+          await qty.fill('4');
+          await page.route(target,async route=>{
+            assert.equal(route.request().method(),'PUT');
+            assert.equal((await route.fetch()).status(),200);
+            await route.abort('connectionreset');
+          },{times:1});
+          await btn(f,'保存').click();
+          await alert.filter({hasText:'修改结果未确认'}).waitFor();
+          assert.equal(await qty.inputValue(),'4');
+          assert.ok(await btn(f,'保存').isDisabled());
+          await shot(page,'edit-lost-'+key);
+          discardDraft=true;
+          await retry.click();
+          await state(f,'待审核','保存');
+          assert.equal(await qty.inputValue(),'4');
+          assert.deepEqual(writes,[initial.changes.edit,updated.changes.edit]);
+          const current=await api(path);
+          assert.equal(current.head.total,40);
+          assert.equal(await stock(),before+4*sign);
+          if (sale) {
+            await remove.click();
+            await accept.click();
+            await phone.getByRole('alert').filter({hasText:'单据已变更'}).waitFor();
+            await phone.locator('.panel .balance').filter({hasText:'40'}).waitFor();
+            await remove.click();
+            await phone.route(mobileTarget,async route=>{
+              assert.equal((await route.fetch()).status(),200);
+              await route.abort('connectionreset');
+            },{times:1});
+            await accept.click();
+            await phone.locator('.panel [role=alert]').filter({hasText:'提交结果未知'}).waitFor();
+            assert.equal(await phone.getByText(/本次操作未执行/).count(),0);
+            assert.equal(await phone.getByText(/提交结果未知/).count(),1);
+            assert.ok(await phone.getByRole('button',{name:'登记发票'}).isDisabled());
+            assert.ok(await remove.isDisabled());
+            assert.deepEqual(deletes,[initial.changes.delete,updated.changes.delete,current.changes.delete]);
+            await shot(phone,'delete-lost-'+key);
+          } else {
+            await btn(f,'单据查询').click();
+            const query=frame(page,queryKey);
+            const view=query.locator('.el-table__row').filter({hasText:num}).first().getByRole('button',{name:'查看'});
+            await view.click();
+            const del=query.getByRole('dialog').getByRole('button',{name:'删除单据'});
+            await del.waitFor();
+            await shot(page,'delete-detail-'+key);
+            await api(path,body(5),'PUT',current.changes.edit);
+            reverseNum=num;
+            const drop=()=>Promise.all([page.waitForResponse(r=>r.url()===target && r.request().method()==='DELETE'),del.click()]);
+            const [blocked]=await drop();
+            assert.equal(blocked.status(),409);
+            assert.equal(errors.pop(),'/api/'+path+' 409');
+            assert.equal(blocked.request().headers()['x-jxc-expected'],current.changes.delete);
+            await del.waitFor({state:'hidden'});
+            const latest=await api(path);
+            assert.equal(latest.head.total,50);
+            await view.click();
+            const [ok]=await drop();
+            assert.equal(ok.status(),200);
+            assert.equal(ok.request().headers()['x-jxc-expected'],latest.changes.delete);
+            await view.waitFor({state:'hidden'});
+          }
+          assert.equal(await stock(),before);
+          assert.equal((await api(key)).some(row=>row.num===num),false);
+          console.log('Verified stale edits, original draft, lost reply and explicit delete',key);
+        } catch(e) {
+          await shot(page,'edit-failure-'+key);
+          await shot(phone,'delete-failure-'+key);
+          console.error(errors);
+          throw e;
+        } finally {
+          discardDraft=null; reverseNum='';
+          await Promise.all([page.close(),phone.close()]);
+        }
       }
     }
     async function approvalConflict() {
@@ -1805,6 +1950,7 @@ async function main() {
       await periodEditor();
       await closedQueue();
       await approvalConflict();
+      await tradeEdit();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

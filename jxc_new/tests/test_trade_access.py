@@ -9,7 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from test_production_permissions import account
-from test_workflows import DAY, line, order, post, review, scalar, trade
+from test_workflows import DAY, delete_bill, line, order, post, review, scalar, trade
 
 
 def grant(client, uid, perms):
@@ -195,7 +195,7 @@ def test_sales_approval_history_follows_customer_changes(sales_scope, prefix):
     for headers in (web, phone):
         assert client.get(path, headers=headers).json() == rows
     review(client, f"sale/{sales['C']}", "recall")
-    client.delete("/api/sale/" + sales["C"]).raise_for_status()
+    delete_bill(client, "/api/sale/" + sales["C"]).raise_for_status()
     assert client.get(path, headers=web).json() == []
     if prefix == "approval/logs":
         assert client.get(path).json()

@@ -58,7 +58,7 @@ const __VUE_BILL_TPL = `
 
   <el-alert v-if="uncertain" type="warning" show-icon :closable="false" role="alert"
             title="上次保存结果待核对。请按日期、往来单位和金额查询原单，确认未入账后再保存。"/>
-  <el-alert v-else-if="stale" type="warning" show-icon :closable="false" role="alert" title="原单状态未确认，暂不可操作">
+  <el-alert v-else-if="stale" type="warning" show-icon :closable="false" role="alert" :title="reviewNotice || '原单状态未确认，暂不可操作'">
     <el-button link type="primary" icon="Refresh" :disabled="loading" @click="loadBill(num)">重新读取</el-button>
   </el-alert>
   <el-alert v-else-if="reviewNotice" type="warning" show-icon role="alert" :title="reviewNotice" @close="reviewNotice=''"/>
@@ -154,13 +154,13 @@ function mountBillVue(kind, bar, grid) {
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: [], batchMoves: null, review:null, reviewNotice:'', stale:false
+        items: [], batchMoves: null, review:null, editExpected:'', reviewNotice:'', stale:false
       };
     },
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
-      locked() { return !!this.num && (this.stale || this.periodClosed || !this.canQuery || this.audit!=='待审核'); },
+      locked() { return !!this.num && (this.stale || this.periodClosed || !this.canQuery || !this.editExpected || this.audit!=='待审核'); },
       undo() { return this.audit==='审批中' ? 'recall' : 'reverse'; },
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
       sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
@@ -200,9 +200,17 @@ function mountBillVue(kind, bar, grid) {
         this.items.push(data);
       },
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
+      discardDraft() {
+        return !this.dirty || window.confirm('放弃当前单据未保存的修改？');
+      },
+      invalidate(message) {
+        this.review=null; this.editExpected=''; this.stale=true; this.batchMoves=null;
+        this.reviewNotice=message + (this.dirty?'。本页已保留草稿。':'');
+      },
       reset() {
+        if (this.loading || !this.discardDraft()) return;
         if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
-        this.review=null; this.stale=false; this.reviewNotice='';
+        this.review=null; this.editExpected=''; this.stale=false; this.reviewNotice='';
         this.periodClosed=false; this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
       },
       async createBill(body) {
@@ -246,7 +254,10 @@ function mountBillVue(kind, bar, grid) {
           this.loading = true;
           const submitted = this.fields;
           let r;
-          if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
+          if (this.num) {
+            r = await api(cfg.api + '/' + encodeURIComponent(this.num), 'PUT', body, this.editExpected);
+            if (r?.num!==this.num || !Number.isFinite(r.total)) throw Object.assign(new Error(),{uncertain:true});
+          }
           else { r = await this.createBill(body); }
           this.uncertain = false; this.attempt=null; this.num = r.num || this.num; this.audit=r.audit || '待审核'; this.savedFields=submitted;
           entryForms.success((r.replayed ? '已核实原单 ' : '已保存 ') + this.num);
@@ -255,7 +266,9 @@ function mountBillVue(kind, bar, grid) {
             this.readBill(this.num)
           ]);
         } catch(e) {
-          if (e.uncertain) {
+          if (this.num && (e.stale || e.uncertain)) {
+            this.invalidate(e.uncertain ? '修改结果未确认，请先查询原单' : e.message);
+          } else if (e.uncertain) {
             this.uncertain = true;
             ElementPlus.ElMessage.warning(e.message);
           } else {
@@ -303,13 +316,13 @@ function mountBillVue(kind, bar, grid) {
       },
       async navBill(dir) {
         if (this.loading || !this.bills.length) return;
-        if (!this.num) this.idx = 0; else { this.idx += dir; if (this.idx < 0) this.idx = 0; if (this.idx >= this.bills.length) this.idx = this.bills.length - 1; }
-        await this.loadBill(this.bills[this.idx]);
+        const i = this.num ? Math.max(0,Math.min(this.idx+dir,this.bills.length-1)) : 0;
+        await this.loadBill(this.bills[i]);
       },
       async loadBill(num) {
-        if (this.loading || !this.canQuery) return;
+        if (this.loading || !this.canQuery || !this.discardDraft()) return;
         this.loading = true;
-        try { await this.readBill(num); }
+        try { await this.readBill(num); this.idx=this.bills.indexOf(this.num); }
         finally { this.loading=false; }
       },
       async readBill(num) {
@@ -318,6 +331,8 @@ function mountBillVue(kind, bar, grid) {
           const hd = d.head || {};
           if (hd.num!==num || !Array.isArray(d.items) || !('review' in d)) throw new Error('请核对原单及服务器版本');
           this.stale=false; this.review=d.review; this.reviewNotice='';
+          this.editExpected=/^[0-9a-f]{64}$/.test(d.changes?.edit) ? d.changes.edit : '';
+          if (!this.editExpected && d.review?.action==='audit') this.reviewNotice='此版本暂不支持改单，请核对服务器版本';
           this.periodClosed = !!hd.period_closed;
           this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
@@ -331,7 +346,7 @@ function mountBillVue(kind, bar, grid) {
           this.items = (d.items||[]).map(it => ({ pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit||'', spec: it.spec||'', qty: it.qty, price: it.price, memo: it.memo||'', batchno: it.batchno||'', discont: it.discont ?? 100 }));
           this.savedFields = this.fields;
         } catch(e) {
-          if (this.num===num) { this.review=null; this.stale=true; this.batchMoves=null; }
+          if (this.num===num) this.invalidate(this.dirty?'读取失败，请先查询原单':'原单状态未确认，暂不可操作');
           else ElementPlus.ElMessage.error(e instanceof TypeError?'网络连接失败，请重新读取原单':'载入失败: ' + e.message);
           this.idx=this.bills.indexOf(this.num);
         }
@@ -372,6 +387,10 @@ function mountBillVue(kind, bar, grid) {
   for (const name of ['Check','CircleCheck','RefreshLeft','ArrowLeft','ArrowRight','Printer','Refresh','Search','Delete','Box']) app.component(name,ElementPlusIconsVue[name]);
   const __vm = app.mount('#vue-bill-app');
   window.__BILL_VM = __vm;
+  grid.canLeaveEntry = () => !__vm.loading && __vm.discardDraft();
+  grid.onDocumentChange = (path,num,change) => {
+    if (path===cfg.api+'/' && num===__vm.num && change==='delete') __vm.invalidate('原单已删除');
+  };
   status(cfg.title);
 }
 

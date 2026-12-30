@@ -60,6 +60,7 @@ const BQ_CFG = {
 
 async function bqPage(key, bar, grid) {
   const cfg = BQ_CFG[key];
+  const trade = key==='q_cg_in' || key==='q_xs_out';
   bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
     ' <input id="bq_kw" placeholder="搜索单号/单位/事由" style="width:200px">' +
     ' <button class="btn" onclick="nav(\'' + key + '\')">刷新</button>' +
@@ -79,7 +80,7 @@ async function bqPage(key, bar, grid) {
       const num = r.num || '';
       h += '<tr><td>' +
         (cfg.detail ? '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(num) + '">查看</button> ' : '') +
-        (cfg.del ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
+        (cfg.del && !trade ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
         '</td>';
       cfg.cols.forEach(function(c2) { h += '<td>' + esc(jxcUI.cell(r[c2[0]])) + '</td>'; });
       h += '</tr>';
@@ -89,6 +90,7 @@ async function bqPage(key, bar, grid) {
     grid.querySelectorAll('button[data-view]').forEach(function(b) {
       b.onclick = async function() {
         if (key === 'q_plan') return showMaterialPlan(b.dataset.view, loadBQ);
+        if (trade) return viewBill(cfg.mod,b.dataset.view,loadBQ).catch(e=>alert(e.message));
         const d = await api(cfg.detail + b.dataset.view);
         const head = d.head || d;
         let h2 = '<h3>' + cfg.title.replace('查询', '') + ' ' + esc(b.dataset.view) + '</h3>';

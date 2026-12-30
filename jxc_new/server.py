@@ -20,7 +20,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 from typing import Literal, Optional
-from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form, Query
+from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form, Query, Header
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from asset_cache import AssetCacheMiddleware
@@ -333,7 +333,8 @@ async def _token_mw(request, call_next):
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
-                                      '/api/sale/', '/api/purchase/', '/api/approve/'))
+                                      '/api/sale/', '/api/purchase/', '/api/approve/',
+                                      '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
@@ -1041,12 +1042,15 @@ def purchase_add(req: PurchaseReq, token: str = ''):
 
 
 # ---------- 单据删除(反审) ----------
+_BILL_EXPECTED = Header('', alias='X-JXC-Expected')
+
+
 @app.delete('/api/sale/{num}')
-def sale_del(num: str, token: str = ''):
+def sale_del(num: str, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     partners.check_document(user, 'sale', read=True)
     with DB_LOCK, closing(db()) as c:
-        head = _editable_bill(c, '销售单', num)
+        head, user = _editable_bill(c, user, '销售单', num, 'delete', expected)
         partners.lock_reversal(c, user, 'customers', head['customer'])
         invoicing.check_link(c, num, '客户发票', head['customer'], None)
         if _ctx_web_user.get():
@@ -1066,7 +1070,7 @@ def sale_del(num: str, token: str = ''):
     return {'ok': 1}
 
 @app.delete('/api/purchase/{num}')
-def purchase_del(num: str, token: str = ''):
+def purchase_del(num: str, token: str = '', expected: str = _BILL_EXPECTED):
     if num.startswith('CT'):
         return purchase_return_del(num, token)
     if num.startswith('XT'):
@@ -1074,7 +1078,7 @@ def purchase_del(num: str, token: str = ''):
     user = auth(token)
     partners.check_document(user, 'purchase', read=True)
     with DB_LOCK, closing(db()) as c:
-        head = _editable_bill(c, '采购单', num)
+        head, user = _editable_bill(c, user, '采购单', num, 'delete', expected)
         partners.lock_reversal(c, user, 'suppliers', head['supplier'])
         invoicing.check_link(c, num, '供应商发票', head['supplier'], None)
         if _ctx_web_user.get():
@@ -4340,7 +4344,7 @@ def _bill_review(c, user, btype, head, items, levels=None):
                                         (num, btype))]
     logs = [dict(r) for r in c.execute('SELECT * FROM approval_logs WHERE billnum=? AND btype=? ORDER BY id',
                                        (num, btype))]
-    result = {'steps': steps, 'logs': logs, 'review': None}
+    result = {'steps': steps, 'logs': logs, 'review': None, 'changes': None}
     state = head['audit'] or '待审核'
     action = {'待审核': 'audit', '审批中': 'recall', '已审核': 'reverse'}.get(state)
     if (not action or head['period_closed'] or not _bill_readable(user, btype)
@@ -4351,15 +4355,23 @@ def _bill_review(c, user, btype, head, items, levels=None):
         levels = _flow_levels(c, btype) if action == 'audit' else []
     # 同一单可多次回到相同状态。日志区分轮次，步骤区分级别，明细和流程防止审批未核对过的改动。
     period = (head['mdate'] or '')[:7]
-    fields = [user['job_epoch'], user['id'], btype, action, _period_state(c, period)['revision'],
-              head, items, levels, steps, logs[-1]['id'] if logs else None]
+    revision = _period_state(c, period)['revision']
+
+    def stamp(intent, flow):
+        fields = [user['job_epoch'], user['id'], btype, intent, revision,
+                  head, items, flow, steps, logs[-1]['id'] if logs else None]
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
     result['review'] = {'action': action, 'status': '已审核' if action == 'audit' else '待审核',
-                        'expected': hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()}
+                        'expected': stamp(action, levels)}
+    if state == '待审核':
+        # 改单会重建有独立行号的明细，即使金额、内容不变，原确认也只能使用一次。
+        result['changes'] = {intent: stamp(intent, []) for intent in ('edit', 'delete')}
     return result
 
 
-def _bill_actor(c, user, btype, head, *, write=False):
-    _open_periods(c, head['mdate'])
+def _bill_actor(c, user, btype, head, *new_dates, write=False):
+    _open_periods(c, head['mdate'], *new_dates)
     _check_job_epoch(c, user['job_epoch'])
     actor = _reviewer(c, user, lock=True)
     if not _bill_readable(actor, btype):
@@ -4369,6 +4381,8 @@ def _bill_actor(c, user, btype, head, *, write=False):
     if btype == '销售单':
         partners.check_contact(c, actor, head['customer'])
     actor['job_epoch'] = user['job_epoch']
+    actor['registered_partners'] = user.get('registered_partners', False)
+    actor['confirm_sale_price'] = user.get('confirm_sale_price', False)
     return actor
 
 
@@ -4387,16 +4401,23 @@ def _lock_bill(c, btype, num):
     return head
 
 
-def _editable_bill(c, btype, num, *new_dates):
+def _editable_bill(c, user, btype, num, intent, expected, *new_dates):
     head = _lock_bill(c, btype, num)
-    _open_periods(c, head['mdate'], *new_dates)
+    actor = _bill_actor(c, user, btype, head, *new_dates, write=True)
+    conflict = {'X-JXC-Conflict': 'bill-version'}
     if (head['audit'] or '待审核') != '待审核':
-        raise HTTPException(409, '请先反审或撤回审批，再修改或删除单据')
+        raise HTTPException(409, '请先反审或撤回审批，再修改或删除单据', headers=conflict)
+    if not expected:
+        raise HTTPException(409, '修改或删除需要核对原单，请刷新页面或升级客户端后重试', headers=conflict)
+    items = _bill_items(c, _BILL_KEYS[btype], num)
+    current = _bill_review(c, actor, btype, dict(head, period_closed=False), items, levels=[])
+    if expected != current['changes'][intent]:
+        raise HTTPException(409, '单据已变更，本次操作未执行，请重新核对原单', headers=conflict)
     order_flow.verify_original(c, num)
     c.execute('DELETE FROM bill_approvals WHERE billnum=? AND btype=?', (num, btype))
     # 保留已用请求号，只有修改或删除真正提交后，原开单回执才失效。
     c.execute('UPDATE trade_requests SET billnum=NULL WHERE billnum=?', (num,))
-    return head
+    return head, actor
 
 
 def _audit_bill(num, btype, req, user):
@@ -4445,12 +4466,12 @@ def sale_audit(num: str, req: TradeAuditReq, token: str = ''):
 
 # ---------- 单据修改(PUT): 回冲后按新内容重记 ----------
 @app.put('/api/purchase/{num}')
-def purchase_upd(num: str, req: PurchaseReq, token: str = ''):
+def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     partners.check_document(user, 'purchase', read=True)
     if not req.items: raise HTTPException(400, '明细为空')
     with DB_LOCK, closing(db()) as c:
-        old = _editable_bill(c, '采购单', num, req.mdate)
+        old, user = _editable_bill(c, user, '采购单', num, 'edit', expected, req.mdate)
         partners.lock_reversal(c, user, 'suppliers', old['supplier'], req.supplier)
         order_flow.check_edit(c, 'purchase', num, req)
         old_items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
@@ -4483,11 +4504,11 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = ''):
     return {'num': num, 'total': total}
 
 @app.put('/api/sale/{num}')
-def sale_upd(num: str, req: SaleReq, token: str = ''):
+def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     partners.check_document(user, 'sale', read=True)
     with DB_LOCK, closing(db()) as c:
-        old = _editable_bill(c, '销售单', num, req.mdate)
+        old, user = _editable_bill(c, user, '销售单', num, 'edit', expected, req.mdate)
         partners.lock_reversal(c, user, 'customers', old['customer'], req.customer)
         agreed = order_flow.check_edit(c, 'sale', num, req)
         old_items = c.execute('SELECT pid,qty,price,discont,batchno,cost,cost_amount FROM sale_items WHERE num=?', (num,)).fetchall()
@@ -7225,7 +7246,7 @@ def web_document_update(key: str, num: str, req: dict):
 
 
 @app.delete('/api/mobile/document/{key}/{num}')
-def web_document_delete(key: str, num: str):
+def web_document_delete(key: str, num: str, expected: str = _BILL_EXPECTED):
     user = _web_scope(key)
     if key not in mobile_access.DELETE_IMPACT:
         raise HTTPException(403, '此类单据不支持手机删除')
@@ -7243,9 +7264,9 @@ def web_document_delete(key: str, num: str):
     if num.startswith(('XT', 'CT', 'PD')):
         raise HTTPException(404, '单据类型不匹配')
     if key == 'sale':
-        return sale_del(num)
+        return sale_del(num, expected=expected)
     if key == 'purchase':
-        return purchase_del(num)
+        return purchase_del(num, expected=expected)
     raise HTTPException(403, '不支持删除')
 
 

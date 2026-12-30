@@ -9,7 +9,7 @@ import pytest
 
 from test_mobile_web import mobile
 from test_production_permissions import account
-from test_workflows import DAY, line, order, post, scalar, trade
+from test_workflows import DAY, delete_bill, edit_bill, line, order, post, scalar, trade
 
 
 PARTIES = [("customers", "sale", "C"), ("suppliers", "purchase", "S")]
@@ -63,7 +63,7 @@ def test_zero_balance_with_trade_history_is_not_unused(trade, table, kind, name)
     assert client.put(url, json=dict(name="new")).status_code == 409
     assert client.delete(url).status_code == 409
     assert client.get(f"/api/{kind}/{num}").json()["head"][table[:-1]] == name
-    client.delete(f"/api/{kind}/{num}").raise_for_status()
+    delete_bill(client, f"/api/{kind}/{num}").raise_for_status()
     client.put(url, json=dict(name="new")).raise_for_status()
     client.delete(url).raise_for_status()
     assert client.delete(url).status_code == 404
@@ -82,10 +82,10 @@ def test_stopped_partner_is_visible_only_for_history_and_reversal(trade, table, 
     for headers in ({}, phone):
         assert client.post("/api/" + kind, headers=headers, json=order(kind)).status_code == 400
         assert client.post(f"/api/porder/{kind}/tobill", headers=headers, json=dict(num=source, mdate=DAY)).status_code == 400
-    assert client.put(f"/api/{kind}/{num}", json=order(kind, line(2))).status_code == 400
+    assert edit_bill(client, f"/api/{kind}/{num}", json=order(kind, line(2))).status_code == 400
     assert scalar(server, f"SELECT money FROM {table}") == 10
     assert scalar(server, "SELECT count(*) FROM order_links") == 0
-    client.delete(f"/api/{kind}/{num}").raise_for_status()
+    delete_bill(client, f"/api/{kind}/{num}").raise_for_status()
     assert scalar(server, "SELECT qty FROM stock") == 10
     assert scalar(server, f"SELECT money FROM {table}") == 0
     assert client.delete(f"/api/{table}/1").status_code == 409

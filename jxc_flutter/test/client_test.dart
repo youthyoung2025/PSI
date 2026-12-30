@@ -386,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.8'), findsOneWidget);
+    expect(find.text('0.3.9'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -715,6 +715,110 @@ void main() {
     final num = '${key == 'sale' ? 'XS' : 'CG'}20261229001';
     final submit = {'action': 'audit', 'status': '已审核', 'expected': 'a' * 64};
     final recall = {'action': 'recall', 'status': '待审核', 'expected': 'b' * 64};
+    test('${d.label}删除只认当前详情中的独立删除确认', () async {
+      var writes = 0;
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          writes++;
+          expect(req.method, 'DELETE');
+          expect(req.url.path, '/api/mobile/document/$key/$num');
+          expect(req.headers['X-JXC-Expected'], 'd' * 64);
+          expect(req.bodyBytes, isEmpty);
+          return http.Response('{"ok":1}', 200);
+        }),
+      );
+      addTearDown(api.close);
+      final rights = {'read': true, 'write': true};
+      api.user = {
+        'rights': {key: rights},
+        'delete_impact': {key: '回冲库存和往来。'},
+      };
+      final head = <String, dynamic>{'num': num, 'audit': '待审核'};
+      final detail = <String, dynamic>{'head': head, 'review': submit};
+      for (final bad in [
+        null,
+        {'edit': 'e' * 64},
+        {'delete': 'wrong'},
+        {'delete': 42},
+        submit,
+      ]) {
+        detail['changes'] = bad;
+        expect(api.deleteImpact(d, head, changes: bad), isEmpty);
+        expect(() => api.action(d, detail, 'delete'), throwsA(isA<Problem>()));
+      }
+      detail['changes'] = {'delete': 'd' * 64, 'edit': 'e' * 64};
+      rights['write'] = false;
+      expect(() => api.action(d, detail, 'delete'), throwsA(isA<Problem>()));
+      rights['write'] = true;
+      head['period_closed'] = true;
+      expect(() => api.action(d, detail, 'delete'), throwsA(isA<Problem>()));
+      head['period_closed'] = false;
+      expect((await api.action(d, detail, 'delete'))['ok'], 1);
+      expect(writes, 1);
+    });
+    testWidgets('${d.label}删除冲突刷新明细；丢失回包时禁止重试', (t) async {
+      size(t, 320, 680);
+      var reads = 0;
+      final sent = <String?>[];
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          http.Response reply(dynamic body, [int status = 200]) =>
+              http.Response.bytes(utf8.encode(jsonEncode(body)), status);
+          if (req.method == 'DELETE') {
+            expect(req.url.path, '/api/mobile/document/$key/$num');
+            sent.add(req.headers['X-JXC-Expected']);
+            return sent.length == 1
+                ? reply({'detail': '单据已变更，请重新核对'}, 409)
+                : reply({}, 502);
+          }
+          if (req.url.path == '/api/mobile/workspace') {
+            return reply({
+              'username': 'maker',
+              'rights': {
+                key: {'read': true, 'write': true},
+              },
+              'delete_impact': {key: '将回冲库存。'},
+            });
+          }
+          expect(req.url.path, '/api/$key/$num');
+          reads++;
+          return reply({
+            'head': {'num': num, 'audit': '待审核', 'total': reads * 10},
+            'review': submit,
+            if (reads > 1) 'changes': {'delete': (reads == 2 ? 'd' : 'e') * 64},
+            'items': [],
+            'logs': [],
+            'steps': [],
+          });
+        }),
+      );
+      addTearDown(api.close);
+      await t.pumpWidget(MaterialApp(home: Detail(api, d, {'num': num})));
+      await t.pumpAndSettle();
+      expect(reads, 1);
+      expect(find.text('提交审核'), findsOneWidget);
+      expect(find.text('删除单据'), findsNothing);
+      await t.tap(find.byTooltip('刷新'));
+      await t.pumpAndSettle();
+      await tap(t, '删除单据');
+      expect(find.textContaining('将回冲库存'), findsOneWidget);
+      await tap(t, '取消');
+      expect(sent, isEmpty);
+      await tap(t, '删除单据');
+      await tap(t, '确认删除');
+      expect(sent, ['d' * 64]);
+      expect(reads, 3);
+      await tap(t, '删除单据');
+      await tap(t, '确认删除');
+      expect(find.text('删除单据'), findsNothing);
+      expect(find.text('结果未确认，请返回查单，避免重复提交。'), findsOneWidget);
+      expect(sent, ['d' * 64, 'e' * 64]);
+      expect(reads, 3);
+    });
     test('${d.label}只发送原单确认，拒绝不匹配、缺失、反审及过期权限', () async {
       final sent = <Data>[];
       final api = ServerApi(
@@ -1355,6 +1459,7 @@ void main() {
           case '/api/mobile/document/prod_out/SCQ001':
             if (req.method == 'DELETE') {
               expect(req.headers['Authorization'], 'Bearer mw.test');
+              expect(req.headers.containsKey('X-JXC-Expected'), isFalse);
               list.clear();
               writes++;
               return ok({'ok': 1});

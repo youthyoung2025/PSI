@@ -150,9 +150,23 @@ abstract class Api {
         (d.review || (d.type == 'order' && can(d.target, 'write')));
   }
 
-  bool canAct(Doc d, Data head, String action, {Object? review}) {
+  bool canAct(
+    Doc d,
+    Data head,
+    String action, {
+    Object? review,
+    Object? changes,
+  }) {
     if (!can(d.key) || (d.review && head['period_closed'] == true)) {
       return false;
+    }
+    if (d.type == 'bill' && action == 'delete') {
+      return can(d.key, 'write') &&
+          head['audit'] == '待审核' &&
+          d.state(head) == '待审核' &&
+          changes is Data &&
+          changes['delete'] is String &&
+          RegExp(r'^[0-9a-f]{64}$').hasMatch(changes['delete']);
     }
     if (d.type == 'bill' &&
         const {'audit', 'recall', 'reverse'}.contains(action)) {
@@ -186,9 +200,10 @@ abstract class Api {
   Future<Data> post(String path, Data body);
   Future<Data> put(String path, Data body) async =>
       throw const Problem('当前连接不支持修改');
-  Future<Data> delete(String path) async => throw const Problem('当前连接不支持删除');
-  String deleteImpact(Doc d, Data head) {
-    if (!canAct(d, head, 'delete') ||
+  Future<Data> delete(String path, {String? expected}) async =>
+      throw const Problem('当前连接不支持删除');
+  String deleteImpact(Doc d, Data head, {Object? changes}) {
+    if (!canAct(d, head, 'delete', changes: changes) ||
         head['audit'] != '待审核' ||
         d.state(head) != '待审核' ||
         head['mobile_posted'] == true ||
@@ -417,10 +432,14 @@ abstract class Api {
     final Data? step = detail['step'];
     switch (action) {
       case 'delete':
-        if (deleteImpact(d, detail['head']).isEmpty) {
+        final changes = detail['changes'];
+        if (deleteImpact(d, detail['head'], changes: changes).isEmpty) {
           throw const Problem('当前单据不可删除');
         }
-        return delete('mobile/document/${d.key}/$id');
+        return delete(
+          'mobile/document/${d.key}/$id',
+          expected: d.type == 'bill' ? changes['delete'] : null,
+        );
       case 'convert':
         return _convert(d, detail['head']);
       case 'approve':
@@ -604,8 +623,8 @@ class ServerApi extends Api {
   Future<Data> put(String path, Data body) async =>
       await _send('PUT', path, {}, body);
   @override
-  Future<Data> delete(String path) async {
-    final result = await _send('DELETE', path, {}, null);
+  Future<Data> delete(String path, {String? expected}) async {
+    final result = await _send('DELETE', path, {}, null, expected: expected);
     if (result['ok'] != 1) {
       throw const Problem('删除结果未确认，请返回查单。', uncertain: true);
     }
@@ -616,8 +635,9 @@ class ServerApi extends Api {
     String method,
     String path,
     Map<String, String> query,
-    Data? body,
-  ) async {
+    Data? body, {
+    String? expected,
+  }) async {
     if (_closed) throw const Problem('登录已结束');
     final base = Uri.parse('$origin/api/$path');
     final url = query.isEmpty
@@ -625,6 +645,7 @@ class ServerApi extends Api {
         : base.replace(queryParameters: {...base.queryParameters, ...query});
     final req = http.Request(method, url)..followRedirects = false;
     req.headers['X-JXC-Client'] = 'mobile-web';
+    if (expected != null) req.headers['X-JXC-Expected'] = expected;
     if (_token.isNotEmpty) req.headers['Authorization'] = 'Bearer $_token';
     if (body != null) {
       req.headers['Content-Type'] = 'application/json; charset=utf-8';

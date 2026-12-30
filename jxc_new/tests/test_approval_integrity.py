@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 
 from test_production_permissions import account
-from test_workflows import DAY, MONTH, identity, line, order, parallel, post, review, scalar, trade
+from test_workflows import DAY, MONTH, edit_bill, identity, line, order, parallel, post, review, scalar, trade
 
 
 @pytest.fixture(params=[("sale", "销售单"), ("purchase", "采购单")], ids=["sale", "purchase"])
@@ -141,8 +141,8 @@ def test_confirmations_do_not_follow_another_bill_edit_or_flow(bill):
     attempt(client, kind + "/" + other, old, headers=maker)
     for params in ({}, {"for_bill": 1}):
         for row in client.get("/api/" + kind, params=params, headers=maker).json():
-            assert not {"steps", "logs", "review", "expected"}.intersection(row)
-    client.put("/api/" + path, headers=maker, json=order(kind, line(2, 5))).raise_for_status()
+            assert not {"steps", "logs", "review", "expected", "changes"}.intersection(row)
+    edit_bill(client, "/api/" + path, headers=maker, json=order(kind, line(2, 5))).raise_for_status()
     attempt(client, path, old, headers=phone)
     changed = detail(client, path, maker)["review"]
     post(client, "approval_flow/" + label, levels=[dict(level=1, approver="A")])
@@ -245,5 +245,5 @@ def test_returns_and_stocktake_have_no_trade_actions(trade):
     for kind, partner in [("sale_return", "C"), ("purchase_return", "S"), ("check", "")]:
         num = post(client, kind, mdate=DAY, wid=1, items=[line(1)], partner=partner)["num"]
         data = detail(client, "purchase/" + num)
-        assert not {"review", "steps", "logs"}.intersection(data)
+        assert not {"review", "steps", "logs", "changes"}.intersection(data)
         attempt(client, "purchase/" + num, {"status": "待审核"}, 400)

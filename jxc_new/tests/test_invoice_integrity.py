@@ -15,7 +15,7 @@ from fastapi import HTTPException
 
 from test_finance_integrity import opening
 from test_production_permissions import account
-from test_workflows import DAY, MONTH, line, order, post, scalar, trade
+from test_workflows import DAY, MONTH, change_headers, delete_bill, edit_bill, line, order, post, scalar, trade
 
 
 PATH = "/api/invoices"
@@ -206,16 +206,16 @@ def test_invoiced_trade_edit_and_delete_guard_for_both_clients(trade, side):
     url = f"/api/{side}/{num}"
     saved = post(client, "invoices", **invoice(side, billnum=num))["num"]
     before = balances(server)
-    assert client.delete(url).status_code == 409
-    assert client.delete(f"/api/mobile/document/{side}/{num}", headers=phone).status_code == 409
-    assert client.put(url, json=order(side, line(1, 4))).status_code == 409
-    assert client.put(url, json=order(side) | {"customer" if sale else "supplier": "D"}).status_code == 409
+    assert delete_bill(client, url).status_code == 409
+    assert delete_bill(client, f"/api/mobile/document/{side}/{num}", headers=phone).status_code == 409
+    assert edit_bill(client, url, json=order(side, line(1, 4))).status_code == 409
+    assert edit_bill(client, url, json=order(side) | {"customer" if sale else "supplier": "D"}).status_code == 409
     assert client.get("/api/trade-receipt/" + side + "?request_id=source").json()["num"] == num
     assert balances(server) == before
-    client.put(url, json=order(side, line(1, 6), memo="更正")).raise_for_status()
+    edit_bill(client, url, json=order(side, line(1, 6), memo="更正")).raise_for_status()
     assert lookup(client, invoice(side)).json()["num"] == saved
     client.delete(PATH + "/" + saved).raise_for_status()
-    client.delete(url).raise_for_status()
+    delete_bill(client, url).raise_for_status()
     assert scalar(server, "SELECT qty FROM stock") == 10
 
 
@@ -270,8 +270,9 @@ def test_inconsistent_saved_invoice_cannot_be_confirmed_or_silently_deleted(trad
 def test_delete_and_invoice_concurrently_never_leave_a_dangling_link(trade, side):
     client, server = trade
     num = post(client, side, **order(side))["num"]
+    headers = change_headers(client, f"/api/{side}/{num}", "delete")
     save, delete = race(lambda: client.post(PATH, json=invoice(side, billnum=num)),
-                        lambda: client.delete(f"/api/{side}/{num}"))
+                        lambda: client.delete(f"/api/{side}/{num}", headers=headers))
     assert (save.status_code, delete.status_code) in ((200, 409), (404, 200))
     count = scalar(server, "SELECT count(*) FROM invoices")
     assert count == scalar(server, f"SELECT count(*) FROM {side}_orders WHERE num=?", num)

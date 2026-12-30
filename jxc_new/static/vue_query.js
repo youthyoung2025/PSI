@@ -103,7 +103,10 @@ const __VUE_Q_TPL = `
       <el-table-column v-if="curLogs.some(row=>row.to_status || row.status)" label="状态" min-width="150"><template #default="s">{{ s.row.from_status ? s.row.from_status + ' → ' : '' }}{{ s.row.to_status || s.row.status }}</template></el-table-column>
     </el-table>
   </div>
-  <template #footer><el-button @click="dlg=false">关闭</el-button></template>
+  <template #footer>
+    <el-button v-if="tradeDelete" type="danger" plain :disabled="changing" @click="removeTrade">删除单据</el-button>
+    <el-button @click="dlg=false">关闭</el-button>
+  </template>
 </el-dialog>`;
 
 const __Q_DETAIL_API = {
@@ -138,7 +141,7 @@ function mountQueryVue(key, bar, grid) {
       canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
-      dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
+      dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [], tradeDelete:'' }; },
     watch: {
       exactNum() { this.load(); },
       keyword() { this.pageNo = 1; },
@@ -322,6 +325,7 @@ function mountQueryVue(key, bar, grid) {
         } finally { this.changing=false; }
       },
       async deleteRow(row) {
+        if (key==='q_cg_in' || key==='q_xs_out') return this.showDetail(row);
         if (row.period_closed || this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
         this.changing=true;
         try {
@@ -330,6 +334,24 @@ function mountQueryVue(key, bar, grid) {
           ElementPlus.ElMessage.success('已删除');
         } catch(e) { ElementPlus.ElMessage.error(e.message); }
         finally { await this.load(); this.changing=false; }
+      },
+      async removeTrade() {
+        const num=this.curNum, expected=this.tradeDelete, base=__Q_DETAIL_API[key];
+        if (this.changing || !this.dlg || !expected || this.curHead?.num!==num ||
+            !confirm('删除单据 '+num+'？库存、往来和随单收付将回冲，删除后不可恢复。')) return;
+        this.changing=true;
+        this.tradeDelete='';
+        try {
+          const result=await api(base+encodeURIComponent(num),'DELETE',null,expected);
+          if (result?.ok!==1) throw new Error('删除结果未确认，请重新查单');
+          entryForms.documentChanged(base,num,'delete');
+          entryForms.success('已删除 '+num);
+        } catch(e) { ElementPlus.ElMessage.error(e.message); }
+        finally {
+          if (this.curNum===num) this.dlg=false;
+          this.changing=false;
+          await this.load();
+        }
       },
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
@@ -344,7 +366,9 @@ function mountQueryVue(key, bar, grid) {
         finally { await this.load(); this.changing=false; }
       },
       async showDetail(row) {
+        if (this.changing) return;
         const id = ++detailRequest;
+        this.tradeDelete='';
         this.detailColumns = window.innerWidth < 560 ? 1 : window.innerWidth < 800 ? 2 : 3;
         const apiBase = __Q_DETAIL_API[this.cfgKey];
         this.curNum = row.num;
@@ -368,6 +392,10 @@ function mountQueryVue(key, bar, grid) {
         try {
           const d = await api(apiBase + encodeURIComponent(row.num));
           if (id !== detailRequest) return;
+          if (key==='q_cg_in' || key==='q_xs_out') {
+            if (d.head?.num!==row.num || !Array.isArray(d.items)) throw new Error('原单不匹配，请重新查询');
+            if (/^[0-9a-f]{64}$/.test(d.changes?.delete)) this.tradeDelete=d.changes.delete;
+          }
           this.curHead = cfg.returned ? returnSummary(d.head) : d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
           this.batchMoves = d.batch_moves || null;

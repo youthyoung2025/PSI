@@ -11,7 +11,7 @@ from threading import Barrier, Event
 import pytest
 
 from test_production_permissions import account
-from test_workflows import MONTH, identity, line, order, post, review, scalar, trade
+from test_workflows import MONTH, delete_bill, edit_bill, identity, line, order, post, review, scalar, trade
 
 
 @pytest.mark.parametrize("kind,party,sign", [("sale", "customers", 1), ("purchase", "suppliers", -1)])
@@ -82,13 +82,13 @@ def test_trade_retry_cannot_recreate_or_overwrite_changed_bill(trade, kind):
     url = "/api/" + kind
     num = post(client, kind, **body)["num"]
     detail = url + "/" + num
-    client.put(detail, json=order(kind, line(3))).raise_for_status()
+    edit_bill(client, detail, json=order(kind, line(3))).raise_for_status()
     assert client.post(url, json=body).status_code == 409
     assert scalar(server, f"SELECT total FROM {kind}_orders") == 30
-    client.delete(detail).raise_for_status()
+    delete_bill(client, detail).raise_for_status()
     assert client.post(url, json=body).status_code == 409
     other = body | dict(request_id="second")
-    client.delete(url + "/" + post(client, kind, **other)["num"]).raise_for_status()
+    delete_bill(client, url + "/" + post(client, kind, **other)["num"]).raise_for_status()
     assert client.post(url, json=other).status_code == 409
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 0
     assert scalar(server, "SELECT qty FROM stock") == 10
@@ -141,7 +141,7 @@ def test_trade_receipt_lookup_is_read_only_and_personal(trade, kind, menu):
     first = client.post(url, json=body, headers=phone).json()
     detail = url + "/" + first["num"]
     assert client.get(lookup).status_code == 404
-    assert client.put(detail, json=order(kind, line(-1))).status_code == 400
+    assert edit_bill(client, detail, json=order(kind, line(-1))).status_code == 400
     for headers in (web, phone):
         assert client.get(lookup, headers=headers).json() == dict(
             first, request_id="check-me", replayed=True, audit="待审核")
@@ -157,7 +157,7 @@ def test_trade_receipt_lookup_is_read_only_and_personal(trade, kind, menu):
             assert client.post(url, headers=headers, json=body).status_code == 403
     client.put(path, json={"perms": {}}).raise_for_status()
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
-    client.delete(detail).raise_for_status()
+    delete_bill(client, detail).raise_for_status()
     assert client.get(lookup, headers=phone).status_code == 409
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 0
 

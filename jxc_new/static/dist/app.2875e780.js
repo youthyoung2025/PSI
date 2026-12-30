@@ -1791,6 +1791,7 @@ const BQ_CFG = {
 
 async function bqPage(key, bar, grid) {
   const cfg = BQ_CFG[key];
+  const trade = key==='q_cg_in' || key==='q_xs_out';
   bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
     ' <input id="bq_kw" placeholder="搜索单号/单位/事由" style="width:200px">' +
     ' <button class="btn" onclick="nav(\'' + key + '\')">刷新</button>' +
@@ -1810,7 +1811,7 @@ async function bqPage(key, bar, grid) {
       const num = r.num || '';
       h += '<tr><td>' +
         (cfg.detail ? '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(num) + '">查看</button> ' : '') +
-        (cfg.del ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
+        (cfg.del && !trade ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
         '</td>';
       cfg.cols.forEach(function(c2) { h += '<td>' + esc(jxcUI.cell(r[c2[0]])) + '</td>'; });
       h += '</tr>';
@@ -1820,6 +1821,7 @@ async function bqPage(key, bar, grid) {
     grid.querySelectorAll('button[data-view]').forEach(function(b) {
       b.onclick = async function() {
         if (key === 'q_plan') return showMaterialPlan(b.dataset.view, loadBQ);
+        if (trade) return viewBill(cfg.mod,b.dataset.view,loadBQ).catch(e=>alert(e.message));
         const d = await api(cfg.detail + b.dataset.view);
         const head = d.head || d;
         let h2 = '<h3>' + cfg.title.replace('查询', '') + ' ' + esc(b.dataset.view) + '</h3>';
@@ -2922,25 +2924,31 @@ async function billEntryPage(kind, bar, grid) {
 
   function updateMode() {
     $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
-    $('be_audit_badge').textContent = BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
-    $('be_audit').disabled = BE.review?.action!=='audit';
+    $('be_audit_badge').textContent = BE.stale ? '待核对' : BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
+    $('be_save').disabled = !!BE.busy || (BE.mode==='edit' && !BE.editExpected);
+    $('be_audit').disabled = !!BE.busy || BE.review?.action!=='audit';
     $('be_unaudit').textContent = BE.audit==='审批中'?'撤回审批':'反审';
-    $('be_unaudit').disabled = !['recall','reverse'].includes(BE.review?.action);
+    $('be_unaudit').disabled = !!BE.busy || !['recall','reverse'].includes(BE.review?.action);
   }
 
   function beNav(dir) {
+    if (BE.busy || (BE.stale && !confirm('放弃当前修改并重新读取单据？'))) return;
     if (!BE.bills.length) { alert('暂无已保存单据'); return; }
     if (BE.mode !== 'edit') { BE.idx = BE.bills.length - 1; }
     else { BE.idx += dir; if (BE.idx < 0) BE.idx = 0; if (BE.idx >= BE.bills.length) BE.idx = BE.bills.length - 1; }
-    beLoad(BE.bills[BE.idx]);
+    beLoad(BE.bills[BE.idx]).catch(e=>alert(e.message));
   }
 
   async function beLoad(num) {
-    BE.review=null;
+    BE.review=null; BE.editExpected=''; BE.busy=true;
     updateMode();
-    const d = await api(cfg.api + '/' + num);
+    let d;
+    try { d = await api(cfg.api + '/' + encodeURIComponent(num)); }
+    finally { BE.busy=false; updateMode(); }
     const head = d.head, items = d.items;
+    if (head?.num!==num || !Array.isArray(items)) throw new Error('原单不匹配，请重新查询');
     BE.mode = 'edit'; BE.num = num;
+    BE.stale=false; BE.editExpected=d.changes?.edit;
     BE.audit=head.audit || '待审核'; BE.review=d.review;
     $('be_num').value = head.num;
     $('be_mdate').value = head.mdate;
@@ -2964,7 +2972,7 @@ async function billEntryPage(kind, bar, grid) {
     BE.items = items.map(function(it) {
       return { pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit || '', spec: it.spec || '',
                color: it.color || '', brand: it.brand || '', qty: it.qty,
-               price: it.price, discont: it.discont ?? 100, memo: it.memo || '' };
+               price: it.price, discont: it.discont ?? 100, memo: it.memo || '', batchno:it.batchno || '' };
     });
     updateMode();
     beRender();
@@ -3043,12 +3051,13 @@ async function billEntryPage(kind, bar, grid) {
       freight: pageDecimal('be_freight'), misc_fee: pageDecimal('be_misc'),
       discount: pageDecimal('be_disc'),
       items: pageDocumentLines(BE.items).map(function(x) {
-        return { pid: x.pid, qty: x.qty, price: x.price, discont:x.discont ?? 100, memo: x.memo };
+        return { pid: x.pid, qty: x.qty, price: x.price, discont:x.discont ?? 100, memo: x.memo, batchno:x.batchno || '' };
       })
     };
   }
 
   function beSave() {
+    if (BE.busy || (BE.mode==='edit' && !BE.editExpected)) return;
     if (!$('be_partner').value) return alert('请选择' + cfg.partner);
     const body = beCollect();
     if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }
@@ -3057,22 +3066,29 @@ async function billEntryPage(kind, bar, grid) {
     }
     if (!body.items.length) { alert('没有有效明细行'); return; }
     if (body.paid>0 && !body.pay_account && !confirm('未指定账户，'+jxcUI.money(body.paid)+' 元将记为随单收付待核。继续保存吗？')) return;
-    const req = (BE.mode === 'edit') ? api(cfg.api + '/' + BE.num, 'PUT', body) : api(cfg.api, 'POST', body);
+    BE.busy=true;
+    updateMode();
+    const req = (BE.mode === 'edit') ? api(cfg.api + '/' + encodeURIComponent(BE.num), 'PUT', body, BE.editExpected) : api(cfg.api, 'POST', body);
     req.then(function(r) {
       alert('已保存!\n单号: ' + r.num + '\n金额: ' + jxcUI.money(r.total));
       if (BE.mode !== 'edit') { BE.num = r.num; $('be_num').value = r.num; }
       BE.mode = 'edit';
       if (BE.bills.indexOf(BE.num) === -1) BE.bills.push(BE.num);
       updateMode();
-      beLoad(BE.num);
-    }).catch(function(e) { alert(e.message); });
+      return beLoad(BE.num);
+    }).catch(function(e) {
+      if (BE.mode==='edit' && (e.stale || e.uncertain)) {
+        BE.stale=true; BE.editExpected=''; BE.review=null;
+      }
+      alert(e.message);
+    }).finally(()=>{ BE.busy=false; updateMode(); });
   }
 
   async function beAudit(action) {
-    if (BE.mode !== 'edit' || BE.review?.action!==action) return;
+    if (BE.busy || BE.mode !== 'edit' || BE.review?.action!==action) return;
     const num=BE.num, body=BE.review;
     if (action!=='audit' && !confirm($('be_unaudit').textContent+' '+num+'？库存和往来不变。')) return;
-    BE.review=null;
+    BE.review=null; BE.editExpected=''; BE.busy=true;
     updateMode();
     try { await api(cfg.api + '/' + encodeURIComponent(num) + '/audit', 'POST', body); }
     catch(e) { alert(e.message); }
@@ -6043,7 +6059,7 @@ const __VUE_BILL_TPL = `
 
   <el-alert v-if="uncertain" type="warning" show-icon :closable="false" role="alert"
             title="上次保存结果待核对。请按日期、往来单位和金额查询原单，确认未入账后再保存。"/>
-  <el-alert v-else-if="stale" type="warning" show-icon :closable="false" role="alert" title="原单状态未确认，暂不可操作">
+  <el-alert v-else-if="stale" type="warning" show-icon :closable="false" role="alert" :title="reviewNotice || '原单状态未确认，暂不可操作'">
     <el-button link type="primary" icon="Refresh" :disabled="loading" @click="loadBill(num)">重新读取</el-button>
   </el-alert>
   <el-alert v-else-if="reviewNotice" type="warning" show-icon role="alert" :title="reviewNotice" @close="reviewNotice=''"/>
@@ -6139,13 +6155,13 @@ function mountBillVue(kind, bar, grid) {
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: [], batchMoves: null, review:null, reviewNotice:'', stale:false
+        items: [], batchMoves: null, review:null, editExpected:'', reviewNotice:'', stale:false
       };
     },
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
-      locked() { return !!this.num && (this.stale || this.periodClosed || !this.canQuery || this.audit!=='待审核'); },
+      locked() { return !!this.num && (this.stale || this.periodClosed || !this.canQuery || !this.editExpected || this.audit!=='待审核'); },
       undo() { return this.audit==='审批中' ? 'recall' : 'reverse'; },
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
       sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
@@ -6185,9 +6201,17 @@ function mountBillVue(kind, bar, grid) {
         this.items.push(data);
       },
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
+      discardDraft() {
+        return !this.dirty || window.confirm('放弃当前单据未保存的修改？');
+      },
+      invalidate(message) {
+        this.review=null; this.editExpected=''; this.stale=true; this.batchMoves=null;
+        this.reviewNotice=message + (this.dirty?'。本页已保留草稿。':'');
+      },
       reset() {
+        if (this.loading || !this.discardDraft()) return;
         if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
-        this.review=null; this.stale=false; this.reviewNotice='';
+        this.review=null; this.editExpected=''; this.stale=false; this.reviewNotice='';
         this.periodClosed=false; this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
       },
       async createBill(body) {
@@ -6231,7 +6255,10 @@ function mountBillVue(kind, bar, grid) {
           this.loading = true;
           const submitted = this.fields;
           let r;
-          if (this.num) { r = await api(cfg.api + '/' + this.num, 'PUT', body); }
+          if (this.num) {
+            r = await api(cfg.api + '/' + encodeURIComponent(this.num), 'PUT', body, this.editExpected);
+            if (r?.num!==this.num || !Number.isFinite(r.total)) throw Object.assign(new Error(),{uncertain:true});
+          }
           else { r = await this.createBill(body); }
           this.uncertain = false; this.attempt=null; this.num = r.num || this.num; this.audit=r.audit || '待审核'; this.savedFields=submitted;
           entryForms.success((r.replayed ? '已核实原单 ' : '已保存 ') + this.num);
@@ -6240,7 +6267,9 @@ function mountBillVue(kind, bar, grid) {
             this.readBill(this.num)
           ]);
         } catch(e) {
-          if (e.uncertain) {
+          if (this.num && (e.stale || e.uncertain)) {
+            this.invalidate(e.uncertain ? '修改结果未确认，请先查询原单' : e.message);
+          } else if (e.uncertain) {
             this.uncertain = true;
             ElementPlus.ElMessage.warning(e.message);
           } else {
@@ -6288,13 +6317,13 @@ function mountBillVue(kind, bar, grid) {
       },
       async navBill(dir) {
         if (this.loading || !this.bills.length) return;
-        if (!this.num) this.idx = 0; else { this.idx += dir; if (this.idx < 0) this.idx = 0; if (this.idx >= this.bills.length) this.idx = this.bills.length - 1; }
-        await this.loadBill(this.bills[this.idx]);
+        const i = this.num ? Math.max(0,Math.min(this.idx+dir,this.bills.length-1)) : 0;
+        await this.loadBill(this.bills[i]);
       },
       async loadBill(num) {
-        if (this.loading || !this.canQuery) return;
+        if (this.loading || !this.canQuery || !this.discardDraft()) return;
         this.loading = true;
-        try { await this.readBill(num); }
+        try { await this.readBill(num); this.idx=this.bills.indexOf(this.num); }
         finally { this.loading=false; }
       },
       async readBill(num) {
@@ -6303,6 +6332,8 @@ function mountBillVue(kind, bar, grid) {
           const hd = d.head || {};
           if (hd.num!==num || !Array.isArray(d.items) || !('review' in d)) throw new Error('请核对原单及服务器版本');
           this.stale=false; this.review=d.review; this.reviewNotice='';
+          this.editExpected=/^[0-9a-f]{64}$/.test(d.changes?.edit) ? d.changes.edit : '';
+          if (!this.editExpected && d.review?.action==='audit') this.reviewNotice='此版本暂不支持改单，请核对服务器版本';
           this.periodClosed = !!hd.period_closed;
           this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
@@ -6316,7 +6347,7 @@ function mountBillVue(kind, bar, grid) {
           this.items = (d.items||[]).map(it => ({ pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit||'', spec: it.spec||'', qty: it.qty, price: it.price, memo: it.memo||'', batchno: it.batchno||'', discont: it.discont ?? 100 }));
           this.savedFields = this.fields;
         } catch(e) {
-          if (this.num===num) { this.review=null; this.stale=true; this.batchMoves=null; }
+          if (this.num===num) this.invalidate(this.dirty?'读取失败，请先查询原单':'原单状态未确认，暂不可操作');
           else ElementPlus.ElMessage.error(e instanceof TypeError?'网络连接失败，请重新读取原单':'载入失败: ' + e.message);
           this.idx=this.bills.indexOf(this.num);
         }
@@ -6357,6 +6388,10 @@ function mountBillVue(kind, bar, grid) {
   for (const name of ['Check','CircleCheck','RefreshLeft','ArrowLeft','ArrowRight','Printer','Refresh','Search','Delete','Box']) app.component(name,ElementPlusIconsVue[name]);
   const __vm = app.mount('#vue-bill-app');
   window.__BILL_VM = __vm;
+  grid.canLeaveEntry = () => !__vm.loading && __vm.discardDraft();
+  grid.onDocumentChange = (path,num,change) => {
+    if (path===cfg.api+'/' && num===__vm.num && change==='delete') __vm.invalidate('原单已删除');
+  };
   status(cfg.title);
 }
 
@@ -6828,7 +6863,10 @@ const __VUE_Q_TPL = `
       <el-table-column v-if="curLogs.some(row=>row.to_status || row.status)" label="状态" min-width="150"><template #default="s">{{ s.row.from_status ? s.row.from_status + ' → ' : '' }}{{ s.row.to_status || s.row.status }}</template></el-table-column>
     </el-table>
   </div>
-  <template #footer><el-button @click="dlg=false">关闭</el-button></template>
+  <template #footer>
+    <el-button v-if="tradeDelete" type="danger" plain :disabled="changing" @click="removeTrade">删除单据</el-button>
+    <el-button @click="dlg=false">关闭</el-button>
+  </template>
 </el-dialog>`;
 
 const __Q_DETAIL_API = {
@@ -6863,7 +6901,7 @@ function mountQueryVue(key, bar, grid) {
       canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
-      dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
+      dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [], tradeDelete:'' }; },
     watch: {
       exactNum() { this.load(); },
       keyword() { this.pageNo = 1; },
@@ -7047,6 +7085,7 @@ function mountQueryVue(key, bar, grid) {
         } finally { this.changing=false; }
       },
       async deleteRow(row) {
+        if (key==='q_cg_in' || key==='q_xs_out') return this.showDetail(row);
         if (row.period_closed || this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
         this.changing=true;
         try {
@@ -7055,6 +7094,24 @@ function mountQueryVue(key, bar, grid) {
           ElementPlus.ElMessage.success('已删除');
         } catch(e) { ElementPlus.ElMessage.error(e.message); }
         finally { await this.load(); this.changing=false; }
+      },
+      async removeTrade() {
+        const num=this.curNum, expected=this.tradeDelete, base=__Q_DETAIL_API[key];
+        if (this.changing || !this.dlg || !expected || this.curHead?.num!==num ||
+            !confirm('删除单据 '+num+'？库存、往来和随单收付将回冲，删除后不可恢复。')) return;
+        this.changing=true;
+        this.tradeDelete='';
+        try {
+          const result=await api(base+encodeURIComponent(num),'DELETE',null,expected);
+          if (result?.ok!==1) throw new Error('删除结果未确认，请重新查单');
+          entryForms.documentChanged(base,num,'delete');
+          entryForms.success('已删除 '+num);
+        } catch(e) { ElementPlus.ElMessage.error(e.message); }
+        finally {
+          if (this.curNum===num) this.dlg=false;
+          this.changing=false;
+          await this.load();
+        }
       },
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
@@ -7069,7 +7126,9 @@ function mountQueryVue(key, bar, grid) {
         finally { await this.load(); this.changing=false; }
       },
       async showDetail(row) {
+        if (this.changing) return;
         const id = ++detailRequest;
+        this.tradeDelete='';
         this.detailColumns = window.innerWidth < 560 ? 1 : window.innerWidth < 800 ? 2 : 3;
         const apiBase = __Q_DETAIL_API[this.cfgKey];
         this.curNum = row.num;
@@ -7093,6 +7152,10 @@ function mountQueryVue(key, bar, grid) {
         try {
           const d = await api(apiBase + encodeURIComponent(row.num));
           if (id !== detailRequest) return;
+          if (key==='q_cg_in' || key==='q_xs_out') {
+            if (d.head?.num!==row.num || !Array.isArray(d.items)) throw new Error('原单不匹配，请重新查询');
+            if (/^[0-9a-f]{64}$/.test(d.changes?.delete)) this.tradeDelete=d.changes.delete;
+          }
           this.curHead = cfg.returned ? returnSummary(d.head) : d.head || (d.rows ? null : d);
           this.curItems = d.items || [];
           this.batchMoves = d.batch_moves || null;

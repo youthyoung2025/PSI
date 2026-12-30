@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from test_invoice_integrity import balances, race
 from test_production_permissions import account
-from test_workflows import DAY, MONTH, line, order, post, review, scalar, trade
+from test_workflows import DAY, MONTH, delete_bill, edit_bill, line, order, post, review, scalar, trade
 
 
 SOURCES = ("purchase", "sale", "quote")
@@ -44,7 +44,7 @@ def test_delayed_request_after_delete_cannot_post_again(trade, kind):
     num = client.post(url, json=body).json()["billnum"]
     after = balances(server)
     assert after[:4] == ((12, 0, 10, 1) if kind == "purchase" else (8, 10, 0, 1))
-    client.delete(f"/api/{target(kind)}/{num}").raise_for_status()
+    delete_bill(client, f"/api/{target(kind)}/{num}").raise_for_status()
     assert balances(server) == before
     assert client.post(url, json=body).status_code == 409
     assert balances(server) == before
@@ -66,14 +66,14 @@ def test_conversion_cannot_change_party_but_can_correct_quantity(trade, kind):
     bill = f"/api/{side}/{num}"
     before = balances(server)
     edit = order(side, line(3), memo="updated")
-    assert client.put(bill, json=edit | {field: "D"}).status_code == 409
+    assert edit_bill(client, bill, json=edit | {field: "D"}).status_code == 409
     assert balances(server) == before
     assert scalar(server, f"SELECT money FROM {field}s WHERE name='D'") == 0
     assert lookup(client, kind, body).json()["billnum"] == num
-    client.put(bill, json=edit).raise_for_status()
+    edit_bill(client, bill, json=edit).raise_for_status()
     assert lookup(client, kind, body).status_code == 409
     assert client.post(url, json=body).status_code == 409
-    client.delete(bill).raise_for_status()
+    delete_bill(client, bill).raise_for_status()
     assert balances(server)[:4] == (10, 0, 0, 0)
 
 
@@ -114,10 +114,10 @@ def test_agreed_gifts_do_not_make_extra_units_free_on_edit(trade, kind):
     before = balances(server)
     headers = {"X-JXC-Client": "desktop-web"}
     excess = order("sale", line(1, 0), line(1, 0), line(1, 5))
-    assert client.put(bill, json=excess, headers=headers).status_code == 409
+    assert edit_bill(client, bill, json=excess, headers=headers).status_code == 409
     assert balances(server) == before
     split = order("sale", line(2, 5), line(0.7, 0), line(0.3, 0))
-    assert client.put(bill, json=split, headers=headers).json()["total"] == 10
+    assert edit_bill(client, bill, json=split, headers=headers).json()["total"] == 10
     assert balances(server)[:3] == before[:3]
 
 
@@ -232,8 +232,8 @@ def test_inconsistent_link_or_lines_do_not_confirm_or_reverse(trade, damage):
         c.commit()
     assert lookup(client, "quote", body).status_code == 409
     assert client.post(url, json=body).status_code == 409
-    assert client.delete("/api/sale/" + num).status_code == 409
-    assert client.put("/api/sale/" + num, json=order("sale")).status_code == 409
+    assert delete_bill(client, "/api/sale/" + num).status_code == 409
+    assert edit_bill(client, "/api/sale/" + num, json=order("sale")).status_code == 409
     assert before == balances(server)
 
 
@@ -243,7 +243,7 @@ def test_failed_purchase_reversal_does_not_reopen_source_or_lose_receipt(trade):
     num = client.post(url, json=body).json()["billnum"]
     post(client, "sale", **order("sale", line(12)))
     before = balances(server)
-    assert client.delete("/api/purchase/" + num).status_code == 409
+    assert delete_bill(client, "/api/purchase/" + num).status_code == 409
     assert scalar(server, "SELECT status FROM purchase_porders") == "已入库"
     assert lookup(client, "purchase", body).json()["billnum"] == num
     assert client.post(url, json=body).json()["replayed"]
@@ -264,7 +264,7 @@ def test_competing_operators_and_different_requests_post_once(trade, kind):
     review(client, f"{target(kind)}/{num}")
     assert client.delete(f"/api/{target(kind)}/{num}").status_code == 409
     review(client, f"{target(kind)}/{num}", "reverse")
-    client.delete(f"/api/mobile/document/{target(kind)}/{num}", headers=phone).raise_for_status()
+    delete_bill(client, f"/api/mobile/document/{target(kind)}/{num}", headers=phone).raise_for_status()
     assert balances(server)[:4] == (10, 0, 0, 0)
 
 

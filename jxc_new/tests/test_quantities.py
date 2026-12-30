@@ -7,6 +7,8 @@ from threading import Barrier
 
 import pytest
 
+from test_workflows import delete_bill
+
 DAY = date.today().isoformat()
 
 
@@ -46,7 +48,7 @@ def test_decimal_depletion_and_undo(ledger, lot):
         assert balances(server) == [expected] * 3
     assert trade(client, "sale", 1e-12, lot=lot).status_code == 400
     for num in reversed(nums):
-        assert client.delete("/api/sale/" + num).is_success
+        assert delete_bill(client, "/api/sale/" + num).is_success
     assert balances(server) == [0.3] * 3
 
 
@@ -58,7 +60,7 @@ def test_repeated_lines_exact_and_no_rounding(ledger):
     result = trade(client, "sale", 0.1, 0.2)
     assert result.is_success, result.text
     assert balances(server) == [0] * 3
-    assert client.delete("/api/sale/" + result.json()["num"]).is_success
+    assert delete_bill(client, "/api/sale/" + result.json()["num"]).is_success
     assert balances(server) == [0.3] * 3
 
 
