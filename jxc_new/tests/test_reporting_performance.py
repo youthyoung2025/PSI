@@ -120,7 +120,8 @@ def test_async_headers_match_data(app, monkeypatch, tmp_path):
     put(client,'purchase',supplier='S',wid=1,mdate=date.today().isoformat(),items=[dict(pid=2,qty=3,price=20)])
     user = server._web_account('admin')
     kind = 'report2:shoufacun'
-    exported = tasks.export_excel(kind, dict(requested_by='admin', user_id=user['id'], scope=server._export_scope(user, kind)))
+    exported = tasks.export_excel(kind, dict(requested_by='admin', user_id=user['id'],
+                                             scope=server._export_scope(user, kind), epoch=user['job_epoch']))
     path = Path(exported['file'])
     book = openpyxl.load_workbook(path, read_only=True)
     try:

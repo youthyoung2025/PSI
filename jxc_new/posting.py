@@ -145,10 +145,14 @@ class PostingService:
         products = catalog.products(c, (it.pid for it in req.items))
         if sale:
             self.check_outgoing(c, req.wid, req.items)
-        for it in req.items:
+        for index, it in enumerate(req.items, 1):
             if sale and auto_price and not it.price:
                 t = c.execute('SELECT price FROM price_tiers WHERE pid=? AND min_qty<=? ORDER BY min_qty DESC,id LIMIT 1', (it.pid, it.qty)).fetchone()
-                it.price = t['price'] if t else (products[it.pid]['price_sale'] or 0)
+                price = t['price'] if t else (products[it.pid]['price_sale'] or 0)
+                # 旧接口用 0 请求自动取价；表单已按 0 显示合计，不能悄悄改价过账。
+                if price and user.get('confirm_sale_price'):
+                    raise HTTPException(409, f'第 {index} 行单价为 0，系统取价为 {price} 元，请核对并填写单价后再保存')
+                it.price = price
             if it.qty <= 0 or it.price < 0 or (sale and it.discont < 0):
                 raise HTTPException(400, '数量必须大于零，单价和折扣不能为负数')
         lines, total = calculate(req.items, sale)

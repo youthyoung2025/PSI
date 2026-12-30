@@ -145,9 +145,10 @@
     if (theme === 'dark') document.body.classList.add('theme-dark');
     if (theme === 'glass') document.body.classList.add('theme-glass');
     if (theme === 'glass-dark') document.body.classList.add('theme-glass-dark');
-    localStorage.setItem('jxc_theme', theme);
+    return theme;
   }
   window.applyJxcTheme = applyJxcTheme;
+  window.jxcThemeKey = function() { return ME?.username ? 'jxc_theme_' + ME.username : ''; };
 
   function mountPersonalVue(bar, grid) {
     bar.innerHTML = '';
@@ -186,9 +187,9 @@
         async save() {
           this.saving = true;
           try {
-            await api('/api/sysconfig', 'POST', { kv: { ui_theme: this.theme, ui_default_wid: this.form.ui_default_wid || '' } });
-            await api('/api/userprefs', 'POST', { kv: { ui_home_tabs: JSON.stringify(this.selectedTabs) } });
-            applyJxcTheme(this.theme);
+            await api('/api/sysconfig', 'POST', { kv: { ui_theme: this.theme, ui_default_wid: this.form.ui_default_wid || '',
+              ui_home_tabs: JSON.stringify(this.selectedTabs) } });
+            localStorage.setItem(jxcThemeKey(), applyJxcTheme(this.theme));
             ElementPlus.ElMessage.success('个性化设置已保存');
           } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
           this.saving = false;
@@ -197,16 +198,9 @@
       async mounted() {
         try {
           var d = await apiGet('/api/sysconfig');
-          var up = await apiGet('/api/userprefs');
-          var t = d.ui_theme || localStorage.getItem('jxc_theme') || 'blue';
-          if (t === '绿') t = 'green';
-          if (t === '紫') t = 'purple';
-          if (t === '蓝') t = 'blue';
-          if (t === '透明玻璃' || t === '玻璃') t = 'glass';
-          if (t === '深色透明玻璃' || t === '深色玻璃') t = 'glass-dark';
-          this.theme = t;
+          this.theme = applyJxcTheme(d.ui_theme);
           this.form.ui_default_wid = d.ui_default_wid || '';
-          try { this.selectedTabs = JSON.parse(up.ui_home_tabs || '[]'); if (!Array.isArray(this.selectedTabs)) this.selectedTabs = []; } catch (e) { this.selectedTabs = []; }
+          try { this.selectedTabs = JSON.parse(d.ui_home_tabs || '[]'); if (!Array.isArray(this.selectedTabs)) this.selectedTabs = []; } catch (e) { this.selectedTabs = []; }
           var seen = {};
           var opts = [];
           document.querySelectorAll('#menu .item[data-pg], #menubar .item[data-pg]').forEach(function(el) {
@@ -214,8 +208,7 @@
             if (pg && !seen[pg] && navGuard(pg,true)) { seen[pg] = 1; opts.push({ key: pg, label: el.textContent.trim() }); }
           });
           this.pageOptions = opts;
-          applyJxcTheme(t);
-        } catch (e) { applyJxcTheme(localStorage.getItem('jxc_theme') || 'blue'); }
+        } catch (e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
       }
     });
     app.use(ElementPlus);
@@ -263,5 +256,4 @@
   window.mountSysConfigVue = mountSysConfigVue;
   window.mountPersonalVue = mountPersonalVue;
   window.mountChangepwVue = mountChangepwVue;
-  applyJxcTheme(localStorage.getItem('jxc_theme') || 'blue');
 })();

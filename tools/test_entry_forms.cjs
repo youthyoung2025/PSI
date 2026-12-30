@@ -87,7 +87,7 @@ async function main() {
           flowWarnings++;
           return d.dismiss();
         }
-        if (!/已保存|已修改|已提交|调拨完成/.test(d.message())) errors.push(d.message());
+        if (!/已保存|已修改|已提交|调拨完成|^初始化完成, 已清空: 库存$/.test(d.message())) errors.push(d.message());
         await d.accept();
       });
       page.on('response',r=>{if (r.status()>=400) errors.push(new URL(r.url()).pathname+' '+r.status());});
@@ -118,6 +118,86 @@ async function main() {
       await page.waitForTimeout(240);
       await page.screenshot({path:path.join(output,name+'.png'),animations:'disabled'});
     }
+    async function settings() {
+      const page = await login('maker');
+      assert.equal(await page.evaluate(()=>navGuard('sysinit',true)),false);
+      const changes = [];
+      page.on('request', r=>{
+        if (r.method()==='POST' && /\/api\/(sysconfig|userprefs)$/.test(r.url())) changes.push(r.postDataJSON().kv);
+      });
+      await page.evaluate(()=>nav('personal'));
+      const prefs = frame(page,'personal');
+      const warehouse = prefs.locator('.el-form-item').filter({hasText:'默认仓库ID'}).locator('input');
+      await prefs.locator('.default-pages .el-checkbox').first().waitFor();
+      await prefs.getByRole('button',{name:'森系绿'}).click();
+      await warehouse.fill('2');
+      await prefs.getByRole('button',{name:'保存设置'}).click();
+      await page.locator('body.theme-green').waitFor();
+      assert.deepEqual(changes,[{ui_theme:'green',ui_default_wid:'2',ui_home_tabs:'[]'}]);
+      await page.reload();
+      await page.locator('body.theme-green').waitFor();
+      await prefs.locator('.theme-card.on').filter({hasText:'森系绿'}).waitFor();
+      assert.equal(await warehouse.inputValue(),'2');
+      await shot(page,'settings-maker');
+      await page.evaluate(()=>nav('sms'));
+      const sms = frame(page,'sms');
+      await sms.locator('#sms_send').waitFor();
+      assert.equal(await sms.locator('#sms_secret,#sms_key,#sms_save').count(),0);
+      await page.evaluate(()=>logoutSystem());
+      await page.fill('#lg_user','admin');
+      await page.fill('#lg_pass',password);
+      await page.click('#lg_btn');
+      await page.locator('iframe[src*="pg=products&"]').waitFor();
+      assert.equal(await page.evaluate(()=>navGuard('sysinit',true)),true);
+      assert.equal(await page.locator('body.theme-green').count(),0);
+      await page.evaluate(()=>nav('sysinit'));
+      const reset = frame(page,'sysinit');
+      const go = reset.locator('#in_go'), confirm = reset.locator('#in_confirm');
+      await go.waitFor();
+      assert.equal(await reset.locator('input[id^="in_"]:checked').count(),0);
+      await confirm.fill('RESET');
+      assert.ok(await go.isDisabled());
+      await reset.locator('#in_stock').check();
+      assert.equal(await confirm.inputValue(),'');
+      assert.ok(await go.isDisabled());
+      await confirm.fill('RESET');
+      assert.ok(await go.isEnabled());
+      const attempts = [];
+      let release;
+      const pause = new Promise(resolve=>{ release = resolve; });
+      // Never send the destructive request; inspect the selection and simulate a slow response.
+      await page.route('**/api/init_data',async route=>{
+        attempts.push(route.request().postDataJSON());
+        await pause;
+        await route.fulfill({json:{cleared:['库存']}});
+      });
+      try {
+        await Promise.all([page.waitForRequest('**/api/init_data'),go.click()]);
+        assert.ok(await go.isDisabled());
+        assert.ok(await reset.locator('#in_bills').isDisabled());
+        await go.evaluate(button=>button.click());
+      } finally {
+        release();
+      }
+      await reset.locator('#in_stock:enabled:not(:checked)').waitFor();
+      assert.equal(await confirm.inputValue(),'');
+      assert.ok(await go.isDisabled());
+      assert.deepEqual(attempts,[{confirm:'RESET',clear_stock:1,clear_bills:0,clear_products:0,clear_partners:0}]);
+      await page.evaluate(()=>nav('personal'));
+      await prefs.locator('.default-pages .el-checkbox').first().waitFor();
+      assert.equal(await warehouse.inputValue(),'');
+      await page.evaluate(()=>nav('sms'));
+      await sms.locator('#sms_secret').waitFor();
+      await sms.locator('#sms_provider').selectOption('腾讯云');
+      await sms.locator('#sms_save').click();
+      await sms.locator('#sms_result').filter({hasText:'已保存'}).waitFor();
+      await page.reload();
+      await sms.locator('#sms_provider').waitFor();
+      assert.equal(await sms.locator('#sms_provider').inputValue(),'腾讯云');
+      await page.close();
+      console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
+    }
+    await settings();
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
     const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
     async function download(f,table,filters) {
@@ -394,6 +474,20 @@ async function main() {
           window.__BILL_VM.h.pay_account='备用金账户';
           window.__BILL_VM.h.partner=window.__BILL_VM.kind==='sale'?'试用客户':'试用供应商';
         },pid);
+        if (key==='sale') {
+          const price = f.locator('.vb-table [aria-label="单价"]').first();
+          const original = await price.inputValue();
+          const funds = await cash();
+          await price.fill('0');
+          await btn(f,'保存').click();
+          await f.locator('.el-message').filter({hasText:'第 1 行单价为 0，系统取价为 12'}).waitFor();
+          assert.equal(errors.pop(),'/api/sale 409');
+          assert.equal(await stock(),before);
+          assert.equal(await cash(),funds);
+          await state(f,'待保存','保存');
+          await price.fill(original);
+          console.log('Verified sale price conflict before posting');
+        }
         await f.locator('.vb-foot [aria-label="'+(key==='sale'?'已收':'已付')+'"]').fill('5');
       } else {
         if (key==='prod_out') {

@@ -141,9 +141,13 @@ def test_task_title_order_and_literal_cells(sheet, native, request, cols, row, e
     title = '库存 & "甲"'
     monkeypatch.setattr(tasks, 'EXPORT_DIR', str(tmp_path))
     monkeypatch.setattr(tasks, '_collect', lambda *args: (title, cols, [row]))
+    # This fixture has no account database. The jobs suite covers authorization at publication.
+    checks = []
+    monkeypatch.setattr(tasks, '_export_account', lambda kind, params: checks.append(kind))
     if native and isinstance(row, dict):
         monkeypatch.setattr(tasks, '_save_excel', lambda *args: pytest.fail('unexpected fallback'))
     result = tasks.export_excel('test')
+    assert checks == ['test']
     assert result['rows'] == 1 and result['title'] == title
     with closing(openpyxl.load_workbook(result['file'], read_only=True)) as book:
         assert book.active.title == title

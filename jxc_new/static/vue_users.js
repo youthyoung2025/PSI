@@ -122,7 +122,7 @@
       var children = [];
       group.items.forEach(function (item) {
         var pg = item.pg;
-        if (!pg || seen[pg] || ['users','backup','custauth','migrate'].includes(pg)) return;
+        if (!pg || seen[pg] || ['users','backup','custauth','migrate','sysinit'].includes(pg)) return;
         seen[pg] = true;
         children.push({ key: 'menu:' + pg, label: item.label, pg: pg });
       });

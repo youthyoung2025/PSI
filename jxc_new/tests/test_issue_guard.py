@@ -2,11 +2,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
+import json
 from threading import Barrier
 
 import pytest
 
 from test_mobile_web import mobile
+from test_production_permissions import account
 from test_production_plan import plan_for
 
 PATH = '/api/production/out_batch'
@@ -40,6 +42,40 @@ def test_same_request_retry_and_conflicting_body(app):
     with closing(server.db()) as c:
         assert c.execute('SELECT COUNT(*) FROM productions').fetchone()[0] == 1
         assert c.execute('SELECT qty FROM stock').fetchone()[0] == 8
+    assert client.post(f'/api/production/{num}/audit', json={'status': '待审核'}).is_success
+    replay = client.post(PATH, json=body).json()
+    assert replay['audit'] == '待审核' and replay['replayed'] and '_revision' not in replay
+    with closing(server.db()) as c:
+        assert c.execute('SELECT qty FROM stock').fetchone()[0] == 10
+        assert not c.execute('SELECT 1 FROM stock_moves').fetchone()
+
+
+@pytest.mark.parametrize('change', ['edited', 'read_revoked', 'old_receipt'])
+def test_issue_retry_never_confirms_a_changed_or_hidden_document(app, change):
+    client, server = app
+    uid, web, phone = account(client, server, 'issue-maker')
+    data = dict(ISSUE, request_id='retry-after-change')
+    saved = client.post(PATH, headers=phone, json=data).json()
+    num = saved['num']
+    assert client.post(PATH, headers=web, json=data).json() == dict(saved, replayed=True)
+    if change == 'edited':
+        client.put('/api/production/' + num, json=dict(ISSUE, items=[dict(pid=1, qty=5)])).raise_for_status()
+    elif change == 'read_revoked':
+        client.put(f'/api/users/{uid}/perms', json=dict(perms={'menu:q_prod_out': False})).raise_for_status()
+        assert client.get('/api/production/' + num, headers=web).status_code in (403, 404)
+    else:
+        with closing(server.db()) as c:
+            c.execute('UPDATE issue_requests SET result=? WHERE username=?', (json.dumps(saved), 'issue-maker'))
+            c.commit()
+    for headers in (web, phone):
+        retry = client.post(PATH, headers=headers, json=data)
+        assert retry.status_code in ((403, 404) if change == 'read_revoked' else (409,))
+        assert num not in retry.text
+        assert 'X-JXC-Duplicate' not in retry.headers
+    with closing(server.db()) as c:
+        assert [row[0] for row in c.execute('SELECT qty FROM productions')] == [5 if change == 'edited' else 2]
+        assert c.execute('SELECT qty FROM stock').fetchone()[0] == 10
+        assert not c.execute('SELECT 1 FROM stock_moves').fetchone()
 
 
 def test_identical_pc_phone_and_stale_confirmation(app):

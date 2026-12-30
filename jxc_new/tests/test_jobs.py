@@ -173,6 +173,75 @@ def test_invalid_queue_configuration_never_closes_synchronously(app, monkeypatch
     assert client.get("/api/periods").json() == []
 
 
+def test_jobs_without_ledger_identity_cannot_run_or_be_claimed(queue):
+    client, server, _, web, job = queue
+    user = server._web_account("reporter")
+    submit(client, web)
+    job.meta.pop("epoch")
+    job.args[1].pop("epoch")
+    assert not server._job_visible(user, job)
+    with pytest.raises(ValueError):
+        server._backup_tasks.export_excel(*job.args)
+    submit(client, web, "month_close")
+    job.args = job.args[:4]
+    with pytest.raises(HTTPException):
+        server._check_job_access(user, job)
+    with pytest.raises(ValueError):
+        server._backup_tasks.month_close_job(*job.args)
+    assert client.get("/api/periods").json() == []
+
+
+def test_initialization_retires_jobs_only_when_data_is_cleared(queue, monkeypatch):
+    client, server, _, web, job = queue
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "_rq_queue", lambda: None)
+        path = "/api/jobs/" + submit(client, web)["job_id"] + "/download"
+    submit(client, web, "month_close")
+    server._ensure_phase3()
+    nothing = dict(confirm="RESET", clear_bills=0, clear_stock=0, clear_products=0, clear_partners=0)
+    assert client.post("/api/init_data", json=nothing).json()["cleared"] == []
+    assert client.get(path, headers=web).status_code == 200
+    assert server._job_visible(server._web_account("reporter"), job)
+    client.post("/api/init_data", json=dict(nothing, clear_bills=1, clear_stock=1)).raise_for_status()
+    assert client.get(path, headers=web).status_code == 404
+    assert not server._job_visible(server._web_account("reporter"), job)
+    with pytest.raises(HTTPException) as stale:
+        server._backup_tasks.month_close_job(*job.args)
+    assert stale.value.status_code == 409
+    assert client.get("/api/periods").json() == []
+    submit(client, web, "month_close")
+    assert server._backup_tasks.month_close_job(*job.args)["ok"] == 1
+
+
+def test_export_rechecks_ledger_before_publishing(queue, monkeypatch):
+    client, server, _, web, job = queue
+    submit(client, web)
+    tasks = server._backup_tasks
+    monkeypatch.setattr(server.native_core, "library", lambda: None)
+    save = tasks._save_excel
+
+    def overlap(*args):
+        save(*args)
+        selection = dict(confirm="RESET", clear_bills=1, clear_stock=1, clear_products=0, clear_partners=0)
+        client.post("/api/init_data", json=selection).raise_for_status()
+
+    monkeypatch.setattr(tasks, "_save_excel", overlap)
+    with pytest.raises(ValueError, match="账套"):
+        tasks.export_excel(*job.args)
+    assert not list(Path(tasks.EXPORT_DIR).iterdir())
+
+
+def test_ledger_identity_is_not_a_user_setting(queue):
+    client, server, _, web, _ = queue
+    key = server._backup_tasks.JOB_EPOCH_KEY
+    epoch = server._web_account("reporter")["job_epoch"]
+    for headers in (web, {}):
+        for url in ("/api/company", "/api/sysconfig"):
+            assert key not in client.get(url, headers=headers).json()
+        assert client.post("/api/sysconfig", headers=headers, json=dict(kv={key: "changed"})).status_code == 403
+    assert server._web_account("reporter")["job_epoch"] == epoch
+
+
 def test_failed_write_does_not_publish_or_leave_partial_file(queue, monkeypatch):
     client, server, _, web, job = queue
     submit(client, web)

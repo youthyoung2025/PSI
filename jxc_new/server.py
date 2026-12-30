@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 import dbcompat
 import catalog_guard as catalog
 import partner_guard as partners
+import reset_guard
 from admission import Admission
 from capacity import detect, plan
 import native_core
@@ -35,6 +36,7 @@ import fast_sheet
 from posting import PostingService, local_writer
 from snapshot_cache import SnapshotCache
 import redisx as RX
+import tasks as _backup_tasks
 import migrations
 import funds
 import trade_ledger
@@ -96,14 +98,18 @@ def _token_put(token, username, realname, is_admin, perms, *, verified, replacem
         conn.commit()
 
 
-def _token_get(token):
+def _token_get(token, *, with_epoch=True):
     if not token:
         return None
     with closing(db()) as conn:
+        # 任务请求在验证登录的同一时点绑定账套，不给其他查询增加设置表读取。
+        epoch = ',(SELECT value FROM settings WHERE key=?) AS job_epoch' if with_epoch else ''
+        params = (_backup_tasks.JOB_EPOCH_KEY,) if with_epoch else ()
         row = conn.execute(
-            'SELECT u.id,u.username,u.realname,u.is_admin,u.perms FROM auth_tokens t JOIN users u ON u.username=t.username '
+            'SELECT u.id,u.username,u.realname,u.is_admin,u.perms' + epoch +
+            ' FROM auth_tokens t JOIN users u ON u.username=t.username '
             'WHERE t.token=? AND t.expires_at>=? AND u.stop=0',
-            (credentials.token_key(token), datetime.now().strftime('%Y-%m-%d %H:%M:%S'))).fetchone()
+            (*params, credentials.token_key(token), datetime.now().strftime('%Y-%m-%d %H:%M:%S'))).fetchone()
         return _configure_account(conn, row) if row else None
 
 
@@ -120,7 +126,11 @@ def _configure_account(conn, row):
 
 def _web_account(username):
     with closing(db()) as c:
-        return _load_account(c, username)
+        user = _load_account(c, username)
+        user['job_epoch'] = _setting_get(c, _backup_tasks.JOB_EPOCH_KEY)
+        if not user['job_epoch']:
+            raise HTTPException(503, '账套标识缺失，请联系管理员')
+        return user
 
 
 def _load_account(c, username, *, lock=False):
@@ -319,16 +329,21 @@ async def _token_mw(request, call_next):
     path = request.url.path
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
-        u = await run_in_threadpool(_token_get, tok)
+        with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/init_data'))
+        u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
+        if with_epoch and not u.get('job_epoch'):
+            return JSONResponse({'detail': '账套标识缺失，请联系管理员'}, status_code=503)
         # The JOIN already loaded current permissions. Reuse only within this request.
         try:
             await validate_json(request)
         except bill_amount.AmountError as exc:
             return JSONResponse({'detail': str(exc)}, status_code=400)
         # The packaged clients pick a registered name; reject selections deleted while the form was open.
-        u['registered_partners'] = request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+        client = request.headers.get('X-JXC-Client')
+        u['registered_partners'] = client in ('desktop-web', 'mobile-web')
+        u['confirm_sale_price'] = client in ('desktop-web', 'mobile-web')
         _ctx_user.set(u)
         is_admin = u.get('is_admin')
         perms = u.get('perms') or {}
@@ -877,6 +892,7 @@ def _trade_maker(c, user, day):
     if actor['id'] != user['id']:
         raise HTTPException(403, '制单账号已变更，请重新登录')
     actor['registered_partners'] = user.get('registered_partners', False)
+    actor['confirm_sale_price'] = user.get('confirm_sale_price', False)
     return actor
 
 @app.get('/api/trade-receipt/{kind}')
@@ -1226,6 +1242,8 @@ def users_list(token: str = ''):
 
 def _protect_linked_username(c, name, other=None):
     names = (name, other or name)
+    if other and c.execute('SELECT 1 FROM user_prefs WHERE username=? LIMIT 1', (other,)).fetchone():
+        raise HTTPException(409, '目标用户名存在历史偏好设置，请先核对原账号')
     if c.execute("SELECT 1 FROM approval_flows WHERE TRIM(approver) IN (?,?) "
                  "UNION ALL SELECT 1 FROM bill_approvals WHERE TRIM(approver) IN (?,?) "
                  "AND COALESCE(status,'')<>'已审批' LIMIT 1", names + names).fetchone():
@@ -1249,6 +1267,8 @@ def users_add(req: UserReq, token: str = ''):
                            (req.username.strip(), password, req.realname, int(bool(req.is_admin)), int(bool(req.stop))))
         if result.rowcount == 0:
             raise HTTPException(400, '用户名已存在')
+        if c.execute('SELECT 1 FROM user_prefs WHERE username=? LIMIT 1', (req.username.strip(),)).fetchone():
+            raise HTTPException(409, '用户名存在历史偏好设置，请先核对原账号')
         c.commit()
     return {'ok': 1}
 
@@ -1286,6 +1306,7 @@ def users_upd(uid: int, req: UserReq, token: str = ''):
             raise HTTPException(409, '账号关联客户授权，不能更改用户名')
         if name != old['username']:
             _protect_linked_username(c, old['username'], name)
+            c.execute('UPDATE user_prefs SET username=? WHERE username=?', (name, old['username']))
         c.execute('UPDATE users SET username=?,password=COALESCE(?,password),realname=?,is_admin=?,stop=? WHERE id=?',
                   (name, password, req.realname, int(bool(req.is_admin)), int(bool(req.stop)), uid))
         if password or name != old['username'] or req.stop or bool(req.is_admin) != bool(old['is_admin']):
@@ -1304,6 +1325,7 @@ def users_del(uid: int, token: str = ''):
             raise HTTPException(409, '账号关联客户授权，请改为停用')
         _protect_linked_username(c, old['username'])
         c.execute('DELETE FROM auth_tokens WHERE username=?', (old['username'],))
+        c.execute('DELETE FROM user_prefs WHERE username=?', (old['username'],))
         c.execute('DELETE FROM users WHERE id=?', (uid,))
         c.commit()
     return {'ok': 1}
@@ -1693,6 +1715,8 @@ def _ensure_phase3():
     with DB_LOCK:
         c = db()
         c.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)')
+        c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING',
+                  (_backup_tasks.JOB_EPOCH_KEY, secrets.token_hex(16)))
         if 'perms' not in {r[1] for r in c.execute('PRAGMA table_info(users)')}:
             c.execute("ALTER TABLE users ADD COLUMN perms TEXT DEFAULT '{}'")
         c.commit(); c.close()
@@ -1703,17 +1727,28 @@ class CompanyReq(BaseModel):
     bank: str = ''; banknum: str = ''; taxnum: str = ''; footer: str = ''
     province: str = ''; city: str = ''; town: str = ''; person: str = ''
 
+_COMPANY_KEYS = ('company_name', 'company_addr', 'company_phone', 'company_bank', 'company_banknum',
+                 'company_taxnum', 'company_footer', 'company_province', 'company_city', 'company_town', 'company_person')
+
+
+def _read_settings(c, keys):
+    if not keys:
+        return {}
+    marks = ','.join('?' for _ in keys)
+    return {r['key']: r['value'] for r in c.execute(f'SELECT key,value FROM settings WHERE key IN ({marks})', tuple(keys))}
+
+
 @app.get('/api/company')
 def company_get(token: str = ''):
     auth(token)
-    c = db()
-    rows = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM settings')}
-    c.close()
-    return rows
+    with closing(db()) as c:
+        return _read_settings(c, _COMPANY_KEYS)
 
 @app.post('/api/company')
 def company_set(req: CompanyReq, token: str = ''):
-    auth(token)
+    user = auth(token)
+    if not user['is_admin'] and user['perms'].get('menu:company') is False:
+        raise HTTPException(403, '没有公司信息设置权限')
     with DB_LOCK:
         c = db()
         for k, v in [('company_name', req.name), ('company_addr', req.address),
@@ -3451,22 +3486,74 @@ def staff_del(sid: int, token: str = ''):
 class SysConfigReq(BaseModel):
     kv: dict
 
-SYS_KEYS = ['sys_print_copies', 'sys_bill_rows', 'ui_theme', 'ui_default_wid',
-            'express_list', 'sys_bill_prefix_sale', 'sys_bill_prefix_purchase',
-            'sys_auto_pym', 'sys_warn_days']
+_PERSONAL_KEYS = {'ui_theme', 'ui_default_wid', 'ui_home_tabs'}
+_GOAL_KEYS = {'dash_goal_sale', 'dash_goal_profit', 'dash_goal_purchase'}
+_SMS_CONFIG = {'sms_provider', 'sms_key', 'sms_secret', 'sms_sign'}
+_CONFIG_GROUPS = {
+    'general': {'sys_print_copies', 'sys_bill_rows', 'sys_bill_prefix_sale', 'sys_bill_prefix_purchase',
+                'sys_auto_pym', 'sys_warn_days'},
+    'express': {'express_list'},
+    'personal': _PERSONAL_KEYS,
+    'dashboard': _GOAL_KEYS,
+    'sms': {'sms_last_to', 'sms_last_content'},
+}
+
+
+def _config_keys(user, *, writing=False):
+    keys = set()
+    for menu, fields in _CONFIG_GROUPS.items():
+        if menu == 'sms' and not writing:
+            continue
+        if not user['is_admin']:
+            module = {'dashboard': 'reports', 'sms': 'admin'}.get(menu)
+            if user['perms'].get('menu:' + menu) is False or (module and user['perms'].get(module) is False):
+                continue
+        keys.update(fields)
+    if writing and user['is_admin']:
+        keys.update(_SMS_CONFIG)
+    return keys
+
+
+def _preferences(c, user):
+    return {r['pkey']: r['pvalue'] for r in c.execute(
+        'SELECT p.pkey,p.pvalue FROM user_prefs p JOIN users u ON u.username=p.username '
+        'WHERE u.username=? AND u.id=? AND u.stop=0', (user['username'], user['id']))}
+
+
+def _settings_actor(c, user):
+    current = _load_account(c, user['username'], lock=True)
+    if current['id'] != user['id']:
+        raise HTTPException(403, '操作员已变更，请重新登录')
+    return current
+
+
+def _save_preference(c, user, key, value):
+    c.execute('INSERT INTO user_prefs(username,pkey,pvalue) VALUES(?,?,?) '
+              'ON CONFLICT(username,pkey) DO UPDATE SET pvalue=excluded.pvalue', (user['username'], key, str(value)))
+
 
 @app.get('/api/sysconfig')
-def sysconfig_get(token: str = ''):
-    auth(token)
-    c = db()
-    rows = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM settings')}
-    c.close()
-    return rows
+def sysconfig_get(token: str = '', section: Literal['', 'sms'] = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        if section == 'sms':
+            if not user['is_admin']:
+                raise HTTPException(403, '仅管理员可查看短信服务商配置')
+            return _read_settings(c, _SMS_CONFIG)
+        keys = _config_keys(user)
+        result = _read_settings(c, keys)
+        # 兼容旧版公共默认值；个人选择只覆盖当前账号。
+        if keys & _PERSONAL_KEYS:
+            result.update({k: v for k, v in _preferences(c, user).items() if k in _PERSONAL_KEYS})
+        return result
 
 @app.post('/api/sysconfig')
 def sysconfig_set(req: SysConfigReq, token: str = ''):
     user = auth(token)
     with DB_LOCK, closing(db()) as c:
+        keys = _config_keys(_settings_actor(c, user), writing=True)
+        if req.kv.keys() - keys - {'cost_method', 'credit_mode'}:
+            raise HTTPException(403, '没有权限或该设置需通过专用入口修改')
         for k, v in req.kv.items():
             if k == 'cost_method':
                 if str(v) != cost_method_get(c):
@@ -3476,8 +3563,13 @@ def sysconfig_set(req: SysConfigReq, token: str = ''):
                 if str(v) != _setting_get(c, k, 'warn'):
                     raise HTTPException(409, '请通过信用看板变更信用模式')
                 continue
+            if k in _PERSONAL_KEYS:
+                _save_preference(c, user, k, v)
+                continue
+            if k in _GOAL_KEYS:
+                v = bill_amount.check(v)
             c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=?', (k, str(v), str(v)))
-        c.commit(); c.close()
+        c.commit()
     _slog(user['username'], '系统设置', ','.join(req.kv.keys()))
     return {'ok': 1}
 
@@ -3488,20 +3580,20 @@ class UserPrefsReq(BaseModel):
 @app.get('/api/userprefs')
 def userprefs_get(token: str = ''):
     user = auth(token)
-    c = db()
-    rows = {r['pkey']: r['pvalue'] for r in c.execute('SELECT pkey,pvalue FROM user_prefs WHERE username=?', (user['username'],))}
-    c.close()
-    return rows
+    with closing(db()) as c:
+        defaults = _read_settings(c, _PERSONAL_KEYS)
+        return defaults | _preferences(c, user)
 
 @app.post('/api/userprefs')
 def userprefs_set(req: UserPrefsReq, token: str = ''):
     user = auth(token)
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
+        current = _settings_actor(c, user)
+        if req.kv.keys() & _PERSONAL_KEYS and _config_keys(current).isdisjoint(_PERSONAL_KEYS):
+            raise HTTPException(403, '没有个性化设置权限')
         for k, v in req.kv.items():
-            c.execute('INSERT INTO user_prefs(username,pkey,pvalue) VALUES(?,?,?) ON CONFLICT(username,pkey) DO UPDATE SET pvalue=?',
-                      (user['username'], str(k), str(v), str(v)))
-        c.commit(); c.close()
+            _save_preference(c, user, k, v)
+        c.commit()
     return {'ok': 1}
 
 # ---------- 系统日志 ----------
@@ -3520,7 +3612,6 @@ def syslog_list(username: str = '', action: str = '', token: str = ''):
     return rows
 
 # ---------- 数据备份（全库） ----------
-import tasks as _backup_tasks
 BACKUP_DIR = _backup_tasks.BACKUP_DIR
 os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
 
@@ -3614,40 +3705,27 @@ def backup_del(name: str, token: str = ''):
     return {'ok': 1}
 
 # ---------- 系统初始化 ----------
-class InitReq(BaseModel):
+class InitReq(BaseModel, extra='forbid'):
     confirm: str
-    clear_products: int = 0; clear_partners: int = 0; clear_bills: int = 1; clear_stock: int = 1
+    clear_products: int = Field(strict=True, ge=0, le=1)
+    clear_partners: int = Field(strict=True, ge=0, le=1)
+    clear_bills: int = Field(strict=True, ge=0, le=1)
+    clear_stock: int = Field(strict=True, ge=0, le=1)
 
 @app.post('/api/init_data')
 def init_data(req: InitReq, token: str = ''):
     user = auth(token)
-    if not user.get('is_admin'): raise HTTPException(400, '仅管理员可初始化')
+    if not user.get('is_admin'): raise HTTPException(403, '仅管理员可初始化')
     if req.confirm != 'RESET': raise HTTPException(400, '请输入确认文本 RESET')
-    with DB_LOCK:
-        c = db()
-        cur = c.cursor()
-        cleared = []
-        if req.clear_bills:
-            for t in ['sale_items', 'sale_orders', 'sale_porder_items', 'sale_porders',
-                      'purchase_items', 'purchase_orders', 'purchase_porder_items', 'purchase_porders',
-                      'quote_order_items', 'quote_orders', 'material_plan_items', 'material_plans',
-                      'misc_stock_items', 'misc_stock', 'bank_bills', 'invoices',
-                      'income_expense', 'productions', 'customer_prices', 'order_links', 'cost_moves', 'batch_moves', 'inventory_reversals']:
-                cur.execute('DELETE FROM ' + t)
-            cleared.append('全部单据')
-        if req.clear_stock:
-            for table in ('inventory_reversals','batch_moves','cost_moves','inv_batches','cost_layers','stock_moves','stock'):
-                cur.execute('DELETE FROM ' + table)
-            cleared.append('库存')
-        if req.clear_products:
-            cur.execute('DELETE FROM boms')
-            cur.execute('DELETE FROM products')
-            cleared.append('商品资料')
-        if req.clear_partners:
-            cur.execute('DELETE FROM customers')
-            cur.execute('DELETE FROM suppliers')
-            cleared.append('客户/供应商')
-        c.commit(); c.close()
+    with DB_LOCK, closing(db()) as c:
+        reset_guard.lock(c)
+        _check_job_epoch(c, user['job_epoch'])
+        if not _settings_actor(c, user)['is_admin']:
+            raise HTTPException(403, '仅管理员可初始化')
+        cleared = reset_guard.clear(c, req)
+        if cleared:
+            c.execute('UPDATE settings SET value=? WHERE key=?', (secrets.token_hex(16), _backup_tasks.JOB_EPOCH_KEY))
+        c.commit()
     _slog(user['username'], '系统初始化', '清空: ' + ','.join(cleared))
     return {'cleared': cleared}
 
@@ -4032,10 +4110,14 @@ def _dashboard_snapshot():
              WHERE p.stop=0 AND p.lowqty>0 GROUP BY p.id,p.lowqty
             HAVING COALESCE(jxc_sum(s.qty),0)<p.lowqty) below_min""").fetchone()[0]
         d['low_stock'] = [dict(r) for r in c.execute('SELECT p.code, p.name, COALESCE(jxc_sum(s.qty),0) AS qty FROM products p LEFT JOIN stock s ON s.pid=p.id WHERE p.stop=0 GROUP BY p.id HAVING COALESCE(jxc_sum(s.qty),0) <= 5 ORDER BY COALESCE(jxc_sum(s.qty),0) LIMIT 10')]
-        rows = {r['key']: r['value'] for r in c.execute("SELECT key,value FROM settings WHERE key LIKE 'dash_goal%'")}
-        d['goal_sale'] = float(rows.get('dash_goal_sale', 0) or 0)
-        d['goal_profit'] = float(rows.get('dash_goal_profit', 0) or 0)
-        d['goal_purchase'] = float(rows.get('dash_goal_purchase', 0) or 0)
+        rows = _read_settings(c, _GOAL_KEYS)
+        for key in _GOAL_KEYS:
+            try:
+                amount = bill_amount.check(rows.get(key))
+            except bill_amount.AmountError:
+                # 旧配置错误不能阻断整张看板，也不在查询时覆盖原值。
+                amount = 0
+            d[key.removeprefix('dash_')] = amount
     return d
 
 
@@ -4850,6 +4932,40 @@ def _check_recent_issues(c, user, mdate, wid, dept, receiver, items, now, digest
         raise HTTPException(409, msg, headers={'X-JXC-Duplicate': challenge})
 
 
+def _issue_receipt_rows(c, num):
+    return [dict(r) for r in c.execute(
+        'SELECT id,ptype,mdate,wid,dept,receiver,operator,keyman,plan_num,pid,qty,price,memo,audit '
+        'FROM productions WHERE num=? ORDER BY id', (num,))]
+
+
+def _issue_revision(user, rows):
+    # 审核、反审不改变开单内容。编辑会重新生成明细行；关联计划也可能原地变更。
+    lines = [{k: v for k, v in r.items() if k != 'audit'} for r in rows]
+    return hashlib.sha256(json.dumps([user['id'], lines], sort_keys=True).encode()).hexdigest()
+
+
+def _replay_issue(c, user, req, source, stored):
+    current = _production_maker(c, user, 'prod_out', req.get('dept'))
+    if source == 'plan':
+        _require_stock_document(current, 'matplan')
+    if not current['production']['prod_out']['read']:
+        raise HTTPException(403, '没有领料单查询权限，请联系有权人员核对原单')
+    try:
+        result = json.loads(stored)
+    except (TypeError, ValueError):
+        result = None
+    if not isinstance(result, dict) or not isinstance(result.get('num'), str) or not result.get('_revision'):
+        raise HTTPException(409, '旧领料回执无法确认原单版本，请先核对原单，勿重复提交')
+    rows = _issue_receipt_rows(c, result['num'])
+    if not rows:
+        raise HTTPException(409, '原领料单已删除，请先核对原单')
+    access.require(current, rows, 'read', 'prod_out')
+    if (result.pop('_revision') != _issue_revision(current, rows) or
+            len({r['audit'] for r in rows}) != 1 or rows[0]['audit'] not in ('待审核', '已审核')):
+        raise HTTPException(409, '原领料单已变更，请先核对原单，勿重复提交')
+    return dict(result, audit=rows[0]['audit'], replayed=True)
+
+
 def _submit_issue(user, req, source):
     access.require_entry(user, 'prod_out', req.get('dept'))
     request_id = req.get('request_id', '')
@@ -4868,11 +4984,7 @@ def _submit_issue(user, req, source):
                                 (username, request_id)).fetchone()
                 if row['payload_hash'] != digest:
                     raise HTTPException(409, '领料请求编号已使用，提交内容不同，请先核对原单')
-                result = json.loads(row['result'])
-                current = c.execute('SELECT audit FROM productions WHERE num=? LIMIT 1', (result['num'],)).fetchone()
-                if not current:
-                    raise HTTPException(409, '原领料单已删除，请重新开单')
-                return dict(result, audit=current[0], replayed=True)
+                return _replay_issue(c, user, req, source, row['result'])
         _open_periods(c, req.get('mdate'))
         user = _production_maker(c, user, 'prod_out', req.get('dept'))
         if source == 'plan':
@@ -4885,8 +4997,9 @@ def _submit_issue(user, req, source):
                        items=[dict(r) for r in c.execute('SELECT pid,qty FROM material_plan_items WHERE num=?', (plan['num'],))])
         result = _save_issue(c, user, req, plan, 'SCQ' if source == 'batch' else 'SCL', digest)
         if request_id:
+            revision = _issue_revision(user, _issue_receipt_rows(c, result['num']))
             c.execute('UPDATE issue_requests SET result=? WHERE username=? AND request_id=?',
-                      (json.dumps(result), username, request_id))
+                      (json.dumps(dict(result, _revision=revision)), username, request_id))
         c.commit()
         return result
 
@@ -6063,8 +6176,9 @@ def _open_periods(c, *dates):
 @app.post('/api/month_close/{period}')
 def month_close(period: str, token: str = ''):
     """期末结账: 按期间生成凭证并锁定"""
-    _require_biz(auth(token), 'bank')
-    return _close_period(period)
+    user = auth(token)
+    _require_biz(user, 'bank')
+    return _close_period(period, user['username'], user['id'], user['job_epoch'])
 
 
 def _open_revision(c, period):
@@ -6074,17 +6188,27 @@ def _open_revision(c, period):
     return row['revision'] if row else 0
 
 
-def _close_period(period, *, queued=None):
+def _check_job_epoch(c, epoch):
+    if not epoch or epoch != _setting_get(c, _backup_tasks.JOB_EPOCH_KEY):
+        raise HTTPException(409, '账套已变更，请重新核对并提交')
+
+
+def _period_actor(c, period, username, uid, epoch):
+    _period_lock(c, period, exclusive=True)
+    if c._is_pg:
+        c.execute('SELECT pg_advisory_xact_lock_shared(72872,0)')
+    _check_job_epoch(c, epoch)
+    account = _load_account(c, username, lock=True)
+    if account['id'] != uid:
+        raise HTTPException(403, '月结发起账号已变更')
+    _require_biz(account, 'bank')
+
+
+def _close_period(period, username, uid, epoch, *, revision=None):
     with DB_LOCK, closing(db()) as c:
-        _period_lock(c, period, exclusive=True)
-        if queued is not None:
-            username, uid, expected = queued
-            account = _load_account(c, username, lock=True)
-            if account['id'] != uid:
-                raise HTTPException(403, '月结发起账号已变更')
-            _require_biz(account, 'bank')
-        revision = _open_revision(c, period)
-        if queued is not None and revision != expected:
+        _period_actor(c, period, username, uid, epoch)
+        current = _open_revision(c, period)
+        if revision is not None and current != revision:
             raise HTTPException(409, '提交后期间已变更，请重新核对并提交月结')
         c.execute('DELETE FROM vouchers WHERE period=?', (period,))
         seq = 1
@@ -6105,16 +6229,17 @@ def _close_period(period, *, queued=None):
         funds.verify_vouchers(c, period)
         c.execute("INSERT INTO periods(period,status,closed_at,revision) VALUES(?,'已结账',?,?) "
                   "ON CONFLICT(period) DO UPDATE SET status=excluded.status,closed_at=excluded.closed_at,revision=excluded.revision",
-                  (period, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), revision + 1))
+                  (period, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), current + 1))
         n = c.execute('SELECT COUNT(*) AS n FROM vouchers WHERE period=?', (period,)).fetchone()['n']
         c.commit(); c.close()
     return {'ok': 1, 'period': period, 'vouchers': n}
 
 @app.post('/api/period_reopen/{period}')
 def period_reopen(period: str, token: str = ''):
-    _require_biz(auth(token), 'bank')
+    user = auth(token)
+    _require_biz(user, 'bank')
     with DB_LOCK, closing(db()) as c:
-        _period_lock(c, period, exclusive=True)
+        _period_actor(c, period, user['username'], user['id'], user['job_epoch'])
         c.execute("UPDATE periods SET status='未结账',revision=revision+1 WHERE period=?", (period,))
         c.execute('DELETE FROM vouchers WHERE period=?', (period,))
         c.commit(); c.close()
@@ -6401,7 +6526,7 @@ def _enqueue(q, user, func, *args, timeout, **meta):
     jid = secrets.token_hex(16)
     try:
         job = q.enqueue(func, *args, job_id=jid, job_timeout=timeout, result_ttl=86400,
-                        meta=dict(meta, owner=user['username'], owner_id=user['id']))
+                        meta=dict(meta, owner=user['username'], owner_id=user['id'], epoch=user['job_epoch']))
     except Exception:
         raise HTTPException(503, f'入队结果未确认，请先核对任务 {jid}，勿重复提交') from None
     return {'mode': 'async', 'job_id': job.id, 'status': 'queued'}
@@ -6453,7 +6578,8 @@ def _export_scope(user, kind, ftype='supplier'):
 def _check_export_job(user, job):
     args = getattr(job, 'args', ())
     params = args[1] if len(args) == 2 and isinstance(args[1], dict) else {}
-    if (params.get('requested_by') != user['username'] or params.get('user_id') != user['id'] or
+    if (params.get('epoch') != user['job_epoch'] or
+            params.get('requested_by') != user['username'] or params.get('user_id') != user['id'] or
             _export_scope(user, args[0], params.get('ftype', 'supplier')) != params.get('scope')):
         raise HTTPException(403, '当前账号无权访问此报表，请重新导出')
 
@@ -6464,7 +6590,8 @@ def _export_meta(result):
 
 def _job_visible(user, job):
     meta = job.meta or {}
-    return meta.get('owner') == user['username'] and meta.get('owner_id') == user['id']
+    return (meta.get('owner') == user['username'] and meta.get('owner_id') == user['id']
+            and meta.get('epoch') == user['job_epoch'])
 
 
 def _check_job_access(user, job):
@@ -6473,6 +6600,8 @@ def _check_job_access(user, job):
     if job.func_name == 'tasks.export_excel':
         _check_export_job(user, job)
     elif job.func_name == 'tasks.month_close_job':
+        if len(job.args) != 5 or job.args[1:3] != (user['username'], user['id']) or job.args[4] != user['job_epoch']:
+            raise HTTPException(404, '任务不存在或已过期')
         _require_biz(user, 'bank')
     else:
         raise HTTPException(404, '任务不存在或已过期')
@@ -6501,8 +6630,8 @@ def _local_export(user, job_id):
         raise HTTPException(404, '任务不存在或已过期')
     _check_export(user, '')
     # 同步文件也绑定生成时的权限，改权后旧下载地址自动失效。
-    scope = json.dumps([user['id'], user['username'], user['is_admin'], job_id, user['perms'], user['production'], _contact_scope(user)],
-                       sort_keys=True)
+    scope = json.dumps([user['job_epoch'], user['id'], user['username'], user['is_admin'], job_id,
+                        user['perms'], user['production'], _contact_scope(user)], sort_keys=True)
     key = hashlib.sha256(scope.encode()).hexdigest()
     return os.path.join(_backup_tasks.EXPORT_DIR, 'local-' + key + '.xlsx')
 
@@ -6515,7 +6644,7 @@ def job_export(req: JobExportReq, token: str = ''):
         raise HTTPException(400, '开始日期不能晚于结束日期')
     q = _rq_queue()
     params = dict(d1=req.d1, d2=req.d2, ftype=req.ftype,
-                  requested_by=user['username'], user_id=user['id'], scope=scope)
+                  requested_by=user['username'], user_id=user['id'], scope=scope, epoch=user['job_epoch'])
     if q is None:
         jid = 'sync-' + secrets.token_hex(16)
         destination = _local_export(user, jid)
@@ -6542,8 +6671,10 @@ def job_month_close(req: JobMonthReq, token: str = ''):
         return {'mode': 'sync', 'status': 'finished', 'result': res}
     with closing(db()) as c:
         _period_lock(c, req.period)
+        _check_job_epoch(c, user['job_epoch'])
         revision = _open_revision(c, req.period)
-    return _enqueue(q, user, 'tasks.month_close_job', req.period, user['username'], user['id'], revision, timeout=900)
+    return _enqueue(q, user, 'tasks.month_close_job', req.period, user['username'], user['id'], revision,
+                    user['job_epoch'], timeout=900)
 
 
 def _local_ready(user, job_id):

@@ -247,7 +247,7 @@ def test_trade_receipt_during_same_operators_queued_close(trade, monkeypatch, ki
 
     monkeypatch.setattr(server, "_period_lock", overlap)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(server._close_period, MONTH, queued=("admin", operator["id"], 0))
+        job = pool.submit(server._close_period, MONTH, "admin", operator["id"], operator["job_epoch"], revision=0)
         assert locked.wait(15)
         denied = client.post("/api/" + kind, json=body | dict(request_id="new"))
         assert job.result(timeout=15)["ok"] == 1

@@ -260,19 +260,44 @@ async function initPage(bar, grid) {
     '<div style="padding:12px;background:#fdeaea;border:1px solid #c0392b;border-radius:4px;color:#c0392b;font-size:13px;margin-bottom:12px">' +
     '此操作不可恢复! 执行前强烈建议先到【数据备份】备份一次。</div>' +
     '<div style="font-size:13px;line-height:2">' +
-    '<label><input type="checkbox" id="in_bills" checked> 清空全部单据(销售/采购/订单/报价/盘点/调拨/报损溢/委外/收付款/发票/收支)</label><br>' +
-    '<label><input type="checkbox" id="in_stock" checked> 清空库存及流水</label><br>' +
+    '<label><input type="checkbox" id="in_bills"> 清空业务单据（购销、订单、报价、生产、库存单据、发票）</label><br>' +
+    '<label><input type="checkbox" id="in_stock"> 清空库存及流水</label><br>' +
     '<label><input type="checkbox" id="in_products"> 清空商品资料(含BOM/协议价)</label><br>' +
     '<label><input type="checkbox" id="in_partners"> 清空客户/供应商资料</label></div>' +
-    '<div style="margin-top:12px;font-size:13px">输入 <b>RESET</b> 确认: <input id="in_confirm" style="width:120px"></div>' +
-    '<div class="dlgbtns"><button class="btn red" id="in_go">执行初始化</button></div></div>';
-  $('in_go').onclick = function() {
-    if ($('in_confirm').value !== 'RESET') { alert('请输入 RESET 确认'); return; }
-    api('/api/init_data', 'POST', { confirm: 'RESET',
-      clear_bills: $('in_bills').checked ? 1 : 0, clear_stock: $('in_stock').checked ? 1 : 0,
-      clear_products: $('in_products').checked ? 1 : 0, clear_partners: $('in_partners').checked ? 1 : 0 })
-    .then(function(r) { alert('初始化完成, 已清空: ' + r.cleared.join(', ')); })
-    .catch(function(e) { alert(e.message); });
+    '<div style="margin-top:12px;font-size:13px"><label>输入 <b>RESET</b> 确认: <input id="in_confirm" autocomplete="off" style="width:120px"></label></div>' +
+    '<div class="dlgbtns"><button class="btn red" id="in_go" disabled>执行初始化</button></div></div>';
+  const fields = ['bills','stock','products','partners'].map(key => [key, $('in_' + key)]);
+  const input = $('in_confirm'), button = $('in_go');
+  function update() {
+    button.disabled = input.disabled || input.value !== 'RESET' || !fields.some(([,box]) => box.checked);
+  }
+  for (const [,box] of fields) {
+    box.checked = false;
+    box.onchange = () => { input.value = ''; update(); };
+  }
+  input.value = '';
+  input.oninput = update;
+  button.onclick = async function() {
+    update();
+    if (button.disabled) return;
+    const body = {confirm: input.value};
+    for (const [key,box] of fields) {
+      body['clear_' + key] = Number(box.checked);
+      box.disabled = true;
+    }
+    input.disabled = button.disabled = true;
+    try {
+      const result = await api('/api/init_data', 'POST', body);
+      for (const [,box] of fields) box.checked = false;
+      alert('初始化完成, 已清空: ' + result.cleared.join(', '));
+    } catch (error) {
+      alert(error.message);
+    } finally {
+      for (const [,box] of fields) box.disabled = false;
+      input.disabled = false;
+      input.value = '';
+      update();
+    }
   };
 }
 

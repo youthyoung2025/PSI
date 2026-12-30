@@ -146,21 +146,23 @@ async function bankAccessPage(bar, grid) {
 /* ---- 短信发送(配置页, 发送需接入短信服务商) ---- */
 async function smsPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">短信发送</b>';
-  const cur = await api('/api/sysconfig');
+  const admin = !!ME?.is_admin;
+  const cur = admin ? await api('/api/sysconfig?section=sms') : {};
   grid.innerHTML = '<div style="padding:16px;max-width:560px">' +
     '<div style="padding:10px;background:#fff3cd;border:1px solid #d4a017;border-radius:4px;font-size:13px;color:#8a6d00;margin-bottom:12px">' +
     '发送短信需要接入短信服务商(阿里云/腾讯云/梦网等)。当前版本提供服务商参数配置与发送记录保存, 接入服务商API后即可启用真实发送。</div>' +
     '<div class="frm">' +
-    '<label>服务商</label><select id="sms_provider"><option>阿里云</option><option>腾讯云</option><option>梦网</option></select>' +
+    (admin ? '<label>服务商</label><select id="sms_provider"><option>阿里云</option><option>腾讯云</option><option>梦网</option></select>' +
     '<label>AccessKey</label><input id="sms_key" value="' + esc(cur.sms_key || '') + '">' +
     '<label>密钥</label><input id="sms_secret" type="password" value="' + esc(cur.sms_secret || '') + '">' +
-    '<label>签名</label><input id="sms_sign" value="' + esc(cur.sms_sign || '') + '">' +
+    '<label>签名</label><input id="sms_sign" value="' + esc(cur.sms_sign || '') + '">' : '') +
     '<label>手机号</label><input id="sms_mobile" placeholder="接收手机号">' +
     '<label>内容</label><textarea id="sms_content" style="height:60px">您的订单已发货</textarea></div>' +
-    '<div class="dlgbtns"><button class="btn green" id="sms_save">保存配置</button>' +
+    '<div class="dlgbtns">' + (admin ? '<button class="btn green" id="sms_save">保存配置</button>' : '') +
     '<button class="btn" id="sms_send">发送(记录模式)</button></div>' +
     '<div id="sms_result" style="margin-top:10px;color:#27863f;font-size:13px"></div></div>';
-  $('sms_save').onclick = function() {
+  if (admin && cur.sms_provider) $('sms_provider').value = cur.sms_provider;
+  if (admin) $('sms_save').onclick = function() {
     api('/api/sysconfig', 'POST', { kv: { sms_provider: $('sms_provider').value, sms_key: $('sms_key').value,
       sms_secret: $('sms_secret').value, sms_sign: $('sms_sign').value } })
       .then(function(){ $('sms_result').textContent = '服务商配置已保存'; }).catch(function(e){ alert(e.message); });

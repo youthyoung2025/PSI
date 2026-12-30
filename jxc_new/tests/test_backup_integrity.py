@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import time
 
 import pytest
+from conftest import TEST_PASSWORD
 
 
 @pytest.fixture
@@ -16,6 +18,8 @@ def backups(app, tmp_path, monkeypatch):
     root = tmp_path / 'backups'
     root.mkdir()
     monkeypatch.setattr(tasks, 'BACKUP_DIR', str(root))
+    monkeypatch.setattr(tasks, 'EXPORT_DIR', str(tmp_path / 'exports'))
+    monkeypatch.setitem(sys.modules, 'server', server)
     monkeypatch.setattr(server, 'BACKUP_DIR', str(root))
     if server.dbcompat._PG:
         monkeypatch.setenv('JXC_DB_DSN', server.dbcompat.DSN)
@@ -39,7 +43,9 @@ def test_sqlite_snapshot_includes_wal_but_no_sessions(backups):
         with closing(sqlite3.connect(root / first['file'])) as saved:
             assert saved.execute("SELECT name FROM products WHERE code='WAL1'").fetchone() == ('Committed',)
             assert saved.execute("SELECT COUNT(*) FROM auth_tokens").fetchone() == (0,)
+            assert not saved.execute("SELECT 1 FROM settings WHERE key=?", (tasks.JOB_EPOCH_KEY,)).fetchone()
         assert writer.execute("SELECT COUNT(*) FROM auth_tokens").fetchone()[0] > 0
+        assert writer.execute("SELECT value FROM settings WHERE key=?", (tasks.JOB_EPOCH_KEY,)).fetchone()[0]
         assert len(client.get('/api/backups').json()) == 2
 
 
@@ -102,18 +108,33 @@ def test_postgres_restore_atomic_and_revokes_sessions(backups, monkeypatch):
     def restore():
         return client.post('/api/backup/restore', data={'confirm': 'RESTORE'}, files={'file': (name, blob)})
 
+    def export():
+        job = client.post('/api/jobs/export', json=dict(kind='report2:shoufacun'))
+        job.raise_for_status()
+        return '/api/jobs/' + job.json()['job_id']
+
     with closing(server.db()) as db:
         db.execute("UPDATE stock SET qty=27 WHERE pid=1")
         db.execute("CREATE VIEW post_backup_reference AS SELECT code FROM products")
         db.commit()
+    link = export()
     # The view added after the dump prevents one of its mid-script DROP TABLE steps.
     assert restore().status_code == 500
+    assert client.get(link + '/download').status_code == 200
     with closing(server.db()) as db:
         assert db.execute("SELECT qty FROM stock WHERE pid=1").fetchone()[0] == 27
         assert db.execute("SELECT COUNT(*) FROM auth_tokens").fetchone()[0] > 0
         db.execute('DROP VIEW post_backup_reference')
         db.commit()
-    assert restore().status_code == 200
-    with closing(server.db()) as db:
-        assert db.execute("SELECT qty FROM stock WHERE pid=1").fetchone()[0] == 10
-        assert db.execute("SELECT COUNT(*) FROM auth_tokens").fetchone()[0] == 0
+    # Restoring the same archive twice must also retire links created between the restores.
+    for _ in range(2):
+        assert restore().status_code == 200
+        with closing(server.db()) as db:
+            assert db.execute("SELECT qty FROM stock WHERE pid=1").fetchone()[0] == 10
+            assert db.execute("SELECT COUNT(*) FROM auth_tokens").fetchone()[0] == 0
+        assert client.get(link).status_code == 401
+        login = client.post('/api/login', json=dict(username='admin', password=TEST_PASSWORD))
+        client.headers.update({'Authorization': 'Bearer ' + login.json()['token']})
+        assert [client.get(link + suffix).status_code for suffix in ('', '/download')] == [404, 404]
+        link = export()
+        assert client.get(link + '/download').status_code == 200

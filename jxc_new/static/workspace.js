@@ -1,7 +1,7 @@
 (() => {
   // Personal settings live in their own tab. Keep the other open pages in sync.
   window.addEventListener('storage', event => {
-    if (event.key === 'jxc_theme' && event.newValue === localStorage.getItem(event.key)) {
+    if (event.key && event.key === window.jxcThemeKey?.() && event.newValue === localStorage.getItem(event.key)) {
       applyJxcTheme(event.newValue);
     }
   });

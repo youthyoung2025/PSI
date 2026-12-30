@@ -15,17 +15,26 @@ BACKUP_DIR = (os.environ.get('BACKUP_DIR') or
 
 
 EXPORT_DIR = os.environ.get('EXPORT_DIR', os.path.join(BACKUP_DIR, 'exports'))
+JOB_EPOCH_KEY = '_psi_job_epoch'
+
+
+def _export_account(kind, params):
+    import server
+    if not params.get('requested_by') or not params.get('user_id'):
+        raise ValueError('缺少导出账号，请重新导出')
+    user = server._web_account(params['requested_by'])
+    if params.get('epoch') != user['job_epoch']:
+        raise ValueError('账套已变更，请重新导出')
+    if (user['id'] != params['user_id'] or
+            params.get('scope') != server._export_scope(user, kind, params.get('ftype', 'supplier'))):
+        raise ValueError('报表权限已变更，请重新导出')
+    return user
 
 
 def _collect(kind, params):
     """返回 (title, cols, rows)"""
     import server
-    if not params.get('requested_by') or not params.get('user_id'):
-        raise ValueError('缺少导出账号，请重新导出')
-    user = server._web_account(params['requested_by'])
-    if (user['id'] != params['user_id'] or
-            params.get('scope') != server._export_scope(user, kind, params.get('ftype', 'supplier'))):
-        raise ValueError('报表权限已变更，请重新导出')
+    user = _export_account(kind, params)
     previous = server._ctx_user.set(user)
     web = server._ctx_web_user.set(None)
     try:
@@ -84,6 +93,8 @@ def export_excel(kind, params=None):
             Path(tmp).write_bytes(body)
         else:
             _save_excel(tmp, sheet_name, cols, rows)
+        # 查询或写表期间可能已恢复账套或撤销权限，发布前再核对一次。
+        _export_account(kind, params)
         os.replace(tmp, fn)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -108,11 +119,11 @@ def _save_excel(fn, sheet_name, cols, rows):
     wb.save(fn)
 
 
-def month_close_job(period, requested_by, user_id=None, revision=None):
+def month_close_job(period, requested_by, user_id=None, revision=None, epoch=None):
     import server
-    if not user_id or revision is None:
-        raise ValueError('旧月结任务缺少账号或期间版本，请重新提交')
-    return server._close_period(period, queued=(requested_by, user_id, revision))
+    if not user_id or revision is None or not epoch:
+        raise ValueError('旧月结任务缺少账号、账套或期间版本，请重新提交')
+    return server._close_period(period, requested_by, user_id, epoch, revision=revision)
 
 
 def snapshot_db(prefix='snap'):
@@ -263,7 +274,10 @@ def _sqlite_snapshot(target, *, paced=False):
         snapshot.execute('PRAGMA journal_mode=DELETE')
         if snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_tokens'").fetchone():
             snapshot.execute('DELETE FROM auth_tokens')
-            snapshot.commit()
+        if snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+            # 离线恢复后由首次启动生成新标识，重复恢复同一备份也不能沿用旧任务。
+            snapshot.execute('DELETE FROM settings WHERE key=?', (JOB_EPOCH_KEY,))
+        snapshot.commit()
         if snapshot.execute('PRAGMA quick_check').fetchone() != ('ok',):
             raise RuntimeError('SQLite 备份完整性校验失败')
 
@@ -347,9 +361,12 @@ def restore_postgres(upload, name, dsn):
                 RAISE EXCEPTION 'Backup schema differs from the installed application';
             END IF;
         END $$;
-        DELETE FROM public.auth_tokens;"""
+        DELETE FROM public.auth_tokens;
+        INSERT INTO public.settings(key,value) VALUES('{JOB_EPOCH_KEY}','{secrets.token_hex(16)}')
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value;"""
+        # 与启动建表、初始化互斥，等待正在提交的月结事务结束后才开始替换表。
         cmd = ['psql', *args, '--no-psqlrc', '--quiet', '--single-transaction', '--set=ON_ERROR_STOP=1',
-               '--file=-', '--command=' + postcheck]
+               '--command=SELECT pg_advisory_xact_lock(72872,0)', '--file=-', '--command=' + postcheck]
         result = subprocess.run(cmd, env=env, stdin=sql, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
         if result.returncode:
             raise RuntimeError('恢复未完成，请核对数据库版本和日志')

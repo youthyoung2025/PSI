@@ -110,5 +110,6 @@ def test_background_tasks_never_create_admin_tokens(app, monkeypatch):
         tasks.month_close_job('2025-03', 'admin')
     user = server._web_account('admin')
     kind = 'report2:shoufacun'
-    tasks._collect(kind, dict(requested_by='admin', user_id=user['id'], scope=server._export_scope(user, kind)))
+    tasks._collect(kind, dict(requested_by='admin', user_id=user['id'], scope=server._export_scope(user, kind),
+                             epoch=user['job_epoch']))
     assert server._ctx_user.get() is None
