@@ -79,11 +79,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2950">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2950">
-<link rel="stylesheet" href="/static/forms.css?v=2950">
-<link rel="stylesheet" href="/static/workspace.css?v=2950">
-<link rel="stylesheet" href="/static/desktop280.css?v=2950">
+<link rel="stylesheet" href="/static/theme.css?v=2951">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2951">
+<link rel="stylesheet" href="/static/forms.css?v=2951">
+<link rel="stylesheet" href="/static/workspace.css?v=2951">
+<link rel="stylesheet" href="/static/desktop280.css?v=2951">
 </head>
 <body>
 
@@ -1288,9 +1288,10 @@ async function returnPage(kind, title, bar, grid) {
   grid.innerHTML = `<div><label>退货日期</label><input id="b_date" type="date" value="${jxcUI.today()}">
     <label>单据编号</label><input id="ret_num" readonly placeholder="保存时生成"></div>
     <div><label>供应商</label><input id="b_partner" list="retlist" placeholder="选择供应商">
-    <label>退货仓库</label><select id="be_wid">${WAREHOUSES.map(w=>`<option value="${w.id}">${esc(w.name)}</option>`).join('')}</select>
+    <label>退货仓库</label><select id="be_wid"></select>
     <label>备注</label><input id="b_memo" placeholder="选填"></div>` + entryForms.detail('ret') +
     `<datalist id="retlist">${partners.map(p=>`<option value="${esc(p.name)}"></option>`).join('')}</datalist>`;
+  tools.bindWarehouses('be_wid');
   function render() { entryForms.lines('ret',items,render); }
   function add(p) {
     items.push({pid:p.id,pcode:p.code,pname:p.name,unit:p.unit,spec:p.spec,qty:jxcAmount.check($('be_qty').value),price:p.price_in||0});
@@ -1347,15 +1348,16 @@ let checkRequest = 0;
 async function checkPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const tools = entryForms.toolbar(bar,grid,{prefix:'ck',title:'库存盘点单',query:'r2_pandian',saveId:'save_check',
     path:'/api/miscq/',audit:true,createOnly:true,hint:'保存时调整库存，审核和反审只变更状态'});
   grid.innerHTML = '<div class="billhead"><label>日期</label><input id="b_date" type="date" value="' + today + '">' +
     '<label>单据编号</label><input id="ck_num" readonly placeholder="保存时生成">' +
-    '<label>仓库</label><select id="b_wid">' + whOpts + '</select>' +
+    '<label>仓库</label><select id="b_wid"></select>' +
     '<label>备注</label><input id="b_memo" style="width:200px">' +
     '<button class="btn" id="load_check">' + (navGuard('stock',true) ? '载入该仓库库存' : '载入盘点商品') + '</button></div>' +
     '<div id="bill_items"></div>';
+  tools.bindWarehouses('b_wid');
+  $('load_check').disabled = !billWarehouses.valid($('b_wid'));
   $('b_wid').onchange = loadCheck;
   $('load_check').onclick = loadCheck;
   $('save_check').onclick = function() {
@@ -1383,6 +1385,8 @@ async function loadCheck() {
   const request = ++checkRequest;
   const box = $('bill_items');
   box.oninput = null;
+  $('load_check').disabled = !billWarehouses.valid($('b_wid'));
+  if ($('load_check').disabled) { box.textContent = '请选择在用仓库'; return; }
   box.textContent = '正在载入盘点商品…';
   let rows;
   try { rows = await countChoices(wid); }
@@ -1667,27 +1671,29 @@ function doExport(table, filename) {
 /* ================= 启动 ================= */
 if (localStorage.getItem('jxc_style') === 'et') document.body.classList.add('et');
 async function loadWarehouses() {
-  if (ME && !ME.is_admin && ME.perms?.products === false) return [];
-  try { WAREHOUSES = await apiGet('/api/warehouses'); } catch(e) {}
+  const session = TOKEN;
+  const rows = ME && !ME.is_admin && ME.perms?.products === false ? [] : await apiGet('/api/warehouses').catch(()=>[]);
+  if (session !== TOKEN) return [];
+  WAREHOUSES = Array.isArray(rows) ? rows : [];
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=2950"></script>
-<script src="/static/vendor/vue.global.prod.js?v=2950"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=2950"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=2950"></script>
-<script src="/static/forms.js?v=2950"></script>
-<script src="/static/dist/app.3eb2bc29.js?v=2950"></script>
-<script src="/static/vue_menu.js?v=2950"></script>
-<script src="/static/vue_warehouse.js?v=2950"></script>
-<script src="/static/vue_crud.js?v=2950"></script>
-<script src="/static/vue_bom_pages.js?v=2950"></script>
-<script src="/static/vue_settings.js?v=2950"></script>
-<script src="/static/vue_users.js?v=2950"></script>
-<script src="/static/vue_invoice.js?v=2950"></script>
-<script src="/static/vue_page_shell.js?v=2950"></script>
-<script src="/static/workspace.js?v=2950"></script>
-<script src="/static/desktop280.js?v=2950"></script>
+<script src="/static/amounts.js?v=2951"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2951"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2951"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2951"></script>
+<script src="/static/forms.js?v=2951"></script>
+<script src="/static/dist/app.7280bf01.js?v=2951"></script>
+<script src="/static/vue_menu.js?v=2951"></script>
+<script src="/static/vue_warehouse.js?v=2951"></script>
+<script src="/static/vue_crud.js?v=2951"></script>
+<script src="/static/vue_bom_pages.js?v=2951"></script>
+<script src="/static/vue_settings.js?v=2951"></script>
+<script src="/static/vue_users.js?v=2951"></script>
+<script src="/static/vue_invoice.js?v=2951"></script>
+<script src="/static/vue_page_shell.js?v=2951"></script>
+<script src="/static/workspace.js?v=2951"></script>
+<script src="/static/desktop280.js?v=2951"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

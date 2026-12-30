@@ -19,7 +19,6 @@ async function miscPage(btype, bar, grid) {
   const info = BE_MISC_CFG[btype] || MISC_TYPES[btype];
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const MISC_STATE = { btype: btype, items: [], num: '', editMode: false };
   const planField = btype === 'scrt' ? await materialPlanField('ms_plan') : '';
   window.MISC_ITEMS = MISC_STATE.items;
@@ -46,13 +45,14 @@ async function miscPage(btype, bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="be_num" readonly placeholder="保存时生成" style="width:140px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     planField +
     '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">制单</label><input id="ms_operator" readonly value="' + esc(ME ? ME.realname : '') + '">' +
     '</div>' +
     entryForms.detail('ms');
+  tools.bindWarehouses('be_wid');
 
   const [products, st] = await Promise.all([apiGet('/api/products?for_bill=1'), billStockRows()]);
   if (!tools.active()) return;
@@ -92,7 +92,7 @@ async function miscPage(btype, bar, grid) {
       $('ms_operator').value = h.operator || '';
       $('be_num').value = editInfo.num;
       if (h.mdate) $('be_mdate').value = String(h.mdate).slice(0, 10);
-      if (h.wid) $('be_wid').value = h.wid;
+      billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
       if (btype === 'scrt') $('ms_plan').value = h.plan_num || '';
       $('be_reason').value = h.reason || '';

@@ -7,7 +7,6 @@ async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
 async function beQuotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
   QO_STATE = { items: [] };
@@ -24,11 +23,12 @@ async function beQuotePage(bar, grid) {
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">客户</label><select id="qo_cust"><option value="">(未选择)</option>' +
     customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
-    '<label style="text-align:right;color:#555">出库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">出库仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="qo_memo">' +
     '</div>' +
     entryForms.detail('qo');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products);
   const customer = $('qo_cust');
@@ -129,7 +129,6 @@ let XT_STATE = null;
 async function saleReturnPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
   XT_STATE = { items: [] };
@@ -146,11 +145,12 @@ async function saleReturnPage(bar, grid) {
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">退货客户</label><select id="xt_partner"><option value="">(未选择)</option>' +
     customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
-    '<label style="text-align:right;color:#555">退回仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">退回仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo">' +
     '</div>' +
     entryForms.detail('xt');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {

@@ -169,10 +169,7 @@ function mountBillVue(kind, bar, grid) {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
       activeWarehouses() { return (this.whs || []).filter(w=>!w.stop); },
-      defaultWarehouse() {
-        const preferred = window.jxcDefaultWid;
-        return this.activeWarehouses.find(w=>!preferred || String(w.id)===preferred)?.id ?? null;
-      },
+      defaultWarehouse() { return billWarehouses.preferred(this.activeWarehouses); },
       validWarehouse() { return this.activeWarehouses.some(w=>w.id===this.h.wid); },
       unavailableWarehouse() {
         const row = this.whs?.find(w=>w.id===this.h.wid);
@@ -234,8 +231,7 @@ function mountBillVue(kind, bar, grid) {
       },
       async readWarehouses(useDefault) {
         const rows = await api('/api/warehouses').catch(()=>null);
-        this.whs = Array.isArray(rows) && rows.every(w=>Number.isSafeInteger(w?.id) && w.id>0 &&
-          typeof w.name==='string' && w.name.trim() && [0,1,null].includes(w.stop)) ? rows : null;
+        this.whs = billWarehouses.checked(rows);
         // 只有新开和重置时才选默认仓。重试读取不能替换原单或草稿的仓库。
         if (useDefault) this.h.wid = this.defaultWarehouse;
       },

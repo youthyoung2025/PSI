@@ -112,7 +112,6 @@ let TRS = null;
 async function transferPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   TRS = { items: [] };
   window.TR_ITEMS = TRS.items;
   const tools = entryForms.toolbar(bar,grid,{prefix:'tr',title:'库存调拨单',query:'r2_diaobo',
@@ -124,12 +123,13 @@ async function transferPage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="tr_num" readonly placeholder="保存时生成" style="width:140px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">调出仓库</label><select id="tr_from">' + whOpts + '</select>' +
-    '<label style="text-align:right;color:#555">调入仓库</label><select id="tr_to">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">调出仓库</label><select id="tr_from"></select>' +
+    '<label style="text-align:right;color:#555">调入仓库</label><select id="tr_to"></select>' +
     '<label style="text-align:right;color:#555">经手人</label><input id="tr_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="tr_memo">' +
     '</div>' +
     entryForms.detail('tr');
+  tools.bindWarehouses('tr_from','tr_to');
   const products = await apiGet('/api/products');
   const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {

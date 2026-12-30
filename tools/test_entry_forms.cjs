@@ -242,6 +242,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--entry-warehouse')) {
+      await entryWarehouse();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--product-opening')) {
       await productOpening();
       assert.deepEqual(errors,[]);
@@ -607,6 +612,106 @@ async function main() {
         assert.deepEqual(await api('products?for_bill=1&kw='+code),[]);
         console.log('Verified both product editors preserve hidden prices, stock limits and stopped status');
       } finally { await page.close(); }
+    }
+    async function entryWarehouse() {
+      const fields=f=>f.locator('#be_wid,#b_wid,#tr_from');
+      const optionNames=field=>field.locator('option:enabled').allTextContents();
+      const turn=(id,stop)=>api('warehouses/'+id,{name:id===1?'主仓':'备用仓库',stop},'PUT');
+      const mdate=await pc.evaluate(()=>jxcUI.today());
+      const docs=[];
+      for (const key of ['prod_out','prod_in','misc_in','misc_out']) {
+        const issue=key==='prod_out', prod=key.startsWith('prod');
+        const {num}=await api(prod?'production/'+(issue?'out':'in')+'_batch':'misc/'+key,{
+          mdate,wid:1,dept:issue?String(dept.id):dept.name,keyman:'经手人',receiver:issue?'装配一组':'',
+          reason:'装配车间',items:[{pid,qty:1,price:10}]
+        });
+        docs.push({key,num});
+      }
+      const before=await stock();
+      await api('userprefs',{kv:{ui_default_wid:'2'}});
+      const pref=await open('prod_out');
+      assert.equal(await fields(pref).inputValue(),'2');
+      await pref.locator('#be_prod_dl option').filter({hasText:'库存 0'}).waitFor({state:'attached'});
+      const transfer=await open('transfer');
+      const from=fields(transfer), to=transfer.locator('#tr_to'), save=btn(transfer,'保存');
+      assert.equal(await from.inputValue(),'2');
+      assert.equal(await to.inputValue(),'');
+      assert.ok(await save.isDisabled());
+      assert.deepEqual(await optionNames(to),['总仓库']);
+      await to.selectOption('1');
+      assert.ok(await save.isEnabled());
+      await from.selectOption('1');
+      assert.equal(await to.inputValue(),'');
+      assert.deepEqual(await optionNames(to),['备用仓库']);
+      assert.ok(await save.isDisabled());
+      await shot(pc,'warehouse-transfer-reselect');
+      await turn(2,1);
+      await open('prod_out');
+      await btn(pref,'重置').click();
+      await pref.locator('#be_wid option:checked').filter({hasText:'默认仓库不可用'}).waitFor({state:'attached'});
+      assert.ok(await btn(pref,'保存').isDisabled());
+      assert.doesNotMatch(await pref.locator('#be_prod_dl').textContent(),/库存/);
+      await fields(pref).selectOption('1');
+      assert.ok(await btn(pref,'保存').isEnabled());
+      assert.match(await pref.locator('#be_prod_dl').textContent(),new RegExp('库存 '+before));
+      const count=await open('check');
+      assert.ok(await count.locator('#load_check').isDisabled());
+      assert.ok(await btn(count,'保存').isDisabled());
+      await fields(count).selectOption('1');
+      await count.locator('#bill_items input[data-pid]').first().waitFor();
+      assert.ok(await count.locator('#load_check').isEnabled());
+      await turn(1,1);
+      const allStopped=await open('matplan');
+      assert.ok(await allStopped.locator('#mp_save').isDisabled());
+      assert.equal(await fields(allStopped).inputValue(),'');
+      await turn(2,0);
+      await api('userprefs',{kv:{ui_default_wid:''}});
+      const page=await login('admin');
+      const keys=['prod_out','prod_in','matplan','misc_out','misc_in','scrt','wailiao','watui','wairu',
+        'baoyi','baosun','transfer','purchase_order','sale_order','sale_return','purchase_return','quote','check'];
+      for (const key of keys) {
+        const f=await open(key,page);
+        assert.deepEqual(await optionNames(fields(f)),['备用仓库'],key);
+        assert.equal(await fields(f).inputValue(),'2',key);
+        assert.equal(await btn(f,key==='matplan'?'生成领料计划':'保存').isDisabled(),key==='transfer',key);
+        if (key==='transfer') assert.deepEqual(await optionNames(f.locator('#tr_to')),[]);
+      }
+      for (const {key,num} of docs) {
+        const f=await open(key,page);
+        await f.locator('body').evaluate((_,{key,num})=>{
+          if (key==='prod_out') editProdIssue(num);
+          else if (key==='prod_in') editProdIn(num);
+          else editMisc(key,num);
+        },{key,num});
+        await state(f,'待审核','审核');
+        assert.equal(await fields(f).inputValue(),'1');
+        assert.equal(await fields(f).locator('option:checked:disabled').textContent(),'主仓（已停用）');
+        assert.ok(await btn(f,'保存').isDisabled());
+        assert.ok(await btn(f,'打印').isEnabled());
+        if (key==='prod_out') await shot(page,'warehouse-issue-original');
+        await fields(f).selectOption('2');
+        await state(f,'未保存修改','保存');
+        for (const action of ['打印','审核']) assert.ok(await btn(f,action).isDisabled());
+        assert.equal((await api((key.startsWith('prod')?'production':'misc/'+key)+'/'+num)).head.wid,1);
+      }
+      await page.evaluate(()=>nav('moves'));
+      const moves=frame(page,'moves');
+      await moves.locator('#mv_wid').selectOption('1');
+      assert.equal(await moves.locator('#mv_wid option:checked').textContent(),'主仓');
+      await page.close();
+
+      await pc.route(url+'/api/warehouses',r=>r.abort('connectionreset'));
+      const offline=await open('misc_out');
+      assert.equal(await fields(offline).inputValue(),'');
+      assert.ok(await btn(offline,'保存').isDisabled());
+      assert.doesNotMatch(await offline.locator('#be_prod_dl').textContent(),/库存/);
+      await offline.locator('#be_quick').fill('RM-001');
+      await offline.locator('#be_quick').press('Enter');
+      await offline.locator('[data-line]').first().waitFor();
+      assert.doesNotMatch(await offline.locator('#be_items').textContent(),/库存/);
+      await shot(pc,'warehouse-offline-stock');
+      assert.equal(await stock(),before);
+      console.log('Verified',keys.length,'entry pages, stopped originals, warehouse switch, counts, stock hints and history');
     }
     async function tradeWarehouse() {
       const route=url+'/api/warehouses', writes=[];
@@ -3047,9 +3152,18 @@ async function main() {
         for (const label of ['审核','撤回审批','保存']) assert.ok(await btn(bill,label).isDisabled());
         assert.ok(await btn(bill,'打印').isEnabled());
         await shot(page,'closed-bill');
-        await btn(bill,'重置').click();
-        await bill.getByText('待保存').waitFor();
-        assert.ok(await btn(bill,'保存').isEnabled());
+        let resumeWarehouse;
+        const held=new Promise(resolve=>resumeWarehouse=resolve);
+        const lookup=url+'/api/warehouses';
+        await page.route(lookup,async route=>{ await held; await route.continue(); },{times:1});
+        try {
+          await Promise.all([page.waitForRequest(lookup),btn(bill,'重置').click()]);
+          await bill.getByText('待保存').waitFor();
+          assert.ok(await btn(bill,'保存').isDisabled());
+          assert.equal(await bill.locator('.vb-wrap').evaluate(()=>window.__BILL_VM.h.wid),null);
+        } finally { resumeWarehouse(); }
+        await state(bill,'待保存','保存');
+        assert.equal(await bill.locator('.vb-wrap').evaluate(()=>window.__BILL_VM.h.wid),1);
         for (const [key,num] of [['q_qt_in',misc],['q_xs_ret',returned],['q_prod_out',issue]]) {
           await page.evaluate(pg=>nav(pg),key);
           const f=frame(page,key), row=rows(f,num).first();
@@ -3910,6 +4024,12 @@ async function main() {
         await state(f,'待审核','审核');
       }
       await btn(f,'重置').click();
+      if (key==='transfer') {
+        await state(f,'待保存','重置');
+        assert.equal(await f.locator('#tr_to').inputValue(),'');
+        assert.ok(await btn(f,'保存').isDisabled());
+        await f.locator('#tr_to').selectOption({label:'备用仓库'});
+      }
       await state(f,'待保存','保存');
       console.log('Verified document',key);
     }

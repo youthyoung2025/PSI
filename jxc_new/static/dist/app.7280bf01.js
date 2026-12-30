@@ -1008,8 +1008,7 @@ async function materialPlanField(id, receipt) {
 async function matplanPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
+  const tools = entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
   const products = await apiGet('/api/products?for_bill=1');
   const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = `<div style="padding:16px;max-width:1200px">
@@ -1017,30 +1016,29 @@ async function matplanPage(bar, grid) {
       <label>日期<input style="display:block;width:100%;margin-top:6px" id="b_date" type="date" value="${today}"></label>
       <label>成品<select style="display:block;width:100%;margin-top:6px" id="mp_pid">${prodOpts}</select></label>
       <label>生产数量<input style="display:block;width:100%;margin-top:6px" id="mp_qty" type="number" step="any" value="1"></label>
-      <label>领料仓库<select style="display:block;width:100%;margin-top:6px" id="b_wid">${whOpts}</select></label>
+      <label>领料仓库<select style="display:block;width:100%;margin-top:6px" id="b_wid"></select></label>
       <label>备注<input style="display:block;width:100%;margin-top:6px" id="mp_memo"></label></div>
     <h3 style="margin:18px 0 12px">领料计划列表</h3><div id="mpl_list" style="overflow:auto"></div></div>`;
-  $('mp_save').onclick = async function() {
-    if (this.disabled) return;
+  tools.bindWarehouses('b_wid');
+  $('mp_save').onclick = () => tools.run(async () => {
     try {
       const body={mdate:$('b_date').value, wid:Number($('b_wid').value), pid:Number($('mp_pid').value),
         qty:pageDecimal('mp_qty'), memo:$('mp_memo').value};
       if (!body.mdate || !body.wid || !body.pid || body.qty<=0) throw new Error('请核对日期、仓库、成品和生产数量');
-      this.disabled=true;
       const result=await api('/api/matplan','POST',body);
       if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
       entryForms.success('已生成 ' + result.num + '，材料 ' + result.materials + ' 种');
       entryForms.documentChanged('/api/matplan/',result.num,'create');
       await loadMplList();
     } catch (e) {
-      if (this.isConnected) ElementPlus.ElMessage.error(e.uncertain
+      if (tools.active()) ElementPlus.ElMessage.error(e.uncertain
         ? '计划生成结果未确认，请先核对计划列表' : e.message);
       if (e.uncertain) {
         entryForms.documentChanged('/api/matplan/','','refresh');
         await loadMplList();
       }
-    } finally { this.disabled=false; }
-  };
+    }
+  });
   grid.onDocumentChange=path=>{ if (path==='/api/matplan/') loadMplList(); };
   loadMplList();
 }
@@ -3129,13 +3127,16 @@ function bindBillProductHints(products, warehouseId = 'be_wid', initialRows) {
   let loaded = false;
   let request = 0;
 
-  function stock() { return loaded ? byWarehouse.get(Number(warehouse.value)) || empty : null; }
-  function quantity(pid) { return loaded ? jxcUI.num(stock().get(pid) ?? 0) : '—'; }
+  function stock() { return loaded && billWarehouses.valid(warehouse) ? byWarehouse.get(Number(warehouse.value)) || empty : null; }
+  function quantity(pid) {
+    const quantities = stock();
+    return quantities ? jxcUI.num(quantities.get(pid) ?? 0) : '—';
+  }
   function refresh() {
     if (!input.isConnected) return;
     const quantities = stock();
     list.innerHTML = products.map(p => {
-      const hint = loaded ? ' 库存 ' + jxcUI.num(quantities.get(p.id) ?? 0) : '';
+      const hint = quantities ? ' 库存 ' + jxcUI.num(quantities.get(p.id) ?? 0) : '';
       return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
         esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
     }).join('');
@@ -3185,7 +3186,6 @@ async function billEntryPage(kind, bar, grid) {
     apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc + '?for_bill=1'),
     navGuard(kind==='sale'?'shoukuan':'fukuan',true) ? apiGet('/api/bank/accounts') : []]);
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   const acctOpts = '<option value="">未指定账户</option>'+accounts.map(a=>'<option '+(a.stop?'disabled ':'')+'value="'+esc(a.name)+'">'+esc(a.name)+'</option>').join('');
 
@@ -3215,7 +3215,7 @@ async function billEntryPage(kind, bar, grid) {
     '<label style="text-align:right;color:#555">联系人</label><input id="be_contact">' +
     '<label style="text-align:right;color:#555">手机</label><input id="be_mobile">' +
     '<label style="text-align:right;color:#555">开票类型</label><select id="be_invtype"><option>未开票</option><option>已开票</option></select>' +
-    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">' + (kind==='sale'?'收款':'付款') + '账户</label><select id="be_account">' + acctOpts + '</select>' +
     '<label style="text-align:right;color:#555">交易类型</label><select id="be_dealtype"><option>现结</option><option>赊账</option></select>' +
@@ -3248,6 +3248,8 @@ async function billEntryPage(kind, bar, grid) {
   };
 
   // 快速录入: 回车搜索
+  billWarehouses.fill($('be_wid'));
+  $('be_wid').addEventListener('change',updateMode);
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
@@ -3287,7 +3289,7 @@ async function billEntryPage(kind, bar, grid) {
   function updateMode() {
     $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
     $('be_audit_badge').textContent = BE.stale ? '待核对' : BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
-    $('be_save').disabled = !!BE.busy || (BE.mode==='edit' && !BE.editExpected);
+    $('be_save').disabled = !!BE.busy || !billWarehouses.valid($('be_wid')) || (BE.mode==='edit' && !BE.editExpected);
     $('be_audit').disabled = !!BE.busy || BE.review?.action!=='audit';
     $('be_unaudit').textContent = BE.audit==='审批中'?'撤回审批':'反审';
     $('be_unaudit').disabled = !!BE.busy || !['recall','reverse'].includes(BE.review?.action);
@@ -3320,7 +3322,7 @@ async function billEntryPage(kind, bar, grid) {
     $('be_contact').value = head.contact || '';
     $('be_mobile').value = head.mobile || '';
     $('be_invtype').value = head.invoice_type || '未开票';
-    $('be_wid').value = head.wid;
+    billWarehouses.restore($('be_wid'),head.wid);
     hints.refresh();
     $('be_keyman').value = head.keyman || '';
     $('be_account').value = head.pay_account || '';
@@ -3419,7 +3421,7 @@ async function billEntryPage(kind, bar, grid) {
   }
 
   function beSave() {
-    if (BE.busy || (BE.mode==='edit' && !BE.editExpected)) return;
+    if (BE.busy || !billWarehouses.valid($('be_wid')) || (BE.mode==='edit' && !BE.editExpected)) return;
     if (!$('be_partner').value) return alert('请选择' + cfg.partner);
     const body = beCollect();
     if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }
@@ -3724,7 +3726,6 @@ async function miscPage(btype, bar, grid) {
   const info = BE_MISC_CFG[btype] || MISC_TYPES[btype];
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const MISC_STATE = { btype: btype, items: [], num: '', editMode: false };
   const planField = btype === 'scrt' ? await materialPlanField('ms_plan') : '';
   window.MISC_ITEMS = MISC_STATE.items;
@@ -3751,13 +3752,14 @@ async function miscPage(btype, bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="be_num" readonly placeholder="保存时生成" style="width:140px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     planField +
     '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">制单</label><input id="ms_operator" readonly value="' + esc(ME ? ME.realname : '') + '">' +
     '</div>' +
     entryForms.detail('ms');
+  tools.bindWarehouses('be_wid');
 
   const [products, st] = await Promise.all([apiGet('/api/products?for_bill=1'), billStockRows()]);
   if (!tools.active()) return;
@@ -3797,7 +3799,7 @@ async function miscPage(btype, bar, grid) {
       $('ms_operator').value = h.operator || '';
       $('be_num').value = editInfo.num;
       if (h.mdate) $('be_mdate').value = String(h.mdate).slice(0, 10);
-      if (h.wid) $('be_wid').value = h.wid;
+      billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
       if (btype === 'scrt') $('ms_plan').value = h.plan_num || '';
       $('be_reason').value = h.reason || '';
@@ -3877,7 +3879,6 @@ async function porderPage(kind, a, b, c) {
   const isSale = kind === 'sale';
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
 
@@ -3896,11 +3897,12 @@ async function porderPage(kind, a, b, c) {
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">' + partnerLbl + '</label><select id="be_partner"><option value="">(未选择)</option>' + partOpts + '</select>' +
-    '<label style="text-align:right;color:#555">' + (isSale ? '出库仓库' : '入库仓库') + '</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">' + (isSale ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo">' +
     '</div>' +
     entryForms.detail('po');
+  tools.bindWarehouses('be_wid');
 
   const products = await apiGet('/api/products?for_bill=1');
   if (!tools.active()) return;
@@ -3987,7 +3989,6 @@ async function prodInPage(bar, grid) {
   if (!window.__PROD_IN_EDIT__ && !rule.create) return status('没有生产入库新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const PIN = { items: [], num: '', editMode: false };
   window.PIN_ITEMS = PIN.items;
   const products = await apiGet('/api/products?for_bill=1');
@@ -4012,7 +4013,7 @@ async function prodInPage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="pi_num" readonly placeholder="保存时生成" style="width:150px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid"></select>' +
     planField +
     '<label style="text-align:right;color:#555">入库部门 <span style="color:#c0392b">*</span></label><select id="pi_dept"><option value="">请选择部门</option>' + piDeptOpts + '</select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><select id="be_keyman"><option value="">请选择经手人</option></select>' +
@@ -4020,6 +4021,7 @@ async function prodInPage(bar, grid) {
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo" style="grid-column:2/7">' +
     '</div>' +
     entryForms.detail('pi');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
@@ -4083,7 +4085,7 @@ async function prodInPage(bar, grid) {
       $('pi_num').value = editNum;
       $('pi_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
-      if (h.wid) $('be_wid').value = h.wid;
+      billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
       if (h.dept) { const dd = piDepts.find(function(d){ return d.name === h.dept || String(d.id) === String(h.dept); }); if (dd) $('pi_dept').value = dd.name; }
       piFillStaff();
@@ -4157,7 +4159,6 @@ async function prodOutPage(bar, grid) {
   if (!window.__PROD_OUT_EDIT__ && !rule.create) return status('没有生产领料新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const POUT = { items: [], num: '', editMode: false };
   window.POUT_ITEMS = POUT.items;
   const [products, st] = await Promise.all([apiGet('/api/products?for_bill=1'), billStockRows()]);
@@ -4186,7 +4187,7 @@ async function prodOutPage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="po2_num" readonly placeholder="保存时生成" style="width:150px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">领料仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">领料仓库</label><select id="be_wid"></select>' +
     planField +
     '<label style="text-align:right;color:#555">领料部门 <span style="color:#c0392b">*</span></label><select id="po2_dept"><option value="">请选择部门</option>' + deptOpts + '</select>' +
     '<label style="text-align:right;color:#555">领料人 <span style="color:#c0392b">*</span></label><select id="po2_receiver"><option value="">请选择领料人</option></select>' +
@@ -4195,6 +4196,7 @@ async function prodOutPage(bar, grid) {
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo" placeholder="可选填">' +
     '</div>' +
     entryForms.detail('po2');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products, 'be_wid', st);
   $('be_quick').addEventListener('keydown', function(e) {
@@ -4276,7 +4278,7 @@ async function prodOutPage(bar, grid) {
       $('po2_num').value = editNum;
       $('po2_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
-      if (h.wid) $('be_wid').value = h.wid;
+      billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
       const dept = depts.find(d => d.name === h.dept) || depts.find(d => String(d.id) === String(h.dept));
       if (dept) $('po2_dept').value = dept.id;
@@ -4327,7 +4329,6 @@ async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
 async function beQuotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
   QO_STATE = { items: [] };
@@ -4344,11 +4345,12 @@ async function beQuotePage(bar, grid) {
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">客户</label><select id="qo_cust"><option value="">(未选择)</option>' +
     customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
-    '<label style="text-align:right;color:#555">出库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">出库仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="qo_memo">' +
     '</div>' +
     entryForms.detail('qo');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products);
   const customer = $('qo_cust');
@@ -4449,7 +4451,6 @@ let XT_STATE = null;
 async function saleReturnPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const products = await apiGet('/api/products');
   const customers = await apiGet('/api/customers?for_bill=1');
   XT_STATE = { items: [] };
@@ -4466,11 +4467,12 @@ async function saleReturnPage(bar, grid) {
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">退货客户</label><select id="xt_partner"><option value="">(未选择)</option>' +
     customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
-    '<label style="text-align:right;color:#555">退回仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">退回仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo">' +
     '</div>' +
     entryForms.detail('xt');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
@@ -4660,7 +4662,6 @@ let TRS = null;
 async function transferPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   TRS = { items: [] };
   window.TR_ITEMS = TRS.items;
   const tools = entryForms.toolbar(bar,grid,{prefix:'tr',title:'库存调拨单',query:'r2_diaobo',
@@ -4672,12 +4673,13 @@ async function transferPage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="tr_num" readonly placeholder="保存时生成" style="width:140px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">调出仓库</label><select id="tr_from">' + whOpts + '</select>' +
-    '<label style="text-align:right;color:#555">调入仓库</label><select id="tr_to">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">调出仓库</label><select id="tr_from"></select>' +
+    '<label style="text-align:right;color:#555">调入仓库</label><select id="tr_to"></select>' +
     '<label style="text-align:right;color:#555">经手人</label><input id="tr_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="tr_memo">' +
     '</div>' +
     entryForms.detail('tr');
+  tools.bindWarehouses('tr_from','tr_to');
   const products = await apiGet('/api/products');
   const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {
@@ -6692,10 +6694,7 @@ function mountBillVue(kind, bar, grid) {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
       activeWarehouses() { return (this.whs || []).filter(w=>!w.stop); },
-      defaultWarehouse() {
-        const preferred = window.jxcDefaultWid;
-        return this.activeWarehouses.find(w=>!preferred || String(w.id)===preferred)?.id ?? null;
-      },
+      defaultWarehouse() { return billWarehouses.preferred(this.activeWarehouses); },
       validWarehouse() { return this.activeWarehouses.some(w=>w.id===this.h.wid); },
       unavailableWarehouse() {
         const row = this.whs?.find(w=>w.id===this.h.wid);
@@ -6757,8 +6756,7 @@ function mountBillVue(kind, bar, grid) {
       },
       async readWarehouses(useDefault) {
         const rows = await api('/api/warehouses').catch(()=>null);
-        this.whs = Array.isArray(rows) && rows.every(w=>Number.isSafeInteger(w?.id) && w.id>0 &&
-          typeof w.name==='string' && w.name.trim() && [0,1,null].includes(w.stop)) ? rows : null;
+        this.whs = billWarehouses.checked(rows);
         // 只有新开和重置时才选默认仓。重试读取不能替换原单或草稿的仓库。
         if (useDefault) this.h.wid = this.defaultWarehouse;
       },

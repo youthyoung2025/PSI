@@ -204,8 +204,7 @@ async function materialPlanField(id, receipt) {
 async function matplanPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
+  const tools = entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
   const products = await apiGet('/api/products?for_bill=1');
   const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = `<div style="padding:16px;max-width:1200px">
@@ -213,30 +212,29 @@ async function matplanPage(bar, grid) {
       <label>日期<input style="display:block;width:100%;margin-top:6px" id="b_date" type="date" value="${today}"></label>
       <label>成品<select style="display:block;width:100%;margin-top:6px" id="mp_pid">${prodOpts}</select></label>
       <label>生产数量<input style="display:block;width:100%;margin-top:6px" id="mp_qty" type="number" step="any" value="1"></label>
-      <label>领料仓库<select style="display:block;width:100%;margin-top:6px" id="b_wid">${whOpts}</select></label>
+      <label>领料仓库<select style="display:block;width:100%;margin-top:6px" id="b_wid"></select></label>
       <label>备注<input style="display:block;width:100%;margin-top:6px" id="mp_memo"></label></div>
     <h3 style="margin:18px 0 12px">领料计划列表</h3><div id="mpl_list" style="overflow:auto"></div></div>`;
-  $('mp_save').onclick = async function() {
-    if (this.disabled) return;
+  tools.bindWarehouses('b_wid');
+  $('mp_save').onclick = () => tools.run(async () => {
     try {
       const body={mdate:$('b_date').value, wid:Number($('b_wid').value), pid:Number($('mp_pid').value),
         qty:pageDecimal('mp_qty'), memo:$('mp_memo').value};
       if (!body.mdate || !body.wid || !body.pid || body.qty<=0) throw new Error('请核对日期、仓库、成品和生产数量');
-      this.disabled=true;
       const result=await api('/api/matplan','POST',body);
       if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
       entryForms.success('已生成 ' + result.num + '，材料 ' + result.materials + ' 种');
       entryForms.documentChanged('/api/matplan/',result.num,'create');
       await loadMplList();
     } catch (e) {
-      if (this.isConnected) ElementPlus.ElMessage.error(e.uncertain
+      if (tools.active()) ElementPlus.ElMessage.error(e.uncertain
         ? '计划生成结果未确认，请先核对计划列表' : e.message);
       if (e.uncertain) {
         entryForms.documentChanged('/api/matplan/','','refresh');
         await loadMplList();
       }
-    } finally { this.disabled=false; }
-  };
+    }
+  });
   grid.onDocumentChange=path=>{ if (path==='/api/matplan/') loadMplList(); };
   loadMplList();
 }

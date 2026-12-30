@@ -39,13 +39,16 @@ function bindBillProductHints(products, warehouseId = 'be_wid', initialRows) {
   let loaded = false;
   let request = 0;
 
-  function stock() { return loaded ? byWarehouse.get(Number(warehouse.value)) || empty : null; }
-  function quantity(pid) { return loaded ? jxcUI.num(stock().get(pid) ?? 0) : '—'; }
+  function stock() { return loaded && billWarehouses.valid(warehouse) ? byWarehouse.get(Number(warehouse.value)) || empty : null; }
+  function quantity(pid) {
+    const quantities = stock();
+    return quantities ? jxcUI.num(quantities.get(pid) ?? 0) : '—';
+  }
   function refresh() {
     if (!input.isConnected) return;
     const quantities = stock();
     list.innerHTML = products.map(p => {
-      const hint = loaded ? ' 库存 ' + jxcUI.num(quantities.get(p.id) ?? 0) : '';
+      const hint = quantities ? ' 库存 ' + jxcUI.num(quantities.get(p.id) ?? 0) : '';
       return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
         esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
     }).join('');
@@ -95,7 +98,6 @@ async function billEntryPage(kind, bar, grid) {
     apiGet('/api/products'), apiGet('/api/' + cfg.partnerSrc + '?for_bill=1'),
     navGuard(kind==='sale'?'shoukuan':'fukuan',true) ? apiGet('/api/bank/accounts') : []]);
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   const acctOpts = '<option value="">未指定账户</option>'+accounts.map(a=>'<option '+(a.stop?'disabled ':'')+'value="'+esc(a.name)+'">'+esc(a.name)+'</option>').join('');
 
@@ -125,7 +127,7 @@ async function billEntryPage(kind, bar, grid) {
     '<label style="text-align:right;color:#555">联系人</label><input id="be_contact">' +
     '<label style="text-align:right;color:#555">手机</label><input id="be_mobile">' +
     '<label style="text-align:right;color:#555">开票类型</label><select id="be_invtype"><option>未开票</option><option>已开票</option></select>' +
-    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">' + (kind==='sale'?'收款':'付款') + '账户</label><select id="be_account">' + acctOpts + '</select>' +
     '<label style="text-align:right;color:#555">交易类型</label><select id="be_dealtype"><option>现结</option><option>赊账</option></select>' +
@@ -158,6 +160,8 @@ async function billEntryPage(kind, bar, grid) {
   };
 
   // 快速录入: 回车搜索
+  billWarehouses.fill($('be_wid'));
+  $('be_wid').addEventListener('change',updateMode);
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
@@ -197,7 +201,7 @@ async function billEntryPage(kind, bar, grid) {
   function updateMode() {
     $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
     $('be_audit_badge').textContent = BE.stale ? '待核对' : BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
-    $('be_save').disabled = !!BE.busy || (BE.mode==='edit' && !BE.editExpected);
+    $('be_save').disabled = !!BE.busy || !billWarehouses.valid($('be_wid')) || (BE.mode==='edit' && !BE.editExpected);
     $('be_audit').disabled = !!BE.busy || BE.review?.action!=='audit';
     $('be_unaudit').textContent = BE.audit==='审批中'?'撤回审批':'反审';
     $('be_unaudit').disabled = !!BE.busy || !['recall','reverse'].includes(BE.review?.action);
@@ -230,7 +234,7 @@ async function billEntryPage(kind, bar, grid) {
     $('be_contact').value = head.contact || '';
     $('be_mobile').value = head.mobile || '';
     $('be_invtype').value = head.invoice_type || '未开票';
-    $('be_wid').value = head.wid;
+    billWarehouses.restore($('be_wid'),head.wid);
     hints.refresh();
     $('be_keyman').value = head.keyman || '';
     $('be_account').value = head.pay_account || '';
@@ -329,7 +333,7 @@ async function billEntryPage(kind, bar, grid) {
   }
 
   function beSave() {
-    if (BE.busy || (BE.mode==='edit' && !BE.editExpected)) return;
+    if (BE.busy || !billWarehouses.valid($('be_wid')) || (BE.mode==='edit' && !BE.editExpected)) return;
     if (!$('be_partner').value) return alert('请选择' + cfg.partner);
     const body = beCollect();
     if (Math.min(body.freight,body.misc_fee,body.discount,body.paid)<0) { alert('费用、优惠及已收付金额不能为负数'); return; }

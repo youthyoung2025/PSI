@@ -64,6 +64,47 @@ const jxcUI = (() => {
   return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields, today, inventoryDates});
 })();
 
+// 开单只选在用仓。完整列表仍供历史单据、打印和查询使用。
+const billWarehouses = (() => {
+  function checked(rows) {
+    return Array.isArray(rows) && rows.every(w=>Number.isSafeInteger(w?.id) && w.id>0 &&
+      typeof w.name==='string' && w.name.trim() && [0,1,null].includes(w.stop)) ? rows : null;
+  }
+  function preferred(rows) {
+    const id = window.jxcDefaultWid;
+    return rows.find(w=>!w.stop && (!id || String(w.id)===id))?.id ?? null;
+  }
+  function fill(field, destination=false) {
+    const rows = checked(WAREHOUSES);
+    const active = rows?.filter(w=>!w.stop) || [];
+    const selected = destination ? null : preferred(active);
+    field.replaceChildren();
+    if (!selected) {
+      const text = !rows?.length ? '仓库未载入' : !active.length ? '没有在用仓库' :
+        destination ? (active.length===1 ? '无其他在用仓库' : '请选择调入仓库') : '默认仓库不可用，请选择';
+      const placeholder = new Option(text,'',true,true);
+      placeholder.disabled = true;
+      field.add(placeholder);
+    }
+    for (const w of active) field.add(new Option(w.name,String(w.id),false,w.id===selected));
+    field.required = true;
+  }
+  function restore(field, wid) {
+    fill(field);
+    field.value = String(wid);
+    if (field.value) return;
+    const old = checked(WAREHOUSES)?.find(w=>w.id===wid);
+    const text = old ? old.name+'（已停用）' : '原仓库'+(wid ?? '')+'（待核对）';
+    const option = new Option(text,String(wid ?? ''),false,true);
+    option.disabled = true;
+    field.add(option);
+  }
+  function valid(field) {
+    return !!field.value && !field.selectedOptions[0]?.disabled;
+  }
+  return {checked,preferred,fill,restore,valid};
+})();
+
 /* Shared line editor for the non-Vue document pages. */
 const entryForms = (() => {
   const { money, num, preview, sumText } = jxcUI;
@@ -234,9 +275,26 @@ const entryForms = (() => {
     let num = '', state = '待保存', busy = false, dirty = false, actions = ['edit'], stale = false, refreshPending = false;
     let uncertain = false, periodClosed = false, expected;
     const active = () => save.isConnected;
+    const locked = () => busy || uncertain || stale || !actions.includes('edit');
+    let warehouses = [];
+    function bindWarehouses(...ids) {
+      warehouses = ids.map($);
+      const [source,target] = warehouses;
+      billWarehouses.fill(source);
+      if (target) billWarehouses.fill(target,true);
+      function update() {
+        if (target) {
+          if (source.value===target.value) target.value='';
+          for (const option of target.options) option.disabled = !option.value || option.value===source.value;
+        }
+        sync();
+      }
+      for (const field of warehouses) field.addEventListener('change',update);
+      update();
+    }
     function sync() {
       if (!active()) return;
-      const locked = busy || uncertain || stale || !actions.includes('edit');
+      const readOnly = locked();
       if (badge) {
         badge.textContent = uncertain ? '待核对' : periodClosed ? state+' · 已结账' :
           dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
@@ -246,15 +304,15 @@ const entryForms = (() => {
       if (print) print.disabled = busy || uncertain || !num || dirty || stale || state==='载入失败';
       if (approve) approve.disabled = busy || uncertain || stale || dirty || !num || state!=='待审核' || !actions.includes('audit');
       if (reverse) reverse.disabled = busy || uncertain || stale || !num || state!=='已审核' || !actions.includes('reverse');
-      save.disabled = locked;
+      save.disabled = readOnly || !warehouses.every(billWarehouses.valid);
       // Preserve fields that were already disabled, e.g. receiver before choosing a department.
-      for (const field of grid.querySelectorAll(locked ? 'input:enabled,select:enabled,button:enabled' : '[data-entry-lock]')) {
-        field.disabled = locked;
-        field.toggleAttribute('data-entry-lock', locked);
+      for (const field of grid.querySelectorAll(readOnly ? 'input:enabled,select:enabled,button:enabled' : '[data-entry-lock]')) {
+        field.disabled = readOnly;
+        field.toggleAttribute('data-entry-lock', readOnly);
       }
     }
     function changed() {
-      if (num && !dirty && !busy && !save.disabled) { dirty = true; sync(); }
+      if (num && !dirty && !locked()) { dirty = true; sync(); }
     }
     async function run(fn) {
       if (busy || uncertain || stale || !active()) return;
@@ -347,7 +405,9 @@ const entryForms = (() => {
     }
     if (print) print.onclick = () => printDocument(title,path,num,returned,expected);
     if (reset) reset.onclick = () => {
-      if (!uncertain || confirm('上次提交结果未确认。已核对原单或流水，仍要重置吗？')) nav(page);
+      if (uncertain && !confirm('上次提交结果未确认。已核对原单或流水，仍要重置吗？')) return;
+      if (warehouses.length) WAREHOUSES = [];
+      nav(page);
     };
     if (canQuery) get('query').onclick = () => openQuery(query);
     if (approve) approve.onclick = () => changeAudit('已审核');
@@ -368,7 +428,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn, get expected() { return expected; }};
+    return {run, saved, setDocument, active, postReturn, bindWarehouses, get expected() { return expected; }};
   }
 
   // The selected record may disappear when a status or date filter changes.

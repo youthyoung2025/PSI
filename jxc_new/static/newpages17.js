@@ -16,7 +16,6 @@ async function porderPage(kind, a, b, c) {
   const isSale = kind === 'sale';
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
 
@@ -35,11 +34,12 @@ async function porderPage(kind, a, b, c) {
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">' + partnerLbl + '</label><select id="be_partner"><option value="">(未选择)</option>' + partOpts + '</select>' +
-    '<label style="text-align:right;color:#555">' + (isSale ? '出库仓库' : '入库仓库') + '</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">' + (isSale ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo">' +
     '</div>' +
     entryForms.detail('po');
+  tools.bindWarehouses('be_wid');
 
   const products = await apiGet('/api/products?for_bill=1');
   if (!tools.active()) return;
@@ -126,7 +126,6 @@ async function prodInPage(bar, grid) {
   if (!window.__PROD_IN_EDIT__ && !rule.create) return status('没有生产入库新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const PIN = { items: [], num: '', editMode: false };
   window.PIN_ITEMS = PIN.items;
   const products = await apiGet('/api/products?for_bill=1');
@@ -151,7 +150,7 @@ async function prodInPage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="pi_num" readonly placeholder="保存时生成" style="width:150px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">入库仓库</label><select id="be_wid"></select>' +
     planField +
     '<label style="text-align:right;color:#555">入库部门 <span style="color:#c0392b">*</span></label><select id="pi_dept"><option value="">请选择部门</option>' + piDeptOpts + '</select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><select id="be_keyman"><option value="">请选择经手人</option></select>' +
@@ -159,6 +158,7 @@ async function prodInPage(bar, grid) {
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo" style="grid-column:2/7">' +
     '</div>' +
     entryForms.detail('pi');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
@@ -222,7 +222,7 @@ async function prodInPage(bar, grid) {
       $('pi_num').value = editNum;
       $('pi_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
-      if (h.wid) $('be_wid').value = h.wid;
+      billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
       if (h.dept) { const dd = piDepts.find(function(d){ return d.name === h.dept || String(d.id) === String(h.dept); }); if (dd) $('pi_dept').value = dd.name; }
       piFillStaff();
@@ -296,7 +296,6 @@ async function prodOutPage(bar, grid) {
   if (!window.__PROD_OUT_EDIT__ && !rule.create) return status('没有生产领料新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const POUT = { items: [], num: '', editMode: false };
   window.POUT_ITEMS = POUT.items;
   const [products, st] = await Promise.all([apiGet('/api/products?for_bill=1'), billStockRows()]);
@@ -325,7 +324,7 @@ async function prodOutPage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="po2_num" readonly placeholder="保存时生成" style="width:150px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">领料仓库</label><select id="be_wid">' + whOpts + '</select>' +
+    '<label style="text-align:right;color:#555">领料仓库</label><select id="be_wid"></select>' +
     planField +
     '<label style="text-align:right;color:#555">领料部门 <span style="color:#c0392b">*</span></label><select id="po2_dept"><option value="">请选择部门</option>' + deptOpts + '</select>' +
     '<label style="text-align:right;color:#555">领料人 <span style="color:#c0392b">*</span></label><select id="po2_receiver"><option value="">请选择领料人</option></select>' +
@@ -334,6 +333,7 @@ async function prodOutPage(bar, grid) {
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo" placeholder="可选填">' +
     '</div>' +
     entryForms.detail('po2');
+  tools.bindWarehouses('be_wid');
 
   const hints = bindBillProductHints(products, 'be_wid', st);
   $('be_quick').addEventListener('keydown', function(e) {
@@ -415,7 +415,7 @@ async function prodOutPage(bar, grid) {
       $('po2_num').value = editNum;
       $('po2_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
-      if (h.wid) $('be_wid').value = h.wid;
+      billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
       const dept = depts.find(d => d.name === h.dept) || depts.find(d => String(d.id) === String(h.dept));
       if (dept) $('po2_dept').value = dept.id;
