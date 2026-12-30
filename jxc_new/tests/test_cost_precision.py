@@ -4,8 +4,10 @@ from datetime import date
 
 import pytest
 
+from test_invoice_integrity import race
+from test_order_integrity import make
 from test_trade_edit_integrity import snapshot
-from test_workflows import delete_bill, edit_bill, post
+from test_workflows import delete_bill, edit_bill, line, order, post
 
 
 def trade(client, kind, *lines, lot=''):
@@ -40,6 +42,132 @@ def change_sale(client, num, action):
         return delete_bill(client, url)
     return edit_bill(client, url, json=dict(mdate=date.today().isoformat(), wid=1, customer='C',
                                             items=[dict(pid=2, qty=1, price=9)]))
+
+
+def set_default(client, price):
+    data = dict(code='B', name='Product', sort='Assembly', unit='pc', pym='P', price_in=price)
+    client.put('/api/products/2', json=data).raise_for_status()
+
+
+def default_price(client):
+    return next(p['price_in'] for p in client.get('/api/products?for_bill=1').json() if p['id'] == 2)
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('price', [0, 7])
+def test_deleted_purchase_not_used_to_price_next_production_receipt(app, method, price):
+    from test_production_reversal import audit
+    client, _ = app
+    post(client, 'cost_method', method=method)
+    set_default(client, 4.25)
+    num = trade(client, 'purchase', (1, price))
+    assert default_price(client) == price
+    delete_bill(client, '/api/purchase/' + num).raise_for_status()
+    doc = post(client, 'production/in_batch', wid=1, items=[dict(pid=2, qty=2)])
+    assert doc['total'] == 8.5
+    audit(client, doc['num'])
+    assert balance(client) == (2, 8.5) and default_price(client) == 4.25
+
+
+@pytest.mark.parametrize('first', [0, 1])
+@pytest.mark.parametrize('override', [None, 12.5])
+def test_catalog_price_undo_follows_active_purchases_across_warehouses(app, first, override):
+    client, _ = app
+    post(client, 'warehouses', name='Second')
+    set_default(client, 4.25)
+    a = trade(client, 'purchase', (1, 5))
+    if override is not None:
+        set_default(client, override)
+    b = post(client, 'purchase', wid=2, mdate=date.today().isoformat(), supplier='S',
+             items=[dict(pid=2, qty=1, price=6), dict(pid=2, qty=2, price=7)])['num']
+    c = trade(client, 'purchase', (2, 9))
+    assert default_price(client) == 9
+    delete_bill(client, '/api/purchase/' + (a, b)[first]).raise_for_status()
+    assert default_price(client) == 9
+    delete_bill(client, '/api/purchase/' + c).raise_for_status()
+    assert default_price(client) == (7 if first == 0 else (override or 5))
+    delete_bill(client, '/api/purchase/' + (b, a)[first]).raise_for_status()
+    assert default_price(client) == (override or 4.25)
+
+
+def test_undo_keeps_manual_catalog_price_changed_after_purchase(app):
+    client, _ = app
+    set_default(client, 4.25)
+    num = trade(client, 'purchase', (2, 5))
+    set_default(client, 11)
+    delete_bill(client, '/api/purchase/' + num).raise_for_status()
+    assert default_price(client) == 11
+
+
+@pytest.mark.parametrize('earlier_first', [True, False])
+def test_manual_price_equal_to_prior_purchase_is_retained(app, earlier_first):
+    client, server = app
+    set_default(client, 4.25)
+    a = trade(client, 'purchase', (1, 5))
+    b = trade(client, 'purchase', (1, 7))
+    set_default(client, 5)
+    c = trade(client, 'purchase', (1, 12))
+    for num in ((a, b, c) if earlier_first else (c, b, a)):
+        delete_bill(client, '/api/purchase/' + num).raise_for_status()
+    assert default_price(client) == 5
+    assert not values(server, 'SELECT * FROM inventory_reversals')
+
+
+def test_cross_warehouse_delete_race_keeps_shared_catalog_and_independent_stock(app):
+    client, server = app
+    post(client, 'warehouses', name='Second')
+    for supplier in ('S', 'Other'):
+        post(client, 'suppliers', name=supplier)
+    set_default(client, 4.25)
+    a = trade(client, 'purchase', (1, 5))
+    b = post(client, 'purchase', **order('purchase', line(2, 9, pid=2), wid=2, supplier='Other'))['num']
+    results = race(lambda: delete_bill(client, '/api/purchase/' + a),
+                   lambda: delete_bill(client, '/api/purchase/' + b))
+    assert [result.status_code for result in results] == [200, 200]
+    assert default_price(client) == 4.25
+    assert values(server, 'SELECT qty,price FROM stock WHERE pid=2') == [(0, 0), (0, 0)]
+    assert values(server, 'SELECT money FROM suppliers') == [(0,), (0,)]
+    assert not values(server, 'SELECT * FROM inventory_reversals')
+
+
+def test_missing_cross_warehouse_purchase_move_is_not_a_cancellation(app):
+    client, server = app
+    post(client, 'warehouses', name='Second')
+    set_default(client, 4.25)
+    earlier = trade(client, 'purchase', (1, 5))
+    later = post(client, 'purchase', **order('purchase', line(2, 9, pid=2), wid=2))['num']
+    with closing(server.db()) as c:
+        c.execute('DELETE FROM stock_moves WHERE billnum=?', (earlier,))
+        c.commit()
+    before = sale_state(server)
+    assert delete_bill(client, '/api/purchase/' + later).status_code == 409
+    assert sale_state(server) == before and default_price(client) == 9
+
+
+def test_converted_purchase_replacement_and_failure_restore_catalog(app):
+    client, server = app
+    post(client, 'suppliers', name='S')
+    set_default(client, 4.25)
+    route, data = make(client, 'purchase', line(2, 7, pid=2))
+    result = client.post(route, json=data).json()
+    bill = '/api/purchase/' + result['billnum']
+    before = sale_state(server)
+    prior = values(server, 'SELECT * FROM inventory_reversals ORDER BY billnum')
+    assert default_price(client) == 7
+    old, = values(server, 'SELECT price_in FROM products WHERE id=1')
+    change = order('purchase', line(3, 12, pid=1))
+    bad = dict(change, paid=1, pay_account='missing')
+    assert edit_bill(client, bill, json=bad).status_code == 400
+    assert default_price(client) == 7 and values(server, 'SELECT price_in FROM products WHERE id=1') == [old]
+    assert values(server, 'SELECT * FROM inventory_reversals ORDER BY billnum') == prior
+    assert sale_state(server) == before and client.post(route, json=data).json()['replayed']
+    edit_bill(client, bill, json=change).raise_for_status()
+    assert default_price(client) == 4.25
+    assert values(server, 'SELECT price_in FROM products WHERE id=1') == [(12,)]
+    assert client.post(route, json=data).status_code == 409
+    delete_bill(client, bill).raise_for_status()
+    assert values(server, 'SELECT price_in FROM products WHERE id=1') == [old]
+    assert values(server, 'SELECT money FROM suppliers') == [(0,)]
 
 
 @pytest.mark.parametrize('method', ['moving', 'fifo'])

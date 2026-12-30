@@ -200,7 +200,7 @@ class PostingService:
         party = partners.entry(c, user, 'customers' if sale else 'suppliers',
                                req.customer if sale else req.supplier, balance=True)
         catalog.warehouses(c, req.wid)
-        products = catalog.products(c, (it.pid for it in req.items))
+        products = catalog.products(c, (it.pid for it in req.items), update_price=not sale)
         if sale:
             self.check_outgoing(c, req.wid, req.items)
         for index, it in enumerate(req.items, 1):
@@ -270,6 +270,6 @@ class PostingService:
             prices[it.pid] = it.price
             c.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
                       (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username'], req.mdate))
-        save_purchase(c, num, req.wid, before)
+        save_purchase(c, num, req.wid, before, products)
         for pid in sorted(prices):
             c.execute('UPDATE products SET price_in=? WHERE id=?', (prices[pid], pid))

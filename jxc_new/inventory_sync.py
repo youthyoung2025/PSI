@@ -252,7 +252,72 @@ def _prior_purchase(c, source, pid, wid, history):
     return prior
 
 
-def save_purchase(c, num, wid, before):
+def _catalog_source(c, pid, num):
+    return c.execute(
+        "SELECT id,billnum,price,btype,wid FROM stock_moves WHERE pid=? AND billnum<>? "
+        "AND direction=1 AND btype='采购入库' ORDER BY id DESC LIMIT 1", (pid, num)).fetchone()
+
+
+def _manual_key(pid):
+    return f"product-price:{pid}"
+
+
+def manual_price(c, pid):
+    """持有商品锁。即使人工改回同一个数值，也不能由此前的采购单回冲档案进价。"""
+    source = _catalog_source(c, pid, "")
+    if source:
+        c.execute("INSERT INTO inventory_reversals(billnum,state) VALUES(?,?) "
+                  "ON CONFLICT(billnum) DO UPDATE SET state=excluded.state",
+                  (_manual_key(pid), json.dumps({"manual": source["id"]})))
+
+
+def _manual_limit(c, pid):
+    marker = c.execute("SELECT state FROM inventory_reversals WHERE billnum=?", (_manual_key(pid),)).fetchone()
+    if not marker:
+        return 0
+    try:
+        limit = json.loads(marker[0])["manual"]
+        if type(limit) is not int or limit <= 0:
+            _conflict()
+        return limit
+    except (TypeError, ValueError, KeyError):
+        _conflict()
+
+
+def _catalog_base(c, pid, num, price, history):
+    source = _catalog_source(c, pid, num)
+    if source and source["price"] == price and source["id"] > _manual_limit(c, pid):
+        prior = _prior_purchase(c, source, pid, source["wid"], history)
+        if prior and "catalog" in prior:
+            return prior["catalog"], source["billnum"]
+    return [source["id"] if source else 0, price], None
+
+
+def _reverse_catalog(c, pid, num, row, price, history):
+    # 档案进价跨仓，调拨、销售等仓库流水不参与。旧采购没有档案原价时保留现值。
+    limit = _manual_limit(c, pid)
+    if limit and not c.execute("SELECT 1 FROM stock_moves WHERE pid=? AND billnum<>? AND id<=? "
+                               "AND direction=1 AND btype='采购入库' LIMIT 1", (pid, num, limit)).fetchone():
+        c.execute("DELETE FROM inventory_reversals WHERE billnum=?", (_manual_key(pid),))
+    if not row or "catalog" not in row or row["last"] <= limit or price != row["after"]["price"]:
+        return
+    source = _catalog_source(c, pid, num)
+    if source and source["id"] > row["last"]:
+        return
+    previous = row["catalog_prior"]
+    if previous and (not source or source["billnum"] != previous):
+        if c.execute("SELECT 1 FROM purchase_items WHERE num=? AND pid=? LIMIT 1", (previous, pid)).fetchone():
+            _conflict()
+    base_id, value = row["catalog"]
+    if source and source["id"] > base_id:
+        prior = _prior_purchase(c, source, pid, source["wid"], history)
+        if not prior or prior.get("catalog") != row["catalog"]:
+            _conflict()
+        value = source["price"]
+    c.execute("UPDATE products SET price_in=? WHERE id=?", (value, pid))
+
+
+def save_purchase(c, num, wid, before, products):
     """一张采购单可有多行同商品。连续采购共享首笔之前的库存价，允许交错撤销。"""
     rows, history = {}, {}
     last = {r[0]: r[1] for r in c.execute(
@@ -263,7 +328,9 @@ def save_purchase(c, num, wid, before):
         if prior and source["price"] != original["price"]:
             _conflict()
         base = prior["base"] if prior else [source["id"] if source else 0, original["price"]]
+        default, previous = _catalog_base(c, pid, num, products[pid]["price_in"], history)
         rows[str(pid)] = dict(base=base, before=original, after=_stock(c, pid, wid), last=last[pid],
+                              catalog=default, catalog_prior=previous,
                               previous=_other_move(c, pid, wid, num), prior=source["billnum"] if prior else None)
     signature = _signature(c, num, rows, "purchase")
     state = dict(purchase=rows, signature=signature, proof=_purchase_proof(num, wid, rows, signature))
@@ -271,10 +338,12 @@ def save_purchase(c, num, wid, before):
               (num, json.dumps(state, allow_nan=False)))
 
 
-def purchase_reversal(c, num, wid, stocks):
+def purchase_reversal(c, num, wid, stocks, products):
     """仅核对本单的原始批次和层。其他单据的价格来源在持有库存锁后另查。"""
     state = _purchase_state(c, num, wid)
     if not state:
+        for pid in stocks:
+            _reverse_catalog(c, pid, num, None, products[pid]["price_in"], {})
         return {}  # 旧单没有原价凭据，只按原流程撤销数量和成本。
     rows = state["purchase"]
     if set(rows) != {str(pid) for pid in stocks} or state["signature"] != _signature(c, num, rows, "purchase"):
@@ -282,6 +351,7 @@ def purchase_reversal(c, num, wid, stocks):
     result, history = {}, {}
     for pid, stock in stocks.items():
         row = rows[str(pid)]
+        _reverse_catalog(c, pid, num, row, products[pid]["price_in"], history)
         source = _price_source(c, pid, wid, num)
         source_id = source["id"] if source else 0
         if source_id > row["last"]:

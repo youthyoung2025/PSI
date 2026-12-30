@@ -17,13 +17,16 @@ def warehouses(c, *ids):
         raise HTTPException(400, '仓库不存在或已停用')
 
 
-def products(c, pids, *, active=True, exclusive=False, check_bom=False):
+def products(c, pids, *, active=True, exclusive=False, check_bom=False, update_price=False):
     _write_transaction(c)
     ids = sorted(set(pids))
     found = {}
     # Most callers only need to prevent deletion. Price-tier replacement also needs
     # to serialize concurrent writers because legacy tier rows have no unique key.
     lock = ' FOR UPDATE' if exclusive else ' FOR KEY SHARE'
+    if update_price and not exclusive:
+        # 进价由各仓共用。先按商品顺序串行化改价，仍允许其他业务引用商品。
+        lock = ' FOR NO KEY UPDATE'
     bom = ',EXISTS(SELECT 1 FROM boms WHERE pid=products.id) AS has_bom' if check_bom else ''
     for start in range(0, len(ids), 400):
         chunk = ids[start:start + 400]

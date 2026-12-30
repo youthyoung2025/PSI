@@ -804,6 +804,9 @@ def products_upd(pid: int, req: ProductReq, token: str = '', request: Request = 
                 d2.pop('supplier')
             else:
                 partners.entry(c, user, 'suppliers', req.supplier, required=True)
+        if 'price_in' in d2 and d2['price_in'] != old['price_in']:
+            from inventory_sync import manual_price
+            manual_price(c, pid)
         _dyn_update(c, 'products', d2, pid)
         c.commit()
     return {'ok': 1}
@@ -5085,7 +5088,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _B
         old_items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
         try:
-            _reverse_purchase(c, num, old['wid'], old_items)
+            _reverse_purchase(c, num, old['wid'], old_items, new_items=req.items)
             cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
             cur.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['supplier']))
@@ -6692,17 +6695,18 @@ def _restore_sale(c, num, wid, items):
     c.execute('DELETE FROM cost_moves WHERE billnum=?', (num,))
 
 
-def _reverse_purchase(c, num, wid, items):
+def _reverse_purchase(c, num, wid, items, *, new_items=()):
     from inventory_sync import purchase_reversal
     grouped = defaultdict(list)
     for item in items:
         grouped[item['pid']].append(item)
     method = cost_method_get(c)
+    products = catalog.products(c, set(grouped) | {i.pid for i in new_items}, active=False, update_price=True)
     stocks = {pid: _locked_row(c, 'SELECT qty,price,cost,cost_amount FROM stock WHERE pid=? AND wid=?',
                                (pid, wid)) for pid in sorted(grouped)}
     if not stocks or not all(stocks.values()):
         raise HTTPException(409, '采购明细或库存记录缺失，请先核对原单')
-    originals = purchase_reversal(c, num, wid, stocks)
+    originals = purchase_reversal(c, num, wid, stocks, products)
     for pid, lines in sorted(grouped.items()):
         stock = stocks[pid]
         qty = qsum(r['qty'] for r in lines)
@@ -7584,6 +7588,7 @@ INDEXES = [
     ('idx_misc_items_num', 'misc_stock_items(num)'),
     ('idx_approval_logs_bill_type_id', 'approval_logs(billnum,btype,id)'),
     ('idx_latest_sale_day', "stock_moves(pid,wid,substr(mdate,1,10)) WHERE btype='销售出库' AND direction=-1"),
+    ('idx_latest_purchase_price', "stock_moves(pid,id) WHERE btype='采购入库' AND direction=1"),
     ('idx_latest_check_day', "stock_moves(pid,wid,substr(mdate,1,10)) WHERE btype IN ('盘点','库存盘点')"),
     ('idx_stock_moves_daily_mdate', 'stock_moves_daily(mdate)'),
     ('idx_stock_moves_daily_pid_date', 'stock_moves_daily(pid, mdate)'),
