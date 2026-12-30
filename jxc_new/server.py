@@ -5080,22 +5080,43 @@ def _same_trade_posting(old, rows, req, *, sale):
             or not rows or len(rows) != len(req.items)):
         return False
     for row, item in zip(rows, req.items, strict=True):
-        if (row['pid'], row['qty'], row['price']) != (item.pid, item.qty, item.price):
+        if (row['pid'], row['qty']) != (item.pid, item.qty):
             return False
-        if sale and row['discont'] != item.discont:
+        # 采购单价参与成本计算，销售单价和折扣只改变成交金额。
+        if not sale and row['price'] != item.price:
             return False
         if (sale or 'batchno' in item.model_fields_set) and row['batchno'] != item.batchno:
             return False
     return True
 
 
+def _update_sale_terms(c, old, rows, req, lines):
+    # 过账按行顺序写入明细和流水，同商品可有多种售价。不能仅按商品编号更新。
+    moves = c.execute('SELECT id,pid,wid,btype,direction,mdate,qty,price FROM stock_moves '
+                      'WHERE billnum=? ORDER BY id' + (' FOR UPDATE' if c._is_pg else ''), (old['num'],)).fetchall()
+    if len(moves) != len(rows) or old['total'] != bill_amount.money_sum(*(r['total'] for r in rows)):
+        raise HTTPException(409, '销售原单与明细或流水不符，请先核对原单')
+    for row, move, item, amount in zip(rows, moves, req.items, lines, strict=True):
+        if (move['btype'] != '销售出库' or move['direction'] != -1 or move['wid'] != old['wid']
+                or move['mdate'] != old['mdate'] or any(move[k] != row[k] for k in ('pid', 'qty', 'price'))
+                or row['total'] != bill_amount.line(row['qty'], row['price'], row['discont'])):
+            raise HTTPException(409, '销售明细与原始金额或出库流水不符，请先核对原单')
+        if row['price'] != item.price:
+            c.execute('UPDATE stock_moves SET price=? WHERE id=?', (item.price, move['id']))
+        if (row['price'], row['discont'], row['memo']) != (item.price, item.discont, item.memo):
+            c.execute('UPDATE sale_items SET price=?,discont=?,total=?,memo=? WHERE id=? AND num=?',
+                      (item.price, item.discont, amount, item.memo, row['id'], old['num']))
+
+
 def _keep_trade_lines(c, user, old, rows, req, lines, total, btype):
-    if old['total'] != total or any(row['total'] != amount for row, amount in zip(rows, lines, strict=True)):
-        raise HTTPException(409, '原单金额与明细不符，请先核对原单')
-    table = _BILL_KEYS[btype] + '_items'
-    for row, item in zip(rows, req.items, strict=True):
-        if row['memo'] != item.memo:
-            c.execute(f'UPDATE {table} SET memo=? WHERE id=? AND num=?', (item.memo, row['id'], old['num']))
+    if btype == '销售单':
+        _update_sale_terms(c, old, rows, req, lines)
+    else:
+        if old['total'] != total or any(row['total'] != amount for row, amount in zip(rows, lines, strict=True)):
+            raise HTTPException(409, '原单金额与明细不符，请先核对原单')
+        for row, item in zip(rows, req.items, strict=True):
+            if row['memo'] != item.memo:
+                c.execute('UPDATE purchase_items SET memo=? WHERE id=? AND num=?', (item.memo, row['id'], old['num']))
     _log_approval(c, old['num'], btype, '修改单据', user['username'], level=0)
 
 

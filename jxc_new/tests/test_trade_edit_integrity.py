@@ -210,6 +210,105 @@ def test_paid_memo_edit_keeps_bank_invoice_and_checked_lines_together(trade, kin
     assert client.post("/api/" + kind, json=body).status_code == 409
 
 
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+@pytest.mark.parametrize("price,discount,net", [(15, 100, 15), (12, 75, 9), (18, 75, 13.5)])
+def test_sale_repricing_preserves_issued_lot_profit_and_month_end_cost(trade, method, price, discount, net):
+    client, server = trade
+    post(client, "cost_method", method=method)
+    post(client, "purchase", **order("purchase", line(1, 5, pid=2, batchno="A")))
+    first = post(client, "sale", **order("sale", line(1, 10, pid=2)))["num"]
+    post(client, "purchase", **order("purchase", line(1, 9, pid=2, batchno="B")))
+    original = order("sale", line(1, 12, pid=2), paid=2, pay_account="现金账户", request_id="repriced")
+    num = post(client, "sale", **original)["num"]
+    delete_bill(client, "/api/sale/" + first).raise_for_status()
+    url = "/api/sale/" + num
+    old = client.get(url).json()
+    move = scalar(server, "SELECT id FROM stock_moves WHERE billnum=?", num)
+    before = snapshot(server)
+    item = line(1, price, pid=2, discont=discount, memo="agreed")
+    result = edit_bill(client, url, json=order("sale", item, paid=2, pay_account="现金账户"))
+    result.raise_for_status()
+    current = client.get(url).json()
+    row, = current["items"]
+    assert (row["cost_amount"], current["batch_moves"][0]["batchno"]) == (9, "B")
+    assert result.json()["total"] == net and current["head"]["total"] == net
+    assert row == dict(old["items"][0], price=price, discont=discount, total=net, memo="agreed")
+    assert scalar(server, "SELECT price FROM stock_moves WHERE id=? AND billnum=?", move, num) == price
+    assert scalar(server, "SELECT money FROM customers") == net - 2
+    assert client.post("/api/sale", json=original).status_code == 409
+    assert client.post(url + "/audit", json=old["review"]).status_code == 409
+    after = snapshot(server)
+    for table in ("stock", "inv_batches", "cost_moves", "batch_moves", "bank_accounts", "bank_bills", "suppliers"):
+        assert before[table] == after[table], table
+    report, = client.get("/api/report/profit").json()
+    assert (report["total"], report["cost"], report["profit"]) == (net, 9, net - 9)
+    assert client.get("/api/dashboard2").json()["month_profit"] == net - 9
+    post(client, "month_close/" + MONTH)
+    assert scalar(server, "SELECT amount FROM vouchers WHERE srcnum=? AND source='成本'", num) == 9
+    post(client, "period_reopen/" + MONTH)
+    delete_bill(client, url).raise_for_status()
+    assert scalar(server, "SELECT money FROM customers") == 0
+    assert client.get("/api/cost/valuation").json()["total"] == 14
+
+
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+def test_reprice_duplicate_lines_keeps_costs_and_checks_invoices_and_credit(trade, method):
+    client, server = trade
+    post(client, "cost_method", method=method)
+    post(client, "purchase", **order("purchase", line(1, 4, pid=2), line(1, 8, pid=2)))
+    original = order("sale", line(1, 10, pid=2), line(1, 14, pid=2), request_id="two")
+    num = post(client, "sale", **original)["num"]
+    url = "/api/sale/" + num
+    post(client, "purchase", **order("purchase", line(2, 50, pid=2)))
+    post(client, "invoices", **invoice("sale", billnum=num, amount=15))
+    post(client, "credit_mode", mode="block")
+    post(client, "customer_credit/1", credit_limit=25)
+    first, second = client.get(url).json()["items"]
+
+    def moves():
+        with closing(server.db()) as c:
+            return [(r[0], r[1]) for r in c.execute("SELECT id,price FROM stock_moves WHERE billnum=? ORDER BY id", (num,))]
+
+    (a, _), (b, _) = moves()
+    before = snapshot(server)
+    for price in (4, 16):
+        denied = order("sale", line(1, 10, pid=2), line(1, price, pid=2))
+        assert edit_bill(client, url, json=denied).status_code in (400, 409)
+        assert snapshot(server) == before
+    assert post(client, "sale", **original)["num"] == num
+    changed = order("sale", line(1, 10, pid=2), line(1, 18.0000000002, pid=2, discont=50))
+    assert edit_bill(client, url, json=changed).json()["total"] == 19.0000000001
+    assert moves() == [(a, 10), (b, 18.0000000002)]
+    assert client.get(url).json()["items"] == [first, dict(second, price=18.0000000002, discont=50, total=9.0000000001)]
+    assert scalar(server, "SELECT money FROM customers") == 19.0000000001
+    assert client.get("/api/cost/valuation").json()["total"] == 100
+    assert [row["cost"] for row in client.get("/api/report/profit").json()] == ([4, 8] if method == "fifo" else [6, 6])
+
+
+@pytest.mark.parametrize("damage", ["missing", "price", "qty", "side", "amount", "header"])
+def test_reprice_rejects_unmatched_posting_and_keeps_original_receipt(trade, damage):
+    client, server = trade
+    body = order("sale", line(1, 8), line(1, 12), request_id="posted")
+    num = post(client, "sale", **body)["num"]
+    with closing(server.db()) as c:
+        if damage == "missing":
+            c.execute("DELETE FROM stock_moves WHERE billnum=? AND price=12", (num,))
+        elif damage == "header":
+            c.execute("UPDATE sale_orders SET total=19 WHERE num=?", (num,))
+        elif damage == "amount":
+            c.execute("UPDATE sale_items SET total=10 WHERE num=?", (num,))
+        else:
+            field = {"price": "price=11", "qty": "qty=2", "side": "direction=1"}[damage]
+            c.execute(f"UPDATE stock_moves SET {field} WHERE billnum=? AND price=12", (num,))
+        c.commit()
+    before = snapshot(server)
+    url = "/api/sale/" + num
+    edit = order("sale", line(1, 7), line(1, 13))
+    assert edit_bill(client, url, json=edit).status_code == 409
+    assert snapshot(server) == before
+    assert post(client, "sale", **body)["num"] == num
+
+
 @pytest.mark.parametrize("kind", ["purchase", "sale"])
 def test_explicit_different_batch_is_not_a_memo_edit(trade, kind):
     client, server = trade
