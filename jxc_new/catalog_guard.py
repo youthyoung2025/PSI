@@ -100,15 +100,20 @@ def delete_locked_product(c, row):
     c.execute('DELETE FROM products WHERE id=?', (pid,))
 
 
-def delete_warehouse(c, wid):
+def lock_warehouse_deletion(c, wid):
     _write_transaction(c)
     # Lock in a stable order, so two simultaneous deletions cannot remove the last warehouse.
-    sql = 'SELECT id FROM warehouses ORDER BY id'
-    ids = {r[0] for r in c.execute(sql + (' FOR UPDATE' if c._is_pg else ''))}
-    if wid not in ids:
+    sql = 'SELECT * FROM warehouses ORDER BY id'
+    rows = {r['id']: r for r in c.execute(sql + (' FOR UPDATE' if c._is_pg else ''))}
+    if wid not in rows:
         raise HTTPException(404, '仓库不存在')
-    if len(ids) <= 1:
+    if len(rows) <= 1:
         raise HTTPException(400, '至少保留一个仓库')
+    return rows[wid]
+
+
+def delete_locked_warehouse(c, row):
+    wid = row['id']
     _check_unused(c, 'wid', wid, '仓库', _WAREHOUSE_REFS,
                   [('misc_stock', 'wid_from'), ('misc_stock', 'wid_to'),
                    ('material_requisitions', 'warehouse_id'), ('mobile_user_roles', 'warehouse_id')])

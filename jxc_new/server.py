@@ -350,14 +350,14 @@ async def _token_mw(request, call_next):
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
-        if path == '/api/products' and 'review' in request.query_params:
+        if path in ('/api/products', '/api/warehouses') and 'review' in request.query_params:
             with_epoch = True
         if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
                 'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
-                'bom', 'bom_item', 'import', 'products', 'product_img',
+                'bom', 'bom_item', 'import', 'products', 'product_img', 'warehouses',
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
         if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust',
@@ -675,8 +675,8 @@ def _rows_api(path):
     return register
 
 
-def _product_stamp(user, row):
-    fields = ['products', user['job_epoch'], user['id'], dict(row)]
+def _catalog_stamp(kind, user, row):
+    fields = [kind, user['job_epoch'], user['id'], dict(row)]
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -723,7 +723,7 @@ def products_list(kw: str = '', token: str = '', for_bill: bool = False, categor
         rows = [dict(r) for r in c.execute(sql, args)]
     if review:
         for row in rows:
-            row['expected'] = _product_stamp(user, row)
+            row['expected'] = _catalog_stamp('products', user, row)
     if page:
         return JSONResponse({'rows': rows, 'total': count, 'page': page})
     return JSONResponse(rows) if for_bill else rows
@@ -779,7 +779,7 @@ def products_add(req: ProductReq, token: str = ''):
 
 def _review_product(c, user, pid, request):
     row = catalog.lock_product(c, pid)
-    _check_web_review(request, _product_stamp(user, row), '产品资料')
+    _check_web_review(request, _catalog_stamp('products', user, row), '产品资料')
     return row
 
 
@@ -833,7 +833,7 @@ def products_swap(req: tuple[ProductSortRef, ProductSortRef], token: str = ''):
         rows = []
         for ref in sorted(req, key=lambda item: item.id):
             row = catalog.lock_product(c, ref.id)
-            if ref.expected != _product_stamp(user, row):
+            if ref.expected != _catalog_stamp('products', user, row):
                 raise HTTPException(409, '产品资料、操作员或账套已变化，未交换排序，请刷新后核对')
             rows.append(row)
         a, b = rows
@@ -851,36 +851,89 @@ def products_swap(req: tuple[ProductSortRef, ProductSortRef], token: str = ''):
 
 # ---------- 仓库 ----------
 class WHReq(BaseModel):
-    name: str; address: str = ''; stop: int = 0
+    name: str; address: str = ''; stop: int = Field(default=0, ge=0, le=1)
     code: str = ''; phone: str = ''; person: str = ''
 
+
+def _warehouse_access(user):
+    perms = user['perms']
+    return user['is_admin'] or (perms.get('products') is not False and perms.get('menu:warehouses') is not False)
+
+
+def _warehouse_writer(c, user):
+    current = _inventory_actor(c, user)
+    if not _warehouse_access(current):
+        raise HTTPException(403, '没有仓库设置权限')
+    if c._is_pg:
+        # 名称可能尚无记录，串行核对仓库资料写入，不锁开单查询。
+        c.execute('SELECT pg_advisory_xact_lock(72873,3)')
+    return current
+
+
+def _warehouse_name(c, name, wid=None):
+    name = name.strip()
+    if not name or '\x00' in name:
+        raise HTTPException(400, '请填写有效的仓库名称')
+    if _check_unique(c, 'warehouses', 'name', name, wid):
+        raise HTTPException(400, '仓库名已存在')
+    return name
+
+
 @app.get('/api/warehouses')
-def wh_list(token: str = ''):
-    c = db()
-    rows = [dict(r) for r in c.execute('SELECT * FROM warehouses ORDER BY code, id')]
-    c.close()
+def wh_list(token: str = '', review: bool = False):
+    user = auth(token)
+    manage = _warehouse_access(user)
+    if review and not manage:
+        raise HTTPException(403, '没有仓库设置权限')
+    fields = '*' if manage else 'id,code,name,stop'
+    with closing(db()) as c:
+        rows = [dict(r) for r in c.execute('SELECT ' + fields + ' FROM warehouses ORDER BY code, id')]
+    if review:
+        for row in rows:
+            row['expected'] = _catalog_stamp('warehouses', user, row)
     return rows
+
 
 @app.post('/api/warehouses')
 def wh_add(req: WHReq, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db()
-        if _check_unique(c, 'warehouses', 'name', req.name):
-            c.close(); raise HTTPException(400, '仓库名已存在')
+    user = auth(token)
+    with DB_LOCK, closing(db()) as c:
+        _warehouse_writer(c, user)
+        name = _warehouse_name(c, req.name)
         c.execute('INSERT INTO warehouses(name,address,stop,code,phone,person) VALUES(?,?,?,?,?,?)',
-                  (req.name, req.address, req.stop, req.code, req.phone, req.person))
-        c.commit(); c.close()
+                  (name, req.address, req.stop, req.code, req.phone, req.person))
+        c.commit()
     return {'ok': 1}
 
+
+_WarehouseId = Annotated[int, Field(gt=0, le=2**63-1)]
+
+
 @app.put('/api/warehouses/{wid}')
-def wh_upd(wid: int, req: WHReq, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db()
-        c.execute('UPDATE warehouses SET name=?,address=?,stop=?,code=?,phone=?,person=? WHERE id=?',
-                  (req.name, req.address, req.stop, req.code, req.phone, req.person, wid))
-        c.commit(); c.close()
+def wh_upd(wid: _WarehouseId, req: WHReq, token: str = '', request: Request = None):
+    user = auth(token)
+    with DB_LOCK, closing(db()) as c:
+        user = _warehouse_writer(c, user)
+        old = _locked_row(c, 'SELECT * FROM warehouses WHERE id=?', (wid,))
+        if not old:
+            raise HTTPException(404, '仓库不存在，请刷新仓库设置')
+        _check_web_review(request, _catalog_stamp('warehouses', user, old), '仓库资料')
+        data = req.model_dump(exclude_unset=True)
+        data['name'] = _warehouse_name(c, req.name, wid)
+        _dyn_update(c, 'warehouses', data, wid)
+        c.commit()
+    return {'ok': 1}
+
+
+@app.delete('/api/warehouses/{wid}')
+def wh_del(wid: _WarehouseId, token: str = '', request: Request = None):
+    user = auth(token)
+    with DB_LOCK, closing(db()) as c:
+        user = _warehouse_writer(c, user)
+        row = catalog.lock_warehouse_deletion(c, wid)
+        _check_web_review(request, _catalog_stamp('warehouses', user, row), '仓库资料')
+        catalog.delete_locked_warehouse(c, row)
+        c.commit()
     return {'ok': 1}
 
 # ---------- 客户/供应商 ----------
@@ -5689,15 +5742,6 @@ def _delete_production(user, num, expected, mobile_key=None):
         except Exception as e:
             c.rollback(); raise HTTPException(400, str(e))
     return {'ok': 1}
-
-@app.delete('/api/warehouses/{wid}')
-def wh_del(wid: int, token: str = ''):
-    auth(token)
-    with DB_LOCK, closing(db()) as c:
-        catalog.delete_warehouse(c, wid)
-        c.commit()
-    return {'ok': 1}
-
 
 
 ISSUE_WINDOW = 5

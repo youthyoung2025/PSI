@@ -12,6 +12,143 @@ DAY = date.today().isoformat()
 PRODUCT = dict(code="OPEN", name="New", pym="N", unit="pc", sort="Parts")
 OPENING = dict(PRODUCT, init_wid=1, init_qty=3, init_price=5)
 PRODUCT_WEB = {"X-JXC-Client": "desktop-web"}
+WAREHOUSE = dict(name="Secondary", code="W2", person="Lee", address="West", phone="0012", stop=1)
+WH_PATH = "/api/warehouses"
+
+
+def _wh_rows(client, headers=None):
+    response = client.get(WH_PATH + "?review=1", headers=headers)
+    response.raise_for_status()
+    return {row["id"]: row for row in response.json()}
+
+
+@pytest.mark.parametrize("denied", ["products", "menu:warehouses"])
+def test_warehouse_maintenance_permissions_and_bill_lookup(app, denied):
+    client, server = app
+    _, user, _ = account(client, server, "buyer", {denied: False})
+    client.post(WH_PATH, json=WAREHOUSE).raise_for_status()
+    before = client.get(WH_PATH).json()
+    assert client.get(WH_PATH + "?review=1", headers=user).status_code == 403
+    assert client.post(WH_PATH, headers=user, json=dict(name="Other")).status_code == 403
+    assert client.put(WH_PATH + "/2", headers=user, json=dict(name="Other")).status_code == 403
+    assert client.delete(WH_PATH + "/2", headers=user).status_code == 403
+    assert client.get(WH_PATH).json() == before
+    choices = client.get(WH_PATH, headers=user)
+    if denied == "products":
+        assert choices.status_code == 403
+    else:
+        assert choices.json() == [{k: r[k] for k in ("id", "code", "name", "stop")} for r in before]
+        client.post("/api/products", json=OPENING, headers=user).raise_for_status()
+        assert client.post("/api/products", json=dict(OPENING, code="X", init_wid=2), headers=user).status_code == 400
+
+
+def test_warehouse_edits_retain_contacts_stop_and_reject_wrong_target(app):
+    client, _ = app
+    client.post(WH_PATH, json=WAREHOUSE).raise_for_status()
+    path = WH_PATH + "/2"
+    client.put(path, json=dict(name=" Renamed ")).raise_for_status()
+    changed = dict(WAREHOUSE, id=2, name="Renamed")
+    before = client.get(WH_PATH).json()
+    assert changed in before
+    other, = [r for r in before if r["id"] == 1]
+    for name in ("", "   ", "\t", "bad\x00", " " + other["name"] + " "):
+        assert client.post(WH_PATH, json=dict(name=name)).status_code == 400
+        assert client.put(path, json=dict(name=name)).status_code == 400
+    for stop in (-1, 2):
+        assert client.put(path, json=dict(WAREHOUSE, stop=stop)).status_code == 422
+    for wid, code in [(999, 404), (0, 422), (2**63, 422)]:
+        assert client.put(f"{WH_PATH}/{wid}", json=WAREHOUSE).status_code == code
+        assert client.delete(f"{WH_PATH}/{wid}").status_code == code
+    assert client.get(WH_PATH).json() == before
+    client.put(path, json=dict(name="Renamed", phone="", stop=0)).raise_for_status()
+    assert dict(changed, phone="", stop=0) in client.get(WH_PATH).json()
+
+
+@pytest.mark.parametrize("action", ["create", "edit", "delete"])
+@pytest.mark.parametrize("change,code", [("logout", 401), ("restore", 409), ("products", 403), ("menu:warehouses", 403)])
+def test_warehouse_rechecks_login_epoch_and_permissions(app, monkeypatch, action, change, code):
+    client, server = app
+    uid, viewer, _ = account(client, server, "clerk")
+    client.post(WH_PATH, json=WAREHOUSE).raise_for_status()
+    before = client.get(WH_PATH).json()
+    row = _wh_rows(client, viewer)[2]
+    headers = {**viewer, "X-JXC-Client": "desktop-web", "X-JXC-Expected": row["expected"]}
+
+    def invalidate(c):
+        if change == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE username='clerk'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='replaced' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            c.execute("UPDATE users SET perms=? WHERE id=?", ('{"' + change + '":false}', uid))
+
+    _before_write(server, monkeypatch, invalidate)
+    if action == "create":
+        response = client.post(WH_PATH, headers=viewer, json=dict(name="Third"))
+    elif action == "edit":
+        response = client.put(WH_PATH + "/2", headers=headers, json=dict(name="Changed"))
+    else:
+        response = client.delete(WH_PATH + "/2", headers=headers)
+    assert response.status_code == code
+    assert client.get(WH_PATH).json() == before
+
+
+def test_warehouse_review_checks_entire_row_actor_and_epoch(app):
+    client, server = app
+    _, other, _ = account(client, server, "clerk")
+    client.post(WH_PATH, json=WAREHOUSE).raise_for_status()
+    path = WH_PATH + "/2"
+    rows = _wh_rows(client)
+    web = {"X-JXC-Client": "desktop-web"}
+    original = {"X-JXC-Expected": rows[2]["expected"]}
+    assert client.put(path, headers={**original, **other}, json=WAREHOUSE).status_code == 409
+    assert client.delete(path, headers={"X-JXC-Expected": rows[1]["expected"]}).status_code == 409
+    client.put(path, headers={**original, **web}, json=dict(WAREHOUSE, phone="003")).raise_for_status()
+    after = client.get(WH_PATH).json()
+    assert dict(WAREHOUSE, id=2, phone="003") in after
+    for h in (web, original, {**web, **original}):
+        assert client.put(path, headers=h, json=WAREHOUSE).status_code == 409
+        assert client.delete(path, headers=h).status_code == 409
+    current = {"X-JXC-Expected": _wh_rows(client)[2]["expected"]}
+    with closing(server.db()) as c:
+        c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        c.commit()
+    assert client.delete(path, headers=current).status_code == 409
+    assert client.get(WH_PATH).json() == after
+    rows = _wh_rows(client)
+    client.delete(path, headers={"X-JXC-Expected": rows[2]["expected"]}).raise_for_status()
+    assert client.delete(WH_PATH + "/1", headers={"X-JXC-Expected": rows[1]["expected"]}).status_code == 400
+
+
+@pytest.mark.parametrize("race", ["create", "rename", "edit", "delete"])
+def test_warehouse_competing_writes(app, race):
+    client, server = app
+    _, other, _ = account(client, server, "clerk")
+    client.post(WH_PATH, json=WAREHOUSE).raise_for_status()
+    users = [{}, other]
+    rows = [_wh_rows(client, h) for h in users]
+    start = Barrier(2)
+
+    def submit(i):
+        wid = 1+i if race == "rename" else 2
+        h = {**users[i], "X-JXC-Client": "desktop-web", "X-JXC-Expected": rows[i][wid]["expected"]}
+        path = f"{WH_PATH}/{wid}"
+        start.wait(timeout=15)
+        if race == "create":
+            return client.post(WH_PATH, headers=users[i], json=dict(name=" New " if i else "New")).status_code
+        if race == "delete" and i:
+            return client.delete(path, headers=h).status_code
+        return client.put(path, headers=h, json=dict(name="New", phone=str(i))).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(submit, [0, 1]))
+    winner = results.index(200)
+    deleted = race == "delete" and winner
+    assert results[1-winner] == (400 if race in ("create", "rename") else 404 if deleted else 409)
+    current = [r for r in client.get(WH_PATH).json() if r["name"] == "New"]
+    assert len(current) == (0 if deleted else 1)
+    if current and race != "create":
+        assert current[0]["phone"] == str(winner)
 
 
 def _product_list(client, headers=None):

@@ -232,6 +232,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--warehouse-review')) {
+      await warehouseReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--product-opening')) {
       await productOpening();
       assert.deepEqual(errors,[]);
@@ -596,6 +601,93 @@ async function main() {
         assert.deepEqual(await read(),{...before,name:'旧版套管'});
         assert.deepEqual(await api('products?for_bill=1&kw='+code),[]);
         console.log('Verified both product editors preserve hidden prices, stock limits and stopped status');
+      } finally { await page.close(); }
+    }
+    async function warehouseReview() {
+      const page=await login('maker'), f=frame(page,'warehouses');
+      const warehouses=()=>api('warehouses');
+      const original=(await warehouses()).find(w=>w.code==='ZZ');
+      const path='warehouses/'+original.id, target=url+'/api/'+path;
+      const read=async()=>(await warehouses()).find(w=>w.id===original.id);
+      const current=f.locator('.vw-table tr').filter({hasText:'ZZ'});
+      const dialog=f.getByRole('dialog');
+      const field=label=>dialog.locator('.el-form-item').filter({hasText:label}).locator('input');
+      const save=dialog.getByRole('button',{name:'保存',exact:true});
+      const writes=[];
+      page.on('request',r=>{
+        if (r.url()===target) writes.push({method:r.method(),expected:r.headers()['x-jxc-expected']});
+      });
+      const close=async()=>{
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+        await dialog.waitFor({state:'hidden'});
+        await f.locator('.vw-table .el-loading-mask').waitFor({state:'hidden'});
+      };
+      const remove=async(before,status)=>{
+        await current.getByRole('button',{name:'删除'}).click();
+        const box=f.locator('.el-message-box');
+        await box.waitFor();
+        if (before) await before();
+        const [response]=await Promise.all([page.waitForResponse(target),box.locator('.el-button--primary').click()]);
+        assert.equal(response.status(),status);
+      };
+      try {
+        await page.evaluate(()=>nav('warehouses'));
+        await current.getByRole('button',{name:'修改'}).click();
+        await field('仓库名称').fill('旧窗口改名');
+        await api(path,{name:'停用仓库',stop:1,person:'管理员',phone:'0012'},'PUT');
+        const stopped=await read();
+        await save.click();
+        await dialog.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+path+' 409');
+        assert.ok(await save.isDisabled());
+        assert.equal(await field('仓库名称').inputValue(),'旧窗口改名');
+        assert.deepEqual(await read(),stopped);
+        await shot(page,'warehouse-edit-conflict');
+        await close();
+        await current.filter({hasText:'停用仓库'}).waitFor();
+        await remove(()=>api(path,{name:'仓库最新名称'},'PUT'),409);
+        assert.equal(errors.pop(),'/api/'+path+' 409');
+        await current.filter({hasText:'仓库最新名称'}).waitFor();
+        assert.deepEqual(await read(),{...stopped,name:'仓库最新名称'});
+        await current.getByRole('button',{name:'修改'}).click();
+        await field('地址').fill('西楼');
+        await save.click();
+        await dialog.waitFor({state:'hidden'});
+        await current.filter({hasText:'西楼'}).waitFor();
+        assert.deepEqual(await read(),{...stopped,name:'仓库最新名称',address:'西楼'});
+        await remove(null,200);
+        await current.waitFor({state:'detached'});
+        assert.equal(await read(),undefined);
+        assert.deepEqual(writes.map(r=>r.method),['PUT','DELETE','PUT','DELETE']);
+        for (const r of writes) assert.match(r.expected,/^[0-9a-f]{64}$/);
+
+        await f.getByRole('button',{name:'新增仓库'}).click();
+        await field('仓库名称').fill('新分仓');
+        let posts=0;
+        await page.route(url+'/api/warehouses',async route=>{
+          if (route.request().method()!=='POST') return route.continue();
+          posts++;
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        });
+        await save.click();
+        await dialog.locator('.el-alert').filter({hasText:'结果未确认'}).waitFor();
+        assert.ok(await save.isDisabled());
+        await save.evaluate(b=>b.click());
+        assert.equal(posts,1);
+        const added=(await warehouses()).filter(w=>w.name==='新分仓');
+        assert.equal(added.length,1);
+        await shot(page,'warehouse-create-lost-reply');
+        await close();
+        await f.locator('body').evaluate(()=>whPage($('bar'),$('grid')));
+        await f.locator(`[data-wedit="${added[0].id}"]`).click();
+        await f.locator('#we_phone').fill('0034');
+        const [legacy]=await Promise.all([page.waitForResponse(url+'/api/warehouses/'+added[0].id),
+          f.locator('#we_save').click()]);
+        assert.equal(legacy.status(),200);
+        assert.match(legacy.request().headers()['x-jxc-expected'],/^[0-9a-f]{64}$/);
+        assert.equal((await warehouses()).find(w=>w.id===added[0].id).phone,'0034');
+        console.log('Verified warehouse conflict drafts, reviewed delete, lost creation reply and classic edit');
       } finally { await page.close(); }
     }
     async function productReview() {

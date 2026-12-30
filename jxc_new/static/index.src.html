@@ -70,11 +70,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2948">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2948">
-<link rel="stylesheet" href="/static/forms.css?v=2948">
-<link rel="stylesheet" href="/static/workspace.css?v=2948">
-<link rel="stylesheet" href="/static/desktop280.css?v=2948">
+<link rel="stylesheet" href="/static/theme.css?v=2949">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2949">
+<link rel="stylesheet" href="/static/forms.css?v=2949">
+<link rel="stylesheet" href="/static/workspace.css?v=2949">
+<link rel="stylesheet" href="/static/desktop280.css?v=2949">
 </head>
 <body>
 
@@ -417,30 +417,30 @@ tr:hover td { background: #eef4fb; }
 
 <div id="dlg_bg"><div id="dlg"></div></div>
 
-<script src="/static/designer.js?v=2948"></script>
-<script src="/static/newpages.js?v=2948"></script>
-<script src="/static/newpages2.js?v=2948"></script>
-<script src="/static/newpages3.js?v=2948"></script>
-<script src="/static/newpages4.js?v=2948"></script>
-<script src="/static/newpages5.js?v=2948"></script>
-<script src="/static/newpages6.js?v=2948"></script>
-<script src="/static/newpages7.js?v=2948"></script>
-<script src="/static/newpages8.js?v=2948"></script>
-<script src="/static/newpages9.js?v=2948"></script>
-<script src="/static/newpages10.js?v=2948"></script>
-<script src="/static/newpages11.js?v=2948"></script>
-<script src="/static/newpages12.js?v=2948"></script>
-<script src="/static/newpages15.js?v=2948"></script>
-<script src="/static/newpages14.js?v=2948"></script>
-<script src="/static/newpages16.js?v=2948"></script>
-<script src="/static/newpages17.js?v=2948"></script>
-<script src="/static/newpages18.js?v=2948"></script>
-<script src="/static/newpages19.js?v=2948"></script>
-<script src="/static/newpages20.js?v=2948"></script>
-<script src="/static/newpages21.js?v=2948"></script>
-<script src="/static/newpages22.js?v=2948"></script>
-<script src="/static/newpages23.js?v=2948"></script>
-<script src="/static/newpages13.js?v=2948"></script>
+<script src="/static/designer.js?v=2949"></script>
+<script src="/static/newpages.js?v=2949"></script>
+<script src="/static/newpages2.js?v=2949"></script>
+<script src="/static/newpages3.js?v=2949"></script>
+<script src="/static/newpages4.js?v=2949"></script>
+<script src="/static/newpages5.js?v=2949"></script>
+<script src="/static/newpages6.js?v=2949"></script>
+<script src="/static/newpages7.js?v=2949"></script>
+<script src="/static/newpages8.js?v=2949"></script>
+<script src="/static/newpages9.js?v=2949"></script>
+<script src="/static/newpages10.js?v=2949"></script>
+<script src="/static/newpages11.js?v=2949"></script>
+<script src="/static/newpages12.js?v=2949"></script>
+<script src="/static/newpages15.js?v=2949"></script>
+<script src="/static/newpages14.js?v=2949"></script>
+<script src="/static/newpages16.js?v=2949"></script>
+<script src="/static/newpages17.js?v=2949"></script>
+<script src="/static/newpages18.js?v=2949"></script>
+<script src="/static/newpages19.js?v=2949"></script>
+<script src="/static/newpages20.js?v=2949"></script>
+<script src="/static/newpages21.js?v=2949"></script>
+<script src="/static/newpages22.js?v=2949"></script>
+<script src="/static/newpages23.js?v=2949"></script>
+<script src="/static/newpages13.js?v=2949"></script>
 <script>
 /* ================= 工具 ================= */
 var TOKEN = localStorage.getItem('jxc_token') || '';
@@ -456,16 +456,19 @@ function api(path, method, body, expected) {
   method = method || 'GET';
   const account = (method === 'PUT' || method === 'DELETE') && path.startsWith('/api/users/');
   if (account && !expected) return Promise.reject(Object.assign(new Error('操作员版本缺失，请刷新页面后重新核对'), { stale:true }));
+  const warehouse = method!=='GET' && (path==='/api/warehouses' || path.startsWith('/api/warehouses/'));
+  if (warehouse && method!=='POST' && !expected) return Promise.reject(Object.assign(new Error('仓库版本缺失，请刷新后核对'), {stale:true}));
   const opt = { method: method, headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN, 'X-JXC-Client':'desktop-web' } };
   if (expected) opt.headers['X-JXC-Expected'] = expected;
   if (body) opt.body = JSON.stringify(body);
-  const posting = (method === 'POST' || method === 'PUT') && /^\/api\/(sale|purchase)(?:\/[^/?]+)?$/.test(path) ||
+  const posting = warehouse || (method === 'POST' || method === 'PUT') && /^\/api\/(sale|purchase)(?:\/[^/?]+)?$/.test(path) ||
     method === 'POST' && ['/api/bank/bill','/api/fundbill','/api/income_expense','/api/invoices','/api/purchase_return','/api/sale_return',
       '/api/porder/sale/tobill','/api/porder/purchase/tobill','/api/quote/tosale','/api/production/in_batch',
       '/api/misc/misc_in','/api/misc/misc_out','/api/matplan','/api/check','/api/products/swap'].includes(path);
   function unknown(error) {
     if (!posting && !expected) throw error;
     const problem = new Error(account?'操作结果未确认，请刷新并核对操作员资料和权限。':
+      warehouse?'仓库操作结果未确认，请刷新并核对仓库资料。':
       method==='DELETE'?'删除结果未确认，请重新查单。':
       path.endsWith('/audit')?'审核状态未确认，请先查询原单和库存流水。':'未确认保存结果，请先查原单，避免重复入账。');
     problem.uncertain = true;
@@ -477,12 +480,13 @@ function api(path, method, body, expected) {
     if (!r.ok) {
       return r.json().catch(function() { return {}; }).then(function(d) {
         const error = new Error(d.detail || ('请求失败 ' + r.status));
-        if (expected) error.stale = [403,404].includes(r.status) || ((account || path.startsWith('/api/products/')) && r.status===409) ||
+        if (expected || warehouse) error.stale = [403,404].includes(r.status) || ((account || warehouse || path.startsWith('/api/products/')) && r.status===409) ||
           ['bill-version','production-version','misc-version','stock-version'].includes(r.headers.get('X-JXC-Conflict'));
         if (r.status === 409) error.duplicate = r.headers.get('X-JXC-Duplicate');
         throw error;
       });
     }
+    if (warehouse) return r.json().catch(unknown).then(result=>result?.ok===1 ? result : unknown());
     return r.json().catch(unknown);
   });
 }
@@ -807,14 +811,20 @@ $('dlg').addEventListener('click', function(e) {
 async function whPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">仓库设置</b> <input id="whcode" placeholder="仓库编号" style="width:80px"><input id="whname" placeholder="仓库名称"><input id="whaddr" placeholder="地址"><input id="whphone" placeholder="电话" style="width:100px"><input id="whperson" placeholder="联系人" style="width:90px">' +
     ' <button class="btn green" id="wh_add">新增仓库</button>';
-  // 修改/删除事件在渲染后绑定(whRenderRows 内) */
-  window._whBind = function() {
-    document.querySelectorAll('button[data-wedit]').forEach(function(b) {
+  const add = $('wh_add');
+  let rows;
+  try { rows = await apiGet('/api/warehouses?review=1'); }
+  catch (e) {
+    if (add.isConnected) { add.disabled = true; grid.textContent = '加载仓库失败：'+e.message; }
+    return;
+  }
+  if (!add.isConnected) return;
+  function bindRows() {
+    grid.querySelectorAll('button[data-wedit]').forEach(function(b) {
       b.onclick = function() {
-        const id = parseInt(b.dataset.wedit);
-        apiGet('/api/warehouses').then(function(rows2) {
-          const r = rows2.find(function(x){ return x.id === id; });
-          if (!r) return;
+        const id = Number(b.dataset.wedit);
+        const r = rows.find(x=>x.id===id);
+        if (r) {
           dlgOpen('<h3>修改仓库</h3><div class="frm">' +
             '<label>仓库编号</label><input id="we_code" value="' + esc(r.code || '') + '">' +
             '<label>仓库名称</label><input id="we_name" value="' + esc(r.name) + '">' +
@@ -825,34 +835,40 @@ async function whPage(bar, grid) {
             '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button>' +
             '<button class="btn green" id="we_save">保存</button></div>');
           $('we_save').onclick = function() {
+            const save = this;
+            save.disabled = true;
             api('/api/warehouses/' + id, 'PUT', { name: $('we_name').value.trim(), address: $('we_addr').value,
-              code: $('we_code').value, phone: $('we_phone').value, person: $('we_person').value, stop: parseInt($('we_stop').value) })
-            .then(function() { dlgClose(); nav('warehouses'); }).catch(function(e) { alert(e.message); });
+              code: $('we_code').value, phone: $('we_phone').value, person: $('we_person').value, stop: parseInt($('we_stop').value) }, r.expected)
+            .then(function() { if (save.isConnected) { dlgClose(); nav('warehouses'); } })
+            .catch(function(e) { save.disabled = !!(e.stale || e.uncertain); alert(e.message); });
           };
-        });
+        }
       };
     });
-    document.querySelectorAll('button[data-wdel]').forEach(function(b) {
+    grid.querySelectorAll('button[data-wdel]').forEach(function(b) {
       b.onclick = function() {
-        if (!confirm('确定删除该仓库? (有库存的仓库会被拒绝)')) return;
-        api('/api/warehouses/' + b.dataset.wdel, 'DELETE').then(function() { nav('warehouses'); }).catch(function(e) { alert(e.message); });
+        const row = rows.find(r=>r.id===Number(b.dataset.wdel));
+        if (!row || !confirm('确定删除仓库「'+row.name+'」？')) return;
+        b.disabled = true;
+        api('/api/warehouses/' + row.id, 'DELETE', null, row.expected).then(()=>nav('warehouses'))
+          .catch(e=>{ b.disabled=!!(e.stale || e.uncertain); alert(e.message); });
       };
     });
-  };
-  $('wh_add').onclick = function() {
+  }
+  add.onclick = function() {
     if (!$('whname').value.trim()) { alert('请输入仓库名称'); return; }
+    this.disabled = true;
     api('/api/warehouses', 'POST', { name: $('whname').value.trim(), address: $('whaddr').value.trim(),
       code: $('whcode').value.trim(), phone: $('whphone').value, person: $('whperson').value })
-      .then(function(){ nav('warehouses'); }).catch(function(e){ alert(e.message); });
+      .then(()=>nav('warehouses')).catch(e=>{ this.disabled=!!(e.stale || e.uncertain); alert(e.message); });
   };
-  const rows = await apiGet('/api/warehouses');
   let h = '<table><tr><th>仓库编号</th><th>仓库名称</th><th>地址</th><th>电话</th><th>联系人</th><th>状态</th><th>操作</th></tr>';
   rows.forEach(function(r){ h += '<tr><td>' + esc(r.code || '') + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.address || '') + '</td><td>' + esc(r.phone || '') + '</td><td>' + esc(r.person || '') + '</td><td>' + (r.stop ? '停用' : '正常') + '</td>' +
     '<td><button class="btn" style="padding:2px 8px;font-size:12px" data-wedit="' + r.id + '">修改</button> ' +
     '<button class="btn red" style="padding:2px 8px;font-size:12px" data-wdel="' + r.id + '">删除</button></td></tr>'; });
   grid.innerHTML = h + '</table>';
   status('共 ' + rows.length + ' 个仓库');
-  _whBind();
+  bindRows();
 }
 
 /* ================= 分类 ================= */
@@ -1530,29 +1546,29 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=2948"></script>
-<script src="/static/vendor/vue.global.prod.js?v=2948"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=2948"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=2948"></script>
-<script src="/static/printx.js?v=2948"></script>
-<script src="/static/reporttpl.js?v=2948"></script>
-<script src="/static/forms.js?v=2948"></script>
-<script src="/static/vue_prod.js?v=2948"></script>
-<script src="/static/vue_bill.js?v=2948"></script>
-<script src="/static/vue_stock.js?v=2948"></script>
-<script src="/static/vue_report.js?v=2948"></script>
-<script src="/static/vue_query.js?v=2948"></script>
-<script src="/static/vue_biz.js?v=2948"></script>
-<script src="/static/vue_menu.js?v=2948"></script>
-<script src="/static/vue_warehouse.js?v=2948"></script>
-<script src="/static/vue_crud.js?v=2948"></script>
-<script src="/static/vue_bom_pages.js?v=2948"></script>
-<script src="/static/vue_settings.js?v=2948"></script>
-<script src="/static/vue_users.js?v=2948"></script>
-<script src="/static/vue_invoice.js?v=2948"></script>
-<script src="/static/vue_page_shell.js?v=2948"></script>
-<script src="/static/workspace.js?v=2948"></script>
-<script src="/static/desktop280.js?v=2948"></script>
+<script src="/static/amounts.js?v=2949"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2949"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2949"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2949"></script>
+<script src="/static/printx.js?v=2949"></script>
+<script src="/static/reporttpl.js?v=2949"></script>
+<script src="/static/forms.js?v=2949"></script>
+<script src="/static/vue_prod.js?v=2949"></script>
+<script src="/static/vue_bill.js?v=2949"></script>
+<script src="/static/vue_stock.js?v=2949"></script>
+<script src="/static/vue_report.js?v=2949"></script>
+<script src="/static/vue_query.js?v=2949"></script>
+<script src="/static/vue_biz.js?v=2949"></script>
+<script src="/static/vue_menu.js?v=2949"></script>
+<script src="/static/vue_warehouse.js?v=2949"></script>
+<script src="/static/vue_crud.js?v=2949"></script>
+<script src="/static/vue_bom_pages.js?v=2949"></script>
+<script src="/static/vue_settings.js?v=2949"></script>
+<script src="/static/vue_users.js?v=2949"></script>
+<script src="/static/vue_invoice.js?v=2949"></script>
+<script src="/static/vue_page_shell.js?v=2949"></script>
+<script src="/static/workspace.js?v=2949"></script>
+<script src="/static/desktop280.js?v=2949"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {
