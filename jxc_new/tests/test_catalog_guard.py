@@ -147,6 +147,101 @@ def test_product_import_count_tracks_committed_rows(app):
     assert client.get("/api/products?kw=ROLLBACK").json() == []
 
 
+def test_csv_import_preserves_ordered_fields_quotes_and_export_format(app):
+    client, _ = app
+    path = "/api/import/csv"
+    for text in [
+        '\ufeff名称,编码,进价,售价\r\n螺钉,CSV-A,6.25,9.8',
+        '编码,名称,规格,进价,售价\nCSV-B,"线夹,大号",12,6.25,9.8',
+        'name,code,spec,price_sale,price_in\n"螺""母",CSV-C,"M4\n12",9.8,6.25',
+        '产品编号,产品名称,拼音码,条形码,单位,规格,颜色,品牌,类别,默认供应商,库存下限,库存上限,预设进价,最高进价,'
+        '最低售价,预设售价1,预设售价2,预设售价3,预设售价4,备注1\r\n'
+        'CSV-D,护套,HT,00007,个,12,蓝,X,Y,Z,3,23,6.25,8,7,9.8,10,11,12,"a,b"',
+    ]:
+        data = dict(kind="products", text=text)
+        assert client.post(path, json=data).json() == {"added": 1, "skipped": 0}
+        assert client.post(path, json=data).json() == {"added": 0, "skipped": 1}
+    rows = client.get("/api/products?kw=CSV-&order_by=code").json()
+    assert [(r["code"], r["name"], r["spec"]) for r in rows] == [
+        ("CSV-A", "螺钉", ""), ("CSV-B", "线夹,大号", "12"), ("CSV-C", '螺"母', "M4\n12"), ("CSV-D", "护套", "12")]
+    assert all((r["price_in"], r["price_sale"]) == (6.25, 9.8) for r in rows)
+
+
+def test_csv_import_invalid_file_never_posts_first_row(app):
+    client, _ = app
+    head = "编码,名称,进价\nCSV-A,套管,6.25\n"
+    for text in ["", "编码,名称\n", "名称,进价\n产品,1", "编码,名称,code\nC,M,D", "编码,名称,进介\nC,M,1",
+                 "客户名称,联系人\nC,D", head + 'CSV-B,"断行,1', head + "CSV-B,多,一列,1", head + "CSV-B,少",
+                 head + "CSV-B,无效\x00,1", head + "CSV-B,破损\ufffd,1"]:
+        r = client.post("/api/import/csv", json=dict(kind="products", text=text))
+        assert r.status_code == 400, text
+    for price in ("1.00000000001", "NaN", "true", "1e900"):
+        r = client.post("/api/import/csv", json=dict(kind="products", text=head + "CSV-B,精度," + price))
+        assert r.status_code == 422 and "第 3 行进价" in r.json()["detail"]
+    assert client.get("/api/products?kw=CSV-").json() == []
+    for data in (dict(kind="staff", text=head), dict(kind="products", text=head, rows=[])):
+        assert client.post("/api/import/csv", json=data).status_code == 422
+
+
+@pytest.mark.parametrize("kind", ["customers", "suppliers"])
+def test_csv_import_partner_preserves_contact_and_rejects_wrong_catalog(app, kind):
+    client, _ = app
+    path = "/api/import/csv"
+    label = "客户名称" if kind == "customers" else "供应商名称"
+    other = "suppliers" if kind == "customers" else "customers"
+    text = label + ',联系人,电话,地址\r\n"CSV,客户","A""B",00123,"广东\n深圳"'
+    assert client.post(path, json=dict(kind=other, text=text)).status_code == 400
+    assert client.post(path, json=dict(kind=kind, text="名称,编码\nCSV,1")).status_code == 400
+    assert client.post(path, json=dict(kind=kind, text=text)).json() == {"added": 1, "skipped": 0}
+    row, = [r for r in client.get("/api/" + kind).json() if r["name"] == "CSV,客户"]
+    assert (row["person"], row["phone"], row["address"], row["money"]) == ('A"B', "00123", "广东\n深圳", 0)
+
+
+@pytest.mark.parametrize("kind", ["customers", "suppliers", "products"])
+def test_csv_import_uses_login_and_menu_checks(app, kind):
+    client, server = app
+    body = dict(kind=kind, text="编码,名称\nX,CSV" if kind == "products" else "名称\nCSV")
+    for i, perm in enumerate([kind, "menu:" + kind, "menu:dataimport"]):
+        _, web, _ = account(client, server, "deny" + str(i), {perm: False})
+        assert client.post("/api/import/csv", json=body, headers=web).status_code == 403
+    _, _, mobile = account(client, server, "phone")
+    assert client.post("/api/import/csv", json=body, headers=mobile).status_code == 403
+    assert not any(r["name"] == "CSV" for r in client.get("/api/" + kind).json())
+
+
+@pytest.mark.parametrize("kind", ["customers", "suppliers"])
+@pytest.mark.parametrize("change,expected", [("logout", 401), ("restore", 409), ("menu", 403), ("import", 403)])
+@pytest.mark.parametrize("csv", [False, True])
+def test_partner_import_rechecks_account(app, monkeypatch, kind, change, expected, csv):
+    client, server = app
+    uid, web, _ = account(client, server, "clerk")
+
+    def invalidate(c):
+        if change == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE username='clerk'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            key = "menu:dataimport" if change == "import" else "menu:" + kind
+            c.execute("UPDATE users SET perms=? WHERE id=?", ('{"' + key + '":false}', uid))
+
+    _before_write(server, monkeypatch, invalidate)
+    body = dict(kind=kind, text="名称\nWrong") if csv else dict(kind=kind, rows=[dict(name="Wrong")])
+    result = client.post("/api/import/csv" if csv else "/api/import", json=body, headers=web)
+    assert result.status_code == expected
+    assert not any(r["name"] == "Wrong" for r in client.get("/api/" + kind).json())
+
+
+def test_csv_import_rechecks_customer_scope_before_writing(app, monkeypatch):
+    client, server = app
+    _, web, _ = account(client, server, "clerk")
+    _before_write(server, monkeypatch, lambda c: c.execute(
+        "INSERT INTO customer_auth(username,customer) VALUES ('clerk','C')"))
+    body = dict(kind="customers", text="名称\nWrong")
+    assert client.post("/api/import/csv", headers=web, json=body).status_code == 403
+    assert not any(r["name"] == "Wrong" for r in client.get("/api/customers").json())
+
+
 @pytest.mark.parametrize("path", ["bom", "bom_item"])
 def test_bom_validates_both_products_and_quantities(app, path):
     client, server = app

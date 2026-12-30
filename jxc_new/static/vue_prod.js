@@ -11,7 +11,7 @@ const __VUE_PROD_TPL = `
     <el-button type="primary" :icon="icons.Plus" @click="openEdit()">新增</el-button>
     <el-button :disabled="!current" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
     <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
-    <el-button v-if="canImport" :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
+    <el-button v-if="canImport" :icon="icons.Upload" :disabled="importing" @click="$refs.file.click()">导入</el-button>
     <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
     <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
@@ -113,43 +113,6 @@ const __VUE_PROD_TPL = `
   </el-dialog>
 </div>`;
 
-// Accept both the eight-column import template and the full product export.
-// Quoted names and notes may contain commas, quotes and line breaks.
-function productCsvRows(text) {
-  const rows = [];
-  let header, indexes, row = [], cell = '', quoted = false;
-  const fields = ['code','name','pym','sort','spec','unit','price_in','price_sale'];
-  for (let i = 0; i <= text.length; i++) {
-    const ch = i === text.length ? '\n' : text[i];
-    if (ch === '"') {
-      if (quoted && text[i+1] === '"') { cell += '"'; i++; }
-      else quoted = !quoted;
-    } else if (!quoted && (ch === ',' || ch === '\r' || ch === '\n')) {
-      row.push(cell);
-      cell = '';
-      if (ch === ',') continue;
-      if (row.some(value => value.trim())) {
-        if (!header) {
-          header = row.map(label => label.trim());
-          const labels = ['产品编号','产品名称','拼音码','类别','规格','单位','预设进价','预设售价1'];
-          indexes = labels.map(label => header.indexOf(label));
-          if (indexes.includes(-1)) indexes = fields.map((_,k) => k);
-        } else {
-          const product = {};
-          fields.forEach((key,k) => {
-            const value = row[indexes[k]] ?? '';
-            product[key] = key.startsWith('price_') ? jxcAmount.check(value) : value;
-          });
-          rows.push(product);
-        }
-      }
-      row = [];
-    } else cell += ch;
-  }
-  if (quoted) throw new Error('CSV 引号未闭合');
-  return rows;
-}
-
 function mountProductsVue(bar, grid) {
   let request = 0, editorData = null;
   bar.innerHTML = '';
@@ -160,7 +123,7 @@ function mountProductsVue(bar, grid) {
     data() {
       return {
         icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true), canExport:navGuard('export_all',true),
-        canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false,
+        canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false, importing:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
@@ -286,14 +249,14 @@ function mountProductsVue(bar, grid) {
         jxcListCsv('产品资料', head, all, cols);
       },
       async doImport(ev) {
-        const f = ev.target.files[0]; if (!f) return;
+        const f = ev.target.files[0]; if (!f || this.importing) return;
+        this.importing = true;
         try {
-          const rows = productCsvRows(await f.text());
-          const r = await api('/api/import', 'POST', { kind: 'products', rows: rows });
+          const r = await importCatalogFile('products', f, ev.target);
           ElementPlus.ElMessage.success('导入完成: 新增 ' + (r.added||0) + ' 跳过 ' + (r.skipped||0));
-          this.load();
+          await this.load();
         } catch (e) { ElementPlus.ElMessage.error('导入失败: ' + e.message); }
-        ev.target.value = '';
+        finally { ev.target.value = ''; this.importing = false; }
       },
       printBarcode() {
         if (!this.current) { ElementPlus.ElMessage.warning('请先选择一行产品'); return; }

@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--catalog-csv')) {
+      await catalogCsv();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--product-opening')) {
       await productOpening();
       assert.deepEqual(errors,[]);
@@ -497,6 +502,53 @@ async function main() {
       } finally { await phone.close(); }
       console.log('Verified stale desktop and phone counts, original inputs, refreshed quantities and lost save reply');
     }
+    async function catalogCsv() {
+      const csv=text=>({name:'data.csv',mimeType:'text/csv',buffer:Buffer.from(text)});
+      const products=frame(pc,'products'), route='**/api/import/csv';
+      const input=products.locator('input[type=file]');
+      const [submitted]=await Promise.all([pc.waitForResponse(route),
+        input.setInputFiles(csv('\ufeff名称,编码,进价,售价\r\n螺钉,CSV-A,6.25,9.8'))]);
+      assert.equal(submitted.status(),200);
+      await products.locator('.vp-row').filter({hasText:'CSV-A'}).first().waitFor();
+      const [a]=await api('products?kw=CSV-A');
+      assert.deepEqual([a.code,a.name,a.price_in,a.price_sale],['CSV-A','螺钉',6.25,9.8]);
+      const [download]=await Promise.all([pc.waitForEvent('download'),products.getByRole('button',{name:'导出',exact:true}).click()]);
+      const exported=fs.readFileSync(await download.path(),'utf8');
+      assert.ok(exported.includes('CSV-A'));
+      await pc.evaluate(()=>nav('dataimport'));
+      const imports=frame(pc,'dataimport'), result=imports.locator('#im_result');
+      const file=imports.locator('#im_file'), go=imports.locator('#im_go');
+      async function send(text,status=200) {
+        await file.setInputFiles(csv(text));
+        const [response]=await Promise.all([pc.waitForResponse(route),go.click()]);
+        assert.equal(response.status(),status);
+        await imports.locator('#im_go:enabled').waitFor();
+        if (status!==200) assert.equal(errors.pop(),'/api/import/csv '+status);
+        return response.json();
+      }
+      assert.deepEqual(await send(exported),{added:0,skipped:2});
+      const head='编码,名称,规格,进价,售价\n';
+      const row='CSV-B,"线夹,大号",12,6.25,9.8';
+      await send(head+row+'\nCSV-C,漏列,10,1',400);
+      await result.filter({hasText:'第 3 行列数'}).waitFor();
+      const rejectedColor=await result.evaluate(el=>getComputedStyle(el).color);
+      assert.deepEqual(await api('products?kw=CSV-B'),[]);
+      await shot(pc,'catalog-csv-rejected');
+      await file.setInputFiles(csv([0xff,0xfe,0x00]));
+      assert.equal(await result.textContent(),'');
+      await go.click();
+      await result.filter({hasText:'UTF-8'}).waitFor();
+      assert.deepEqual(await send(head+row),{added:1,skipped:0});
+      const [b]=await api('products?kw=CSV-B');
+      assert.deepEqual([b.name,b.spec,b.price_in,b.price_sale],['线夹,大号','12',6.25,9.8]);
+      await imports.locator('#im_kind').selectOption('customers');
+      await send('客户名称,地址,电话\n"新,客户","一层\n二层",00123');
+      const party=(await api('customers')).find(c=>c.name==='新,客户');
+      assert.deepEqual([party.address,party.phone],['一层\n二层','00123']);
+      assert.notEqual(await result.evaluate(el=>getComputedStyle(el).color),rejectedColor);
+      await shot(pc,'catalog-csv-accepted');
+      console.log('Verified exported CSV, reordered fields, quoted products, atomic rejection, UTF-8 and multiline customer');
+    }
     async function productOpening() {
       await api('users',{username:'catalog',password,realname:'档案员'});
       const clerk=(await api('users')).find(r=>r.username==='catalog');
@@ -569,9 +621,9 @@ async function main() {
       await file.setInputFiles(csv);
       let resume;
       const pause=new Promise(resolve=>{resume=resolve;});
-      await pc.route('**/api/import',async r=>{await pause; await r.continue();},{times:1});
+      await pc.route('**/api/import/csv',async r=>{await pause; await r.continue();},{times:1});
       try {
-        const [req]=await Promise.all([pc.waitForRequest('**/api/import'),go.click()]);
+        const [req]=await Promise.all([pc.waitForRequest('**/api/import/csv'),go.click()]);
         assert.equal(req.postDataJSON().kind,'products');
         assert.ok(await go.isDisabled() && await kind.isDisabled() && await file.isDisabled());
       } finally { resume(); }

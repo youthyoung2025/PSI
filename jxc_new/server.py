@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from asset_cache import AssetCacheMiddleware
 from pydantic import AfterValidator, BaseModel, Field
 import dbcompat
+import catalog_csv
 import catalog_guard as catalog
 import partner_guard as partners
 import reset_guard
@@ -4218,6 +4219,27 @@ class ImportReq(BaseModel):
     kind: str; rows: list[dict]
 
 
+class CsvImportReq(BaseModel, extra='forbid'):
+    kind: Literal['products', 'customers', 'suppliers']
+    text: str
+
+
+def _require_data_import(user, kind):
+    if not user['is_admin'] and user['perms'].get('menu:dataimport') is False:
+        raise HTTPException(403, '没有数据导入权限')
+    if kind in ('customers', 'suppliers'):
+        partners.check_menu(user, kind)
+    elif kind == 'products':
+        _require_product_write(user)
+
+
+@app.post('/api/import/csv')
+def import_csv(req: CsvImportReq, token: str = ''):
+    _require_data_import(auth(token), req.kind)
+    rows = catalog_csv.read_rows(req.kind, req.text, IMPORT_FIELDS[req.kind])
+    return import_data(ImportReq(kind=req.kind, rows=rows), token)
+
+
 def _import_bom(user, rows):
     _require_bom(user, importing=True)
     added = 0
@@ -4251,7 +4273,6 @@ def _import_bom(user, rows):
 
 
 def _import_products(user, rows):
-    _require_product_write(user, importing=True)
     added = 0
     with DB_LOCK, closing(db()) as c:
         user = _product_writer(c, user, importing=True)
@@ -4277,16 +4298,16 @@ def _import_products(user, rows):
 def import_data(req: ImportReq, token: str = ''):
     user = auth(token)
     if req.kind not in IMPORT_FIELDS: raise HTTPException(400, '未知导入类型')
-    if not user['is_admin'] and user['perms'].get('menu:dataimport') is False:
-        raise HTTPException(403, '没有数据导入权限')
+    _require_data_import(user, req.kind)
     fields = IMPORT_FIELDS[req.kind]
     if req.kind == 'bom':
         return _import_bom(user, req.rows)
     if req.kind == 'products':
         return _import_products(user, req.rows)
     if req.kind in ('customers', 'suppliers'):
-        partners.check_menu(user, req.kind)
         with DB_LOCK, closing(db()) as c:
+            user = _inventory_actor(c, user)
+            _require_data_import(user, req.kind)
             if req.kind == 'customers' and partners.restricted(c, user):
                 raise HTTPException(403, '已限定可接洽客户，不能批量新增客户')
             values = [tuple(str(row.get(key) or '') for key in fields) + (0,) for row in req.rows

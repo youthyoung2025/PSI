@@ -1738,6 +1738,15 @@ async function initPage(bar, grid) {
 }
 
 /* ---- 数据导入(CSV) ---- */
+async function importCatalogFile(kind, file, owner) {
+  const bytes = await file.arrayBuffer();
+  if (!owner.isConnected) throw new Error('页面已关闭，未导入');
+  let text;
+  try { text = new TextDecoder('utf-8',{fatal:true}).decode(bytes); }
+  catch { throw new Error('文件编码有误，请选择 UTF-8 格式的 CSV 文件'); }
+  return api('/api/import/csv', 'POST', {kind,text});
+}
+
 async function importPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">数据导入</b> <span style="font-size:12px;color:#888">支持CSV文件(用Excel另存为CSV即可), 首行为表头, 已存在自动跳过</span>';
   grid.innerHTML = '<div style="padding:16px;max-width:640px">' +
@@ -1750,8 +1759,9 @@ async function importPage(bar, grid) {
     '<div style="margin-top:10px;font-size:13px;color:#2b528c">商品CSV列: 编码,名称,拼音码,分类,规格,单位,进价,售价<br>' +
     '客户/供应商CSV列: 名称,全称,联系人,电话,手机,地址</div>' +
     '<div class="dlgbtns"><button class="btn green" id="im_go">开始导入</button></div>' +
-    '<div id="im_result" style="margin-top:12px;color:#27863f"></div></div>';
+    '<div id="im_result" role="status" style="margin-top:12px"></div></div>';
   const kinds = $('im_kind'), file = $('im_file'), go = $('im_go'), result = $('im_result');
+  file.onchange = () => { result.textContent = ''; };
   kinds.onchange = function() {
     file.value = '';
     result.textContent = '';
@@ -1764,47 +1774,19 @@ async function importPage(bar, grid) {
     const f = file.files[0];
     if (!f) { alert('请选择CSV文件'); return; }
     go.disabled = kinds.disabled = file.disabled = true;
-    result.textContent = '';
+    result.style.color = '';
+    result.textContent = '正在导入…';
     try {
-      const text = await f.text();
-      if (!go.isConnected) return;
-      const lines = text.split(/\r?\n/).filter(function(l){ return l.trim(); });
-      if (lines.length < 2) { alert('文件为空或只有表头'); return; }
-      const header = lines[0].split(',').map(function(s){ return s.trim(); });
-      const FIELD_MAP = {
-        products: ['code', 'name', 'pym', 'sort', 'spec', 'unit', 'price_in', 'price_sale'],
-        customers: ['name', 'allname', 'person', 'phone', 'mobile', 'address'],
-        suppliers: ['name', 'allname', 'person', 'phone', 'mobile', 'address']
-      };
-      const fields = FIELD_MAP[kind];
-      const rows = [];
-      for (let i = 1; i < lines.length; i++) {
-        const cells = lines[i].split(',');
-        const row = {};
-        header.forEach(function(hd, k2) {
-          const f = fields.find(function(x){ return x === hd || FIELD_LABEL[hd] === x; });
-          if (f) row[f] = (cells[k2] || '').trim();
-        });
-        if (kind === 'products') {
-          for (const key of ['price_in','price_sale']) {
-            if (!row[key]) continue;
-            try { row[key] = jxcUI.num(jxcAmount.check(row[key])); }
-            catch (e) {
-              result.textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
-              return;
-            }
-          }
-        }
-        if (Object.keys(row).length) rows.push(row);
-      }
-      if (!rows.length) { alert('没有解析到有效数据(检查表头是否匹配)'); return; }
-      const r = await api('/api/import', 'POST', { kind, rows });
+      const r = await importCatalogFile(kind, f, go);
+      result.style.color = 'var(--c-success,#18713b)';
       result.textContent = '导入完成: 新增 ' + r.added + ' 条, 跳过(重复/无效) ' + r.skipped + ' 条';
-    } catch (e) { result.textContent = '失败: ' + e.message; }
+    } catch (e) {
+      result.style.color = 'var(--c-danger,#b42318)';
+      result.textContent = '失败: ' + e.message;
+    }
     finally { go.disabled = kinds.disabled = file.disabled = false; }
   };
 }
-const FIELD_LABEL = { '编码': 'code', '名称': 'name', '商品名称': 'name', '拼音码': 'pym', '分类': 'sort', '规格': 'spec', '单位': 'unit', '进价': 'price_in', '售价': 'price_sale', '全称': 'allname', '联系人': 'person', '电话': 'phone', '手机': 'mobile', '地址': 'address' };
 
 
 /* ---- 客户类别/供应商类别管理 ---- */
@@ -6105,7 +6087,7 @@ const __VUE_PROD_TPL = `
     <el-button type="primary" :icon="icons.Plus" @click="openEdit()">新增</el-button>
     <el-button :disabled="!current" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
     <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
-    <el-button v-if="canImport" :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
+    <el-button v-if="canImport" :icon="icons.Upload" :disabled="importing" @click="$refs.file.click()">导入</el-button>
     <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
     <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
@@ -6207,43 +6189,6 @@ const __VUE_PROD_TPL = `
   </el-dialog>
 </div>`;
 
-// Accept both the eight-column import template and the full product export.
-// Quoted names and notes may contain commas, quotes and line breaks.
-function productCsvRows(text) {
-  const rows = [];
-  let header, indexes, row = [], cell = '', quoted = false;
-  const fields = ['code','name','pym','sort','spec','unit','price_in','price_sale'];
-  for (let i = 0; i <= text.length; i++) {
-    const ch = i === text.length ? '\n' : text[i];
-    if (ch === '"') {
-      if (quoted && text[i+1] === '"') { cell += '"'; i++; }
-      else quoted = !quoted;
-    } else if (!quoted && (ch === ',' || ch === '\r' || ch === '\n')) {
-      row.push(cell);
-      cell = '';
-      if (ch === ',') continue;
-      if (row.some(value => value.trim())) {
-        if (!header) {
-          header = row.map(label => label.trim());
-          const labels = ['产品编号','产品名称','拼音码','类别','规格','单位','预设进价','预设售价1'];
-          indexes = labels.map(label => header.indexOf(label));
-          if (indexes.includes(-1)) indexes = fields.map((_,k) => k);
-        } else {
-          const product = {};
-          fields.forEach((key,k) => {
-            const value = row[indexes[k]] ?? '';
-            product[key] = key.startsWith('price_') ? jxcAmount.check(value) : value;
-          });
-          rows.push(product);
-        }
-      }
-      row = [];
-    } else cell += ch;
-  }
-  if (quoted) throw new Error('CSV 引号未闭合');
-  return rows;
-}
-
 function mountProductsVue(bar, grid) {
   let request = 0, editorData = null;
   bar.innerHTML = '';
@@ -6254,7 +6199,7 @@ function mountProductsVue(bar, grid) {
     data() {
       return {
         icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true), canExport:navGuard('export_all',true),
-        canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false,
+        canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false, importing:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
@@ -6380,14 +6325,14 @@ function mountProductsVue(bar, grid) {
         jxcListCsv('产品资料', head, all, cols);
       },
       async doImport(ev) {
-        const f = ev.target.files[0]; if (!f) return;
+        const f = ev.target.files[0]; if (!f || this.importing) return;
+        this.importing = true;
         try {
-          const rows = productCsvRows(await f.text());
-          const r = await api('/api/import', 'POST', { kind: 'products', rows: rows });
+          const r = await importCatalogFile('products', f, ev.target);
           ElementPlus.ElMessage.success('导入完成: 新增 ' + (r.added||0) + ' 跳过 ' + (r.skipped||0));
-          this.load();
+          await this.load();
         } catch (e) { ElementPlus.ElMessage.error('导入失败: ' + e.message); }
-        ev.target.value = '';
+        finally { ev.target.value = ''; this.importing = false; }
       },
       printBarcode() {
         if (!this.current) { ElementPlus.ElMessage.warning('请先选择一行产品'); return; }
