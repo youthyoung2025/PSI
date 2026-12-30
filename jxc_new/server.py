@@ -337,7 +337,12 @@ async def _token_mw(request, call_next):
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
         if path.startswith(('/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/')):
             with_epoch = True
-        if request.method in ('POST', 'PUT', 'DELETE') and path.startswith('/api/matplan/'):
+        if request.method in ('POST', 'PUT', 'DELETE') and (
+                path in ('/api/matplan', '/api/check', '/api/transfer',
+                         '/api/stock/adjust', '/api/stock/adjcost', '/api/stock/adjpos') or
+                path.startswith(('/api/matplan/', '/api/misc/', '/api/miscq/',
+                                 '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/',
+                                 '/api/mobile/document/check/', '/api/mobile/document/transfer/'))):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -1408,6 +1413,7 @@ def check_add(req: CheckReq, token: str = ''):
         raise HTTPException(400, '盘点物料不能重复，实盘数量不能为负数')
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, req.mdate)
+        user = _stock_actor(c, user, 'check', 'create')
         num = _reserve_number(c, 'PD')
         book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
         c.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) "
@@ -1445,6 +1451,7 @@ def transfer_add(req: TransferReq, token: str = ''):
     if not req.items: raise HTTPException(400, '明细为空')
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, req.mdate)
+        user = _stock_actor(c, user, 'transfer', 'create')
         num = _reserve_number(c, 'DB')
         transfer_cost.post(c, num, req, cost_method_get(c), user['username'])
         c.commit()
@@ -2419,6 +2426,28 @@ def _require_stored_stock(user, bname, action='read'):
     _require_stock_document(user, _MISC_KEYS.get(bname), action)
 
 
+def _inventory_actor(c, user):
+    # 等待原单或期间锁时，可能已换账套、撤权、重置密码或换成同名账号。
+    current = _load_account(c, user['username'], lock=True)
+    if current['id'] != user['id']:
+        raise HTTPException(403, '操作账号已变更，请重新登录')
+    _check_job_epoch(c, user.get('job_epoch'))
+    current['job_epoch'] = user['job_epoch']
+    token = _ctx_token.get()
+    if token:
+        sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
+        args = (credentials.token_key(token), current['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        if not c.execute(sql + (' FOR SHARE' if c._is_pg else ''), args).fetchone():
+            raise HTTPException(401, '登录已失效，请重新登录')
+    return current
+
+
+def _stock_actor(c, user, key, action):
+    current = _inventory_actor(c, user)
+    _require_stock_document(current, key, action)
+    return current
+
+
 class MiscItem(BaseModel):
     pid: int; qty: Number; price: Number = 0; memo: str = ''
 class MiscReq(BaseModel):
@@ -2543,6 +2572,7 @@ def _save_misc(c, btype, num, req, user, head=None):
         raise HTTPException(400, '已审核单据请先反审后再修改')
     if head:
         _open_periods(c, req.mdate, head['mdate'])
+        user = _stock_actor(c, user, btype, 'change')
     plan = None
     if btype == 'scrt':
         old_plan = (head['plan_num'] or '') if head else ''
@@ -2595,6 +2625,7 @@ def misc_add(btype: str, req: MiscReq, token: str = ''):
     prefixes = {'misc_in': 'QTR', 'misc_out': 'QTC', 'baoyi': 'BY', 'baosun': 'BS', 'scrt': 'TL', **MISC_PREFIX}
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, req.mdate)
+        user = _stock_actor(c, user, btype, 'create')
         return _save_misc(c, btype, _reserve_number(c, prefixes[btype]), req, user)
 
 @app.put('/api/misc/{btype}/{num}')
@@ -2624,9 +2655,11 @@ def _audit_misc(c, head, status, user):
         _assert_clear(c, num)
     else:
         _verify_posted(c, num, kind, head['wid'], items, direction)
+    if old != status:
+        _open_periods(c, head['mdate'])
+    user = _stock_actor(c, user, _MISC_KEYS[kind], 'change')
     if old == status:
         return {'ok': 1}
-    _open_periods(c, head['mdate'])
     if status == '已审核':
         plans.validate(c, None, kind, head['wid'], items)
         _post_document(c, num, kind, head['wid'], head['mdate'], items, direction, user)
@@ -2668,6 +2701,7 @@ def misc_del(btype: str, num: str, token: str = ''):
         if btype in ('misc_in', 'misc_out') and (head['audit'] or '已审核') == '已审核':
             c.close(); raise HTTPException(400, '已审核单据请先反审后再删除')
         _open_periods(c, head['mdate'])
+        _stock_actor(c, user, btype, 'change')
         plan = plans.lock(c, head['plan_num'])
         cur = c.cursor()
         if btype in ('misc_in', 'misc_out'):
@@ -2961,6 +2995,7 @@ def matplan_add(req: MatPlanReq, token: str = ''):
     with DB_LOCK:
         c = db()
         try:
+            user = _stock_actor(c, user, 'matplan', 'create')
             num = _reserve_number(c, 'JH')
             catalog.warehouses(c, req.wid)
             bom = c.execute('SELECT b.mid,b.qty,COALESCE(s.qty,0) AS stock_qty FROM boms b '
@@ -3026,8 +3061,11 @@ def matplan_detail(num: str, token: str = ''):
 
 @app.delete('/api/matplan/{num}')
 def matplan_del(num: str, token: str = ''):
-    _require_stock_document(auth(token), 'matplan', 'change')
+    user = auth(token)
+    _require_stock_document(user, 'matplan', 'change')
     with DB_LOCK, closing(db()) as c:
+        # 与计划转领料、生产退料保持相同锁顺序：账号在计划之前。
+        _stock_actor(c, user, 'matplan', 'change')
         plan = plans.lock(c, num)
         if plan['status'] != '待领料' or plans.linked(c, num):
             raise HTTPException(409, '已有业务单据的计划不能删除')
@@ -3063,7 +3101,7 @@ def link_issue(num: str, req: LinkIssue, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         rows = _locked_production(c, issue)
         _open_periods(c, rows[0]['mdate'])
-        user = _production_actor(c, user)
+        user = _inventory_actor(c, user)
         if not user['is_admin']:
             raise HTTPException(403, '请由管理员核对并关联已有领料单')
         plan = plans.lock(c, num)
@@ -4873,24 +4911,8 @@ class ProdItem(BaseModel):
     pid: int; qty: Number; price: Number = 0; memo: str = ''
 
 
-def _production_actor(c, user):
-    # 等待原单或期间锁时，可能已换账套、撤权、重置密码或换成同名账号。
-    current = _load_account(c, user['username'], lock=True)
-    if current['id'] != user['id']:
-        raise HTTPException(403, '操作账号已变更，请重新登录')
-    _check_job_epoch(c, user.get('job_epoch'))
-    current['job_epoch'] = user['job_epoch']
-    token = _ctx_token.get()
-    if token:
-        sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
-        args = (credentials.token_key(token), current['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-        if not c.execute(sql + (' FOR SHARE' if c._is_pg else ''), args).fetchone():
-            raise HTTPException(401, '登录已失效，请重新登录')
-    return current
-
-
 def _production_maker(c, user, key, dept):
-    current = _production_actor(c, user)
+    current = _inventory_actor(c, user)
     access.require_entry(current, key, dept)
     return current
 
@@ -4902,7 +4924,7 @@ def _production_change(c, user, num, action, mobile_key, new_date=None):
     if new_date:
         dates.append(new_date)
     _open_periods(c, *dates)
-    actor = _production_actor(c, user)
+    actor = _inventory_actor(c, user)
     access.require(actor, rows, action, mobile_key)
     return rows, actor
 
@@ -5359,6 +5381,15 @@ def stock2_list(wid: int = 0, kw: str = '', hide0: int = 0, token: str = ''):
     c.close()
     return rows
 
+def _adjustment_user(token):
+    # 调整属于电脑端的产品库存菜单；手机上的库存查询始终只读。
+    user = auth(token)
+    if _ctx_web_user.get():
+        raise HTTPException(403, '手机端不支持直接调整库存')
+    _require_stock_document(user, 'stock')
+    return user
+
+
 class StockAdjReq(BaseModel):
     wid: int
     pid: int
@@ -5367,7 +5398,7 @@ class StockAdjReq(BaseModel):
 
 @app.post('/api/stock/adjust')
 def stock_adjust(req: StockAdjReq, token: str = ''):
-    user = auth(token)
+    user = _adjustment_user(token)
     if req.mode not in ('add', 'set') or not math.isfinite(req.value):
         raise HTTPException(400, '库存调整方式或数量无效')
     value = bill_amount.check(req.value)
@@ -5375,6 +5406,7 @@ def stock_adjust(req: StockAdjReq, token: str = ''):
         now = datetime.now()
         day = now.date().isoformat()
         _open_periods(c, day)
+        user = _stock_actor(c, user, 'stock', 'read')
         num = 'ADJ' + now.strftime('%Y%m%d%H%M%S%f') + secrets.token_hex(4)
         book = _inventory(c, num, req.wid, day, user, [req.pid])
         old = book.before[req.pid]['qty']
@@ -5394,11 +5426,12 @@ class StockCostReq(BaseModel):
 
 @app.post('/api/stock/adjcost')
 def stock_adjcost(req: StockCostReq, token: str = ''):
-    auth(token)
+    user = _adjustment_user(token)
     if req.cost < 0:
         raise HTTPException(400, '成本不能为负数')
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, date.today().isoformat())
+        _stock_actor(c, user, 'stock', 'read')
         catalog.warehouses(c, req.wid)
         catalog.products(c, [req.pid], active=False)
         row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (req.pid, req.wid))
@@ -5421,8 +5454,9 @@ class StockPosReq(BaseModel):
 
 @app.post('/api/stock/adjpos')
 def stock_adjpos(req: StockPosReq, token: str = ''):
-    auth(token)
+    user = _adjustment_user(token)
     with DB_LOCK, closing(db()) as c:
+        _stock_actor(c, user, 'stock', 'read')
         catalog.warehouses(c, req.wid)
         catalog.products(c, [req.pid], active=False)
         c.execute('INSERT INTO stock(pid,wid,qty,pos) VALUES(?,?,0,?) ON CONFLICT(pid,wid) DO UPDATE SET pos=excluded.pos',
@@ -5498,19 +5532,26 @@ class MiscqAuditReq(BaseModel):
 
 @app.post('/api/miscq/{num}/audit')
 def miscq_audit(num: str, req: MiscqAuditReq, token: str = ''):
-    user = auth(token)
+    return _audit_miscq(auth(token), num, req.status)
+
+
+def _audit_miscq(user, num, status, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=?', (num,))
+        if mobile_key and (not head or head['btype'] != _WEB_MISC[mobile_key]):
+            raise HTTPException(404, '单据不存在或类型不匹配')
         if head and head['btype'] in ('其它入库', '其它出库'):
-            return _audit_misc(c, head, req.status, user)
-        if not head or head['btype'] not in ('调拨', '盘点') or req.status not in ('待审核', '已审核'):
+            return _audit_misc(c, head, status, user)
+        if not head or head['btype'] not in ('调拨', '盘点') or status not in ('待审核', '已审核'):
             raise HTTPException(409, '单据不存在或不支持此审核操作')
         _require_stored_stock(user, head['btype'], 'change')
-        if head['audit'] == req.status:
+        if head['audit'] != status:
+            _open_periods(c, head['mdate'])
+        user = _stock_actor(c, user, _MISC_KEYS[head['btype']], 'change')
+        if head['audit'] == status:
             return {'ok': 1}
-        _open_periods(c, head['mdate'])
         c.execute('UPDATE misc_stock SET audit=?,auditor=? WHERE num=?',
-                  (req.status, user['realname'] or user['username'], num))
+                  (status, user['realname'] or user['username'], num))
         c.commit()
     return {'ok': 1}
 
@@ -5518,7 +5559,6 @@ def miscq_audit(num: str, req: MiscqAuditReq, token: str = ''):
 
 def _reverse_check(c, head, moves):
     num, wid = head['num'], head['wid']
-    _open_periods(c, head['mdate'])
     purchase = _locked_row(c, 'SELECT supplier,mdate,wid FROM purchase_orders WHERE num=?', (num,))
     if (not num.startswith('PD') or head['btype'] != '盘点' or not purchase or
             purchase['supplier'] != '库存盘点' or purchase['wid'] != wid or purchase['mdate'] != head['mdate']):
@@ -5550,15 +5590,16 @@ def _delete_miscq(user, num, mobile_key=None):
         _require_stored_stock(user, head['btype'], 'change')
         if head['btype'] == '生产退料':
             raise HTTPException(409, '请从生产退料查询撤销退料单')
-        moves = c.execute('SELECT btype,pid,wid,qty,direction FROM stock_moves WHERE billnum=?', (num,)).fetchall()
+        if head['btype'] not in ('盘点', '调拨'):
+            raise HTTPException(409, '请从对应的出入库查询页面撤销单据')
+        _open_periods(c, head['mdate'])
+        _stock_actor(c, user, _MISC_KEYS[head['btype']], 'change')
         cur = c.cursor()
         if head['btype'] == '盘点' or num.startswith('PD'):
+            moves = c.execute('SELECT btype,pid,wid,qty,direction FROM stock_moves WHERE billnum=?', (num,)).fetchall()
             _reverse_check(c, head, moves)
-        elif head['btype'] == '调拨' or num.startswith('DB'):
-            _open_periods(c, head['mdate'])
-            transfer_cost.reverse(c, head, cost_method_get(c), mobile=bool(mobile_key))
         else:
-            raise HTTPException(409, '请从对应的出入库查询页面撤销单据')
+            transfer_cost.reverse(c, head, cost_method_get(c), mobile=bool(mobile_key))
         cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
         cur.execute('DELETE FROM misc_stock_items WHERE num=?', (num,))
         cur.execute('DELETE FROM misc_stock WHERE num=?', (num,))
@@ -7279,22 +7320,6 @@ _WEB_PROD = {'prod_in': '生产入库', 'prod_out': '生产领料'}
 _WEB_FUNDS = {key: name for name, key in funds.FUNDS.items()}
 
 
-def _web_document_type(key, num):
-    if key in _WEB_PROD:
-        table, col, name = 'productions', 'ptype', _WEB_PROD[key]
-    elif key in _WEB_MISC:
-        table, col, name = 'misc_stock', 'btype', _WEB_MISC[key]
-    elif key in _WEB_FUNDS:
-        table, col = ('income_expense', 'ietype') if key in ('income', 'expense') else ('bank_bills', 'btype')
-        name = _WEB_FUNDS[key]
-    else:
-        raise HTTPException(404, '无此单据类型')
-    with closing(db()) as c:
-        rows = c.execute(f'SELECT DISTINCT {col} FROM {table} WHERE num=?', (num,)).fetchall()
-    if len(rows) != 1 or rows[0][0] != name:
-        raise HTTPException(404, '单据不存在或类型不匹配')
-
-
 @app.get('/api/mobile/document/{key}/{num}')
 def web_document(key: str, num: str):
     user = _web_scope(key)
@@ -7359,11 +7384,12 @@ def web_document_audit(key: str, num: str, req: AuditReq, expected: str = _BILL_
         raise HTTPException(400, '仅支持审核')
     if key in _WEB_FUNDS:
         return _audit_fund(user, num, req.status, prepaid=key in ('c_prepaid', 's_prepaid'), mobile_key=key)
-    _web_document_type(key, num)
     if key in ('misc_in', 'misc_out'):
         return misc_audit(key, num, {'status': req.status})
     if key in ('transfer', 'check'):
-        return miscq_audit(num, MiscqAuditReq(status=req.status))
+        return _audit_miscq(user, num, req.status, key)
+    if key not in _WEB_MISC:
+        raise HTTPException(404, '无此单据类型')
     raise HTTPException(400, '该单据不支持审核')
 
 

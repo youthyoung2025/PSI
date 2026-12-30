@@ -1,5 +1,8 @@
 """Desktop and mobile inventory actions must agree even for sessions opened before revocation."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
+from threading import Event
 
 import pytest
 
@@ -30,7 +33,9 @@ def snapshot(server):
     with closing(server.db()) as c:
         return {table: [dict(r) for r in c.execute("SELECT * FROM " + table + " ORDER BY 1,2")]
                 for table in ("stock", "stock_moves", "inventory_reversals", "inv_batches", "cost_layers",
-                              "misc_stock", "misc_stock_items", "purchase_orders", "purchase_items")}
+                              "misc_stock", "misc_stock_items", "purchase_orders", "purchase_items",
+                              "batch_moves", "cost_moves", "production_sequences", "material_plans",
+                              "material_plan_items")}
 
 
 @pytest.mark.parametrize("key,route", [
@@ -142,3 +147,221 @@ def test_repeat_audit_preserves_first_auditor(clerk, key):
     before = snapshot(server)
     client.post(url, json=APPROVE, headers=web).raise_for_status()
     assert snapshot(server) == before
+
+
+def _before_write(server, monkeypatch, change, *, document=False):
+    """Commit an independent account change after authentication, before the first write lock."""
+    name = "_locked_row" if document else "_token_get"
+    original = getattr(server, name)
+
+    def delayed(*args, **kwargs):
+        if document and "FROM misc_stock WHERE num=" not in args[1]:
+            return original(*args, **kwargs)
+        monkeypatch.setattr(server, name, original)
+        if not document:
+            user = original(*args, **kwargs)
+        with closing(server.db()) as c:
+            change(c)
+            c.commit()
+        return original(*args, **kwargs) if document else user
+
+    monkeypatch.setattr(server, name, delayed)
+
+
+def _revoke(key):
+    def change(c):
+        c.execute("UPDATE users SET perms=? WHERE username='stock-clerk'", (json.dumps({key: False}),))
+    return change
+
+
+def _seed_stock(client, key):
+    path = "/api/" + (key if key in ("check", "transfer") else "misc/" + key)
+    num = client.post(path, json=dict(BODY, wid_from=1, wid_to=2)).json()["num"]
+    return num, ("/api/miscq" if key in ("check", "transfer") else path) + "/" + num
+
+
+@pytest.mark.parametrize("key", ["misc_in", "misc_out", "transfer", "check"])
+@pytest.mark.parametrize("mobile", [False, True])
+@pytest.mark.parametrize("action", ["audit", "delete"])
+def test_inventory_action_rechecks_entry_at_document_lock(clerk, monkeypatch, key, mobile, action):
+    client, server, web, phone, deny = clerk
+    num, route = _seed_stock(client, key)
+    if mobile:
+        route = f"/api/mobile/document/{key}/{num}"
+    headers = phone if mobile else web
+    client.get(route, headers=headers).raise_for_status()
+    before = snapshot(server)
+    _before_write(server, monkeypatch, _revoke("menu:" + key), document=True)
+    if action == "audit":
+        result = client.post(route + "/audit", headers=headers, json=APPROVE)
+    else:
+        result = client.delete(route, headers=headers)
+    assert result.status_code == 403, result.text
+    assert snapshot(server) == before
+    deny()
+    client.post(route + "/audit", headers=headers, json=APPROVE).raise_for_status()
+
+
+@pytest.mark.parametrize("key,permission", [
+    ("misc_in", "products"), ("misc_out", "stock"), ("baoyi", "menu:baoyi"),
+    ("baosun", "products"), ("wailiao", "menu:wailiao"), ("watui", "menu:watui"),
+    ("wairu", "menu:wairu"), ("scrt", "menu:scrt"), ("check", "products"),
+    ("transfer", "menu:transfer"), ("matplan", "menu:matplan"),
+])
+def test_inventory_creation_rechecks_entry_before_numbering(clerk, monkeypatch, key, permission):
+    client, server, web, phone, _ = clerk
+    path = "/api/" + (key if key in ("transfer", "check", "matplan") else "misc/" + key)
+    if key == "matplan":
+        client.post("/api/bom", json=dict(pid=2, mid=1, qty=1)).raise_for_status()
+    headers = phone if key in ("misc_in", "check", "transfer", "baosun", "scrt") else web
+    before = snapshot(server)
+    _before_write(server, monkeypatch, _revoke(permission))
+    result = client.post(path, headers=headers, json=dict(BODY, wid_from=1, wid_to=2, pid=2, qty=2))
+    assert result.status_code == 403, result.text
+    assert snapshot(server) == before
+
+
+@pytest.mark.parametrize("key,query", [
+    ("misc_in", "q_qt_in"), ("misc_out", "q_qt_out"), ("baoyi", "r2_baoyi"),
+    ("baosun", "r2_baosun"), ("wailiao", "q_ww_ling"), ("watui", "q_ww_tui"),
+    ("wairu", "q_ww_in"), ("scrt", "q_sc_ret"),
+])
+def test_inventory_edit_rechecks_query_before_undo(clerk, monkeypatch, key, query):
+    client, server, web, _, _ = clerk
+    _, route = _seed_stock(client, key)
+    before = snapshot(server)
+    _before_write(server, monkeypatch, _revoke("menu:" + query), document=True)
+    result = client.put(route, headers=web, json=dict(BODY, items=[dict(pid=1, qty=3, price=8)]))
+    assert result.status_code == 403, result.text
+    assert snapshot(server) == before
+
+
+@pytest.mark.parametrize("key,query", [("misc_out", "q_qt_out"), ("misc_in", "q_qt_in"),
+                                       ("check", "r2_pandian"), ("transfer", "r2_diaobo")])
+def test_inventory_alias_reverse_rechecks_query(clerk, monkeypatch, key, query):
+    client, server, web, _, _ = clerk
+    num, route = _seed_stock(client, key)
+    client.post(route + "/audit", json=APPROVE).raise_for_status()
+    before = snapshot(server)
+    _before_write(server, monkeypatch, _revoke("menu:" + query), document=True)
+    result = client.post(f"/api/miscq/{num}/audit", headers=web, json=REOPEN)
+    assert result.status_code == 403, result.text
+    assert snapshot(server) == before
+
+
+@pytest.mark.parametrize("case,code", [
+    ("stopped", 401), ("replaced", 403), ("expired", 401), ("logout", 401), ("restore", 409),
+])
+def test_waiting_inventory_request_cannot_change_identity_or_book(clerk, monkeypatch, case, code):
+    client, server, _, phone, _ = clerk
+    num, _ = _seed_stock(client, "misc_out")
+    before = snapshot(server)
+
+    def change(c):
+        if case == "stopped":
+            c.execute("UPDATE users SET stop=1 WHERE username='stock-clerk'")
+        elif case == "replaced":
+            c.execute("DELETE FROM users WHERE username='stock-clerk'")
+            c.execute("INSERT INTO users(username) VALUES ('stock-clerk')")
+        elif case == "expired":
+            c.execute("UPDATE auth_tokens SET expires_at='2001-01-01 00:00:00' WHERE username='stock-clerk'")
+        elif case == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE token=?",
+                      (server.credentials.token_key(phone["Authorization"].removeprefix("Bearer ")),))
+        else:
+            c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+
+    _before_write(server, monkeypatch, change, document=True)
+    result = client.post(f"/api/mobile/document/misc_out/{num}/audit", headers=phone, json=APPROVE)
+    assert result.status_code == code, result.text
+    assert snapshot(server) == before
+
+
+@pytest.mark.parametrize("key", ["misc_in", "transfer"])
+def test_inventory_approval_uses_current_name_and_keeps_owner(clerk, monkeypatch, key):
+    client, server, web, _, _ = clerk
+    _, route = _seed_stock(client, key)
+    _before_write(server, monkeypatch, lambda c: c.execute(
+        "UPDATE users SET realname='New' WHERE username='stock-clerk'"), document=True)
+    client.post(route + "/audit", headers=web, json=APPROVE).raise_for_status()
+    head = client.get(route).json()["head"]
+    assert head["auditor"] == "New" and head["operator"] == "admin"
+
+
+def test_material_plan_delete_checks_current_query_and_entry(clerk, monkeypatch):
+    client, server, web, _, deny = clerk
+    client.post("/api/bom", json=dict(pid=2, mid=1, qty=1)).raise_for_status()
+    num = client.post("/api/matplan", json=dict(mdate=DAY, pid=2, wid=1, qty=2)).json()["num"]
+    url = "/api/matplan/" + num
+    before = snapshot(server)
+    for perm in ("menu:q_plan", "menu:matplan"):
+        _before_write(server, monkeypatch, _revoke(perm))
+        assert client.delete(url, headers=web).status_code == 403
+        assert snapshot(server) == before
+        deny()
+    client.delete(url, headers=web).raise_for_status()
+
+
+@pytest.mark.parametrize("action", ["adjust", "adjcost", "adjpos"])
+def test_direct_adjustment_requires_current_desktop_stock_menu(clerk, monkeypatch, action):
+    client, server, web, phone, deny = clerk
+    url = "/api/stock/" + action
+    data = dict(wid=1, pid=1, value=1, cost=2, pos="Rack")
+    before = snapshot(server)
+    assert client.post(url, headers=phone, json=data).status_code == 403
+    _before_write(server, monkeypatch, _revoke("menu:stock"))
+    for _ in range(2):
+        result = client.post(url, headers=web, json=data)
+        assert result.status_code == 403, result.text
+        assert snapshot(server) == before
+    deny()
+    client.post(url, headers=web, json=data).raise_for_status()
+    assert snapshot(server) != before
+
+
+def test_mobile_approval_checks_document_type_under_lock(clerk, monkeypatch):
+    client, server, _, phone, _ = clerk
+    num, _ = _seed_stock(client, "check")
+    _before_write(server, monkeypatch, lambda c: c.execute(
+        "UPDATE misc_stock SET btype='调拨' WHERE num=?", (num,)), document=True)
+    result = client.post(f"/api/mobile/document/check/{num}/audit", headers=phone, json=APPROVE)
+    assert result.status_code == 404, result.text
+    head, = snapshot(server)["misc_stock"]
+    assert head["btype"] == "调拨" and head["audit"] == "待审核"
+
+
+def test_real_revocation_during_inventory_approval(clerk, monkeypatch):
+    client, server, _, phone, deny = clerk
+    num, _ = _seed_stock(client, "misc_out")
+    path = f"/api/mobile/document/misc_out/{num}/audit"
+    before = snapshot(server)
+    started, resume = Event(), Event()
+    original = server._locked_row
+
+    def pause(c, sql, args):
+        if "FROM misc_stock WHERE num=" in sql:
+            started.set()
+            assert resume.wait(20)
+        return original(c, sql, args)
+
+    monkeypatch.setattr(server, "_locked_row", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.post, path, json=APPROVE, headers=phone)
+        try:
+            assert started.wait(20)
+            if server.dbcompat._PG:
+                deny("menu:q_qt_out")
+            else:
+                # SQLite only admits one HTTP writer per app. Run the admin handler on another connection.
+                with closing(server.db()) as c:
+                    uid = c.execute("SELECT id FROM users WHERE username='stock-clerk'").fetchone()[0]
+                token = client.headers["Authorization"].removeprefix("Bearer ")
+                update = server.PermsReq(perms={"menu:q_qt_out": False})
+                assert server.users_perms(uid, update, token) == {"ok": 1}
+        finally:
+            resume.set()
+        assert future.result(timeout=20).status_code == 403
+    assert snapshot(server) == before
+    deny()
+    client.post(path, json=APPROVE, headers=phone).raise_for_status()
+    assert snapshot(server)["stock"][0]["qty"] == 8
