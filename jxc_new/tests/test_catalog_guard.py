@@ -5,6 +5,8 @@ from datetime import date
 from threading import Barrier
 
 import pytest
+from test_production_permissions import account
+from test_stock_access import _before_write
 
 DAY = date.today().isoformat()
 
@@ -76,8 +78,133 @@ def test_serials_count_only_one_concurrent_transition(app):
     for action, skipped in (("in", "dup"), ("out", "not_in_stock")):
         result = both(action)
         assert sum(r["ok"] for r in result) == sum(r[skipped] for r in result) == 2
-    assert client.post("/api/serials/out", json=dict(sns=["A", "missing"])).json() == dict(
+    assert client.post("/api/serials/out", json=dict(pid=1, wid=1, sns=["A", "missing"])).json() == dict(
         ok=0, miss=1, not_in_stock=1)
+
+
+def _serial_review(client, pid=1, wid=1, headers=None):
+    response = client.get("/api/serials", params=dict(pid=pid, wid=wid, review=1), headers=headers)
+    response.raise_for_status()
+    return response.json()
+
+
+def _serial_records(server):
+    with closing(server.db()) as c:
+        return [[dict(r) for r in c.execute("SELECT * FROM " + table + " ORDER BY 1")]
+                for table in ("serials", "stock", "stock_moves", "inv_batches")]
+
+
+@pytest.mark.parametrize("action", ["in", "out"])
+def test_serial_batch_scope_and_rollback(app, action):
+    client, server = app
+    web = {"X-JXC-Client": "desktop-web"}
+    client.post("/api/warehouses", json=dict(name="Backup")).raise_for_status()
+    for pid, wid, numbers in [(1, 1, ["A", "B", "X"]), (2, 1, ["Y"]), (1, 2, ["Z"])]:
+        client.post("/api/serials/in", json=dict(pid=pid, wid=wid, sns=numbers)).raise_for_status()
+    client.post("/api/serials/out", json=dict(pid=1, wid=1, sns=["X"])).raise_for_status()
+    assert [r["sn"] for r in _serial_review(client, 1, 2)["rows"]] == ["Z"]
+    assert _serial_review(client, 1, 2)["rows"][0]["warehouse"] == "Backup"
+    url = "/api/serials/" + action
+    before = _serial_records(server)
+    good = "0" if action == "in" else "A"
+    scope = dict(pid=1, wid=1, expected=_serial_review(client)["expected"])
+    for sn in ["Y", "Z", "X", "B" if action == "in" else "missing"]:
+        attempted = client.post(url, json=dict(scope, sns=[good, sn]), headers=web)
+        assert attempted.status_code == 409 and "整批未处理" in attempted.text
+        assert _serial_records(server) == before
+    for sn in ("Y", "Z"):
+        assert client.post(url, json=dict(pid=1, wid=1, sns=[good, sn])).status_code == 409
+        assert _serial_records(server) == before
+    for invalid in [[], [""], [" "], [good, " " + good]]:
+        assert client.post(url, json=dict(scope, sns=invalid), headers=web).status_code in (400, 422)
+    for bad in [dict(sns=[good]), dict(pid=1, sns=[good]), dict(wid=1, sns=[good]),
+                dict(scope, wid=True, sns=[good]), dict(scope, expected="", sns=[good])]:
+        assert client.post(url, json=bad).status_code == 422
+    assert client.post(url, json=dict(pid=1, wid=1, sns=[good]), headers=web).status_code == 409
+    assert _serial_records(server) == before
+    result = client.post(url, json=dict(scope, sns=[" " + good + " "]), headers=web)
+    assert result.json()["ok"] == 1
+    saved = _serial_records(server)
+    assert saved[1:] == before[1:]
+    assert client.post(url, json=dict(scope, sns=[good]), headers=web).status_code == 409
+    assert _serial_records(server) == saved
+
+
+@pytest.mark.parametrize("denied", ["stock", "menu:stock", "menu:bizcenter", "products"])
+def test_serial_workbench_checks_permissions(app, denied):
+    client, server = app
+    uid, web, _ = account(client, server, "operator", {denied: False})
+    client.post("/api/serials/in", json=dict(pid=1, wid=1, sns=["A"])).raise_for_status()
+    before = _serial_records(server)
+    for url in ("/api/serials", "/api/serials?review=1&pid=1&wid=1", "/api/serials/summary"):
+        assert client.get(url, headers=web).status_code == 403
+    for action, sn in (("in", "B"), ("out", "A")):
+        assert client.post("/api/serials/" + action, json=dict(pid=1, wid=1, sns=[sn]), headers=web).status_code == 403
+    assert _serial_records(server) == before
+    client.put(f"/api/users/{uid}/perms", json=dict(perms={})).raise_for_status()
+    assert _serial_review(client, headers=web)["rows"][0]["sn"] == "A"
+
+
+@pytest.mark.parametrize("action", ["in", "out"])
+@pytest.mark.parametrize("change,code", [
+    ("logout", 401), ("restore", 409), ("revoked", 403), ("warehouse", 400), ("product", 400),
+])
+def test_serial_authentication_and_catalog_rechecked(app, monkeypatch, action, change, code):
+    client, server = app
+    uid, web, _ = account(client, server, "operator")
+    client.post("/api/serials/in", json=dict(pid=1, wid=1, sns=["A"])).raise_for_status()
+    before = _serial_records(server)
+    expected = _serial_review(client, headers=web)["expected"]
+
+    def invalidate(c):
+        if change == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE username='operator'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        elif change == "revoked":
+            c.execute("UPDATE users SET perms=? WHERE id=?", ('{"menu:stock":false}', uid))
+        elif change == "warehouse":
+            c.execute("UPDATE warehouses SET stop=1 WHERE id=1")
+        else:
+            c.execute("UPDATE products SET stop=1 WHERE id=1")
+
+    _before_write(server, monkeypatch, invalidate)
+    body = dict(pid=1, wid=1, sns=["A" if action == "out" else "B"], expected=expected)
+    assert client.post("/api/serials/" + action, json=body, headers=web).status_code == code
+    assert _serial_records(server) == before
+
+
+def test_serial_review_and_competing_clerks(app):
+    client, server = app
+    _, other, _ = account(client, server, "operator")
+    client.post("/api/warehouses", json=dict(name="Backup")).raise_for_status()
+    client.post("/api/serials/in", json=dict(pid=1, wid=1, sns=["A", "B", "C"])).raise_for_status()
+    url = "/api/serials/out"
+    before = _serial_records(server)
+    first = _serial_review(client)["expected"]
+    for pid, wid, headers in [(1, 1, other), (2, 1, {}), (1, 2, {})]:
+        result = client.post(url, headers=headers, json=dict(pid=pid, wid=wid, sns=["A"], expected=first))
+        assert result.status_code == 409 and "已变化" in result.text
+    with closing(server.db()) as c:
+        c.execute("UPDATE settings SET value='another' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        c.commit()
+    assert client.post(url, json=dict(pid=1, wid=1, sns=["A"], expected=first)).status_code == 409
+    assert _serial_records(server) == before
+    headers = [{}, other]
+    requests = [dict(pid=1, wid=1, sns=sns, expected=_serial_review(client, headers=h)["expected"])
+                for h, sns in zip(headers, [["A", "C"], ["B", "C"]], strict=True)]
+    start = Barrier(2)
+
+    def submit(i):
+        start.wait(timeout=15)
+        return client.post(url, json=requests[i], headers=headers[i]).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(submit, [0, 1]))
+    assert sorted(results) == [200, 409]
+    after = _serial_records(server)
+    assert sorted(r["sn"] for r in after[0] if r["status"] == "已出") == requests[results.index(200)]["sns"]
+    assert after[1:] == before[1:]
 
 
 def test_production_catalog_queries_are_batched(app, monkeypatch):

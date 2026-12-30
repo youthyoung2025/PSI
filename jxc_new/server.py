@@ -355,7 +355,8 @@ async def _token_mw(request, call_next):
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit'):
             with_epoch = True
-        if path in ('/api/users', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method') or (
+        if path in ('/api/users', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
+                    '/api/serials', '/api/serials/in', '/api/serials/out') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
@@ -6827,68 +6828,119 @@ def _ensure_serial_table():
         cc.commit(); cc.close()
 
 
-class SerialInReq(BaseModel):
-    pid: int
-    wid: int
-    sns: list[str]
+class SerialReq(BaseModel, extra='forbid'):
+    pid: int = Field(gt=0, strict=True)
+    wid: int = Field(gt=0, strict=True)
+    sns: list[str] = Field(min_length=1)
     billnum: str = ''
+    expected: str = Field(default_factory=str, pattern=r'^[0-9a-f]{64}$')
+
+
+def _serial_access(user):
+    _require_biz_stock(user)
+    _require_biz(user, 'products')
+
+
+def _serial_stamp(c, user, pid, wid):
+    row = c.execute('SELECT p.code,p.name,w.code AS wcode,w.name AS warehouse FROM products p CROSS JOIN warehouses w '
+                    'WHERE p.id=? AND w.id=? AND COALESCE(p.stop,0)=0 AND COALESCE(w.stop,0)=0',
+                    (pid, wid)).fetchone()
+    if not row:
+        raise HTTPException(409, '产品或仓库不可用，请重新选择')
+    fields = ['serial', user['job_epoch'], user['id'], pid, wid, row['code'], row['name'], row['wcode'], row['warehouse']]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def _serial_write(c, user, req, request):
+    _serial_access(_settings_actor(c, user))
+    catalog.warehouses(c, req.wid)
+    catalog.products(c, [req.pid])
+    packaged = request is not None and request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+    if (packaged or req.expected) and req.expected != _serial_stamp(c, user, req.pid, req.wid):
+        raise HTTPException(409, '产品、仓库、操作员或账套已变化，请重新核对序列号')
+    numbers = sorted(sn.strip() for sn in req.sns)
+    if not numbers[0] or len(set(numbers)) != len(numbers):
+        raise HTTPException(400, '序列号不能为空或重复')
+    return numbers
+
+
+def _serial_exists(c, req, sn):
+    row = c.execute('SELECT pid,wid FROM serials WHERE sn=?', (sn,)).fetchone()
+    if row and (row['pid'], row['wid']) != (req.pid, req.wid):
+        raise HTTPException(409, f'序列号 {sn} 与所选产品或仓库不符，整批未处理')
+    return bool(row)
+
 
 @app.post('/api/serials/in')
-def serial_in(req: SerialInReq, token: str = ''):
-    auth(token)
+def serial_in(req: SerialReq, token: str = '', request: Request = None):
+    user = auth(token)
+    _serial_access(user)
     ok, dup = 0, 0
     with DB_LOCK, closing(db()) as c:
-        catalog.warehouses(c, req.wid)
-        catalog.products(c, [req.pid])
+        numbers = _serial_write(c, user, req, request)
         day = date.today().isoformat()
-        for sn in sorted(s.strip() for s in req.sns if s.strip()):
+        for sn in numbers:
             added = c.execute("INSERT INTO serials(pid,wid,sn,status,billnum_in,mdate_in) "
                               "VALUES(?,?,?,'在库',?,?) ON CONFLICT(sn) DO NOTHING",
                               (req.pid, req.wid, sn, req.billnum, day))
+            if not added.rowcount:
+                _serial_exists(c, req, sn)
+                if req.expected:
+                    raise HTTPException(409, f'序列号 {sn} 已登记，整批未处理')
             ok += added.rowcount
             dup += 1 - added.rowcount
         c.commit()
     return {'ok': ok, 'dup': dup}
 
-class SerialOutReq(BaseModel):
-    sns: list[str]
-    billnum: str = ''
 
 @app.post('/api/serials/out')
-def serial_out(req: SerialOutReq, token: str = ''):
-    auth(token)
+def serial_out(req: SerialReq, token: str = '', request: Request = None):
+    user = auth(token)
+    _serial_access(user)
     done, miss, notin = 0, 0, 0
     with DB_LOCK, closing(db()) as c:
+        numbers = _serial_write(c, user, req, request)
         day = date.today().isoformat()
-        for sn in sorted(s.strip() for s in req.sns if s.strip()):
+        # 按统一顺序核销，状态和归属必须在同一次更新中成立。
+        for sn in numbers:
             updated = c.execute("UPDATE serials SET status='已出', billnum_out=?, mdate_out=? "
-                                "WHERE sn=? AND status='在库'", (req.billnum, day, sn))
+                                "WHERE sn=? AND pid=? AND wid=? AND status='在库'",
+                                (req.billnum, day, sn, req.pid, req.wid))
             if updated.rowcount:
                 done += 1
-            elif c.execute('SELECT 1 FROM serials WHERE sn=?', (sn,)).fetchone():
+            elif _serial_exists(c, req, sn):
+                if req.expected:
+                    raise HTTPException(409, f'序列号 {sn} 不在库，整批未处理')
                 notin += 1
             else:
+                if req.expected:
+                    raise HTTPException(409, f'序列号 {sn} 未登记，整批未处理')
                 miss += 1
         c.commit()
     return {'ok': done, 'miss': miss, 'not_in_stock': notin}
 
 @app.get('/api/serials')
-def serial_list(pid: int = 0, status: str = '', kw: str = '', token: str = ''):
-    auth(token)
-    c = db()
+def serial_list(pid: int = 0, status: str = '', kw: str = '', token: str = '', wid: int = 0, review: bool = False):
+    user = auth(token)
+    _serial_access(user)
     conds, args = ['1=1'], []
     if pid: conds.append('s.pid=?'); args.append(pid)
+    if wid: conds.append('s.wid=?'); args.append(wid)
     if status: conds.append('s.status=?'); args.append(status)
     if kw: conds.append('(s.sn LIKE ? OR p.code LIKE ? OR p.name LIKE ?)'); args += ['%' + kw + '%'] * 3
-    rows = [dict(r) for r in c.execute(
-        'SELECT s.*, p.code, p.name FROM serials s JOIN products p ON s.pid=p.id WHERE ' + ' AND '.join(conds) +
-        ' ORDER BY s.id DESC LIMIT 500', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        if review:
+            _begin_snapshot(c)
+            expected = _serial_stamp(c, user, pid, wid)
+        rows = [dict(r) for r in c.execute(
+            'SELECT s.*, p.code, p.name, w.name AS warehouse FROM serials s JOIN products p ON s.pid=p.id '
+            'LEFT JOIN warehouses w ON s.wid=w.id WHERE ' + ' AND '.join(conds) +
+            ' ORDER BY s.id DESC LIMIT 500', args)]
+        return {'rows': rows, 'expected': expected} if review else rows
 
 @app.get('/api/serials/summary')
 def serial_summary(token: str = ''):
-    auth(token)
+    _serial_access(auth(token))
     c = db()
     rows = [dict(r) for r in c.execute(
         "SELECT p.code, p.name, jxc_sum(CASE WHEN s.status='在库' THEN 1 ELSE 0 END) AS in_stock, "

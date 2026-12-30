@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--serial-scope')) {
+      await serialRegistry();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--business-modes')) {
       await businessModes();
       assert.deepEqual(errors,[]);
@@ -269,7 +274,78 @@ async function main() {
     }
     await permissionVersion();
     await businessModes();
+    await serialRegistry();
     await settings();
+    async function serialRegistry() {
+      const before=await stock();
+      const main='Z-MAIN', entries=['A-SECOND','B-SECOND'];
+      await api('serials/in',{pid,wid:1,sns:[main]});
+      const page=await login('admin'), center=frame(page,'bizcenter'), pane=center.locator('#pane-serial');
+      const input=pane.getByPlaceholder('序列号',{exact:true});
+      const add=pane.getByRole('button',{name:'入库登记'}), issue=pane.getByRole('button',{name:'出库核销'});
+      const row=sn=>pane.locator('tr').filter({hasText:sn});
+      const refresh=()=>center.locator('.vp-toolbar').getByRole('button',{name:'刷新'}).click();
+      const serial=url+'/api/serials', writes=[];
+      page.on('request',req=>{
+        if (req.method()==='POST' && req.url().startsWith(serial+'/')) writes.push(req.postDataJSON());
+      });
+      let release;
+      const pause=new Promise(resolve=>release=resolve);
+      try {
+        await page.evaluate(()=>nav('bizcenter'));
+        await center.getByRole('tab',{name:'序列号'}).click();
+        await row(main).getByText('总仓库',{exact:true}).waitFor();
+        assert.ok(await add.isDisabled() && await issue.isDisabled());
+        await pane.getByText('选择产品',{exact:true}).click();
+        await center.getByText('RM-001 绝缘套管',{exact:true}).click();
+        await pane.getByText('选择仓库',{exact:true}).click();
+        await center.getByRole('option',{name:'备用仓库',exact:true}).click();
+        await input.fill(entries.join(','));
+        await page.route(serial+'/in',async route=>{ await pause; await route.continue(); },{times:1});
+        await Promise.all([page.waitForRequest(serial+'/in'),add.click()]);
+        assert.ok(await input.isDisabled() && await issue.isDisabled());
+        await add.evaluate(b=>b.click());
+        release();
+        await row(entries[0]).getByText('备用仓库',{exact:true}).waitFor();
+        await row(entries[1]).getByText('在库',{exact:true}).waitFor();
+        assert.equal(await row(main).count(),0);
+        assert.equal(writes.length,1);
+        assert.equal(await input.inputValue(),'');
+        await shot(page,'serial-warehouse');
+        const mixed=[entries[0],main].join(',');
+        await input.fill(mixed);
+        await issue.click();
+        await pane.locator('.el-alert').filter({hasText:'整批未处理'}).waitFor();
+        assert.equal(errors.pop(),'/api/serials/out 409');
+        assert.equal(await input.inputValue(),mixed);
+        assert.ok(await add.isDisabled() && await issue.isDisabled());
+        assert.ok((await api('serials')).every(r=>r.status==='在库'));
+        await shot(page,'serial-mismatch');
+        await refresh();
+        await row(entries[0]).getByText('在库',{exact:true}).waitFor();
+        await input.fill(entries.join('，'));
+        await page.route(serial+'/out',async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await issue.click();
+        await pane.locator('.el-alert').filter({hasText:'处理结果未确认'}).waitFor();
+        assert.equal(await input.inputValue(),entries.join('，'));
+        assert.ok(await issue.isDisabled());
+        await issue.evaluate(b=>b.click());
+        await refresh();
+        for (const sn of entries) await row(sn).getByText('已出',{exact:true}).waitFor();
+        assert.equal((await api('serials?wid=1')).find(r=>r.sn===main).status,'在库');
+        assert.equal(writes.length,3);
+        assert.ok(writes.every(r=>r.pid===pid && r.wid===2 && r.expected.length===64));
+        assert.deepEqual(writes[2].sns,entries);
+        assert.equal(await stock(),before);
+        console.log('Verified serial selection, batch rollback, locked submission and lost reply without stock changes');
+      } finally {
+        release();
+        await page.close();
+      }
+    }
     async function businessModes() {
       const username='credit-reader';
       await api('users',{username,password});
@@ -285,7 +361,7 @@ async function main() {
         const center=frame(limited,'bizcenter');
         await limited.evaluate(()=>nav('bizcenter'));
         await center.locator('#pane-pending .el-alert').filter({hasText:'当前待审批'}).waitFor();
-        for (const name of ['成本核算','批次台账']) assert.equal(await center.getByRole('tab',{name}).count(),0);
+        for (const name of ['成本核算','批次台账','序列号']) assert.equal(await center.getByRole('tab',{name}).count(),0);
         await center.getByRole('tab',{name:'信用看板'}).click();
         await center.locator('#pane-credit .el-select').filter({hasText:'仅提示'}).waitFor();
         await center.getByRole('tab',{name:'月结凭证'}).click();

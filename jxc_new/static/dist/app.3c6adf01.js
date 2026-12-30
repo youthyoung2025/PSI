@@ -7305,9 +7305,9 @@ const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
   <div class="vp-toolbar"><b style="color:#2f6fb3;font-size:15px">业务增强中心</b>
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
-    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving || modes.cost.saving || modes.credit.saving" @click="tab==='gl' ? loadGl() : loadAll()">刷新</el-button>
+    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving || modes.cost.saving || modes.credit.saving || !!snSaving" @click="refreshTab">刷新</el-button>
   </div>
-  <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl(); if(name==='pending') loadPending()}" style="padding:0 12px;flex:1;overflow:auto">
+  <el-tabs v-model="tab" @tab-change="tabChanged" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
     <el-tab-pane lazy label="审批待办" name="pending">
       <el-alert :title="pendingError || (pendingLoading ? '正在查询审批待办' : '当前待审批 ' + pending.length + ' 张单据')"
@@ -7500,20 +7500,29 @@ const __VUE_BIZ_TPL = `
       </el-row>
     </el-tab-pane>
     <!-- 序列号 -->
-    <el-tab-pane lazy label="序列号" name="serial">
+    <el-tab-pane v-if="canSerial" lazy label="序列号" name="serial">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
         <span>产品</span>
-        <el-select-v2 v-model="snPid" filterable placeholder="选择产品" style="width:220px" :options="prods"/>
-        <el-input v-model="snList" placeholder="序列号, 逗号分隔 如 SN001,SN002" style="width:280px"/>
-        <el-button type="primary" @click="snIn">入库登记</el-button>
-        <el-button type="warning" plain @click="snOut">出库核销</el-button>
-        <el-button @click="loadSerials">刷新</el-button>
+        <el-select-v2 v-model="snPid" filterable clearable placeholder="选择产品" style="width:220px" :options="prods"
+                      :disabled="!!snSaving || !!snList.trim()" @change="loadSerials()"/>
+        <span>仓库</span>
+        <el-select v-model="snWid" filterable clearable placeholder="选择仓库" style="width:165px"
+                   :disabled="!!snSaving || !!snList.trim()" @change="loadSerials()">
+          <el-option v-for="w in snWarehouses" :key="w.id" :value="w.id" :label="w.name"/>
+        </el-select>
+        <el-input v-model="snList" clearable :disabled="!!snSaving || !snPid || !snWid" placeholder="序列号" style="width:260px"/>
+        <el-button type="primary" :disabled="!snReady" :loading="snSaving==='in'" @click="saveSerials('in')">入库登记</el-button>
+        <el-button type="warning" plain :disabled="!snReady" :loading="snSaving==='out'" @click="saveSerials('out')">出库核销</el-button>
       </div>
-      <biz-list :rows="serials" max-height="380">
+      <el-alert v-if="snNotice" type="warning" :title="snNotice" :closable="false" show-icon style="margin-bottom:8px"/>
+      <biz-list :rows="serials" max-height="380" :empty-text="snNotice || snLoading ? '待核对' : '暂无序列号'">
         <el-table-column prop="sn" label="序列号" width="170"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
+        <el-table-column prop="warehouse" label="仓库" min-width="120"/>
         <el-table-column label="状态" width="90" align="center"><template #default="s"><el-tag :type="s.row.status==='在库'?'success':'info'" size="small">{{s.row.status}}</el-tag></template></el-table-column>
+        <el-table-column prop="mdate_in" label="登记日期" width="110"/>
+        <el-table-column prop="mdate_out" label="核销日期" width="110"/>
         <el-table-column prop="billnum_in" label="入库单" width="150"/>
         <el-table-column prop="billnum_out" label="出库单" width="150"/>
       </biz-list>
@@ -7524,13 +7533,15 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0;
+  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0, serialRequest = 0;
   const modeState = () => ({ value:'', expected:'', notice:'', saving:false, request:0 });
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
     computed: {
       canManageFlow() { return !!ME?.is_admin; },
       canCost() { return !!ME?.is_admin || (ME?.perms?.stock !== false && ME?.perms?.['menu:stock'] !== false && ME?.perms?.['menu:bizcenter'] !== false); },
+      canSerial() { return this.canCost && (!!ME?.is_admin || ME?.perms?.products !== false); },
+      snReady() { return !!this.snExpected && !this.snSaving && !this.snLoading && !!this.snList.trim(); },
       canCredit() { return !!ME?.is_admin || ME?.perms?.customers !== false; },
       canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; },
       ledger() { return this.gl?.ledger; },
@@ -7554,8 +7565,19 @@ function mountBizCenter(bar, grid) {
       modes: {cost:modeState(), credit:modeState()}, valuation: { rows: [] }, layers: [], credit: [], batchError:'',
       prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
-      snPid: null, snList: '', serials: [] }; },
+      snPid: null, snWid:null, snWarehouses:[], snList:'', serials:[],
+      snExpected:'', snNotice:'', snLoading:false, snSaving:'' }; },
     methods: {
+      tabChanged(name) {
+        if (name==='gl') this.loadGl();
+        if (name==='pending') this.loadPending();
+        if (name==='serial' && !this.snList.trim()) this.loadSerials(true);
+      },
+      refreshTab() {
+        if (this.tab==='gl') return this.loadGl();
+        if (this.tab==='serial') return this.loadSerials(true);
+        return this.loadAll();
+      },
       async loadPending() {
         const id = ++pendingRequest;
         this.pending = [];
@@ -7750,19 +7772,65 @@ function mountBizCenter(bar, grid) {
           }
         }
       },
-      async loadSerials() { this.serials = await api('/api/serials' + (this.snPid ? '?pid=' + this.snPid : '')).catch(()=>[]); },
-      parseSns() { return this.snList.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean); },
-      async snIn() {
-        if (!this.snPid || !this.parseSns().length) { ElementPlus.ElMessage.warning('请选择产品并填序列号'); return; }
-        try { const r = await api('/api/serials/in','POST',{ pid:this.snPid, wid:1, sns:this.parseSns() });
-          ElementPlus.ElMessage.success('入库 ' + r.ok + ' 个, 重复 ' + r.dup); this.snList=''; this.loadSerials(); }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
+      async loadSerials(refresh=false) {
+        if (!this.canSerial || this.snSaving) return;
+        const id = ++serialRequest;
+        this.snLoading = true;
+        this.snExpected = this.snNotice = '';
+        this.serials = [];
+        try {
+          if (refresh) {
+            const [products, warehouses] = await Promise.all([api('/api/products?for_bill=1'),api('/api/warehouses')]);
+            if (id !== serialRequest) return;
+            this.setProducts(products);
+            this.snWarehouses = warehouses.filter(w=>!w.stop);
+            if (this.snWid && !this.snWarehouses.some(w=>w.id===this.snWid) ||
+                this.snPid && !this.prods.some(p=>p.value===this.snPid)) {
+              throw new Error('产品或仓库不可用，请重新选择');
+            }
+          }
+          const params = new URLSearchParams();
+          if (this.snPid) params.set('pid',this.snPid);
+          if (this.snWid) params.set('wid',this.snWid);
+          const review = this.snPid && this.snWid;
+          if (review) params.set('review','1');
+          const result = await api('/api/serials?' + params);
+          if (id !== serialRequest) return;
+          const rows = review ? result.rows : result;
+          if (!Array.isArray(rows) || (review && !result.expected)) throw new Error('返回数据不完整');
+          this.serials = rows;
+          this.snExpected = review ? result.expected : '';
+        } catch(e) {
+          if (id === serialRequest) this.snNotice = '序列号查询失败：' + e.message;
+        } finally {
+          if (id === serialRequest) this.snLoading = false;
+        }
       },
-      async snOut() {
-        if (!this.parseSns().length) { ElementPlus.ElMessage.warning('请填要核销的序列号'); return; }
-        try { const r = await api('/api/serials/out','POST',{ sns:this.parseSns() });
-          ElementPlus.ElMessage.success('出库 ' + r.ok + ' 个, 不存在 ' + r.miss + ', 非在库 ' + r.not_in_stock); this.snList=''; this.loadSerials(); }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
+      parseSns() { return this.snList.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean); },
+      async saveSerials(action) {
+        if (!this.snReady) return;
+        const sns = this.parseSns();
+        if (!sns.length || new Set(sns).size !== sns.length) return ElementPlus.ElMessage.warning('序列号不能为空或重复');
+        const data = {pid:this.snPid, wid:this.snWid, sns, expected:this.snExpected};
+        this.snSaving = action;
+        this.snExpected = this.snNotice = '';
+        try {
+          const result = await api('/api/serials/'+action,'POST',data);
+          if (result?.ok !== sns.length) throw new Error('未收到有效回执');
+          ElementPlus.ElMessage.success((action==='in' ? '已登记 ' : '已核销 ') + sns.length + ' 个序列号');
+          this.snList = '';
+        } catch(e) {
+          this.serials = [];
+          this.snNotice = e instanceof TypeError || e instanceof SyntaxError || e.message === '未收到有效回执'
+            ? '处理结果未确认，请刷新并核对序列号台账。' : e.message + '，请刷新后核对。';
+          return;
+        } finally {
+          this.snSaving = '';
+        }
+        await this.loadSerials();
+      },
+      setProducts(products) {
+        this.prods = Vue.markRaw(products.map(p => Object.freeze({ value:p.id, label:p.code+' '+p.name })));
       },
       async editCredit(row) {
         try {
@@ -7773,8 +7841,10 @@ function mountBizCenter(bar, grid) {
       }
     },
     async mounted() {
-      const products = await api('/api/products?for_bill=1').catch(()=>[]);
-      this.prods = Vue.markRaw(products.map(p => Object.freeze({ value: p.id, label: p.code+' '+p.name })));
+      if (ME?.is_admin || ME?.perms?.products !== false) {
+        const products = await api('/api/products?for_bill=1').catch(()=>[]);
+        if (!serialRequest) this.setProducts(products);
+      }
       await this.loadAll();
     }
   });
