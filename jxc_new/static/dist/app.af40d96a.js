@@ -495,31 +495,63 @@ async function loadProdList() {
 }
 
 /* ================= MRP ================= */
+function mrpTable(rows) {
+  return '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>运算时库存</th><th>缺口</th><th>需求来源</th></tr>' +
+    rows.map(r=>'<tr><td>'+esc(r.code)+'</td><td>'+esc(r.name)+'</td><td style="text-align:right">'+jxcUI.num(r.need)+'</td>' +
+      '<td style="text-align:right">'+jxcUI.num(r.stock)+'</td>' +
+      '<td style="text-align:right;color:'+(r.short>0?'#c0392b;font-weight:bold':'#27863f')+'">'+jxcUI.num(r.short)+'</td>' +
+      '<td style="font-size:12px">'+esc(r.src)+'</td></tr>').join('')+'</table>';
+}
+
 async function mrpPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b>' +
-    ' <span style="font-size:12px;color:#888">汇总待出库销售订单 → 按BOM展开材料需求 → 对比库存 → 缺料预警</span>' +
-    ' <button class="btn" id="mrp_run">运算</button>' +
-    ' <button class="btn green" id="mrp_save">保存运算结果</button>' +
-    ' <button class="btn gray" onclick="nav(\'mrp_log\')">MRP运算查询</button>';
-  grid.innerHTML = '<div style="padding:10px;color:#888">点【运算】开始分析</div>';
-  $('mrp_save').onclick = function() {
-    api('/api/mrp/run', 'POST', { pid: 0, qty: 0, note: '汇总待出库订单' }).then(function(r) {
-      alert('运算结果已保存!\n单号: ' + r.num + '\n共 ' + r.rows.length + ' 项需求');
-    }).catch(function(e) { alert(e.message); });
+  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b><span>待出库销售订单 · 一级 BOM · 全部仓库</span>' +
+    '<button class="btn" id="mrp_run">'+entryForms.icon('DataAnalysis')+' 运算</button>' +
+    '<button class="btn green" id="mrp_save" disabled>'+entryForms.icon('FolderChecked')+' 保存运算结果</button>' +
+    (navGuard('mrp_log',true)?'<button class="btn gray" id="mrp_history">'+entryForms.icon('Clock')+' 运算记录</button>':'') +
+    '<span id="mrp_state" role="status"></span>';
+  const run=$('mrp_run'), save=$('mrp_save'), state=$('mrp_state'), history=$('mrp_history');
+  if (history) history.onclick=()=>entryForms.openQuery('mrp_log');
+  let expected='';
+  grid.innerHTML=mrpTable([]);
+  function message(text, failed=false) {
+    state.style.color=failed?'#b63426':'#265d4a';
+    state.textContent=text;
+    status(text);
+  }
+  run.onclick=async ()=>{
+    if (run.disabled) return;
+    run.disabled=save.disabled=true;
+    expected='';
+    grid.innerHTML=mrpTable([]);
+    message('正在运算…');
+    try {
+      const data=await api('/api/mrp?review=1');
+      if (!run.isConnected) return;
+      if (!data?.expected || !Array.isArray(data.rows)) throw new Error('未能核对运算结果，请刷新页面');
+      const rows=data.rows;
+      grid.innerHTML=mrpTable(rows);
+      message(rows.length?`${rows.length} 项需求，${rows.filter(r=>r.short>0).length} 项缺料`:'暂无待出库订单');
+      if (rows.length) expected=data.expected;
+      save.disabled=!expected;
+    } catch (e) {
+      if (run.isConnected) message(e.message,true);
+    } finally { run.disabled=false; }
   };
-  $('mrp_run').onclick = function() {
-    api('/api/mrp').then(function(rows) {
-      let h = '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
-      rows.forEach(function(r) {
-        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + jxcUI.num(r.need) + '</td>' +
-          '<td style="text-align:right">' + jxcUI.num(r.stock) + '</td>' +
-          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(r.short) + '</td>' +
-          '<td style="font-size:12px">' + esc(r.src) + '</td></tr>';
-      });
-      grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:20px;color:#888">当前无待出库订单, 也无手动计划</div>');
-      const shortage = rows.filter(function(r){ return r.short > 0; }).length;
-      status('运算完成: ' + rows.length + ' 项需求, 其中 ' + shortage + ' 项缺料');
-    }).catch(function(e) { alert(e.message); });
+  save.onclick=async ()=>{
+    if (save.disabled || !expected) return;
+    const original=expected;
+    expected='';
+    run.disabled=save.disabled=true;
+    message('正在保存…');
+    try {
+      const result=await api('/api/mrp/run','POST',{pid:0,qty:0,note:'汇总待出库订单'},original);
+      if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
+      if (save.isConnected) message('已保存 '+result.num);
+    } catch (e) {
+      if (!save.isConnected) return;
+      grid.innerHTML=mrpTable([]);
+      message(e.uncertain?'保存结果未确认，请先核对运算记录，避免重复保存。':e.message,true);
+    } finally { run.disabled=false; }
   };
 }
 
@@ -1741,41 +1773,96 @@ async function csPage(kind, bar, grid) {
 /* ---- MRP运算查询(历史) ---- */
 async function mrpLogPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">MRP运算查询</b>' +
-    ' <button class="btn" onclick="nav(\'mrp_log\')">刷新</button>';
-  const rows = await api('/api/mrp/runs');
-  let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>成品ID</th><th>计划数量</th><th>说明</th><th>操作员</th></tr>';
-  rows.forEach(function(r) {
-    h += '<tr><td><button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button>' +
-      ' <button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
-      '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + (r.pid || '-') + '</td>' +
-      '<td style="text-align:right">' + (r.plan_qty == null ? '-' : jxcUI.num(r.plan_qty)) + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
-  });
-  grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无保存的运算结果</div>');
-  status('共 ' + rows.length + ' 次运算记录');
-  grid.querySelectorAll('button[data-view]').forEach(function(b) {
-    b.onclick = async function() {
-      const d = await api('/api/mrp/runs/' + b.dataset.view);
-      let h2 = '<h3>MRP运算 ' + esc(b.dataset.view) + '</h3>' +
-        '<div class="billhead"><label>日期</label><span>' + esc(d.mdate) + '</span>' +
-        '<label>说明</label><span>' + esc(d.note) + '</span>' +
-        '<label>操作员</label><span>' + esc(d.operator) + '</span></div>' +
-        '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
-      d.result.forEach(function(x) {
-        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
-          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td>' +
-          '<td style="font-size:12px">' + esc(x.src) + '</td></tr>';
+    '<button class="btn" id="mrp_refresh">'+entryForms.icon('Refresh')+' 刷新</button>' +
+    '<span id="mrp_scope"></span><span role="status" id="mrp_notice"></span>';
+  const refresh=$('mrp_refresh'), scope=$('mrp_scope'), notice=$('mrp_notice');
+  let loading=false, deleting=false, detailId=0;
+  const path=row=>'/api/mrp/runs/'+encodeURIComponent(row.num);
+  function message(text, failed=false) {
+    notice.textContent=text;
+    notice.style.color=failed?'#b63426':'#265d4a';
+  }
+  async function load() {
+    if (deleting || !refresh.isConnected) return;
+    const requestId=++detailId;
+    loading=refresh.disabled=true;
+    if ($('mrp_detail')) dlgClose();
+    grid.innerHTML='';
+    scope.textContent='';
+    message('正在查询…');
+    try {
+      const data=await api('/api/mrp/runs?review=1');
+      if (!refresh.isConnected || requestId!==detailId) return;
+      if (!Array.isArray(data?.rows)) throw new Error('未能核对运算记录，请刷新页面');
+      const rows=data.rows;
+      let html='<table><tr><th>操作</th><th>单号</th><th>运算时间</th><th>来源</th><th>成品ID</th><th>计划数量</th><th>说明</th><th>操作员</th></tr>';
+      rows.forEach(r=>{
+        const manual=r.pid>0 && r.plan_qty>0;
+        html+='<tr><td><button class="btn" data-view="'+esc(r.num)+'">'+entryForms.icon('View')+' 查看</button>' +
+          (r.expected?' <button class="btn red" data-del="'+esc(r.num)+'">'+entryForms.icon('Delete')+' 删除</button>':'') +
+          '</td><td>'+esc(r.num)+'</td><td>'+esc(r.makedate || r.mdate)+'</td><td>'+(manual?'手动计划':'订单汇总') +
+          '</td><td>'+(manual?esc(r.pid):'-')+'</td><td style="text-align:right">'+(manual?jxcUI.num(r.plan_qty):'-') +
+          '</td><td>'+esc(r.note)+'</td><td>'+esc(r.operator)+'</td></tr>';
       });
-      h2 += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
-      dlgOpen(h2);
-    };
-  });
-  grid.querySelectorAll('button[data-del]').forEach(function(b) {
-    b.onclick = function() {
-      if (!confirm('删除运算记录 ' + b.dataset.del + ' ?')) return;
-      api('/api/mrp/runs/' + b.dataset.del, 'DELETE').then(function(){ nav('mrp_log'); }).catch(function(e){ alert(e.message); });
-    };
-  });
+      grid.innerHTML=html+'</table>';
+      grid.querySelectorAll('tr:not(:first-child)').forEach((tr,i)=>{
+        const row=rows[i];
+        tr.querySelector('[data-view]').onclick=()=>view(row);
+        const del=tr.querySelector('[data-del]');
+        if (del) del.onclick=()=>remove(row);
+      });
+      scope.textContent=data.manual_only?'仅手动计划':'';
+      message(rows.length?'共 '+rows.length+' 条记录':'暂无保存的运算结果');
+      status(notice.textContent);
+    } catch (e) {
+      if (refresh.isConnected && requestId===detailId) message(e.message,true);
+    } finally {
+      if (requestId===detailId) loading=refresh.disabled=false;
+    }
+  }
+  async function view(row) {
+    if (loading || deleting) return;
+    const id=++detailId;
+    try {
+      const d=await api(path(row));
+      if (id!==detailId || !refresh.isConnected) return;
+      if (d.num!==row.num || !Array.isArray(d.result)) throw new Error('记录已变化，请刷新后核对');
+      dlgOpen('<h3 id="mrp_detail">MRP运算 '+esc(d.num)+'</h3>' +
+        '<div class="billhead"><label>运算时间</label><span>'+esc(d.makedate || d.mdate)+'</span>' +
+        '<label>说明</label><span>'+esc(d.note)+'</span><label>操作员</label><span>'+esc(d.operator)+'</span></div>' +
+        mrpTable(d.result)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
+    } catch (e) {
+      if (id===detailId && refresh.isConnected) message(e.message,true);
+    }
+  }
+  async function remove(row) {
+    if (!row.expected || loading || deleting) return;
+    ++detailId;
+    deleting=refresh.disabled=true;
+    try {
+      await ElementPlus.ElMessageBox.confirm('删除运算记录 '+row.num+'？该操作不可撤销。','确认删除',
+        {type:'warning',confirmButtonText:'确认删除',cancelButtonText:'取消'});
+    } catch {
+      deleting=refresh.disabled=false;
+      return;
+    }
+    if (!refresh.isConnected) return;
+    grid.querySelectorAll('button').forEach(b=>{ b.disabled=true; });
+    message('正在删除…');
+    try {
+      await api(path(row),'DELETE',null,row.expected);
+    } catch (e) {
+      if (refresh.isConnected) {
+        grid.innerHTML='';
+        message(e.uncertain?'删除结果未确认，请刷新后核对 '+row.num:e.message,true);
+      }
+      return;
+    } finally { deleting=refresh.disabled=false; }
+    await load();
+  }
+  grid.refreshQuery=load;
+  refresh.onclick=load;
+  await load();
 }
 
 /* ==== /static/newpages7.js ==== */
@@ -3165,31 +3252,44 @@ async function salePage(bar, grid) { return billEntryPage('sale', bar, grid); }
 
 async function bomQueryPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">产品BOM查询</b>' +
-    ' <input id="bq_kw" placeholder="请输入编号名称拼音码条形码规格查询" style="width:240px">' +
-    ' <label style="font-size:13px"><input type="checkbox" id="bq_hasbom" checked> 有BOM</label>' +
-    ' <button class="btn" onclick="nav(\'bom_query\')">刷新</button>' +
-    ' <button class="btn" id="bq_qitao">齐套计算</button>' +
-    ' <button class="btn" id="bq_rev">逆向查询</button>' +
-    ' <button class="btn gray" onclick="nav(\'bom_query\')">关闭</button>';
-  $('bq_kw').oninput = loadBQ;
-  $('bq_hasbom').onchange = loadBQ;
-  $('bq_qitao').onclick = function() {
-    const pid = window._bq_sel ? window._bq_sel.id : 0;
-    if (!pid) { alert('请先在表格中点击选择一个有BOM的产品'); return; }
-    const qty = prompt('齐套计算: 计划生产数量', '10');
-    if (!qty) return;
-    api('/api/mrp?pid=' + pid + '&qty=' + jxcUI.num(jxcAmount.check(qty))).then(function(rows) {
-      let h = '<h3>齐套计算 (计划生产 ' + jxcUI.num(qty) + ')</h3><table><tr><th>编码</th><th>材料</th><th>需求量</th><th>当前库存</th><th>缺口</th></tr>';
-      rows.forEach(function(x) {
-        h += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
-          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td></tr>';
+    ' <input id="bq_kw" placeholder="编号、名称、拼音码或条形码" style="width:240px">' +
+    ' <button class="btn" id="bq_refresh">'+entryForms.icon('Refresh')+' 刷新</button>' +
+    ' <button class="btn" id="bq_qitao" disabled>'+entryForms.icon('DataAnalysis')+' 齐套计算</button>' +
+    ' <button class="btn" id="bq_rev">逆向查询</button>';
+  const search=$('bq_kw'), plan=$('bq_qitao');
+  let selected=null, queryId=0;
+  search.oninput=loadBQ;
+  $('bq_refresh').onclick=loadBQ;
+  if (!ME.is_admin && (ME.perms.products===false || !navGuard('stock',true))) plan.remove();
+  plan.onclick=async ()=>{
+    const item=selected;
+    if (!item || plan.disabled) return;
+    plan.disabled=true;
+    try {
+      const {value}=await ElementPlus.ElMessageBox.prompt(item.code+' '+item.name,'计划生产数量',{
+        inputValue:'10',confirmButtonText:'计算',cancelButtonText:'取消',
+        inputValidator(v) {
+          try { return jxcAmount.check(v)>0 || '计划数量必须大于零'; }
+          catch (e) { return e.message; }
+        }
       });
+      if (item!==selected || !plan.isConnected) return;
+      const qty=jxcAmount.check(value);
+      const rows=await api('/api/mrp?pid='+item.id+'&qty='+encodeURIComponent(qty));
+      if (item!==selected || !plan.isConnected) return;
+      // A removed BOM falls back to demand for the finished product itself.
+      if (!rows.length || rows.some(r=>r.pid===item.id)) {
+        await loadBQ();
+        throw new Error('未找到当前成品的材料清单，请核对 BOM');
+      }
+      let h='<h3>齐套计算 · '+esc(item.code)+' '+esc(item.name)+' · '+jxcUI.num(qty)+'</h3>'+mrpTable(rows);
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
-      h += '</table><div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">' + (short_n ? '缺料 ' + short_n + ' 项, 不能齐套!' : '材料齐套, 可安排生产') + '</div>';
+      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 全部仓库 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
       h += '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
-    }).catch(function(e) { alert(e.message); });
+    } catch (e) {
+      if (e?.message && plan.isConnected && (item===selected || !selected)) ElementPlus.ElMessage.error(e.message);
+    } finally { if (item===selected) plan.disabled=false; }
   };
   $('bq_rev').onclick = function() {
     const kw = prompt('逆向查询: 输入材料名称/编码', '');
@@ -3212,13 +3312,22 @@ async function bomQueryPage(bar, grid) {
   await loadBQ();
 
   async function loadBQ() {
-    const kw = $('bq_kw').value.trim();
-    const rows = await api('/api/bom_query?kw=' + encodeURIComponent(kw));
+    const id=++queryId;
+    selected=null;
+    plan.disabled=true;
+    $('bq_main').innerHTML=$('bq_detail').innerHTML='';
+    $('bq_det_title').textContent='BOM明细';
+    let rows;
+    try { rows=await api('/api/bom_query?kw='+encodeURIComponent(search.value.trim())); }
+    catch (e) {
+      if (id===queryId && search.isConnected) $('bq_main').textContent=e.message;
+      return;
+    }
+    if (id!==queryId || !search.isConnected) return;
     const cols = [['code','产品编号'],['name','产品名称'],['pym','拼音码'],['barcode','条形码'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],['sort','类别'],['supplier','供应商'],['bomcost','BOM成本'],['lowqty','库存下限'],['maxqty','库存上限'],['price_in','预设进价'],['price_maxin','最高进价'],['price_min','最低售价'],['price_sale','预设售价1'],['price_sale2','预设售价2'],['price_sale3','预设售价3'],['price_sale4','预设售价4'],['memo','备注1']];
     let h = '<table><tr><th></th>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     rows.forEach(function(r) {
-      const sel = (window._bq_sel && window._bq_sel.id === r.id) ? ' style="background:#dceafa"' : '';
-      h += '<tr data-pid="' + r.id + '" data-code="' + esc(r.code) + '" data-name="' + esc(r.name) + '"' + sel + '><td style="text-align:center">' + ((window._bq_sel && window._bq_sel.id === r.id) ? '▶' : '') + '</td>';
+      h += '<tr data-pid="' + r.id + '"><td style="text-align:center"></td>';
       cols.forEach(function(c2) {
         const v = (c2[0] === 'bomcost') ? jxcUI.num(r.bomcost) : r[c2[0]];
         h += '<td' + (c2[2] === 'r' || typeof v === 'number' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
@@ -3227,18 +3336,34 @@ async function bomQueryPage(bar, grid) {
     });
     $('bq_main').innerHTML = h + '</table>';
     status('有BOM的产品: ' + rows.length + ' 个');
-    $('bq_main').querySelectorAll('tr[data-pid]').forEach(function(tr) {
+    $('bq_main').querySelectorAll('tr[data-pid]').forEach(function(tr,i) {
       tr.onclick = function() {
-        window._bq_sel = { id: parseInt(tr.dataset.pid), code: tr.dataset.code, name: tr.dataset.name };
-        loadBQ();
-        loadBQDetail(parseInt(tr.dataset.pid), tr.dataset.name);
+        if (selected?.tr===tr) return;
+        if (selected) {
+          selected.tr.cells[0].textContent='';
+          selected.tr.style.background='';
+        }
+        tr.cells[0].textContent='▶';
+        tr.style.background='#dceafa';
+        selected={...rows[i],tr};
+        plan.disabled=true;
+        loadBQDetail(selected);
       };
     });
   }
 
-  async function loadBQDetail(pid, pname) {
-    const rows = await api('/api/bom_cost/' + pid);
-    $('bq_det_title').textContent = 'BOM明细: ' + pname + ' (材料 ' + rows.length + ' 种)';
+  async function loadBQDetail(item) {
+    $('bq_detail').innerHTML='';
+    $('bq_det_title').textContent='BOM明细: '+item.name;
+    let rows;
+    try { rows=await api('/api/bom_cost/'+item.id); }
+    catch (e) {
+      if (item===selected && search.isConnected) $('bq_detail').textContent=e.message;
+      return;
+    }
+    if (item!==selected || !search.isConnected) return;
+    plan.disabled=!rows.length;
+    $('bq_det_title').textContent = 'BOM明细: ' + item.name + ' (材料 ' + rows.length + ' 种)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>颜色</th><th>品牌</th><th>数量</th><th>成本单价</th><th>金额</th></tr>';
     const ta = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r) {

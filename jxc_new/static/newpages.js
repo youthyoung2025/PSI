@@ -224,31 +224,63 @@ async function loadProdList() {
 }
 
 /* ================= MRP ================= */
+function mrpTable(rows) {
+  return '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>运算时库存</th><th>缺口</th><th>需求来源</th></tr>' +
+    rows.map(r=>'<tr><td>'+esc(r.code)+'</td><td>'+esc(r.name)+'</td><td style="text-align:right">'+jxcUI.num(r.need)+'</td>' +
+      '<td style="text-align:right">'+jxcUI.num(r.stock)+'</td>' +
+      '<td style="text-align:right;color:'+(r.short>0?'#c0392b;font-weight:bold':'#27863f')+'">'+jxcUI.num(r.short)+'</td>' +
+      '<td style="font-size:12px">'+esc(r.src)+'</td></tr>').join('')+'</table>';
+}
+
 async function mrpPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b>' +
-    ' <span style="font-size:12px;color:#888">汇总待出库销售订单 → 按BOM展开材料需求 → 对比库存 → 缺料预警</span>' +
-    ' <button class="btn" id="mrp_run">运算</button>' +
-    ' <button class="btn green" id="mrp_save">保存运算结果</button>' +
-    ' <button class="btn gray" onclick="nav(\'mrp_log\')">MRP运算查询</button>';
-  grid.innerHTML = '<div style="padding:10px;color:#888">点【运算】开始分析</div>';
-  $('mrp_save').onclick = function() {
-    api('/api/mrp/run', 'POST', { pid: 0, qty: 0, note: '汇总待出库订单' }).then(function(r) {
-      alert('运算结果已保存!\n单号: ' + r.num + '\n共 ' + r.rows.length + ' 项需求');
-    }).catch(function(e) { alert(e.message); });
+  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b><span>待出库销售订单 · 一级 BOM · 全部仓库</span>' +
+    '<button class="btn" id="mrp_run">'+entryForms.icon('DataAnalysis')+' 运算</button>' +
+    '<button class="btn green" id="mrp_save" disabled>'+entryForms.icon('FolderChecked')+' 保存运算结果</button>' +
+    (navGuard('mrp_log',true)?'<button class="btn gray" id="mrp_history">'+entryForms.icon('Clock')+' 运算记录</button>':'') +
+    '<span id="mrp_state" role="status"></span>';
+  const run=$('mrp_run'), save=$('mrp_save'), state=$('mrp_state'), history=$('mrp_history');
+  if (history) history.onclick=()=>entryForms.openQuery('mrp_log');
+  let expected='';
+  grid.innerHTML=mrpTable([]);
+  function message(text, failed=false) {
+    state.style.color=failed?'#b63426':'#265d4a';
+    state.textContent=text;
+    status(text);
+  }
+  run.onclick=async ()=>{
+    if (run.disabled) return;
+    run.disabled=save.disabled=true;
+    expected='';
+    grid.innerHTML=mrpTable([]);
+    message('正在运算…');
+    try {
+      const data=await api('/api/mrp?review=1');
+      if (!run.isConnected) return;
+      if (!data?.expected || !Array.isArray(data.rows)) throw new Error('未能核对运算结果，请刷新页面');
+      const rows=data.rows;
+      grid.innerHTML=mrpTable(rows);
+      message(rows.length?`${rows.length} 项需求，${rows.filter(r=>r.short>0).length} 项缺料`:'暂无待出库订单');
+      if (rows.length) expected=data.expected;
+      save.disabled=!expected;
+    } catch (e) {
+      if (run.isConnected) message(e.message,true);
+    } finally { run.disabled=false; }
   };
-  $('mrp_run').onclick = function() {
-    api('/api/mrp').then(function(rows) {
-      let h = '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
-      rows.forEach(function(r) {
-        h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td style="text-align:right">' + jxcUI.num(r.need) + '</td>' +
-          '<td style="text-align:right">' + jxcUI.num(r.stock) + '</td>' +
-          '<td style="text-align:right;color:' + (r.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(r.short) + '</td>' +
-          '<td style="font-size:12px">' + esc(r.src) + '</td></tr>';
-      });
-      grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:20px;color:#888">当前无待出库订单, 也无手动计划</div>');
-      const shortage = rows.filter(function(r){ return r.short > 0; }).length;
-      status('运算完成: ' + rows.length + ' 项需求, 其中 ' + shortage + ' 项缺料');
-    }).catch(function(e) { alert(e.message); });
+  save.onclick=async ()=>{
+    if (save.disabled || !expected) return;
+    const original=expected;
+    expected='';
+    run.disabled=save.disabled=true;
+    message('正在保存…');
+    try {
+      const result=await api('/api/mrp/run','POST',{pid:0,qty:0,note:'汇总待出库订单'},original);
+      if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
+      if (save.isConnected) message('已保存 '+result.num);
+    } catch (e) {
+      if (!save.isConnected) return;
+      grid.innerHTML=mrpTable([]);
+      message(e.uncertain?'保存结果未确认，请先核对运算记录，避免重复保存。':e.message,true);
+    } finally { run.disabled=false; }
   };
 }
 

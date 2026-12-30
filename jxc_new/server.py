@@ -346,7 +346,7 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
-        if path.startswith(('/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
+        if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
         if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
@@ -1342,6 +1342,8 @@ def _protect_linked_username(c, name, other=None):
     # 本人制单、修改及删除权按原用户名判断。历史单据没有账号 ID，不能重分配该名称。
     if c.execute('SELECT 1 FROM productions WHERE operator IN (?,?) LIMIT 1', names).fetchone():
         raise HTTPException(409, '用户名关联生产单据，不能删除、改名或复用；离岗请停用原账号，新人请使用其他用户名')
+    if c.execute('SELECT 1 FROM mrp_runs WHERE operator IN (?,?) LIMIT 1', names).fetchone():
+        raise HTTPException(409, '用户名关联物料需求运算记录，不能删除、改名或复用；离岗请停用原账号')
     if c.execute("SELECT 1 FROM sale_orders WHERE operator IN (?,?) AND num NOT LIKE 'CT%' "
                  "UNION ALL SELECT 1 FROM purchase_orders WHERE operator IN (?,?) AND num NOT LIKE 'XT%' "
                  "AND num NOT LIKE 'PD%' LIMIT 1", names + names).fetchone():
@@ -2371,17 +2373,61 @@ def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '
     return rows
 
 # ---------- MRP 运算 ----------
-def _mrp_rows(c, pid, qty):
+def _require_mrp(user, menu, *, manual=False):
+    if user['is_admin']:
+        return
+    perms = user['perms']
+    if perms.get('products') is False or not user['rights'].get('stock', {}).get('read'):
+        raise HTTPException(403, '物料需求运算需要产品模块和库存查询权限')
+    if perms.get('menu:' + menu) is False and not (manual and perms.get('menu:bom_query') is not False):
+        raise HTTPException(403, '没有该物料需求菜单权限')
+
+
+def _mrp_all_orders(c, user):
+    return bool(user['rights'].get('sale_order', {}).get('read')) and not partners.restricted(c, user)
+
+
+def _mrp_rows(c, user, pid, qty, *, saving=False):
+    manual = pid > 0 and qty > 0
+    _require_mrp(user, 'mrp', manual=manual and not saving)
+    if manual:
+        if pid > 2**63 - 1:
+            raise HTTPException(400, '成品编号超出范围')
+        if saving:
+            catalog.products(c, [pid])
+        elif not c.execute('SELECT 1 FROM products WHERE id=? AND COALESCE(stop,0)=0', (pid,)).fetchone():
+            raise HTTPException(400, '成品不存在或已停用')
+    elif pid or qty:
+        raise HTTPException(400, '手动齐套需要同时指定成品和大于零的计划数量')
+    elif not _mrp_all_orders(c, user):
+        # 部分客户的订单合计不能当作全账套需求，也不能暴露其他客户的单号。
+        raise HTTPException(403, '汇总待出库订单需要全部客户的销售订单查询权限')
     return inventory_reports.requirements(c, pid, qty)
 
 
+def _mrp_stamp(user, *fields):
+    key = ['mrp', user['job_epoch'], user['id'], *fields]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
+def _check_mrp_review(request, expected):
+    if request is None:
+        return
+    provided = request.headers.getlist('X-JXC-Expected')
+    packaged = request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+    if (provided or packaged) and provided != [expected]:
+        raise HTTPException(409, '运算结果、操作员或账套已变化，请重新查询并核对')
+
+
 @app.get('/api/mrp')
-def mrp_run(token: str = '', pid: int = 0, qty: Number = 0):
-    auth(token)
-    c = db()
-    out = _mrp_rows(c, pid, qty)
-    c.close()
-    return out
+def mrp_run(token: str = '', pid: int = 0, qty: Number = 0, review: bool = False):
+    user = auth(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        out = _mrp_rows(c, user, pid, qty)
+        if review:
+            return {'rows': out, 'expected': _mrp_stamp(user, 'save', pid, float(qty), out)}
+        return out
 
 # ---------- MRP运算查询(历史) ----------
 def _ensure_mrp_runs():
@@ -2394,17 +2440,20 @@ def _ensure_mrp_runs():
         c.commit(); c.close()
 
 
-class MrpSaveReq(BaseModel):
-    pid: int = 0; qty: Number = 0; note: str = ''
+class MrpSaveReq(BaseModel, extra='forbid'):
+    pid: int = Field(default=0, strict=True)
+    qty: Number = 0
+    note: str = ''
 
 @app.post('/api/mrp/run')
-def mrp_save(req: MrpSaveReq, token: str = ''):
+def mrp_save(req: MrpSaveReq, token: str = '', request: Request = None):
     user = auth(token)
+    _require_mrp(user, 'mrp')
     with DB_LOCK, closing(db()) as c:
-        if req.pid:
-            catalog.products(c, [req.pid])
+        actor = _settings_actor(c, user)
+        out = _mrp_rows(c, actor, req.pid, req.qty, saving=True)
+        _check_mrp_review(request, _mrp_stamp(user, 'save', req.pid, float(req.qty), out))
         num = _reserve_number(c, 'MR')
-        out = _mrp_rows(c, req.pid, req.qty)
         cur = c.cursor()
         cur.execute('INSERT INTO mrp_runs(num,mdate,pid,plan_qty,note,result,operator) VALUES(?,?,?,?,?,?,?)',
                     (num, datetime.now().strftime('%Y-%m-%d'), req.pid, req.qty, req.note,
@@ -2413,32 +2462,62 @@ def mrp_save(req: MrpSaveReq, token: str = ''):
     _slog(user['username'], 'MRP运算', '保存 ' + num)
     return {'num': num, 'rows': out}
 
+_MRP_HEAD = 'num,mdate,pid,plan_qty,note,operator,makedate'
+
+
+def _mrp_history_scope(c, user):
+    _require_mrp(user, 'mrp_log')
+    # 历史订单汇总不保存逐客户分摊，不能靠截断的来源文本反推接洽范围。
+    manual_only = not _mrp_all_orders(c, user)
+    return ('pid>0 AND plan_qty>0' if manual_only else '1=1'), manual_only
+
+
+def _mrp_may_delete(user, row):
+    return user['is_admin'] or (user['perms'].get('menu:mrp') is not False and row['operator'] == user['username'])
+
+
 @app.get('/api/mrp/runs')
-def mrp_runs_list(token: str = ''):
-    auth(token)
-    c = db()
-    rows = [dict(r) for r in c.execute('SELECT num,mdate,pid,plan_qty,note,operator,makedate FROM mrp_runs ORDER BY makedate DESC')]
-    c.close()
-    return rows
+def mrp_runs_list(token: str = '', review: bool = False):
+    user = auth(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        scope, manual_only = _mrp_history_scope(c, user)
+        rows = [dict(r) for r in c.execute(f'SELECT {_MRP_HEAD} FROM mrp_runs WHERE {scope} ORDER BY makedate DESC,num DESC')]
+        if review:
+            for row in rows:
+                if _mrp_may_delete(user, row):
+                    row['expected'] = _mrp_stamp(user, 'delete', row)
+            return {'rows': rows, 'manual_only': manual_only}
+        return rows
 
 @app.get('/api/mrp/runs/{num}')
 def mrp_runs_detail(num: str, token: str = ''):
-    auth(token)
-    c = db()
-    row = c.execute('SELECT * FROM mrp_runs WHERE num=?', (num,)).fetchone()
-    c.close()
-    if not row: raise HTTPException(404, '不存在')
-    d = dict(row)
-    d['result'] = json.loads(row['result'] or '[]')
-    return d
+    user = auth(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        scope, _ = _mrp_history_scope(c, user)
+        row = c.execute(f'SELECT * FROM mrp_runs WHERE num=? AND {scope}', (num,)).fetchone()
+        if not row:
+            raise HTTPException(404, '运算记录不存在或无权查看')
+        return {**dict(row), 'result': json.loads(row['result'] or '[]')}
 
 @app.delete('/api/mrp/runs/{num}')
-def mrp_runs_del(num: str, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db()
+def mrp_runs_del(num: str, token: str = '', request: Request = None):
+    user = auth(token)
+    _require_mrp(user, 'mrp_log')
+    _require_mrp(user, 'mrp')
+    with DB_LOCK, closing(db()) as c:
+        actor = _settings_actor(c, user)
+        _require_mrp(actor, 'mrp')
+        scope, _ = _mrp_history_scope(c, actor)
+        row = _locked_row(c, f'SELECT {_MRP_HEAD} FROM mrp_runs WHERE num=? AND {scope}', (num,))
+        if not row:
+            raise HTTPException(404, '运算记录不存在或无权查看')
+        if not _mrp_may_delete(actor, row):
+            raise HTTPException(403, '仅保存人或管理员可以删除运算记录')
+        _check_mrp_review(request, _mrp_stamp(user, 'delete', dict(row)))
         c.execute('DELETE FROM mrp_runs WHERE num=?', (num,))
-        c.commit(); c.close()
+        c.commit()
     return {'ok': 1}
 
 

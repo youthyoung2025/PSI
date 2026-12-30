@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--mrp-review')) {
+      await mrpReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--bom-review')) {
       await bomReview();
       assert.deepEqual(errors,[]);
@@ -287,7 +292,100 @@ async function main() {
     await serialRegistry();
     await tierPrices();
     await bomReview();
+    await mrpReview();
     await settings();
+    async function mrpReview() {
+      const before=await stock(), product=(await api('products',{name:'套件',code:'FG-004',pym:'TJ',sort:'成品',unit:'套'})).id;
+      const bom={pid:product,mid:pid,qty:2};
+      await api('bom',bom);
+      const order=await api('porder/sale',{partner:'试用客户',wid:1,mdate:'2026-12-08',items:[{pid:product,qty:60,price:2}]});
+      const manual=await api('mrp/run',{pid:product,qty:3,note:'手动测算'});
+      const page=await login('admin'), f=frame(page,'mrp'), history=frame(page,'mrp_log');
+      const run=f.locator('#mrp_run'), save=f.locator('#mrp_save'), writes=[];
+      const endpoint=url+'/api/mrp/run';
+      page.on('request',r=>{
+        if (r.url().startsWith(endpoint) && r.method()!=='GET') writes.push(r);
+      });
+      try {
+        await page.evaluate(()=>nav('mrp_log'));
+        await history.getByText(manual.num,{exact:true}).waitFor();
+        await page.evaluate(()=>nav('mrp'));
+        await run.waitFor();
+        assert.ok(await save.isDisabled());
+        await run.click();
+        await f.locator('#grid').getByText('120',{exact:true}).waitFor();
+        await api('bom',{...bom,qty:3});
+        await save.click();
+        await f.locator('#mrp_state').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/mrp/run 409');
+        assert.ok(await save.isDisabled());
+        assert.equal(await f.locator('#grid').getByText('120',{exact:true}).count(),0);
+        assert.equal((await api('mrp/runs')).length,1);
+        await run.click();
+        await f.locator('#grid').getByText('180',{exact:true}).waitFor();
+        await shot(page,'mrp-review');
+        await page.route(endpoint,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await save.evaluate(b=>{b.click(); b.click();});
+        await f.locator('#mrp_state').filter({hasText:'保存结果未确认'}).waitFor();
+        assert.equal(writes.length,2);
+        assert.ok(await save.isDisabled());
+        const saved=(await api('mrp/runs')).find(r=>r.pid===0);
+        assert.ok(saved);
+        await f.locator('#mrp_history').click();
+        await history.locator(`[data-view="${saved.num}"]`).click();
+        await history.locator('#dlg').getByText('180',{exact:true}).waitFor();
+        await history.locator('#dlg').getByText('运算时库存',{exact:true}).waitFor();
+        await shot(page,'mrp-history');
+        await history.locator('#dlg').getByRole('button',{name:'关闭'}).click();
+        const limited=await login('maker');
+        try {
+          assert.equal(await limited.evaluate(()=>navGuard('mrp',true)),false);
+          await limited.evaluate(()=>nav('mrp_log'));
+          const h=frame(limited,'mrp_log');
+          await h.locator('#mrp_scope').filter({hasText:'仅手动计划'}).waitFor();
+          await h.getByText(manual.num,{exact:true}).waitFor();
+          assert.equal(await h.getByText(saved.num,{exact:true}).count(),0);
+          assert.equal(await h.locator('[data-del]').count(),0);
+          await limited.evaluate(()=>nav('bom_query'));
+          const b=frame(limited,'bom_query'), row=b.locator(`tr[data-pid="${product}"]`), plan=b.locator('#bq_qitao');
+          await row.click();
+          await b.locator('#bq_qitao:enabled').waitFor();
+          await b.locator('#bq_kw').fill('not-a-match');
+          assert.ok(await plan.isDisabled());
+          await b.locator('#bq_kw').fill('FG-004');
+          await row.click();
+          await plan.click();
+          const dialog=b.locator('.el-message-box'), calculate=dialog.getByRole('button',{name:'计算',exact:true});
+          await dialog.locator('input').fill('0');
+          await calculate.click();
+          await dialog.getByText('计划数量必须大于零').waitFor();
+          await dialog.locator('input').fill('2.5');
+          await calculate.click();
+          await b.locator('#dlg').getByText('7.5',{exact:true}).waitFor();
+          await shot(limited,'mrp-manual');
+        } finally { await limited.close(); }
+        const remove=history.locator(`[data-del="${saved.num}"]`), dialog=history.locator('.el-message-box');
+        await remove.click();
+        await dialog.getByRole('button',{name:'取消'}).click();
+        assert.equal(writes.length,2);
+        await remove.click();
+        await dialog.getByRole('button',{name:'确认删除'}).click();
+        await history.locator('#mrp_notice').filter({hasText:'共 1 条记录'}).waitFor();
+        assert.equal(await remove.count(),0);
+        assert.equal(writes.length,3);
+        assert.ok(writes.every(r=>r.headers()['x-jxc-expected']?.length===64));
+        assert.equal(new Set(writes.map(r=>r.headers()['x-jxc-expected'])).size,3);
+        assert.equal(await stock(),before);
+        await api('mrp/runs/'+manual.num,null,'DELETE');
+        await api('porder/sale/'+order.num,null,'DELETE');
+        await api('bom/'+(await api('bom/'+product))[0].id,null,'DELETE');
+        await api('products/'+product,null,'DELETE');
+        console.log('Verified MRP scope, reviewed save, lost reply, refreshed history, deletion and manual plan');
+      } finally { await page.close(); }
+    }
     async function bomReview() {
       const material=(await api('products',{name:'树脂',code:'RA-003',pym:'SZ',sort:'原料',unit:'千克'})).id;
       const data={pid,mid:material,qty:2.5};

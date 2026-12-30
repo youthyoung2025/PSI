@@ -1,11 +1,14 @@
 """跨引擎报表验收。比较查询数量与业务结果，避免依赖主机负载的耗时断言。"""
 from contextlib import closing
 from datetime import date
+import json
 from pathlib import Path
 import sys
 
 import openpyxl
 import pytest
+from test_production_permissions import account
+from test_stock_access import _before_write
 
 
 def get(client, endpoint):
@@ -110,6 +113,165 @@ def test_mrp_single_snapshot(app):
     row, = get(client, 'mrp')
     assert row['need'] == 21 and row['short'] == 11
     assert row['src'].count('销售订单') == 2
+
+
+@pytest.mark.parametrize('pid,qty', [(2, 0), (2, -1), (0, 4), (-1, 2), (999, 1), (2**63, 1)])
+def test_mrp_invalid_plan_never_defaults_to_orders(app, pid, qty):
+    client, server = app
+    body = dict(pid=pid, qty=qty)
+    assert client.get('/api/mrp', params=body).status_code == 400
+    assert client.post('/api/mrp/run', json=body).status_code == 400
+    with closing(server.db()) as c:
+        assert not c.execute("SELECT 1 FROM production_sequences WHERE series LIKE 'MR%'").fetchone()
+    assert get(client, 'mrp/runs') == []
+
+
+@pytest.mark.parametrize('denied', ['products', 'stock', 'menu:stock', 'menu:mrp', 'menu:mrp_log'])
+def test_mrp_menu_checks_apply_to_read_and_write(app, denied):
+    client, server = app
+    _, headers, _ = account(client, server, 'planner', {denied: False})
+    run = put(client, 'mrp/run', pid=2, qty=1)
+    detail = '/api/mrp/runs/' + run['num']
+    for url in ('/api/mrp/runs', detail):
+        assert client.get(url, headers=headers).status_code == (200 if denied == 'menu:mrp' else 403)
+    assert client.delete(detail, headers=headers).status_code == 403
+    assert client.get(detail).json()['result'] == run['rows']
+    assert client.get('/api/mrp', headers=headers).status_code == (200 if denied == 'menu:mrp_log' else 403)
+    manual = dict(pid=2, qty=3)
+    # The query-only BOM page can calculate a single plan, but cannot write history.
+    can_plan = denied in ('menu:mrp', 'menu:mrp_log')
+    assert client.get('/api/mrp', headers=headers, params=manual).status_code == (200 if can_plan else 403)
+    assert client.post('/api/mrp/run', headers=headers, json=manual).status_code == (200 if denied == 'menu:mrp_log' else 403)
+    if denied == 'menu:mrp':
+        _, none, _ = account(client, server, 'no-plan', {'menu:mrp': False, 'menu:bom_query': False})
+        assert client.get('/api/mrp', headers=none, params=manual).status_code == 403
+
+
+@pytest.mark.parametrize('limit', ['customers', 'sale', 'menu:q_xs_order'])
+def test_mrp_order_scope_covers_legacy_history(app, limit):
+    client, server = app
+    _, headers, _ = account(client, server, 'planner', {} if limit == 'customers' else {limit: False})
+    put(client, 'bom', pid=2, mid=1, qty=2)
+    orders = []
+    for name, count in [('C', 2), ('D', 9)]:
+        put(client, 'customers', name=name)
+        orders.append(put(client, 'porder/sale', partner=name, wid=1, mdate=date.today().isoformat(),
+                          items=[dict(pid=2, qty=count, price=1)])['num'])
+    saved = put(client, 'mrp/run', pid=0, qty=0)
+    row, = saved['rows']
+    assert (row['need'], row['stock'], row['short']) == (22, 10, 12)
+    assert all(num in row['src'] for num in orders)
+    with closing(server.db()) as c:
+        # The old version also stored all orders when pid was provided without a quantity.
+        c.execute("INSERT INTO mrp_runs(num,pid,plan_qty,result) VALUES ('legacy',2,0,?)", (json.dumps([row]),))
+        c.commit()
+    if limit == 'customers':
+        assert client.get('/api/mrp', headers=headers).json() == [row]
+        put(client, 'custauth', username='planner', customers=['C'])
+        assert client.get('/api/porder/sale/' + orders[0], headers=headers).is_success
+        assert client.get('/api/porder/sale/' + orders[1], headers=headers).status_code == 404
+    assert client.get('/api/mrp', headers=headers).status_code == 403
+    assert client.post('/api/mrp/run', json={}, headers=headers).status_code == 403
+    for number in (saved['num'], 'legacy'):
+        path = '/api/mrp/runs/' + number
+        assert client.get(path, headers=headers).status_code == 404
+        assert client.delete(path, headers=headers).status_code == 404
+        assert client.get(path).json()['result'] == [row]
+    assert client.get('/api/mrp/runs', headers=headers).json() == []
+    plan = client.post('/api/mrp/run', json=dict(pid=2, qty=2), headers=headers).json()
+    assert plan['rows'][0]['need'] == 4 and plan['rows'][0]['src'] == '手动计划'
+    history = client.get('/api/mrp/runs?review=1', headers=headers).json()
+    assert history['manual_only'] and [r['num'] for r in history['rows']] == [plan['num']]
+    assert client.get('/api/mrp/runs/' + plan['num'], headers=headers).json()['result'] == plan['rows']
+    if limit == 'customers':
+        put(client, 'custauth', username='planner', customers=[])
+        assert client.get('/api/mrp', headers=headers).json() == [row]
+        assert not client.get('/api/mrp/runs?review=1', headers=headers).json()['manual_only']
+
+
+@pytest.mark.parametrize('action', ['save', 'delete'])
+@pytest.mark.parametrize('change,code', [('logout', 401), ('restore', 409), ('revoke', 403), ('restrict', 403)])
+def test_mrp_write_rechecks_session_and_authorization(app, monkeypatch, change, code, action):
+    client, server = app
+    uid, headers, _ = account(client, server, 'planner')
+    saved = client.post('/api/mrp/run', json={}, headers=headers).json()
+    def invalidate(c):
+        if change == 'logout':
+            c.execute("DELETE FROM auth_tokens WHERE username='planner'")
+        elif change == 'restore':
+            c.execute("UPDATE settings SET value='replaced' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        elif change == 'restrict':
+            c.execute("INSERT INTO customer_auth(username,customer) VALUES ('planner','C')")
+        else:
+            c.execute("UPDATE users SET perms=? WHERE id=?", ('{"menu:mrp":false}', uid))
+    _before_write(server, monkeypatch, invalidate)
+    if action == 'save':
+        response = client.post('/api/mrp/run', json={}, headers=headers)
+    else:
+        response = client.delete('/api/mrp/runs/' + saved['num'], headers=headers)
+    assert response.status_code == (404 if action == 'delete' and change == 'restrict' else code)
+    assert [r['num'] for r in get(client, 'mrp/runs')] == [saved['num']]
+
+
+def test_mrp_web_requires_original_result_and_retains_history(app):
+    client, server = app
+    _, other, _ = account(client, server, 'other')
+    put(client, 'bom', pid=2, mid=1, qty=2)
+    data = dict(pid=2, qty=6)
+    url = 'mrp?pid=2&qty=6&review=1'
+    before = get(client, url)
+    assert before['rows'][0]['short'] == 2
+    web = {'X-JXC-Client': 'desktop-web'}
+    assert client.post('/api/mrp/run', headers=web, json=data).status_code == 409
+    web['X-JXC-Expected'] = before['expected']
+    assert client.post('/api/mrp/run', headers={**other, **web}, json=data).status_code == 409
+    assert client.post('/api/mrp/run', headers=web, json=dict(data, qty=5)).status_code == 409
+    put(client, 'bom', pid=2, mid=1, qty=3)
+    assert client.post('/api/mrp/run', headers=web, json=data).status_code == 409
+    web['X-JXC-Expected'] = get(client, url)['expected']
+    with closing(server.db()) as c:
+        c.execute("UPDATE stock SET qty=13 WHERE pid=1")
+        c.commit()
+    assert client.post('/api/mrp/run', headers=web, json=data).status_code == 409
+    current = get(client, url)
+    web['X-JXC-Expected'] = current['expected']
+    run = client.post('/api/mrp/run', headers=web, json=data).json()
+    assert run['num'].endswith('001') and run['rows'] == current['rows']
+    assert run['rows'][0]['short'] == 5
+    path = '/api/mrp/runs/' + run['num']
+    with closing(server.db()) as c:
+        c.execute("UPDATE products SET stop=1 WHERE id=2")
+        c.commit()
+    assert client.get('/api/' + url).status_code == 400
+    assert client.post('/api/mrp/run', headers=web, json=data).status_code == 400
+    assert client.get(path).json()['result'] == run['rows']
+    assert client.delete(path, headers=web).status_code == 409
+    assert client.delete(path, headers={'X-JXC-Client': 'desktop-web'}).status_code == 409
+    web['X-JXC-Expected'] = get(client, 'mrp/runs?review=1')['rows'][0]['expected']
+    assert client.delete(path, headers=web).is_success
+    assert client.delete(path, headers=web).status_code == 404
+
+
+def test_mrp_delete_requires_original_operator_or_admin(app):
+    client, server = app
+    uid, first, _ = account(client, server, 'planner')
+    _, other, _ = account(client, server, 'other')
+    path = '/api/mrp/runs?review=1'
+    run = client.post('/api/mrp/run', headers=first, json=dict(pid=2, qty=3)).json()
+    detail = '/api/mrp/runs/' + run['num']
+    assert client.delete(f'/api/users/{uid}').status_code == 409
+    assert client.put(f'/api/users/{uid}', json=dict(username='new-name')).status_code == 409
+    assert 'expected' not in client.get(path, headers=other).json()['rows'][0]
+    assert client.delete(detail, headers=other).status_code == 403
+    own = client.get(path, headers=first).json()['rows'][0]['expected']
+    assert client.delete(detail, headers={'X-JXC-Expected': own}).status_code == 409
+    assert client.delete(detail, headers={**first, 'X-JXC-Expected': own}).is_success
+    archived = client.post('/api/mrp/run', headers=first, json={}).json()
+    with closing(server.db()) as c:
+        c.execute("UPDATE mrp_runs SET operator='former'")
+        c.commit()
+    assert client.post('/api/users', json=dict(username='former', password='test-pass-123')).status_code == 409
+    assert client.delete('/api/mrp/runs/' + archived['num']).is_success
 
 
 def test_async_headers_match_data(app, monkeypatch, tmp_path):

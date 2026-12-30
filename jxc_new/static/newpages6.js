@@ -392,39 +392,94 @@ async function csPage(kind, bar, grid) {
 /* ---- MRP运算查询(历史) ---- */
 async function mrpLogPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">MRP运算查询</b>' +
-    ' <button class="btn" onclick="nav(\'mrp_log\')">刷新</button>';
-  const rows = await api('/api/mrp/runs');
-  let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>成品ID</th><th>计划数量</th><th>说明</th><th>操作员</th></tr>';
-  rows.forEach(function(r) {
-    h += '<tr><td><button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(r.num) + '">查看</button>' +
-      ' <button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
-      '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + (r.pid || '-') + '</td>' +
-      '<td style="text-align:right">' + (r.plan_qty == null ? '-' : jxcUI.num(r.plan_qty)) + '</td><td>' + esc(r.note) + '</td><td>' + esc(r.operator) + '</td></tr>';
-  });
-  grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无保存的运算结果</div>');
-  status('共 ' + rows.length + ' 次运算记录');
-  grid.querySelectorAll('button[data-view]').forEach(function(b) {
-    b.onclick = async function() {
-      const d = await api('/api/mrp/runs/' + b.dataset.view);
-      let h2 = '<h3>MRP运算 ' + esc(b.dataset.view) + '</h3>' +
-        '<div class="billhead"><label>日期</label><span>' + esc(d.mdate) + '</span>' +
-        '<label>说明</label><span>' + esc(d.note) + '</span>' +
-        '<label>操作员</label><span>' + esc(d.operator) + '</span></div>' +
-        '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>当前库存</th><th>缺口</th><th>需求来源</th></tr>';
-      d.result.forEach(function(x) {
-        h2 += '<tr><td>' + esc(x.code) + '</td><td>' + esc(x.name) + '</td><td style="text-align:right">' + jxcUI.num(x.need) + '</td>' +
-          '<td style="text-align:right">' + jxcUI.num(x.stock) + '</td>' +
-          '<td style="text-align:right;color:' + (x.short > 0 ? '#c0392b;font-weight:bold' : '#27863f') + '">' + jxcUI.num(x.short) + '</td>' +
-          '<td style="font-size:12px">' + esc(x.src) + '</td></tr>';
+    '<button class="btn" id="mrp_refresh">'+entryForms.icon('Refresh')+' 刷新</button>' +
+    '<span id="mrp_scope"></span><span role="status" id="mrp_notice"></span>';
+  const refresh=$('mrp_refresh'), scope=$('mrp_scope'), notice=$('mrp_notice');
+  let loading=false, deleting=false, detailId=0;
+  const path=row=>'/api/mrp/runs/'+encodeURIComponent(row.num);
+  function message(text, failed=false) {
+    notice.textContent=text;
+    notice.style.color=failed?'#b63426':'#265d4a';
+  }
+  async function load() {
+    if (deleting || !refresh.isConnected) return;
+    const requestId=++detailId;
+    loading=refresh.disabled=true;
+    if ($('mrp_detail')) dlgClose();
+    grid.innerHTML='';
+    scope.textContent='';
+    message('正在查询…');
+    try {
+      const data=await api('/api/mrp/runs?review=1');
+      if (!refresh.isConnected || requestId!==detailId) return;
+      if (!Array.isArray(data?.rows)) throw new Error('未能核对运算记录，请刷新页面');
+      const rows=data.rows;
+      let html='<table><tr><th>操作</th><th>单号</th><th>运算时间</th><th>来源</th><th>成品ID</th><th>计划数量</th><th>说明</th><th>操作员</th></tr>';
+      rows.forEach(r=>{
+        const manual=r.pid>0 && r.plan_qty>0;
+        html+='<tr><td><button class="btn" data-view="'+esc(r.num)+'">'+entryForms.icon('View')+' 查看</button>' +
+          (r.expected?' <button class="btn red" data-del="'+esc(r.num)+'">'+entryForms.icon('Delete')+' 删除</button>':'') +
+          '</td><td>'+esc(r.num)+'</td><td>'+esc(r.makedate || r.mdate)+'</td><td>'+(manual?'手动计划':'订单汇总') +
+          '</td><td>'+(manual?esc(r.pid):'-')+'</td><td style="text-align:right">'+(manual?jxcUI.num(r.plan_qty):'-') +
+          '</td><td>'+esc(r.note)+'</td><td>'+esc(r.operator)+'</td></tr>';
       });
-      h2 += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
-      dlgOpen(h2);
-    };
-  });
-  grid.querySelectorAll('button[data-del]').forEach(function(b) {
-    b.onclick = function() {
-      if (!confirm('删除运算记录 ' + b.dataset.del + ' ?')) return;
-      api('/api/mrp/runs/' + b.dataset.del, 'DELETE').then(function(){ nav('mrp_log'); }).catch(function(e){ alert(e.message); });
-    };
-  });
+      grid.innerHTML=html+'</table>';
+      grid.querySelectorAll('tr:not(:first-child)').forEach((tr,i)=>{
+        const row=rows[i];
+        tr.querySelector('[data-view]').onclick=()=>view(row);
+        const del=tr.querySelector('[data-del]');
+        if (del) del.onclick=()=>remove(row);
+      });
+      scope.textContent=data.manual_only?'仅手动计划':'';
+      message(rows.length?'共 '+rows.length+' 条记录':'暂无保存的运算结果');
+      status(notice.textContent);
+    } catch (e) {
+      if (refresh.isConnected && requestId===detailId) message(e.message,true);
+    } finally {
+      if (requestId===detailId) loading=refresh.disabled=false;
+    }
+  }
+  async function view(row) {
+    if (loading || deleting) return;
+    const id=++detailId;
+    try {
+      const d=await api(path(row));
+      if (id!==detailId || !refresh.isConnected) return;
+      if (d.num!==row.num || !Array.isArray(d.result)) throw new Error('记录已变化，请刷新后核对');
+      dlgOpen('<h3 id="mrp_detail">MRP运算 '+esc(d.num)+'</h3>' +
+        '<div class="billhead"><label>运算时间</label><span>'+esc(d.makedate || d.mdate)+'</span>' +
+        '<label>说明</label><span>'+esc(d.note)+'</span><label>操作员</label><span>'+esc(d.operator)+'</span></div>' +
+        mrpTable(d.result)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
+    } catch (e) {
+      if (id===detailId && refresh.isConnected) message(e.message,true);
+    }
+  }
+  async function remove(row) {
+    if (!row.expected || loading || deleting) return;
+    ++detailId;
+    deleting=refresh.disabled=true;
+    try {
+      await ElementPlus.ElMessageBox.confirm('删除运算记录 '+row.num+'？该操作不可撤销。','确认删除',
+        {type:'warning',confirmButtonText:'确认删除',cancelButtonText:'取消'});
+    } catch {
+      deleting=refresh.disabled=false;
+      return;
+    }
+    if (!refresh.isConnected) return;
+    grid.querySelectorAll('button').forEach(b=>{ b.disabled=true; });
+    message('正在删除…');
+    try {
+      await api(path(row),'DELETE',null,row.expected);
+    } catch (e) {
+      if (refresh.isConnected) {
+        grid.innerHTML='';
+        message(e.uncertain?'删除结果未确认，请刷新后核对 '+row.num:e.message,true);
+      }
+      return;
+    } finally { deleting=refresh.disabled=false; }
+    await load();
+  }
+  grid.refreshQuery=load;
+  refresh.onclick=load;
+  await load();
 }
