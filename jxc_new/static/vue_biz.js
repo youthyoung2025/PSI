@@ -7,17 +7,18 @@ const __VUE_BIZ_TPL = `
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
     <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving" @click="tab==='gl' ? loadGl() : loadAll()">刷新</el-button>
   </div>
-  <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl()}" style="padding:0 12px;flex:1;overflow:auto">
+  <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl(); if(name==='pending') loadPending()}" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
     <el-tab-pane lazy label="审批待办" name="pending">
-      <el-alert :title="'当前待审批 ' + pending.length + ' 张单据'" type="info" :closable="false" style="margin-bottom:8px"/>
+      <el-alert :title="pendingError || (pendingLoading ? '正在查询审批待办' : '当前待审批 ' + pending.length + ' 张单据')"
+        :type="pendingError?'error':'info'" :closable="false" style="margin-bottom:8px"/>
       <biz-list :rows="pending" style="width:100%">
         <el-table-column prop="billnum" label="单据编号" width="170"/>
         <el-table-column prop="btype" label="单据类型" width="110"/>
         <el-table-column prop="level" label="当前级别" width="90" align="center"/>
         <el-table-column prop="approver" label="指派人" width="110"/>
         <el-table-column label="操作" width="110" align="center">
-          <template #default="s"><el-button type="primary" size="small" @click="approve(s.row)">审批通过</el-button></template>
+          <template #default="s"><el-button type="primary" size="small" :disabled="approving || !!glSaving" @click="approve(s.row)">审批通过</el-button></template>
         </el-table-column>
       </biz-list>
     </el-tab-pane>
@@ -163,7 +164,7 @@ const __VUE_BIZ_TPL = `
         <el-date-picker v-model="glPeriod" type="month" value-format="YYYY-MM" format="YYYY-MM" aria-label="会计期间"
           :editable="false" :clearable="false" :disabled="!!glSaving" style="width:140px" @change="loadGl"/>
         <el-button :loading="glLoading" :disabled="!!glSaving" @click="loadGl">查询</el-button>
-        <el-tag v-if="gl" :type="gl.status==='已结账'?'success':'info'">{{gl.status}}</el-tag>
+        <el-tag v-if="gl" disable-transitions :type="gl.status==='已结账'?'success':'info'">{{gl.status}}</el-tag>
         <span v-if="gl" class="vb-tip">凭证 {{vouchers.length}} 张<span v-if="gl.closed_at"> · {{gl.closed_at}}</span></span>
         <el-button type="success" :disabled="!canClose" :loading="glSaving==='close'" @click="changeGl(false)">期末结账</el-button>
         <el-button type="warning" plain :disabled="!canReopen" :loading="glSaving==='reopen'" @click="changeGl(true)">反结账</el-button>
@@ -219,7 +220,7 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0, glRequest = 0;
+  let flowRequest = 0, glRequest = 0, pendingRequest = 0;
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
     computed: {
@@ -243,12 +244,27 @@ function mountBizCenter(bar, grid) {
       }
     },
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
+      pendingLoading:true, pendingError:'', approving:false,
       costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
       snPid: null, snList: '', serials: [] }; },
     methods: {
+      async loadPending() {
+        const id = ++pendingRequest;
+        this.pending = [];
+        this.pendingError = '';
+        this.pendingLoading = true;
+        try {
+          const rows = await api('/api/approvals/pending');
+          if (id === pendingRequest) this.pending = rows;
+        } catch (e) {
+          if (id === pendingRequest) this.pendingError = '审批待办查询失败，请刷新重试';
+        } finally {
+          if (id === pendingRequest) this.pendingLoading = false;
+        }
+      },
       async loadAll() {
-        this.pending = await api('/api/approvals/pending').catch(()=>[]);
+        await this.loadPending();
         this.costMethod = (await api('/api/cost_method')).method;
         const v = await api('/api/cost/valuation'); this.valuation = v;
         this.layers = await api('/api/cost/layers').catch(()=>[]);
@@ -259,13 +275,15 @@ function mountBizCenter(bar, grid) {
         await this.loadFlow();
       },
       async approve(row) {
+        if (this.approving || this.glSaving || !this.pending.includes(row)) return;
+        this.approving = true;
         try {
           const { id, btype, level } = row;
           const r = await api('/api/approve/' + encodeURIComponent(row.billnum), 'POST', { id, btype, level });
           ElementPlus.ElMessage.success('审批通过' + (r.audit ? '，单据已完成' : '，待下一级'));
         }
         catch(e) { ElementPlus.ElMessage.error(e.message); }
-        finally { this.pending = await api('/api/approvals/pending').catch(()=>[]); }
+        finally { await this.loadPending(); this.approving = false; }
       },
       async loadFlow() {
         if (!this.canManageFlow || this.flowSaving) return;
@@ -379,6 +397,7 @@ function mountBizCenter(bar, grid) {
         } finally {
           this.glSaving = '';
           if (submitted) {
+            if (this.tab === 'pending') this.loadPending();
             await this.loadGl();
             if (period === this.glPeriod) this.glNotice = notice;
           }

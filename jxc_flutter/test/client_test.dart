@@ -386,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.6'), findsOneWidget);
+    expect(find.text('0.3.7'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -562,6 +562,147 @@ void main() {
     expect(queues, isNotEmpty);
     expect(queues.map((q) => q['include_created']), everyElement('1'));
     expect(queries.map((q) => q['ptype']), everyElement('生产领料'));
+  });
+
+  test('共享审核请求只保留未结账的待审核原单，不改变订单和报价查询', () async {
+    final requests = <Uri>[];
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        requests.add(req.url);
+        final data = [
+          {'num': 'open', 'audit': '待审核'},
+          {'num': 'closed', 'audit': '待审核', 'period_closed': true},
+          {'num': 'done', 'audit': '已审核'},
+        ];
+        return http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+      }),
+    );
+    addTearDown(api.close);
+    final shared = catalog.where((d) => d.review && d.type != 'production');
+    expect(shared, hasLength(10));
+    for (final d in shared) {
+      final result = await api.list(d, pending: true);
+      expect(requests.last.queryParameters['pending'], '1');
+      for (final arg in Uri.parse(d.query).queryParameters.entries) {
+        expect(requests.last.queryParameters[arg.key], arg.value);
+      }
+      expect(result.single['num'], 'open');
+      expect(await api.list(d), hasLength(3));
+      expect(requests.last.queryParameters, isNot(contains('pending')));
+    }
+    for (final d in catalog.where((d) => d.type == 'order')) {
+      expect(await api.list(d, pending: true), hasLength(3));
+      expect(requests.last.queryParameters, isNot(contains('pending')));
+    }
+  });
+
+  test('已结账生产单保留制单和历史查询，忽略旧动作', () async {
+    final d = docs['prod_out']!;
+    final head = <String, dynamic>{
+      'num': 'SCQ20261130001',
+      'operator': 'maker',
+      'audit': '待审核',
+      'period_closed': true,
+      'unposted': true,
+      'actions': ['edit', 'delete', 'audit', 'reverse'],
+    };
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        expect(req.method, 'GET');
+        return http.Response.bytes(utf8.encode(jsonEncode([head, head])), 200);
+      }),
+    );
+    addTearDown(api.close);
+    api.user = {
+      'username': 'maker',
+      'production_views': true,
+      'rights': {
+        d.key: {'read': true, 'write': true},
+      },
+      'delete_impact': {d.key: '删除'},
+    };
+    expect(await api.list(d, pending: true), isEmpty);
+    expect((await api.list(d, mine: true)).single['period_closed'], true);
+    expect((await api.list(d, awaiting: true)).single['num'], head['num']);
+    expect(api.deleteImpact(d, head), isEmpty);
+    for (final action in ['edit', 'delete', 'audit', 'reverse']) {
+      expect(api.canAct(d, head, action), isFalse);
+      expect(
+        () => api.action(d, {'head': head}, action),
+        throwsA(isA<Problem>()),
+      );
+    }
+  });
+
+  testWidgets('已结账销售单保留审批记录，恢复后只开放当前步骤', (t) async {
+    size(t, 320, 680);
+    final d = docs['sale']!;
+    const num = 'XS20261130001';
+    var closed = true;
+    var audit = '审批中';
+    final step = {
+      'id': 21,
+      'level': 2,
+      'num': num,
+      'key': d.key,
+      'status': '待审批',
+    };
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        expect(req.method, 'GET');
+        final head = {
+          'num': num,
+          'audit': audit,
+          'period_closed': closed,
+          'operator': 'maker',
+        };
+        final data = switch (req.url.path) {
+          '/api/mobile/workspace' => {
+            'username': 'maker',
+            'rights': {
+              d.key: {'read': true, 'write': true},
+              'c_sum': {'read': true},
+            },
+            'tasks': [if (audit == '审批中') step],
+          },
+          '/api/sale' => [head],
+          '/api/sale/$num' => {'head': head},
+          '/api/approvals/$num' => [if (audit == '审批中') step],
+          '/api/approval/logs/$num' => [],
+          _ => throw StateError(req.url.toString()),
+        };
+        return http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+      }),
+    );
+    addTearDown(api.close);
+    await t.pumpWidget(MaterialApp(home: Records(api, d)));
+    await t.pumpAndSettle();
+    expect(find.text('已结账'), findsOneWidget);
+    await tap(t, '审批中');
+    expect(find.text('已结账 · 原单只读'), findsOneWidget);
+    expect(find.text('第 2 级审批通过'), findsNothing);
+    expect(find.text('撤回审批'), findsNothing);
+    expect(find.textContaining('待审批'), findsWidgets);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    closed = false;
+    await tap(t, '审批中');
+    expect(find.text('已结账 · 原单只读'), findsNothing);
+    expect(find.text('第 2 级审批通过'), findsOneWidget);
+    expect(find.text('撤回审批'), findsOneWidget);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    closed = true;
+    audit = '已审核';
+    await tap(t, '审批中');
+    expect(find.text('查看往来'), findsOneWidget);
+    expect(find.text('已结账 · 原单只读'), findsOneWidget);
   });
 
   testWidgets('窄屏菜单筛选、分组开关、取消修改和审批保留', (t) async {

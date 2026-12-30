@@ -71,6 +71,8 @@ const app = createApp({
       const {key,type,review} = this.d, r=this.head
       if (!this.detail || this.view!=='detail') return []
       const out=[]
+      if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
+      if (review && r.period_closed) return out
       if (type==='production') {
         if (!this.can(key) || r.mobile_posted) return out
         const permitted = action => Array.isArray(r.actions) && r.actions.includes(action)
@@ -91,7 +93,6 @@ const app = createApp({
             (!['misc_in','misc_out'].includes(key) || r.stock_applied===0)) out.push(['delete','删除单据'])
         if (type==='bill' && this.state==='审批中' && r.operator===this.user.username) out.push(['recall','撤回审批'])
       }
-      if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
       return out
     },
     target(){return this.d.key==='purchase_order'?'purchase':'sale'},
@@ -221,12 +222,15 @@ const app = createApp({
         if(!this.can(key,view==='form' && !route.edit?'write':'read')) throw new Error('当前账号没有该操作权限')
         if(view==='list'){
           let query=d.type==='production'?this.productionQuery():d.query
+          const review=route.pending && d.review && d.type!=='production'
+          if(review)query+=(query.includes('?')?'&':'?')+'pending=1'
           if(['summary','moves','misc','transfer','check'].includes(d.type)){
             const f=this.filters
             query+=(query.includes('?')?'&':'?')+new URLSearchParams({d1:f.from,d2:f.to,...(d.type==='moves'?{kw:f.q}:{})})
           }
           const rows=await this.api(query)
-          if(seq===this.tick)this.rows=d.type==='production'?consolidate(rows):rows
+          if(seq===this.tick)this.rows=d.type==='production'?consolidate(rows):
+            review?rows.filter(r=>!r.period_closed && r.audit==='待审核'):rows
         }else if(view==='statement'){
           const statement=await this.api('finance/statement?'+new URLSearchParams({kind:d.party,partner:row.partner,d1:route.from||'',d2:route.to||''}))
           if(seq===this.tick)this.detail=statement
@@ -246,7 +250,7 @@ const app = createApp({
             const doc=await this.api(`mobile/document/${key}/${encodeURIComponent(route.edit)}`)
             if(seq!==this.tick)return
             const h=doc.head
-            if(!h.unposted || !h.actions?.includes('edit'))throw new Error('该单据已不可修改，请返回详情核对')
+            if(h.period_closed || !h.unposted || !h.actions?.includes('edit'))throw new Error('该单据已不可修改，请返回详情核对')
             const dept=opts.departments.find(x=>x.name===h.dept)
             Object.assign(this.f,{mdate:h.mdate,wid:h.wid,keyman:h.keyman||'',memo:h.memo||'',receiver:h.receiver||'',
               plan_num:h.plan_num,dept:(key==='prod_out'?dept?.id:dept?.name)??'',revision:h.revision,
@@ -359,7 +363,7 @@ const app = createApp({
       }catch(e){this.flash(e.message)}
     },
     action([action,label]){
-      if(this.busy || this.modal || this.uncertain)return
+      if(this.busy || this.modal || this.uncertain || !this.actions.some(([key])=>key===action))return
       const r=this.head, d=this.d
       if(action==='edit')return this.go({view:'form',key:d.key,edit:r.num})
       if(action==='balance'){

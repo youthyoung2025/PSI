@@ -93,7 +93,7 @@ async function miscPage(btype, bar, grid) {
       if (h.keyman) $('be_keyman').value = h.keyman;
       MISC_STATE.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
       msRender();
-      tools.setDocument(editInfo.num,audit ? h.audit || '已审核' : '已保存',audit ? undefined : ['edit']);
+      tools.setDocument(editInfo.num,audit ? h.audit || '已审核' : '已保存',audit ? undefined : ['edit'],false,h.period_closed);
     });
   }
 

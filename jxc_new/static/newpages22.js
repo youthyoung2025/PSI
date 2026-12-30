@@ -57,6 +57,7 @@ async function miscqPage(bname, bar, grid) {
     if (v==='all'){ $('mq_d1').value=''; $('mq_d2').value=''; } else if (v==='month'){ $('mq_d1').value=monthStart; $('mq_d2').value=iso(d); } else { $('mq_d1').value=iso(new Date(d.getTime()-30*86400000)); $('mq_d2').value=iso(d); } loadMQ(); };
   $('mq_del').onclick = function() {
     if (!MQ_CUR) { alert('请先点击选择一张单据'); return; }
+    if (MQ_CUR.period_closed) return;
     if (!confirm('确定删除单据 ' + MQ_CUR.num + ' ? 库存将自动回冲')) return;
     const num = MQ_CUR.num;
     const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
@@ -67,6 +68,7 @@ async function miscqPage(bname, bar, grid) {
   };
 
   grid.refreshQuery = loadMQ;
+  let revision = 0, detailRevision = 0;
   const canWrite = navGuard(cfg.addPage,true);
   const controls = entryForms.listActions(bar,canWrite && ['调拨','盘点'].includes(bname) ? '/api/miscq/' : null);
   if (!canWrite) {
@@ -81,14 +83,21 @@ async function miscqPage(bname, bar, grid) {
     return {...fields, wid:$('mq_w').value};
   }
   async function loadMQ() {
-    const rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()}));
-    if (!$('mq_master')) return;
+    const id = ++revision, body = $('mq_master');
+    ++detailRevision;
+    controls.select(null);
+    body.replaceChildren();
+    $('mq_dethead').textContent='明细';
+    $('mq_detail').replaceChildren();
+    let rows;
+    try { rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()})); }
+    catch (e) {
+      if (id === revision && body.isConnected) ElementPlus.ElMessage.error(e.message);
+      return;
+    }
+    if (id !== revision || !body.isConnected) return;
     MQ_CUR = rows.find(r=>r.num===MQ_CUR?.num) || null;
     controls.select(MQ_CUR);
-    if (!MQ_CUR) {
-      $('mq_dethead').textContent='明细';
-      $('mq_detail').replaceChildren();
-    }
     let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
@@ -96,7 +105,7 @@ async function miscqPage(bname, bar, grid) {
       h += '<tr data-i="' + i + '"' + sel + '>' + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'total') v = jxcUI.money(v);
-        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st === '已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
+        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st === '已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + (r.period_closed?' · 已结账':'') + '</td>'; }
         const right = ['total'].indexOf(c2[0]) >= 0;
         return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
@@ -113,13 +122,27 @@ async function miscqPage(bname, bar, grid) {
       };
     });
     status(cfg.title + ': ' + rows.length + ' 张单据');
+    if (MQ_CUR) await loadDetail(MQ_CUR.num);
   }
 
   async function loadDetail(num) {
-    const d = await api('/api/miscq/' + num);
-    if (MQ_CUR?.num!==num || !$('mq_detail')) return;
+    const id = ++detailRevision, body = $('mq_detail');
+    $('mq_dethead').textContent='明细: ' + num;
+    body.replaceChildren();
+    let d;
+    try { d = await api('/api/miscq/' + encodeURIComponent(num)); }
+    catch (e) {
+      if (id === detailRevision && body.isConnected) {
+        controls.select(null);
+        ElementPlus.ElMessage.error(e.message);
+      }
+      return;
+    }
+    if (id !== detailRevision || MQ_CUR?.num!==num || !body.isConnected) return;
     const head = d.head, items = d.items || [];
-    $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
+    Object.assign(MQ_CUR,{audit:head.audit,period_closed:head.period_closed});
+    controls.select(MQ_CUR);
+    $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)' + (head.period_closed?' · 已结账':'');
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
     const ta = jxcAmount.sumText(items.map(it => it.total));
     items.forEach(function(it) {

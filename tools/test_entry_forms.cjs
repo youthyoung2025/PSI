@@ -219,6 +219,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--closed-queue')) {
+      await closedQueue();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     await settings();
     const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
     async function download(f,table,filters) {
@@ -583,6 +588,149 @@ async function main() {
         await page.close();
       }
     }
+    async function closedQueue() {
+      const period='2023-04', mdate=period+'-10', items=[{pid,qty:1,price:12}];
+      const page=await login('admin',{timezoneId:'Asia/Shanghai'});
+      const phone=await mobileLogin();
+      const center=frame(page,'bizcenter'), pending=center.locator('#pane-pending');
+      const change=async path=>api(path+'/'+period,{expected:(await api('periods/'+period)).expected});
+      const rows=(f,num)=>f.locator('.el-table__row').filter({hasText:num});
+      const tab=name=>center.getByRole('tab',{name,exact:true});
+      const cards=phone.locator('.rows button.record');
+      const back=()=>phone.getByRole('button',{name:'返回',exact:true}).click();
+      const tasks=()=>phone.getByRole('button',{name:/^我的待办/}).click();
+      const pendingURL=url+'/api/approvals/pending';
+      let release;
+      const delayed=new Promise(resolve=>release=resolve);
+      try {
+        await page.clock.setFixedTime(new Date('2023-04-20T05:00:00Z'));
+        const issue=(await api('production/out_batch',{wid:1,dept:String(dept.id),receiver:'四月领料',mdate,items})).num;
+        const misc=(await api('misc/misc_in',{mdate,wid:1,items})).num;
+        const returned=(await api('sale_return',{mdate,wid:1,partner:'试用客户',items})).num;
+        const transfer=(await api('transfer',{mdate,wid_from:1,wid_to:2,items})).num;
+        const income=day=>api('income_expense',{ietype:'收入',account:'备用金账户',amount:1.25,mdate:day});
+        const closed=(await income(mdate)).num, openNum=(await income('2023-05-10')).num;
+        await api('approval_flow/'+encodeURIComponent('销售单'),{levels:[{level:1,approver:'admin'}]});
+        const sale=(await api('sale',{mdate,customer:'试用客户',wid:1,items})).num;
+        await api('sale/'+sale+'/audit',{status:'已审核'});
+        const before=await stock();
+        await page.evaluate(()=>nav('bizcenter'));
+        await rows(pending,sale).first().waitFor();
+        const step=(await api('approvals/pending')).find(r=>r.billnum===sale);
+        await page.route(pendingURL,async route=>{
+          const response=await route.fetch();
+          await delayed;
+          await route.fulfill({response});
+        },{times:1});
+        const refresh=center.getByRole('button',{name:'刷新',exact:true});
+        await Promise.all([page.waitForRequest(pendingURL),refresh.click()]);
+        await tab('月结凭证').click();
+        await center.locator('#pane-gl').getByText('未结账',{exact:true}).waitFor();
+        await change('month_close');
+        await Promise.all([page.waitForResponse(pendingURL),tab('审批待办').click()]);
+        await pending.getByText(/当前待审批/).waitFor();
+        const late=page.waitForResponse(pendingURL);
+        release();
+        await (await late).finished();
+        await pending.evaluate(el=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)))));
+        assert.equal(await rows(pending,sale).count(),0);
+        await page.route(pendingURL,route=>route.abort('connectionreset'),{times:1});
+        await refresh.click();
+        await pending.getByText(/审批待办查询失败/).waitFor();
+        assert.equal(await pending.getByText(/当前待审批/).count(),0);
+        const bill=await open('sale',page);
+        await btn(bill,'上一单').click();
+        await bill.locator('.vb-num').filter({hasText:sale}).waitFor();
+        await bill.getByText('审批中 · 已结账').waitFor();
+        for (const label of ['审核','撤回审批','保存']) assert.ok(await btn(bill,label).isDisabled());
+        assert.ok(await btn(bill,'打印').isEnabled());
+        await shot(page,'closed-bill');
+        await btn(bill,'重置').click();
+        await bill.getByText('待保存').waitFor();
+        assert.ok(await btn(bill,'保存').isEnabled());
+        for (const [key,num] of [['q_qt_in',misc],['q_xs_ret',returned],['q_prod_out',issue]]) {
+          await page.evaluate(pg=>nav(pg),key);
+          const f=frame(page,key), row=rows(f,num).first();
+          await row.getByText('已结账').waitFor();
+          if (key==='q_xs_ret') await row.getByText('已退货').waitFor();
+          assert.equal(await row.getByRole('button').count(),1);
+          await row.getByRole('button',{name:'查看'}).click();
+          const detail=f.getByRole('dialog');
+          await detail.getByText('已结账 · 原单只读').waitFor();
+          assert.doesNotMatch(await detail.innerText(),/period_closed/);
+          await detail.getByRole('button',{name:'关闭',exact:true}).last().click();
+          if (key==='q_prod_out') {
+            await f.getByText(/我制单的待审单据/).click();
+            await row.getByText('已结账').waitFor();
+            await shot(page,'closed-mine');
+            await Promise.all([page.waitForResponse(r=>r.url().includes('/api/productions?') && r.url().includes('pending=1')),
+              f.getByText(/待我审核/).click()]);
+            await row.waitFor({state:'hidden'});
+          }
+        }
+        const transfers=await open('r2_diaobo',page);
+        const selected=transfers.locator('#mq_master tr[data-i]').filter({hasText:transfer});
+        await selected.getByText(/待审核 · 已结账/).click();
+        await transfers.locator('#mq_dethead').filter({hasText:'已结账'}).waitFor();
+        for (const label of ['删除','审核','反审']) assert.ok(await btn(transfers,label).isDisabled());
+        const funds=await open('income',page);
+        const record=funds.locator('tr[data-i]').filter({hasText:closed});
+        await record.getByText(/待审核 · 已结账/).click();
+        for (const label of ['删除','审核','反审']) assert.ok(await btn(funds,label).isDisabled());
+        await tasks();
+        const mine=phone.locator('.panel').filter({hasText:'我制单的待审单据'});
+        await mine.getByRole('button',{name:/生产领料/}).click();
+        const own=cards.filter({hasText:issue});
+        await own.getByText('已结账').waitFor();
+        await shot(phone,'closed-mobile-mine');
+        await own.click();
+        await phone.getByText('已结账 · 原单只读').waitFor();
+        assert.equal(await phone.locator('.actionbar button').count(),0);
+        await shot(phone,'closed-mobile-detail');
+        await back();
+        await own.waitFor();
+        await back();
+        const incomeQueue=phone.locator('button.record').filter({hasText:'收入单'});
+        await incomeQueue.waitFor();
+        assert.equal(await cards.filter({hasText:sale}).count(),0);
+        await Promise.all([phone.waitForRequest(r=>r.url().includes('income_expense?') && r.url().includes('pending=1')),
+          incomeQueue.click()]);
+        await cards.filter({hasText:openNum}).waitFor();
+        assert.equal(await cards.filter({hasText:closed}).count(),0);
+        assert.equal(await phone.getByLabel('状态').count(),0);
+        await change('period_reopen');
+        await back();
+        await cards.filter({hasText:sale}).waitFor();
+        await incomeQueue.click();
+        await cards.filter({hasText:closed}).click();
+        await phone.getByRole('button',{name:'确认审核'}).waitFor();
+        assert.equal(await phone.getByText('已结账 · 原单只读').count(),0);
+        await page.evaluate(()=>nav('q_prod_out'));
+        const review=frame(page,'q_prod_out');
+        await review.getByRole('button',{name:'查询(Q)'}).click();
+        await rows(review,issue).first().getByRole('button',{name:'审核',exact:true}).waitFor();
+        await page.evaluate(()=>nav('bizcenter'));
+        await tab('月结凭证').click();
+        await tab('审批待办').click();
+        const approve=rows(pending,sale).first().getByRole('button',{name:'审批通过'});
+        await approve.waitFor();
+        const [request]=await Promise.all([page.waitForRequest(url+'/api/approve/'+sale),approve.click()]);
+        assert.equal(request.postDataJSON().id,step.id);
+        await approve.waitFor({state:'hidden'});
+        await pending.getByText(/当前待审批/).waitFor();
+        assert.equal((await api('sale/'+sale)).head.audit,'已审核');
+        assert.equal(await stock(),before);
+        console.log('Verified closed history, paused reviews, stale responses and same-step reopening across desktop and mobile');
+      } catch(e) {
+        await shot(page,'closed-queue-failure');
+        await shot(phone,'closed-mobile-failure');
+        throw e;
+      } finally {
+        release();
+        await phone.close();
+        await page.close();
+      }
+    }
     async function periodEditor() {
       const page = await login('admin',{timezoneId:'Asia/Shanghai'});
       const period = '2024-11', later = '2024-12', review = 'periods/'+period;
@@ -675,6 +823,12 @@ async function main() {
         assert.ok(await button('期末结账').isDisabled() && await button('反结账').isDisabled());
         await center.getByRole('button',{name:'刷新',exact:true}).click();
         await pane.getByText('未结账',{exact:true}).waitFor();
+        for (let i=0; i<3; i++) {
+          await Promise.all([page.waitForResponse(pathFor(review)),button('查询').click()]);
+          await pane.getByText('未结账',{exact:true}).waitFor();
+          assert.equal(await pane.locator('.el-tag').count(),1);
+          assert.ok(await button('期末结账').isEnabled() && await button('反结账').isDisabled());
+        }
         console.log('Verified local month, stale responses, cancellation, lost receipt, guarded reopening and query failure');
       } catch(e) {
         await shot(page,'period-failure');
@@ -1532,6 +1686,7 @@ async function main() {
       await checkConversion('quote',true,true);
       await salesScope();
       await periodEditor();
+      await closedQueue();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

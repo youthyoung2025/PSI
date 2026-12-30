@@ -213,13 +213,14 @@ const entryForms = (() => {
     const save = $(saveId), badge = get('badge'), print = get('print'), reset = get('reset');
     const approve = get('audit'), reverse = get('unaudit');
     let num = '', state = '待保存', busy = false, dirty = false, actions = ['edit'], stale = false, refreshPending = false;
-    let uncertain = false;
+    let uncertain = false, periodClosed = false;
     const active = () => save.isConnected;
     function sync() {
       if (!active()) return;
       const locked = busy || uncertain || stale || !actions.includes('edit');
       if (badge) {
-        badge.textContent = dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
+        badge.textContent = periodClosed ? state+' · 已结账' :
+          dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
         badge.classList.toggle('approved',!dirty && ['已审核','已保存','已退货'].includes(state));
       }
       if (reset) reset.disabled = busy;
@@ -258,11 +259,12 @@ const entryForms = (() => {
         } else sync();
       }
     }
-    function setDocument(number, status, allowed, keepChanges = false) {
+    function setDocument(number, status, allowed, keepChanges = false, closed = false) {
       num = number;
       state = status;
+      periodClosed = closed;
       if (!keepChanges) dirty = false;
-      if (!canQuery && number) actions = [];
+      if (periodClosed || (!canQuery && number)) actions = [];
       else if (rule || allowed) actions = allowed || [];
       else if (!audit) actions = options.editable ? ['edit'] : [];
       else actions = status==='待审核' ? ['edit','audit'] : status==='已审核' ? ['reverse'] : [];
@@ -279,7 +281,7 @@ const entryForms = (() => {
         try {
           const {head} = await apiGet(path + encodeURIComponent(number));
           if (!active() || stale) return;
-          setDocument(number,head.audit,head.actions,true);
+          setDocument(number,head.audit,head.actions,true,head.period_closed);
         } catch (e) {
           if (!active() || stale) return;
           setDocument(number,'载入失败',[],true);
@@ -292,8 +294,13 @@ const entryForms = (() => {
       }
     }
     function changeAudit(next) {
+      if (periodClosed) return;
       return run(async () => {
-        await api(path + encodeURIComponent(num) + '/audit','POST',{status:next});
+        try { await api(path + encodeURIComponent(num) + '/audit','POST',{status:next}); }
+        catch (e) {
+          if (e.message.includes('已结账')) refreshPending = true;
+          throw e;
+        }
         if (!active()) return;
         await saved(num,next,'audit');
         if (active()) success(next==='已审核' ? '已审核' : '已反审');
@@ -356,13 +363,14 @@ const entryForms = (() => {
     let selected, busy = false;
     function select(row) {
       selected = row;
-      remove.disabled = busy || !row || (['/api/income_expense/','/api/fundbill/','/api/miscq/'].includes(path) && row.audit!=='待审核');
-      if (approve) approve.disabled = busy || !row || (row.audit || '待审核')!=='待审核';
-      if (reverse) reverse.disabled = busy || row?.audit!=='已审核';
+      const locked = busy || !row || row.period_closed;
+      remove.disabled = locked || (['/api/income_expense/','/api/fundbill/','/api/miscq/'].includes(path) && row.audit!=='待审核');
+      if (approve) approve.disabled = locked || (row.audit || '待审核')!=='待审核';
+      if (reverse) reverse.disabled = locked || row.audit!=='已审核';
     }
     select(null);
     async function submit(next) {
-      if (busy || !selected) return;
+      if (busy || !selected || selected.period_closed) return;
       const num = selected.num;
       busy = true;
       select(selected);
@@ -373,7 +381,13 @@ const entryForms = (() => {
         select(null);
         await $('grid').refreshQuery();
         success(next==='已审核' ? '已审核' : '已反审');
-      } catch (e) { alert(e.message); }
+      } catch (e) {
+        alert(e.message);
+        if (e.message.includes('已结账') && group.isConnected) {
+          select(null);
+          await $('grid').refreshQuery();
+        }
+      }
       finally { busy=false; select(selected); }
     }
     if (approve) approve.onclick=()=>submit('已审核');

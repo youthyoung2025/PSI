@@ -80,8 +80,8 @@ Object.keys(Q2_CFG).forEach(function(k){ var c=Q2_CFG[k]; if (!c.search && c.col
 })();
 
 // Returns post on save. The default audit flag on the storage table does not apply.
-function returnSummary({num,mdate,supplier,wid,keyman,total,operator,memo}) {
-  return {num,mdate,supplier,wid,keyman,total,operator,status:'已退货',memo};
+function returnSummary({num,mdate,supplier,wid,keyman,total,operator,memo,period_closed}) {
+  return {num,mdate,supplier,wid,keyman,total,operator,status:'已退货',memo,period_closed};
 }
 
 async function q2Page(key, bar, grid) {

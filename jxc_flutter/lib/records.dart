@@ -181,7 +181,7 @@ class _RecordsState extends State<Records> {
                     ),
                   if (invalid)
                     const Text('开始日期不能晚于结束日期', style: TextStyle(color: orange)),
-                  if (states.isNotEmpty && !worklist)
+                  if (states.isNotEmpty && !worklist && !widget.pending)
                     choices('状态', states, c, (v) => c = v),
                   if (warehouses.isNotEmpty)
                     choices('仓库', warehouses, w, (v) => w = v),
@@ -202,7 +202,7 @@ class _RecordsState extends State<Records> {
     if (apply == true && mounted) {
       from = a;
       to = b;
-      state = c;
+      state = widget.pending ? widget.state : c;
       warehouse = w;
       load();
     }
@@ -275,6 +275,11 @@ class _RecordsState extends State<Records> {
               Row(
                 children: [
                   Expanded(child: Text(name, style: bold)),
+                  if (r['period_closed'] == true)
+                    const Padding(
+                      padding: EdgeInsets.only(right: 8),
+                      child: Text('已结账', style: small),
+                    ),
                   if (tag.isNotEmpty) status(tag),
                 ],
               ),
@@ -383,12 +388,13 @@ class _RecordsState extends State<Records> {
               child: Row(
                 children: [
                   Expanded(child: Text(filter, style: small)),
-                  if (state.isNotEmpty ||
+                  if ((!widget.pending && state.isNotEmpty) ||
                       warehouse.isNotEmpty ||
                       (!acrossDates && (from.isNotEmpty || to.isNotEmpty)))
                     TextButton(
                       onPressed: () {
-                        from = to = state = warehouse = '';
+                        from = to = warehouse = '';
+                        if (!widget.pending) state = '';
                         load();
                       },
                       child: const Text('清除筛选'),
@@ -484,13 +490,15 @@ class _DetailState extends State<Detail> {
         head['unposted'] == true &&
         api.canAct(d, head, 'edit'))
       'edit': '修改',
-    if (data['step'] != null) 'approve': '第 ${data['step']['level']} 级审批通过',
+    if (data['step'] != null && head['period_closed'] != true)
+      'approve': '第 ${data['step']['level']} 级审批通过',
     if (api.can(d.key, 'write')) ...{
       if (d.type == 'order' &&
           {'待下单', '待出库', '待入库'}.contains(state) &&
           api.can(d.target, 'write'))
         'convert': '转${docs[d.target]!.label}',
       if (d.type == 'bill' &&
+          head['period_closed'] != true &&
           state == '审批中' &&
           head['operator'] == api.user['username'])
         'recall': '撤回审批',
@@ -509,7 +517,7 @@ class _DetailState extends State<Detail> {
       'balance': '查看往来',
   };
   Future<void> act(String key, String title) async {
-    if (busy || uncertain) return;
+    if (busy || uncertain || !actions.containsKey(key)) return;
     if (key == 'edit') {
       await push(context, Editor(api, d, editNum: s(head['num'])));
       if (mounted) await load();
@@ -638,6 +646,8 @@ class _DetailState extends State<Detail> {
                 if (state.isNotEmpty) status(state),
               ],
             ),
+            if (r['period_closed'] == true)
+              const Text('已结账 · 原单只读', style: small),
             if (d.priced || d.funds)
               Text(
                 money(value),

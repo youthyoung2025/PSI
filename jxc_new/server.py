@@ -49,6 +49,7 @@ from precision_input import Number, validate_json, excel_cell
 import inventory_reports
 import profit_reports
 import mobile_access
+import period_read
 import production_access as access
 import production_plan as plans
 
@@ -926,12 +927,17 @@ class SaleReq(TradeRequest):
     pay_account: str = ''; freight: Number = 0; misc_fee: Number = 0; discount: Number = 0
 
 @_rows_api('/api/sale')
-def sale_list(token: str = '', for_bill: bool = False):
-    scope, args = partners.customer_filter(auth(token), 'customer')
-    fields = 'num' if for_bill else '*'
+def sale_list(token: str = '', for_bill: bool = False, pending: bool = False):
+    user = auth(token)
+    scope, args = partners.customer_filter(user, 'customer')
+    if pending and not user['rights'].get('sale', {}).get('write'):
+        return []
+    fields = 'num' if for_bill else 'doc.*, ' + period_read.column()
+    review = ' AND ' + period_read.pending() if pending else ''
     with closing(db()) as c:
-        rows = [dict(r) for r in c.execute(
-            f"SELECT {fields} FROM sale_orders WHERE num NOT LIKE 'CT%' AND {scope} ORDER BY makedate DESC, num DESC", args)]
+        result = c.execute(f"SELECT {fields} FROM sale_orders doc WHERE num NOT LIKE 'CT%' AND {scope}{review} "
+                           "ORDER BY makedate DESC, num DESC", args)
+        rows = [dict(r) if for_bill else period_read.record(r) for r in result]
     return JSONResponse(rows) if for_bill else rows
 
 @app.get('/api/sale/{num}')
@@ -939,7 +945,8 @@ def sale_detail(num: str, token: str = ''):
     scope, args = partners.customer_filter(auth(token), 'customer')
     with closing(db()) as c:
         _begin_snapshot(c)
-        head = c.execute(f"SELECT * FROM sale_orders WHERE num=? AND num NOT LIKE 'CT%' AND {scope}", (num, *args)).fetchone()
+        head = c.execute(f"SELECT doc.*, {period_read.column()} FROM sale_orders doc "
+                         f"WHERE num=? AND num NOT LIKE 'CT%' AND {scope}", (num, *args)).fetchone()
         if not head:
             raise HTTPException(404, '单据不存在')
         items = [dict(r) for r in c.execute(
@@ -950,7 +957,7 @@ def sale_detail(num: str, token: str = ''):
             FROM batch_moves m LEFT JOIN inv_batches b ON b.id=m.batch_id
             LEFT JOIN products p ON p.id=m.pid WHERE m.billnum=?
             GROUP BY m.pid,p.code,p.name,p.unit,b.batchno ORDER BY MIN(m.id)""", (num,))]
-    return {'head': dict(head), 'items': items, 'batch_moves': moves}
+    return {'head': period_read.record(head), 'items': items, 'batch_moves': moves}
 
 
 @app.post('/api/sale')
@@ -974,23 +981,27 @@ def _sale_return_scope(user):
 
 
 @app.get('/api/purchase')
-def purchase_list(token: str = '', numfilter: str = '', kw: str = '', for_bill: bool = False):
+def purchase_list(token: str = '', numfilter: str = '', kw: str = '', for_bill: bool = False, pending: bool = False):
     user = auth(token)
-    sql = "SELECT * FROM purchase_orders WHERE num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
+    if pending and (numfilter in ('CT', 'XT') or not user['rights'].get('purchase', {}).get('write')):
+        return []
+    fields = 'num' if for_bill else 'doc.*, ' + period_read.column()
+    sql = f"SELECT {fields} FROM purchase_orders doc WHERE num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
     args = []
     if numfilter == 'CT':
-        sql = "SELECT * FROM trade_purchases WHERE num LIKE 'CT%'"
+        sql = f"SELECT {fields} FROM trade_purchases doc WHERE num LIKE 'CT%'"
     elif numfilter == 'XT':
         scope, values = _sale_return_scope(user)
-        sql = f"SELECT * FROM purchase_orders WHERE num LIKE 'XT%' AND {scope}"
+        sql = f"SELECT {fields} FROM purchase_orders doc WHERE num LIKE 'XT%' AND {scope}"
         args.extend(values)
     if kw:
         sql += ' AND (num LIKE ? OR supplier LIKE ? OR memo LIKE ?)'
         args += ['%' + kw + '%'] * 3
-    if for_bill:
-        sql = sql.replace('SELECT * FROM', 'SELECT num FROM', 1)
+    if pending:
+        sql += ' AND ' + period_read.pending()
     with closing(db()) as c:
-        rows = [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)]
+        result = c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)
+        rows = [dict(r) if for_bill else period_read.record(r) for r in result]
     if for_bill:
         return JSONResponse(rows)
     for row in rows:
@@ -1009,10 +1020,11 @@ def purchase_detail(num: str, token: str = ''):
     detail = 'sale_items' if is_ct else 'purchase_items'
     with closing(db()) as c:
         _begin_snapshot(c)
-        head = c.execute(f'SELECT * FROM {table} WHERE num=? AND {scope}', (num, *args)).fetchone()
+        head = c.execute(f'SELECT doc.*, {period_read.column()} FROM {table} doc WHERE num=? AND {scope}',
+                         (num, *args)).fetchone()
         if not head:
             raise HTTPException(404, '单据不存在')
-        head = dict(head)
+        head = period_read.record(head)
         items = [dict(r) for r in c.execute(
             f'SELECT pi.*, p.unit FROM {detail} pi LEFT JOIN products p ON pi.pid=p.id WHERE pi.num=? ORDER BY pi.id', (num,))]
     if is_ct:
@@ -1144,10 +1156,11 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
         fn = '客户资料.xlsx'
     elif table == 'suppliers':
         rows = make_crud('suppliers')(token); fn = '供应商资料.xlsx'
-    elif table == 'sale':
-        rows = sale_list(token); fn = '销售出库.xlsx'
-    elif table == 'purchase':
-        rows = purchase_list(token); fn = '采购入库.xlsx'
+    elif table in ('sale', 'purchase'):
+        rows = sale_list(token) if table == 'sale' else purchase_list(token)
+        for row in rows:
+            row.pop('period_closed', None)
+        fn = '销售出库.xlsx' if table == 'sale' else '采购入库.xlsx'
     elif table == 'moves':
         c = db()
         condition, args = access.movement_condition(auth(token))
@@ -2190,6 +2203,7 @@ def production_permissions(token: str = ''):
 def production_pending(token: str = ''):
     user = auth(token)
     with closing(db()) as c:
+        _begin_snapshot(c)
         return access.pending_counts(c, user)
 
 
@@ -2213,8 +2227,9 @@ def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '
     # The two worklists must include all lines of every document in their counts.
     limit = '' if pending or mine or awaiting or num.strip() else ' LIMIT 5000'
     c = db()
-    rows = [dict(r) for r in c.execute(
+    rows = [period_read.record(r) for r in c.execute(
         'SELECT pr.*, p.code AS pcode, p.name AS pname, w.name AS warehouse, '
+        f"{period_read.column('pr')}, "
         'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
         'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id'
         + ' WHERE ' + ' AND '.join(conds) +
@@ -2396,19 +2411,23 @@ class MiscReq(BaseModel):
     plan_num: Optional[str] = None
 
 @app.get('/api/misc/{btype}')
-def misc_list(btype: str, token: str = '', d1: str = '', d2: str = ''):
+def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: bool = False):
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
-    _require_stock_document(auth(token), btype)
-    c = db()
+    user = auth(token)
+    _require_stock_document(user, btype)
+    if pending and (btype not in ('misc_in', 'misc_out') or not user['rights'][btype]['write']):
+        return []
     conds, args = ['m.btype=?'], [info[0]]
+    if pending: conds.append(period_read.pending('m'))
     if d1: conds.append('substr(m.mdate,1,10)>=?'); args.append(d1)
     if d2: conds.append('substr(m.mdate,1,10)<=?'); args.append(d2)
-    rows = [dict(r) for r in c.execute(
-        'SELECT m.*, w.name AS warehouse FROM misc_stock m LEFT JOIN warehouses w ON m.wid=w.id '
-        'WHERE ' + ' AND '.join(conds) + ' ORDER BY m.makedate DESC LIMIT 5000', args)]
-    c.close()
-    return rows
+    limit = '' if pending else ' LIMIT 5000'
+    with closing(db()) as c:
+        return [period_read.record(r) for r in c.execute(
+            f"SELECT m.*, {period_read.column('m')}, w.name AS warehouse "
+            'FROM misc_stock m LEFT JOIN warehouses w ON m.wid=w.id '
+            'WHERE ' + ' AND '.join(conds) + ' ORDER BY m.makedate DESC' + limit, args)]
 
 @app.get('/api/misc/misc_in/items')
 def misc_in_items(token: str = '', d1: str = '', d2: str = ''):
@@ -2417,8 +2436,9 @@ def misc_in_items(token: str = '', d1: str = '', d2: str = ''):
     conds, args = ["m.btype='其它入库'"], []
     if d1: conds.append('substr(m.mdate,1,10)>=?'); args.append(d1)
     if d2: conds.append('substr(m.mdate,1,10)<=?'); args.append(d2)
-    rows = [dict(r) for r in c.execute(
+    rows = [period_read.record(r) for r in c.execute(
         'SELECT m.num, m.mdate, m.btype, m.wid, w.name AS warehouse, '
+        f"{period_read.column('m')}, "
         'COALESCE(m.audit,\'已审核\') AS audit, m.reason, m.operator, '
         'i.pcode, i.pname, i.qty, i.price, i.total '
         'FROM misc_stock m JOIN misc_stock_items i ON m.num=i.num '
@@ -3191,15 +3211,18 @@ def _locked_fund(c, user, num, *, prepaid, mobile_key=None):
 
 
 @app.get('/api/income_expense')
-def ie_list(ietype: str = '', token: str = ''):
-    _ie_read(auth(token), ietype)
-    c = db()
+def ie_list(ietype: str = '', token: str = '', pending: bool = False):
+    user = auth(token)
+    _ie_read(user, ietype)
+    sql = f'SELECT doc.*, {period_read.column()} FROM income_expense doc WHERE 1=1'
+    args = []
     if ietype:
-        rows = [dict(r) for r in c.execute('SELECT * FROM income_expense WHERE ietype=? ORDER BY makedate DESC', (ietype,))]
-    else:
-        rows = [dict(r) for r in c.execute('SELECT * FROM income_expense ORDER BY makedate DESC')]
-    c.close()
-    return rows
+        sql += ' AND ietype=?'
+        args.append(ietype)
+    if pending:
+        sql += ' AND ' + period_read.pending()
+    with closing(db()) as c:
+        return [period_read.record(r) for r in c.execute(sql + ' ORDER BY makedate DESC', args)]
 
 @app.post('/api/income_expense')
 def ie_add(req: IEItem, token: str = ''):
@@ -4836,8 +4859,10 @@ def production_get(num: str, token: str = ''):
 
 def _get_production(user, num, mobile_key=None):
     c = db()
-    rows = [dict(r) for r in c.execute(
+    _begin_snapshot(c)
+    rows = [period_read.record(r) for r in c.execute(
         'SELECT pr.*, p.code AS pcode, p.name AS pname, p.unit AS unit, p.spec AS spec, w.name AS wid_name, '
+        f"{period_read.column('pr')}, "
         'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
         'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id '
         'WHERE pr.num=? ORDER BY pr.id', (num,))]
@@ -4862,7 +4887,8 @@ def _get_production(user, num, mobile_key=None):
     head = {k: r0.get(k) for k in ['num', 'mdate', 'ptype', 'wid', 'wid_name', 'receiver', 'keyman', 'memo', 'audit', 'auditor', 'operator', 'makedate']}
     head['dept'] = dept or ''
     head['mobile_posted'] = bool(r0['mobile_posted'])
-    head['actions'] = access.actions(user, r0)
+    head['period_closed'] = any(r['period_closed'] for r in rows)
+    head['actions'] = [] if head['period_closed'] else access.actions(user, r0)
     if _ctx_web_user.get():
         head['unposted'] = unposted
         head['revision'] = r0['id']
@@ -5256,10 +5282,14 @@ def _ensure_misccols():
 
 @app.get('/api/miscq')
 def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: int = 0, wto: int = 0,
-               wid: int = 0, audit: str = '', kw: str = ''):
-    _require_stored_stock(auth(token), bname)
+               wid: int = 0, audit: str = '', kw: str = '', pending: bool = False):
+    user = auth(token)
+    _require_stored_stock(user, bname)
+    if pending and (bname not in ('调拨', '盘点') or not user['rights'][_MISC_KEYS[bname]]['write']):
+        return []
     c = db()
     conds, args = ['ms.btype=?'], [bname]
+    if pending: conds.append(period_read.pending('ms'))
     if d1: conds.append("substr(ms.mdate,1,10)>=?"); args.append(d1)
     if d2: conds.append("substr(ms.mdate,1,10)<=?"); args.append(d2)
     if wfrom: conds.append('ms.wid_from=?'); args.append(wfrom)
@@ -5267,8 +5297,9 @@ def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: i
     if wid: conds.append('ms.wid=?'); args.append(wid)
     if audit: conds.append("COALESCE(ms.audit,'待审核')=?"); args.append(audit)
     if kw: conds.append('(ms.num LIKE ? OR ms.reason LIKE ? OR ms.custom_num LIKE ?)'); args += ['%' + kw + '%'] * 3
-    rows = [dict(r) for r in c.execute(
+    rows = [period_read.record(r) for r in c.execute(
         'SELECT ms.num, ms.mdate, ms.btype, ms.reason, ms.keyman, ms.operator, ms.total, '
+        f"{period_read.column('ms')}, "
         'ms.wid, ms.wid_from, ms.wid_to, ms.custom_num, COALESCE(ms.audit,\'待审核\') AS audit, ms.auditor, '
         'w.name AS warehouse, wf.name AS wname_from, wt.name AS wname_to '
         'FROM misc_stock ms '
@@ -5287,12 +5318,12 @@ def miscq_detail(num: str, token: str = ''):
 def _stock_detail(user, num, expected=None):
     with closing(db()) as c:
         _begin_snapshot(c)
-        head = c.execute('SELECT * FROM misc_stock WHERE num=?', (num,)).fetchone()
+        head = c.execute(f'SELECT doc.*, {period_read.column()} FROM misc_stock doc WHERE num=?', (num,)).fetchone()
         if not head or (expected and head['btype'] != _WEB_MISC[expected]):
             raise HTTPException(404, '单据不存在或类型不匹配')
         _require_stored_stock(user, head['btype'])
         items = [dict(r) for r in c.execute('SELECT * FROM misc_stock_items WHERE num=? ORDER BY id', (num,))]
-        public_head = dict(head)
+        public_head = period_read.record(head)
         public_head.pop('transfer_state', None)
         return {'head': public_head, 'items': items}
 
@@ -5435,7 +5466,8 @@ def ie_list_q(ietype: str = '', token: str = '', d1: str = '', d2: str = '', cat
     if category: conds.append('category=?'); args.append(category)
     if audit: conds.append("COALESCE(audit,'待审核')=?"); args.append(audit)
     w = (' WHERE ' + ' AND '.join(conds)) if conds else ''
-    rows = [dict(r) for r in c.execute('SELECT * FROM income_expense' + w + ' ORDER BY mdate DESC, num DESC', args)]
+    rows = [period_read.record(r) for r in c.execute(
+        f'SELECT doc.*, {period_read.column()} FROM income_expense doc' + w + ' ORDER BY mdate DESC, num DESC', args)]
     c.close()
     return rows
 
@@ -5488,20 +5520,24 @@ def _ensure_bankbillcols():
 
 
 @app.get('/api/fundbill')
-def fundbill_list(btype: str, token: str = '', partner: str = '', d1: str = '', d2: str = '', audit: str = ''):
+def fundbill_list(btype: str, token: str = '', partner: str = '', d1: str = '', d2: str = '', audit: str = '',
+                  pending: bool = False):
     if btype not in PREPAID_PREFIX:
         raise HTTPException(400, '未知预收付类型')
     user = auth(token)
     funds.require(user, btype)
+    if pending and not user['rights'][funds.FUNDS[btype]]['write']:
+        return []
     scope, values = funds.document_filter(user, btype)
     conds, args = ['btype=?', scope], [btype, *values]
+    if pending: conds.append(period_read.pending())
     if partner: conds.append('partner=?'); args.append(partner)
     if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
     if d2: conds.append('substr(mdate,1,10)<=?'); args.append(d2)
     if audit: conds.append("COALESCE(audit,'待审核')=?"); args.append(audit)
-    sql = 'SELECT * FROM bank_bills WHERE ' + ' AND '.join(conds) + ' ORDER BY mdate DESC, num DESC'
+    sql = f'SELECT doc.*, {period_read.column()} FROM bank_bills doc WHERE ' + ' AND '.join(conds) + ' ORDER BY mdate DESC, num DESC'
     with closing(db()) as c:
-        return [dict(r) for r in c.execute(sql, args)]
+        return [period_read.record(r) for r in c.execute(sql, args)]
 
 class FundBillReq(TradeRequest):
     btype: str
@@ -5945,12 +5981,15 @@ def _can_review(account, row):
 def approvals_pending(token: str = ''):
     user = auth(token)
     with closing(db()) as c:
+        _begin_snapshot(c)
         account = _reviewer(c, user)
         customers, args = partners.customer_filter(user, 'customer')
         # 兼容旧流程中同时标为待审批的多级记录。
         rows = c.execute(f"""SELECT a.* FROM bill_approvals a
-            JOIN (SELECT num, '销售单' AS btype FROM sale_orders WHERE audit='审批中' AND {customers}
-                  UNION ALL SELECT num, '采购单' FROM purchase_orders WHERE audit='审批中') h
+            JOIN (SELECT num, '销售单' AS btype FROM sale_orders doc
+                  WHERE audit='审批中' AND {customers} AND NOT {period_read.closed()}
+                  UNION ALL SELECT num, '采购单' FROM purchase_orders doc
+                  WHERE audit='审批中' AND NOT {period_read.closed()}) h
               ON h.num=a.billnum AND h.btype=a.btype
             WHERE a.status='待审批' AND a.id=(
               SELECT b.id FROM bill_approvals b WHERE b.billnum=a.billnum AND b.btype=a.btype
@@ -6939,13 +6978,15 @@ def web_open_documents(include_created: bool = False):
     rights = user['rights']
     queue = []
     with closing(db()) as c:
+        _begin_snapshot(c)
         def count(key, table, state='待审核', subtype=None):
             access = rights.get(key, {})
             if not access.get('read') or not access.get('write'):
                 return
-            col = 'audit' if state == '待审核' else 'status'
-            sql = f'SELECT COUNT(DISTINCT num) FROM {table} WHERE {col}=?'
-            args = [state]
+            # Orders and quotes can still be converted into a different, open month.
+            review = state == '待审核'
+            sql = f'SELECT COUNT(DISTINCT num) FROM {table} doc WHERE ' + (period_read.pending() if review else 'status=?')
+            args = [] if review else [state]
             if subtype:
                 sql += ' AND ' + subtype[0] + '=?'
                 args.append(subtype[1])

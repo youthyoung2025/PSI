@@ -254,7 +254,7 @@ async function iePage(ietype, bar, grid) {
     '<button class="btn" id="ie_go">查询(Q)</button></div>' +
     '<div id="ie_body"></div>';
 
-  let SEL = null;
+  let SEL = null, revision = 0;
   const controls = entryForms.listActions(bar,'/api/income_expense/');
   grid.refreshQuery = load;
   $('ie_go').onclick = load;
@@ -289,6 +289,7 @@ async function iePage(ietype, bar, grid) {
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
     if (!SEL) { alert('请先点击选择一行'); return; }
+    if (SEL.period_closed) return;
     if (!confirm('删除单据 ' + SEL.num + ' ? 账户余额将回冲')) return;
     api('/api/income_expense/' + SEL.num, 'DELETE').then(function(){ SEL = null; load(); }).catch(function(e){ alert(e.message); });
   };
@@ -306,9 +307,16 @@ async function iePage(ietype, bar, grid) {
   await load();
 
   async function load() {
-    const qs = new URLSearchParams(filters()).toString();
-    const rows = await api('/api/income_expense_q?' + qs);
-    if (!$('ie_body') || qs!==new URLSearchParams(filters()).toString()) return;
+    const id = ++revision, body = $('ie_body'), qs = new URLSearchParams(filters()).toString();
+    controls.select(null);
+    body.replaceChildren();
+    let rows;
+    try { rows = await api('/api/income_expense_q?' + qs); }
+    catch (e) {
+      if (id === revision && body.isConnected) ElementPlus.ElMessage.error(e.message);
+      return;
+    }
+    if (id !== revision || !body.isConnected || qs!==new URLSearchParams(filters()).toString()) return;
     SEL = rows.find(r=>r.num===SEL?.num) || null;
     controls.select(SEL);
     const cols = [['num','单据编号'],['category',label + '名称'],['account',label + '账户'],['mdate','日期'],['amount','金额'],['operator','制单人'],['keyman','经手人'],['auditor','审核人'],['memo','备注'],['audit','状态']];
@@ -319,7 +327,7 @@ async function iePage(ietype, bar, grid) {
       h += '<tr data-i="' + i + '"' + sel + '>' + cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'amount') v = jxcUI.money(v);
-        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st==='已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
+        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st==='已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + (r.period_closed?' · 已结账':'') + '</td>'; }
         return '<td' + (c2[0]==='amount' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
@@ -440,6 +448,7 @@ async function fundBillPage(kind, bar, grid) {
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
     if (!SEL) { alert('请先选择一行'); return; }
+    if (SEL.period_closed) return;
     if (!confirm('删除 ' + SEL.num + ' ? 账户余额将回冲')) return;
     api('/api/fundbill/' + encodeURIComponent(SEL.num), 'DELETE').then(function(){ SEL=null; load(); }).catch(function(e){ alert(e.message); });
   };
@@ -484,7 +493,7 @@ async function fundBillPage(kind, bar, grid) {
       h += '<tr data-i="' + i + '"' + sel + '><td>' + esc(r.num) + '</td><td>' + esc(r.partner) + '</td><td>' + esc(r.mdate) + '</td>' +
         '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td style="text-align:right">' + jxcUI.money(total) + '</td>' +
         '<td>' + esc(r.account||'') + '</td><td>' + esc(r.operator||'') + '</td><td>' + esc(r.keyman||'') + '</td><td>' + esc(r.auditor||'') + '</td>' +
-        '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + '</td></tr>';
+        '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + (r.period_closed?' · 已结账':'') + '</td></tr>';
     });
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr>';
     body.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');

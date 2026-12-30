@@ -37,7 +37,7 @@ const __VUE_BILL_TPL = `
   <div class="vb-toolbar">
     <div class="entry-heading">
       <strong>{{cfg.title}}</strong>
-      <span class="entry-state" role="status" :class="{approved:audit==='已审核'}">{{ dirty ? '未保存修改' : audit }}</span>
+      <span class="entry-state" role="status" :class="{approved:audit==='已审核'}">{{ dirty ? '未保存修改' : audit }}{{periodClosed?' · 已结账':''}}</span>
       <span v-if="num" class="vb-num">{{ num }}</span>
     </div>
     <div class="entry-actions">
@@ -49,8 +49,8 @@ const __VUE_BILL_TPL = `
       <el-button icon="Refresh" :disabled="loading" @click="reset">重置</el-button>
       <el-button v-if="canQuery" icon="Search" @click="goQuery">单据查询</el-button>
       <div class="entry-commit">
-        <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || audit!=='待审核'" @click="setAudit('已审核')">审核</el-button>
-        <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || !num || !locked" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
+        <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || locked" @click="setAudit('已审核')">审核</el-button>
+        <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || !num || periodClosed || !locked" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
         <el-button type="primary" icon="Check" :disabled="loading || locked" @click="save">保存</el-button>
       </div>
     </div>
@@ -142,7 +142,7 @@ function mountBillVue(kind, bar, grid) {
     components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, uncertain: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        cfg, kind, loading: true, uncertain: false, periodClosed: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
@@ -156,7 +156,7 @@ function mountBillVue(kind, bar, grid) {
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
-      locked() { return !!this.num && (!this.canQuery || this.audit!=='待审核'); },
+      locked() { return !!this.num && (this.periodClosed || !this.canQuery || this.audit!=='待审核'); },
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
       sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
       payable() { try { return jxcAmount.net(this.sumAmt,this.h.freight,this.h.misc_fee,this.h.discount); } catch { return NaN; } },
@@ -197,7 +197,7 @@ function mountBillVue(kind, bar, grid) {
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
       reset() {
         if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
-        this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
+        this.periodClosed=false; this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
       },
       async createBill(body) {
         const payload = JSON.stringify(body);
@@ -264,17 +264,23 @@ function mountBillVue(kind, bar, grid) {
         const num = this.num;
         this.batchMoves = null;
         const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
-        if (this.num === num) this.batchMoves = d?.batch_moves || null;
+        if (this.num === num) {
+          this.batchMoves = d?.batch_moves || null;
+          if (d?.head) this.periodClosed = !!d.head.period_closed;
+        }
       },
       async setAudit(st) {
-        if (!this.canQuery || !this.num || this.loading || this.dirty) return;
+        if (!this.canQuery || !this.num || this.loading || this.dirty || this.periodClosed) return;
         this.loading = true;
         try {
           const result = await api(cfg.api + '/' + this.num + '/audit', 'POST', { status: st });
           this.audit = result.status;
           entryForms.success('单据状态为' + result.status);
         }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
+        catch(e) {
+          if (e.message.includes('已结账')) this.periodClosed = true;
+          ElementPlus.ElMessage.error(e.message);
+        }
         finally { this.loading = false; }
       },
       async doPrint() {
@@ -297,6 +303,7 @@ function mountBillVue(kind, bar, grid) {
           this.loading = true;
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
+          this.periodClosed = !!hd.period_closed;
           this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {

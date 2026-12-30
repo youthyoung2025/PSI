@@ -3368,7 +3368,7 @@ async function miscPage(btype, bar, grid) {
       if (h.keyman) $('be_keyman').value = h.keyman;
       MISC_STATE.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
       msRender();
-      tools.setDocument(editInfo.num,audit ? h.audit || '已审核' : '已保存',audit ? undefined : ['edit']);
+      tools.setDocument(editInfo.num,audit ? h.audit || '已审核' : '已保存',audit ? undefined : ['edit'],false,h.period_closed);
     });
   }
 
@@ -3658,7 +3658,7 @@ async function prodInPage(bar, grid) {
       if (h.memo) $('be_memo').value = h.memo;
       PIN.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
       piRender();
-      tools.setDocument(editNum,h.audit,h.actions);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
     });
   }
 
@@ -3868,7 +3868,7 @@ async function prodOutPage(bar, grid) {
       if (h.memo) $('be_memo').value = h.memo;
       POUT.items = d.items;
       po2Render();
-      tools.setDocument(editNum,h.audit,h.actions);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
     });
   }
 
@@ -4600,6 +4600,7 @@ async function miscqPage(bname, bar, grid) {
     if (v==='all'){ $('mq_d1').value=''; $('mq_d2').value=''; } else if (v==='month'){ $('mq_d1').value=monthStart; $('mq_d2').value=iso(d); } else { $('mq_d1').value=iso(new Date(d.getTime()-30*86400000)); $('mq_d2').value=iso(d); } loadMQ(); };
   $('mq_del').onclick = function() {
     if (!MQ_CUR) { alert('请先点击选择一张单据'); return; }
+    if (MQ_CUR.period_closed) return;
     if (!confirm('确定删除单据 ' + MQ_CUR.num + ' ? 库存将自动回冲')) return;
     const num = MQ_CUR.num;
     const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
@@ -4610,6 +4611,7 @@ async function miscqPage(bname, bar, grid) {
   };
 
   grid.refreshQuery = loadMQ;
+  let revision = 0, detailRevision = 0;
   const canWrite = navGuard(cfg.addPage,true);
   const controls = entryForms.listActions(bar,canWrite && ['调拨','盘点'].includes(bname) ? '/api/miscq/' : null);
   if (!canWrite) {
@@ -4624,14 +4626,21 @@ async function miscqPage(bname, bar, grid) {
     return {...fields, wid:$('mq_w').value};
   }
   async function loadMQ() {
-    const rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()}));
-    if (!$('mq_master')) return;
+    const id = ++revision, body = $('mq_master');
+    ++detailRevision;
+    controls.select(null);
+    body.replaceChildren();
+    $('mq_dethead').textContent='明细';
+    $('mq_detail').replaceChildren();
+    let rows;
+    try { rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()})); }
+    catch (e) {
+      if (id === revision && body.isConnected) ElementPlus.ElMessage.error(e.message);
+      return;
+    }
+    if (id !== revision || !body.isConnected) return;
     MQ_CUR = rows.find(r=>r.num===MQ_CUR?.num) || null;
     controls.select(MQ_CUR);
-    if (!MQ_CUR) {
-      $('mq_dethead').textContent='明细';
-      $('mq_detail').replaceChildren();
-    }
     let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
@@ -4639,7 +4648,7 @@ async function miscqPage(bname, bar, grid) {
       h += '<tr data-i="' + i + '"' + sel + '>' + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'total') v = jxcUI.money(v);
-        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st === '已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
+        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st === '已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + (r.period_closed?' · 已结账':'') + '</td>'; }
         const right = ['total'].indexOf(c2[0]) >= 0;
         return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
@@ -4656,13 +4665,27 @@ async function miscqPage(bname, bar, grid) {
       };
     });
     status(cfg.title + ': ' + rows.length + ' 张单据');
+    if (MQ_CUR) await loadDetail(MQ_CUR.num);
   }
 
   async function loadDetail(num) {
-    const d = await api('/api/miscq/' + num);
-    if (MQ_CUR?.num!==num || !$('mq_detail')) return;
+    const id = ++detailRevision, body = $('mq_detail');
+    $('mq_dethead').textContent='明细: ' + num;
+    body.replaceChildren();
+    let d;
+    try { d = await api('/api/miscq/' + encodeURIComponent(num)); }
+    catch (e) {
+      if (id === detailRevision && body.isConnected) {
+        controls.select(null);
+        ElementPlus.ElMessage.error(e.message);
+      }
+      return;
+    }
+    if (id !== detailRevision || MQ_CUR?.num!==num || !body.isConnected) return;
     const head = d.head, items = d.items || [];
-    $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
+    Object.assign(MQ_CUR,{audit:head.audit,period_closed:head.period_closed});
+    controls.select(MQ_CUR);
+    $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)' + (head.period_closed?' · 已结账':'');
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
     const ta = jxcAmount.sumText(items.map(it => it.total));
     items.forEach(function(it) {
@@ -4932,7 +4955,7 @@ async function iePage(ietype, bar, grid) {
     '<button class="btn" id="ie_go">查询(Q)</button></div>' +
     '<div id="ie_body"></div>';
 
-  let SEL = null;
+  let SEL = null, revision = 0;
   const controls = entryForms.listActions(bar,'/api/income_expense/');
   grid.refreshQuery = load;
   $('ie_go').onclick = load;
@@ -4967,6 +4990,7 @@ async function iePage(ietype, bar, grid) {
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
     if (!SEL) { alert('请先点击选择一行'); return; }
+    if (SEL.period_closed) return;
     if (!confirm('删除单据 ' + SEL.num + ' ? 账户余额将回冲')) return;
     api('/api/income_expense/' + SEL.num, 'DELETE').then(function(){ SEL = null; load(); }).catch(function(e){ alert(e.message); });
   };
@@ -4984,9 +5008,16 @@ async function iePage(ietype, bar, grid) {
   await load();
 
   async function load() {
-    const qs = new URLSearchParams(filters()).toString();
-    const rows = await api('/api/income_expense_q?' + qs);
-    if (!$('ie_body') || qs!==new URLSearchParams(filters()).toString()) return;
+    const id = ++revision, body = $('ie_body'), qs = new URLSearchParams(filters()).toString();
+    controls.select(null);
+    body.replaceChildren();
+    let rows;
+    try { rows = await api('/api/income_expense_q?' + qs); }
+    catch (e) {
+      if (id === revision && body.isConnected) ElementPlus.ElMessage.error(e.message);
+      return;
+    }
+    if (id !== revision || !body.isConnected || qs!==new URLSearchParams(filters()).toString()) return;
     SEL = rows.find(r=>r.num===SEL?.num) || null;
     controls.select(SEL);
     const cols = [['num','单据编号'],['category',label + '名称'],['account',label + '账户'],['mdate','日期'],['amount','金额'],['operator','制单人'],['keyman','经手人'],['auditor','审核人'],['memo','备注'],['audit','状态']];
@@ -4997,7 +5028,7 @@ async function iePage(ietype, bar, grid) {
       h += '<tr data-i="' + i + '"' + sel + '>' + cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'amount') v = jxcUI.money(v);
-        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st==='已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + '</td>'; }
+        if (c2[0] === 'audit') { const st = v || '待审核'; return '<td style="color:' + (st==='已审核' ? '#27863f' : '#e67e22') + '">' + esc(st) + (r.period_closed?' · 已结账':'') + '</td>'; }
         return '<td' + (c2[0]==='amount' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
@@ -5118,6 +5149,7 @@ async function fundBillPage(kind, bar, grid) {
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
     if (!SEL) { alert('请先选择一行'); return; }
+    if (SEL.period_closed) return;
     if (!confirm('删除 ' + SEL.num + ' ? 账户余额将回冲')) return;
     api('/api/fundbill/' + encodeURIComponent(SEL.num), 'DELETE').then(function(){ SEL=null; load(); }).catch(function(e){ alert(e.message); });
   };
@@ -5162,7 +5194,7 @@ async function fundBillPage(kind, bar, grid) {
       h += '<tr data-i="' + i + '"' + sel + '><td>' + esc(r.num) + '</td><td>' + esc(r.partner) + '</td><td>' + esc(r.mdate) + '</td>' +
         '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td style="text-align:right">' + jxcUI.money(total) + '</td>' +
         '<td>' + esc(r.account||'') + '</td><td>' + esc(r.operator||'') + '</td><td>' + esc(r.keyman||'') + '</td><td>' + esc(r.auditor||'') + '</td>' +
-        '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + '</td></tr>';
+        '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + (r.period_closed?' · 已结账':'') + '</td></tr>';
     });
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr>';
     body.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
@@ -5257,8 +5289,8 @@ Object.keys(Q2_CFG).forEach(function(k){ var c=Q2_CFG[k]; if (!c.search && c.col
 })();
 
 // Returns post on save. The default audit flag on the storage table does not apply.
-function returnSummary({num,mdate,supplier,wid,keyman,total,operator,memo}) {
-  return {num,mdate,supplier,wid,keyman,total,operator,status:'已退货',memo};
+function returnSummary({num,mdate,supplier,wid,keyman,total,operator,memo,period_closed}) {
+  return {num,mdate,supplier,wid,keyman,total,operator,status:'已退货',memo,period_closed};
 }
 
 async function q2Page(key, bar, grid) {
@@ -5981,7 +6013,7 @@ const __VUE_BILL_TPL = `
   <div class="vb-toolbar">
     <div class="entry-heading">
       <strong>{{cfg.title}}</strong>
-      <span class="entry-state" role="status" :class="{approved:audit==='已审核'}">{{ dirty ? '未保存修改' : audit }}</span>
+      <span class="entry-state" role="status" :class="{approved:audit==='已审核'}">{{ dirty ? '未保存修改' : audit }}{{periodClosed?' · 已结账':''}}</span>
       <span v-if="num" class="vb-num">{{ num }}</span>
     </div>
     <div class="entry-actions">
@@ -5993,8 +6025,8 @@ const __VUE_BILL_TPL = `
       <el-button icon="Refresh" :disabled="loading" @click="reset">重置</el-button>
       <el-button v-if="canQuery" icon="Search" @click="goQuery">单据查询</el-button>
       <div class="entry-commit">
-        <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || audit!=='待审核'" @click="setAudit('已审核')">审核</el-button>
-        <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || !num || !locked" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
+        <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || locked" @click="setAudit('已审核')">审核</el-button>
+        <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || !num || periodClosed || !locked" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
         <el-button type="primary" icon="Check" :disabled="loading || locked" @click="save">保存</el-button>
       </div>
     </div>
@@ -6086,7 +6118,7 @@ function mountBillVue(kind, bar, grid) {
     components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, uncertain: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        cfg, kind, loading: true, uncertain: false, periodClosed: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
@@ -6100,7 +6132,7 @@ function mountBillVue(kind, bar, grid) {
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
-      locked() { return !!this.num && (!this.canQuery || this.audit!=='待审核'); },
+      locked() { return !!this.num && (this.periodClosed || !this.canQuery || this.audit!=='待审核'); },
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
       sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
       payable() { try { return jxcAmount.net(this.sumAmt,this.h.freight,this.h.misc_fee,this.h.discount); } catch { return NaN; } },
@@ -6141,7 +6173,7 @@ function mountBillVue(kind, bar, grid) {
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
       reset() {
         if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
-        this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
+        this.periodClosed=false; this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
       },
       async createBill(body) {
         const payload = JSON.stringify(body);
@@ -6208,17 +6240,23 @@ function mountBillVue(kind, bar, grid) {
         const num = this.num;
         this.batchMoves = null;
         const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
-        if (this.num === num) this.batchMoves = d?.batch_moves || null;
+        if (this.num === num) {
+          this.batchMoves = d?.batch_moves || null;
+          if (d?.head) this.periodClosed = !!d.head.period_closed;
+        }
       },
       async setAudit(st) {
-        if (!this.canQuery || !this.num || this.loading || this.dirty) return;
+        if (!this.canQuery || !this.num || this.loading || this.dirty || this.periodClosed) return;
         this.loading = true;
         try {
           const result = await api(cfg.api + '/' + this.num + '/audit', 'POST', { status: st });
           this.audit = result.status;
           entryForms.success('单据状态为' + result.status);
         }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
+        catch(e) {
+          if (e.message.includes('已结账')) this.periodClosed = true;
+          ElementPlus.ElMessage.error(e.message);
+        }
         finally { this.loading = false; }
       },
       async doPrint() {
@@ -6241,6 +6279,7 @@ function mountBillVue(kind, bar, grid) {
           this.loading = true;
           const d = await api(cfg.api + '/' + num);
           const hd = d.head || {};
+          this.periodClosed = !!hd.period_closed;
           this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
@@ -6713,17 +6752,18 @@ const __VUE_Q_TPL = `
       <el-table-column label="操作" :width="actionWidth" fixed="right" class-name="query-actions" align="center">
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
+          <span v-if="s.row.period_closed" class="list-count"> 已结账</span>
           <template v-if="flow?.edit && s.row.status===flow.states[0]">
             <el-button v-if="flow.convert" size="small" type="success" plain :disabled="changing || unresolved.has(s.row.num)" @click="convertRow(s.row)">{{unresolved.has(s.row.num)?'待核对':flow.label}}</el-button>
             <el-button size="small" type="danger" plain :disabled="changing || unresolved.has(s.row.num)" @click="deleteRow(s.row)">删除</el-button>
           </template>
-          <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
+          <template v-if="production && !s.row.mobile_posted && !s.row.period_closed">
             <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
             <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
             <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
             <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
           </template>
-          <template v-if="canManageMisc">
+          <template v-if="canManageMisc && !s.row.period_closed">
             <template v-if="s.row.audit==='待审核'">
               <el-button size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
               <el-button size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
@@ -6739,6 +6779,7 @@ const __VUE_Q_TPL = `
 </div>
 
 <el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" width="840px">
+  <el-alert v-if="curHead?.period_closed" title="已结账 · 原单只读" type="info" :closable="false"/>
   <el-descriptions v-if="curHead" :column="detailColumns" border size="small">
     <el-descriptions-item v-for="k in headKeys()" :key="k" :label="headLabel(k)">{{ headValue(k, curHead[k]) }}</el-descriptions-item>
   </el-descriptions>
@@ -6821,7 +6862,8 @@ function mountQueryVue(key, bar, grid) {
       actionWidth() {
         if (this.compactOrder && flow.convert) return Math.min(195, Math.max(170, this.orderWidth - 160));
         if (flow?.edit) return flow.convert ? 195 : 112;
-        return this.production || this.canManageMisc ? 186 : 74;
+        if (this.production || this.canManageMisc) return 186;
+        return __Q_DETAIL_API[key] && !flow ? 112 : 74;
       },
       filtered() {
         const {keyword, partner, audit, d1, d2} = this;
@@ -6957,9 +6999,10 @@ function mountQueryVue(key, bar, grid) {
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked','period_closed'].indexOf(k) < 0; });
       },
       editRow(row) {
+        if (row.period_closed) return;
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
         else if (this.cfgKey === 'q_prod_in') { if ((row.audit || '待审核') !== '已审核') editProdIn(row.num); }
         else if (this.cfgKey === 'q_qt_in') editMisc('misc_in', row.num);
@@ -6977,7 +7020,7 @@ function mountQueryVue(key, bar, grid) {
         } finally { this.changing=false; }
       },
       async deleteRow(row) {
-        if (this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
+        if (row.period_closed || this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
         this.changing=true;
         try {
           await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num), 'DELETE');
@@ -6989,7 +7032,7 @@ function mountQueryVue(key, bar, grid) {
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
       async changeAudit(row,status) {
-        if (this.changing) return;
+        if (row.period_closed || this.changing) return;
         this.changing=true;
         try {
           await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num) + '/audit','POST',{status});
@@ -7073,17 +7116,18 @@ const __VUE_BIZ_TPL = `
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
     <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving" @click="tab==='gl' ? loadGl() : loadAll()">刷新</el-button>
   </div>
-  <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl()}" style="padding:0 12px;flex:1;overflow:auto">
+  <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl(); if(name==='pending') loadPending()}" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
     <el-tab-pane lazy label="审批待办" name="pending">
-      <el-alert :title="'当前待审批 ' + pending.length + ' 张单据'" type="info" :closable="false" style="margin-bottom:8px"/>
+      <el-alert :title="pendingError || (pendingLoading ? '正在查询审批待办' : '当前待审批 ' + pending.length + ' 张单据')"
+        :type="pendingError?'error':'info'" :closable="false" style="margin-bottom:8px"/>
       <biz-list :rows="pending" style="width:100%">
         <el-table-column prop="billnum" label="单据编号" width="170"/>
         <el-table-column prop="btype" label="单据类型" width="110"/>
         <el-table-column prop="level" label="当前级别" width="90" align="center"/>
         <el-table-column prop="approver" label="指派人" width="110"/>
         <el-table-column label="操作" width="110" align="center">
-          <template #default="s"><el-button type="primary" size="small" @click="approve(s.row)">审批通过</el-button></template>
+          <template #default="s"><el-button type="primary" size="small" :disabled="approving || !!glSaving" @click="approve(s.row)">审批通过</el-button></template>
         </el-table-column>
       </biz-list>
     </el-tab-pane>
@@ -7229,7 +7273,7 @@ const __VUE_BIZ_TPL = `
         <el-date-picker v-model="glPeriod" type="month" value-format="YYYY-MM" format="YYYY-MM" aria-label="会计期间"
           :editable="false" :clearable="false" :disabled="!!glSaving" style="width:140px" @change="loadGl"/>
         <el-button :loading="glLoading" :disabled="!!glSaving" @click="loadGl">查询</el-button>
-        <el-tag v-if="gl" :type="gl.status==='已结账'?'success':'info'">{{gl.status}}</el-tag>
+        <el-tag v-if="gl" disable-transitions :type="gl.status==='已结账'?'success':'info'">{{gl.status}}</el-tag>
         <span v-if="gl" class="vb-tip">凭证 {{vouchers.length}} 张<span v-if="gl.closed_at"> · {{gl.closed_at}}</span></span>
         <el-button type="success" :disabled="!canClose" :loading="glSaving==='close'" @click="changeGl(false)">期末结账</el-button>
         <el-button type="warning" plain :disabled="!canReopen" :loading="glSaving==='reopen'" @click="changeGl(true)">反结账</el-button>
@@ -7285,7 +7329,7 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0, glRequest = 0;
+  let flowRequest = 0, glRequest = 0, pendingRequest = 0;
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
     computed: {
@@ -7309,12 +7353,27 @@ function mountBizCenter(bar, grid) {
       }
     },
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
+      pendingLoading:true, pendingError:'', approving:false,
       costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
       snPid: null, snList: '', serials: [] }; },
     methods: {
+      async loadPending() {
+        const id = ++pendingRequest;
+        this.pending = [];
+        this.pendingError = '';
+        this.pendingLoading = true;
+        try {
+          const rows = await api('/api/approvals/pending');
+          if (id === pendingRequest) this.pending = rows;
+        } catch (e) {
+          if (id === pendingRequest) this.pendingError = '审批待办查询失败，请刷新重试';
+        } finally {
+          if (id === pendingRequest) this.pendingLoading = false;
+        }
+      },
       async loadAll() {
-        this.pending = await api('/api/approvals/pending').catch(()=>[]);
+        await this.loadPending();
         this.costMethod = (await api('/api/cost_method')).method;
         const v = await api('/api/cost/valuation'); this.valuation = v;
         this.layers = await api('/api/cost/layers').catch(()=>[]);
@@ -7325,13 +7384,15 @@ function mountBizCenter(bar, grid) {
         await this.loadFlow();
       },
       async approve(row) {
+        if (this.approving || this.glSaving || !this.pending.includes(row)) return;
+        this.approving = true;
         try {
           const { id, btype, level } = row;
           const r = await api('/api/approve/' + encodeURIComponent(row.billnum), 'POST', { id, btype, level });
           ElementPlus.ElMessage.success('审批通过' + (r.audit ? '，单据已完成' : '，待下一级'));
         }
         catch(e) { ElementPlus.ElMessage.error(e.message); }
-        finally { this.pending = await api('/api/approvals/pending').catch(()=>[]); }
+        finally { await this.loadPending(); this.approving = false; }
       },
       async loadFlow() {
         if (!this.canManageFlow || this.flowSaving) return;
@@ -7445,6 +7506,7 @@ function mountBizCenter(bar, grid) {
         } finally {
           this.glSaving = '';
           if (submitted) {
+            if (this.tab === 'pending') this.loadPending();
             await this.loadGl();
             if (period === this.glPeriod) this.glNotice = notice;
           }

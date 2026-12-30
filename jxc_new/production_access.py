@@ -1,5 +1,6 @@
 """Production document permissions shared by desktop and mobile."""
 from fastapi import HTTPException
+import period_read
 
 TYPES = {'prod_out': '生产领料', 'prod_in': '生产入库'}
 KEYS = {v: k for k, v in TYPES.items()}
@@ -100,7 +101,7 @@ def require(user, rows, action, expected=None):
 
 
 def actions(user, row):
-    if row.get('mobile_posted'):
+    if row.get('mobile_posted') or row.get('period_closed'):
         return []
     choices = ('reverse',) if row['audit'] == '已审核' else ('edit', 'delete', 'audit')
     return [k for k in choices if allowed(user, row, k)]
@@ -124,7 +125,7 @@ def condition(user, key=None, pending=False, mine=False):
         elif rule['scope'] != 'all':
             continue
         if pending or mine:
-            clause.extend(["pr.audit='待审核'",
+            clause.extend([period_read.pending('pr') if pending else "pr.audit='待审核'",
                            'NOT EXISTS (SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num)'])
             if mine:
                 clause.append('pr.operator=?')
@@ -140,6 +141,8 @@ def condition(user, key=None, pending=False, mine=False):
         fields = ('ptype', 'operator', 'dept')
         if pending or mine:
             fields += ('audit', 'stock_applied', 'plan_num')
+        if pending:
+            fields += ('mdate', 'wid', 'inventory_tracked')
         consistent = ' AND '.join(f'(p2.{field}=pr.{field} OR (p2.{field} IS NULL AND pr.{field} IS NULL))'
                                   for field in fields)
         condition += (' AND NOT EXISTS (SELECT 1 FROM productions p2 WHERE p2.num=pr.num AND '

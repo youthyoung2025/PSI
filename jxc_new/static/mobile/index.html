@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2915">
-  <script defer src="/static/amounts.js?v=2915"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2915"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2915"></script>
-  <script defer src="/static/mobile/business.js?v=2915"></script>
-  <script defer src="/static/mobile/app.js?v=2915"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2916">
+  <script defer src="/static/amounts.js?v=2916"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2916"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2916"></script>
+  <script defer src="/static/mobile/business.js?v=2916"></script>
+  <script defer src="/static/mobile/app.js?v=2916"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -113,7 +113,7 @@
             <form class="line" @submit.prevent="applyFilters">
               <span class="field"><ico name="Search"></ico><input v-if="d.type==='production'" type="search" aria-label="搜索" :value="filters.q" @input="searchList($event.target.value)" placeholder="搜索单号、领料人或商品"><input v-else type="search" aria-label="搜索" v-model.trim="filters.q" @input="limit=40" placeholder="搜索名称、单号或编码"></span>
               <button v-if="d.type==='moves'" class="sub">查询</button>
-              <select v-if="!productionTask && (statusList.length || d.type==='production')" aria-label="状态" v-model="filters.status" @change="d.type==='production' && applyFilters()">
+              <select v-if="!productionTask && !route.pending && (statusList.length || d.type==='production')" aria-label="状态" v-model="filters.status" @change="d.type==='production' && applyFilters()">
                 <option value="">全部状态</option><option v-for="s in (d.type==='production'?['待审核','已审核']:statusList)">{{s}}</option>
               </select>
               <select v-if="d.key==='stock'" aria-label="仓库" v-model="filters.wh">
@@ -139,7 +139,7 @@
               <div v-else><b>{{text[0]}}</b><small>{{text[1]}}</small>
                 <small v-if="d.type==='summary' && r.invoiced">已开票 {{money(r.invoiced)}}</small>
               </div>
-              <div class="end"><strong>{{text[2]}}</strong><span v-if="status" class="status" :class="{done:status.startsWith('已')||status==='入库'}">{{status}}</span></div><ico name="ArrowRight"></ico>
+              <div class="end"><strong>{{text[2]}}</strong><span v-if="status" class="status" :class="{done:status.startsWith('已')||status==='入库'}">{{status}}</span><small v-if="r.period_closed">已结账</small></div><ico name="ArrowRight"></ico>
             </button>
           </section>
           <button class="full" v-if="limit<results.length" @click="limit+=40">加载更多</button>
@@ -229,6 +229,7 @@
         <template v-else-if="view==='detail' && detail">
           <section class="panel">
             <div class="line"><b>{{head.num || head.name}}</b><span v-if="state" class="status" :class="{done:state.startsWith('已')}">{{state}}</span></div>
+            <small v-if="head.period_closed">已结账 · 原单只读</small>
             <p v-if="uncertain && d.type==='order'" class="warning" role="alert">转单结果未确认，请先核对来源单及出入库记录。</p>
             <h2 class="balance" v-if="d.priced || d.funds">{{money(d.funds?head.amount:head.total!=null?amount(head):sumRows(detail.items))}}</h2>
             <h2 v-if="['stock','moves'].includes(d.type)" class="balance">{{qty(head.qty)}} {{head.unit}}</h2>

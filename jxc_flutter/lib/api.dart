@@ -151,7 +151,9 @@ abstract class Api {
   }
 
   bool canAct(Doc d, Data head, String action) {
-    if (!can(d.key)) return false;
+    if (!can(d.key) || (d.review && head['period_closed'] == true)) {
+      return false;
+    }
     if (d.type == 'production' &&
         (user.containsKey('production') || head.containsKey('actions'))) {
       final actions = head['actions'];
@@ -231,7 +233,7 @@ abstract class Api {
     }
     final out = rows(
       await get(d.query, {
-        if (pending && production) 'pending': '1',
+        if (pending && d.review) 'pending': '1',
         if (mine) 'mine': '1',
         if (awaiting && production) 'awaiting': '1',
         if (number.isNotEmpty) 'num': number,
@@ -250,7 +252,12 @@ abstract class Api {
         if (d.key == 'moves') 'kw': keyword,
       }),
     );
-    if (!production) return out;
+    if (!production) {
+      if (!pending || !d.review) return out;
+      return out
+          .where((r) => r['period_closed'] != true && r['audit'] == '待审核')
+          .toList();
+    }
     return groupProductions(
       out
           .where(
@@ -258,7 +265,9 @@ abstract class Api {
                 (number.isEmpty || s(row['num']) == number) &&
                 (!mine || row['operator'] == user['username']) &&
                 (!(mine || pending || awaiting) || d.state(row) == '待审核') &&
-                (!pending || !productionViews || canAct(d, row, 'audit')),
+                (!pending ||
+                    (row['period_closed'] != true &&
+                        (!productionViews || canAct(d, row, 'audit')))),
           )
           .toList(),
     );
@@ -364,6 +373,9 @@ abstract class Api {
   }
 
   Future<Data> action(Doc d, Data detail, String action) {
+    if (d.review && detail['head']['period_closed'] == true) {
+      throw const Problem('已结账，原单只读');
+    }
     final num = detail['head']['num'];
     final id = Uri.encodeComponent(num);
     final Data? step = detail['step'];

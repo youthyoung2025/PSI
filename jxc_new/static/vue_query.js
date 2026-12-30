@@ -54,17 +54,18 @@ const __VUE_Q_TPL = `
       <el-table-column label="操作" :width="actionWidth" fixed="right" class-name="query-actions" align="center">
         <template #default="s">
           <el-button size="small" @click="showDetail(s.row)">查看</el-button>
+          <span v-if="s.row.period_closed" class="list-count"> 已结账</span>
           <template v-if="flow?.edit && s.row.status===flow.states[0]">
             <el-button v-if="flow.convert" size="small" type="success" plain :disabled="changing || unresolved.has(s.row.num)" @click="convertRow(s.row)">{{unresolved.has(s.row.num)?'待核对':flow.label}}</el-button>
             <el-button size="small" type="danger" plain :disabled="changing || unresolved.has(s.row.num)" @click="deleteRow(s.row)">删除</el-button>
           </template>
-          <template v-if="(cfgKey==='q_prod_in' || cfgKey==='q_prod_out') && !s.row.mobile_posted">
+          <template v-if="production && !s.row.mobile_posted && !s.row.period_closed">
             <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
             <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
             <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
             <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
           </template>
-          <template v-if="canManageMisc">
+          <template v-if="canManageMisc && !s.row.period_closed">
             <template v-if="s.row.audit==='待审核'">
               <el-button size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
               <el-button size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
@@ -80,6 +81,7 @@ const __VUE_Q_TPL = `
 </div>
 
 <el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" width="840px">
+  <el-alert v-if="curHead?.period_closed" title="已结账 · 原单只读" type="info" :closable="false"/>
   <el-descriptions v-if="curHead" :column="detailColumns" border size="small">
     <el-descriptions-item v-for="k in headKeys()" :key="k" :label="headLabel(k)">{{ headValue(k, curHead[k]) }}</el-descriptions-item>
   </el-descriptions>
@@ -162,7 +164,8 @@ function mountQueryVue(key, bar, grid) {
       actionWidth() {
         if (this.compactOrder && flow.convert) return Math.min(195, Math.max(170, this.orderWidth - 160));
         if (flow?.edit) return flow.convert ? 195 : 112;
-        return this.production || this.canManageMisc ? 186 : 74;
+        if (this.production || this.canManageMisc) return 186;
+        return __Q_DETAIL_API[key] && !flow ? 112 : 74;
       },
       filtered() {
         const {keyword, partner, audit, d1, d2} = this;
@@ -298,9 +301,10 @@ function mountQueryVue(key, bar, grid) {
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked','period_closed'].indexOf(k) < 0; });
       },
       editRow(row) {
+        if (row.period_closed) return;
         if (this.cfgKey === 'q_prod_out') { if ((row.audit || '待审核') !== '已审核') editProdIssue(row.num); }
         else if (this.cfgKey === 'q_prod_in') { if ((row.audit || '待审核') !== '已审核') editProdIn(row.num); }
         else if (this.cfgKey === 'q_qt_in') editMisc('misc_in', row.num);
@@ -318,7 +322,7 @@ function mountQueryVue(key, bar, grid) {
         } finally { this.changing=false; }
       },
       async deleteRow(row) {
-        if (this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
+        if (row.period_closed || this.changing || this.unresolved.has(row.num) || !confirm('删除单据 ' + row.num + ' ?')) return;
         this.changing=true;
         try {
           await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num), 'DELETE');
@@ -330,7 +334,7 @@ function mountQueryVue(key, bar, grid) {
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
       async changeAudit(row,status) {
-        if (this.changing) return;
+        if (row.period_closed || this.changing) return;
         this.changing=true;
         try {
           await api(__Q_DETAIL_API[key] + encodeURIComponent(row.num) + '/audit','POST',{status});

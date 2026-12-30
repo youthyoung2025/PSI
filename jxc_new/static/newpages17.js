@@ -236,7 +236,7 @@ async function prodInPage(bar, grid) {
       if (h.memo) $('be_memo').value = h.memo;
       PIN.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
       piRender();
-      tools.setDocument(editNum,h.audit,h.actions);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
     });
   }
 
@@ -446,7 +446,7 @@ async function prodOutPage(bar, grid) {
       if (h.memo) $('be_memo').value = h.memo;
       POUT.items = d.items;
       po2Render();
-      tools.setDocument(editNum,h.audit,h.actions);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
     });
   }
 
