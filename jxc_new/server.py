@@ -533,13 +533,13 @@ def stock_add(c, pid, wid, qty, price, direction, *, tracked=False):
     """持有行锁到业务事务提交。price=None 保留原库存价，零价仍可写入。"""
     if not math.isfinite(qty) or qty < 0 or direction not in (-1, 1):
         raise HTTPException(400, '库存增减数量或方向无效')
-    sql = 'SELECT qty FROM stock WHERE pid=? AND wid=?'
+    sql = 'SELECT qty,price,cost,cost_amount FROM stock WHERE pid=? AND wid=?'
     row = _locked_row(c, sql, (pid, wid))
     if row is None and direction > 0:
         created = c.execute('INSERT INTO stock(pid,wid,qty,price) VALUES(?,?,?,?) ON CONFLICT(pid,wid) DO NOTHING',
                             (pid, wid, qty, 0 if price is None else price))
         if created.rowcount:
-            return
+            return dict(qty=0, price=0, cost=0, cost_amount=None)
         row = _locked_row(c, sql, (pid, wid))
     if not row or (direction < 0 and row['qty'] < qty):
         raise HTTPException(400, '库存不足 (商品ID %s)' % pid)
@@ -547,6 +547,7 @@ def stock_add(c, pid, wid, qty, price, direction, *, tracked=False):
     invalidate = '' if tracked else ',cost_amount=NULL'
     c.execute('UPDATE stock SET qty=?,price=COALESCE(?,price)' + invalidate + ' WHERE pid=? AND wid=?',
               (qadd(row['qty'], qty * direction), price, pid, wid))
+    return dict(row)
 
 
 # ---------- 登录 ----------
@@ -5096,11 +5097,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _B
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
             cur.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(pay, -req.paid), req.supplier))
             cur.execute('DELETE FROM purchase_items WHERE num=?', (num,))
-            for it, amount in zip(req.items, lines, strict=True):
-                _purchase_line(c, num, req, it, amount, products[it.pid])
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
-                            (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username'], req.mdate))
-            _posting.update_prices(c, req.items)
+            _posting.purchase_stock(c, num, req, user, products, lines)
             funds.settle_trade(c, user, num, sale=False, req=req, old=old)
             c.commit()
         except HTTPException:
@@ -6577,11 +6574,12 @@ def _purchase_line(c, num, req, it, total, product=None):
         raise HTTPException(400, '请检查采购商品和数量')
     code, name = product['code'], product['name']
     cur = c.cursor()
-    stock_add(c, it.pid, req.wid, it.qty, it.price, 1, tracked=True)
+    original = stock_add(c, it.pid, req.wid, it.qty, it.price, 1, tracked=True)
     cost_in(cur, c, it.pid, req.wid, it.qty, it.price, num, req.mdate)
     bn = batch_in(cur, c, it.pid, req.wid, it.qty, it.price, num, req.mdate, it.batchno)
     c.execute('INSERT INTO purchase_items(num,pid,pcode,pname,qty,price,total,memo,batchno,cost_amount) '
               'VALUES(?,?,?,?,?,?,?,?,?,?)', (num, it.pid, code, name, it.qty, it.price, total, it.memo, bn, total))
+    return original
 
 
 def _cost_amount(row, qty=None):
@@ -6695,17 +6693,25 @@ def _restore_sale(c, num, wid, items):
 
 
 def _reverse_purchase(c, num, wid, items):
+    from inventory_sync import purchase_reversal
     grouped = defaultdict(list)
     for item in items:
         grouped[item['pid']].append(item)
+    method = cost_method_get(c)
+    stocks = {pid: _locked_row(c, 'SELECT qty,price,cost,cost_amount FROM stock WHERE pid=? AND wid=?',
+                               (pid, wid)) for pid in sorted(grouped)}
+    if not stocks or not all(stocks.values()):
+        raise HTTPException(409, '采购明细或库存记录缺失，请先核对原单')
+    originals = purchase_reversal(c, num, wid, stocks)
     for pid, lines in sorted(grouped.items()):
-        stock = _locked_row(c, 'SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid))
+        stock = stocks[pid]
         qty = qsum(r['qty'] for r in lines)
         batches = c.execute('SELECT qty_in,qty_remain FROM inv_batches WHERE pid=? AND wid=? AND billnum=?',
                             (pid, wid, num)).fetchall()
         layers = c.execute('SELECT qty_remain FROM cost_layers WHERE pid=? AND wid=? AND billnum=?',
                            (pid, wid, num)).fetchall()
-        if (not stock or stock['qty'] < qty or any(r['qty_in'] != r['qty_remain'] for r in batches)
+        if (stock['qty'] < qty or bool(layers) != (method == 'fifo')
+                or any(r['qty_in'] != r['qty_remain'] for r in batches)
                 or qsum(r['qty_in'] for r in batches) != qty
                 or (layers and qsum(r['qty_remain'] for r in layers) != qty)):
             raise HTTPException(409, '采购批次已耗用或记录不完整，不能直接修改或删除')
@@ -6734,7 +6740,14 @@ def _reverse_purchase(c, num, wid, items):
             if value < 0 or (not left and value):
                 raise HTTPException(409, '采购成本已被后续业务使用，请先核对成本')
             cost = bill_amount.ratio(value, left) if left else 0
-        c.execute('UPDATE stock SET qty=?,cost=?,cost_amount=? WHERE pid=? AND wid=?', (left, cost, value, pid, wid))
+        price, before = originals.get(pid, (stock['price'], None))
+        if before:
+            # 仅在完整回到采购前余额时保留原始单价精度、FIFO 兜底成本和旧期初的空金额。
+            if before['qty'] != left or (method == 'moving' and _cost_amount(before) != value):
+                raise HTTPException(409, '采购前后库存金额不符，请先核对成本')
+            cost, value = before['cost'], before['cost_amount']
+        c.execute('UPDATE stock SET qty=?,price=?,cost=?,cost_amount=? WHERE pid=? AND wid=?',
+                  (left, price, cost, value, pid, wid))
 
 
 def cost_in(cur, c, pid, wid, qty, unit_cost, billnum='', mdate='', *, exact_amount=None):

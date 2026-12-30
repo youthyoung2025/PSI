@@ -14,6 +14,7 @@ from fastapi import HTTPException
 import amounts as bill_amount
 import catalog_guard as catalog
 import funds
+from inventory_sync import save_purchase
 import partner_guard as partners
 from bill_writer import Writer
 from capacity import detect, plan
@@ -256,18 +257,19 @@ class PostingService:
         cur.execute('INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator,custom_num,pay_date,invoice_type,deal_type,contact,mobile,pay_account,freight,misc_fee,discount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (num, req.mdate, req.supplier, req.wid, req.keyman, total, req.paid, req.paytype, req.memo, user['username'],
                      req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount))
-        for it, itotal in zip(req.items, lines, strict=True):
-            self.purchase_line(c, num, req, it, itotal, products[it.pid])
-            cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
-                        (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username'], req.mdate))
-        # 采购同步更新商品进价
-        self.update_prices(c, req.items)
+        self.purchase_stock(c, num, req, user, products, lines)
         cur.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(bill_amount.net(total, req.freight, req.misc_fee, req.discount), -req.paid), req.supplier))
         funds.settle_trade(c, user, num, sale=False, req=req)
         return total
 
-    @staticmethod
-    def update_prices(c, items):
-        prices = {it.pid: it.price for it in items}
+    def purchase_stock(self, c, num, req, user, products, lines):
+        before, prices = {}, {}
+        for it, amount in zip(req.items, lines, strict=True):
+            original = self.purchase_line(c, num, req, it, amount, products[it.pid])
+            before.setdefault(it.pid, original)
+            prices[it.pid] = it.price
+            c.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (num, '采购入库', it.pid, req.wid, it.qty, it.price, +1, user['username'], req.mdate))
+        save_purchase(c, num, req.wid, before)
         for pid in sorted(prices):
             c.execute('UPDATE products SET price_in=? WHERE id=?', (prices[pid], pid))

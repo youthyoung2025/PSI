@@ -114,6 +114,58 @@ def test_undone_sale_no_longer_blocks_transfer_reversal(books, method, undo):
         assert values(client)["Third"] == 7
 
 
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+@pytest.mark.parametrize("undo", ["delete", "change_warehouse"])
+def test_transfer_survives_later_purchase_reversal(books, method, undo):
+    client, _ = books
+    post(client, "cost_method", method=method)
+    buy(client, 1, 10, 12, "A")
+    tid = post(client, "transfer", **move(4))["num"]
+    route = "/api/miscq/" + tid
+    url = "/api/purchase/" + buy(client, 2, 2, 15, "B")
+    assert client.delete(route).status_code == 409
+    assert values(client) == {"总仓库": 72, "Second": 78}
+    if undo == "change_warehouse":
+        post(client, "warehouses", name="Third")
+        edit_bill(client, url, json=dict(mdate=DAY, supplier="S", wid=3,
+                                         items=[dict(pid=2, qty=1, price=18)])).raise_for_status()
+    else:
+        delete_bill(client, url).raise_for_status()
+    assert values(client)["Second"] == 48
+    client.delete(route).raise_for_status()
+    assert values(client)["总仓库"] == 120 and values(client).get("Second", 0) == 0
+    if undo == "change_warehouse":
+        assert values(client)["Third"] == 18
+
+
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+def test_older_purchase_cannot_overwrite_newer_transfer_price(books, method):
+    client, server = books
+    post(client, "cost_method", method=method)
+    buy(client, 1, 10, 12, "A")
+    earlier = buy(client, 2, 2, 15, "B")
+    post(client, "transfer", **move(4))
+    delete_bill(client, "/api/purchase/" + earlier).raise_for_status()
+    assert values(client) == {"总仓库": 72, "Second": 48}
+    with closing(server.db()) as c:
+        assert c.execute("SELECT price FROM stock WHERE pid=2 AND wid=2").fetchone()[0] == 12
+
+
+def test_fifo_purchase_undo_preserves_transfer_fallback_unit(books):
+    client, server = books
+    post(client, "cost_method", method="fifo")
+    buy(client, 1, 3, 12, "A")
+    buy(client, 2, 2, 7, "B")
+    transfer = post(client, "transfer", **move(2))["num"]
+    purchase = buy(client, 2, 1, 21, "C")
+    delete_bill(client, "/api/purchase/" + purchase).raise_for_status()
+    with closing(server.db()) as c:
+        row = c.execute("SELECT price,cost FROM stock WHERE pid=2 AND wid=2").fetchone()
+        assert (row["price"], row["cost"]) == (12, 7)
+    client.delete("/api/miscq/" + transfer).raise_for_status()
+    assert values(client) == {"总仓库": 36, "Second": 14}
+
+
 def test_fifo_unlayered_opening_and_incomplete_history(books):
     client, server = books
     post(client, "cost_method", method="fifo")

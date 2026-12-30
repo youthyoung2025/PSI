@@ -68,7 +68,7 @@ def test_returns_price_cost_and_undo(app, method):
         c.execute("INSERT INTO customers(name) VALUES ('C')")
         c.execute("INSERT INTO suppliers(name) VALUES ('S')")
         c.commit()
-    bill(client, 'purchase', item(0.3, 1.005))
+    purchase = bill(client, 'purchase', item(0.3, 1.005))
     before = balances(app)
     assert before == (0.3, 0.3015, 0.3, 0.3 if method == 'fifo' else 0)
     ct = bill(client, 'purchase_return', item(0.1, 2.675), item(0.1, 2.675))
@@ -87,7 +87,7 @@ def test_returns_price_cost_and_undo(app, method):
     with closing(server.db()) as c:
         assert c.execute('SELECT money FROM customers').fetchone()[0] == 0
         assert c.execute('SELECT money FROM suppliers').fetchone()[0] == 0.3015
-        assert c.execute('SELECT COUNT(*) FROM inventory_reversals').fetchone()[0] == 0
+        assert [r[0] for r in c.execute('SELECT billnum FROM inventory_reversals')] == [purchase]
 
 
 def test_fifo_count_gain_loss_restores_exact_layers(app):
@@ -117,6 +117,24 @@ def test_count_reversal_after_sale_is_removed(app, method):
     assert client.delete(route).status_code == 409
     assert balances(app)[:2] == (4, 20)
     delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert balances(app) == counted
+    client.delete(route).raise_for_status()
+    assert balances(app) == opening
+
+
+@pytest.mark.parametrize('method', ['fifo', 'moving'])
+def test_count_reversal_after_multi_price_purchase_is_removed(app, method):
+    client, _ = app
+    post(client, 'cost_method', method=method)
+    bill(client, 'purchase', item(5))
+    opening = balances(app)
+    count = bill(client, 'check', item(6))
+    counted = balances(app)
+    purchase = bill(client, 'purchase', item(1, 11), item(2, 0))
+    route = '/api/miscq/' + count
+    assert client.delete(route).status_code == 409
+    assert balances(app)[:2] == (9, 41)
+    delete_bill(client, '/api/purchase/' + purchase).raise_for_status()
     assert balances(app) == counted
     client.delete(route).raise_for_status()
     assert balances(app) == opening

@@ -206,6 +206,106 @@ def _signature(c, num, rows, method):
     return digest.hexdigest()
 
 
+def _price_source(c, pid, wid, num):
+    # 只有这三种入库会写库存价。按实际过账顺序，不能按业务日期或单号排序。
+    return c.execute(
+        "SELECT id,billnum,price,btype FROM stock_moves WHERE pid=? AND wid=? AND billnum<>? "
+        "AND direction=1 AND btype IN ('期初库存','采购入库','库存调拨') ORDER BY id DESC LIMIT 1",
+        (pid, wid, num)).fetchone()
+
+
+def _purchase_proof(num, wid, rows, signature):
+    fields = [num, wid, rows, signature]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _purchase_state(c, num, wid):
+    stored = c.execute("SELECT state FROM inventory_reversals WHERE billnum=?", (num,)).fetchone()
+    if not stored:
+        return None
+    try:
+        state = json.loads(stored[0])
+        if state["proof"] != _purchase_proof(num, wid, state["purchase"], state["signature"]):
+            _conflict()
+        return state
+    except (KeyError, TypeError, ValueError):
+        _conflict()
+
+
+def _other_move(c, pid, wid, num):
+    return c.execute("SELECT MAX(id) FROM stock_moves WHERE pid=? AND wid=? AND billnum<>?",
+                     (pid, wid, num)).fetchone()[0]
+
+
+def _prior_purchase(c, source, pid, wid, history):
+    if source["btype"] != "采购入库":
+        return None
+    num = source["billnum"]
+    if num not in history:
+        history[num] = _purchase_state(c, num, wid)
+    if history[num] is None:
+        return None
+    # 早一笔的批次可能已被耗用，只核对不会随出库改变的原价和流水标识。
+    prior = history[num]["purchase"].get(str(pid))
+    if not prior or prior["last"] != source["id"] or prior["after"]["price"] != source["price"]:
+        _conflict()
+    return prior
+
+
+def save_purchase(c, num, wid, before):
+    """一张采购单可有多行同商品。连续采购共享首笔之前的库存价，允许交错撤销。"""
+    rows, history = {}, {}
+    last = {r[0]: r[1] for r in c.execute(
+        "SELECT pid,MAX(id) FROM stock_moves WHERE billnum=? GROUP BY pid", (num,))}
+    for pid, original in before.items():
+        source = _price_source(c, pid, wid, num)
+        prior = _prior_purchase(c, source, pid, wid, history) if source else None
+        if prior and source["price"] != original["price"]:
+            _conflict()
+        base = prior["base"] if prior else [source["id"] if source else 0, original["price"]]
+        rows[str(pid)] = dict(base=base, before=original, after=_stock(c, pid, wid), last=last[pid],
+                              previous=_other_move(c, pid, wid, num), prior=source["billnum"] if prior else None)
+    signature = _signature(c, num, rows, "purchase")
+    state = dict(purchase=rows, signature=signature, proof=_purchase_proof(num, wid, rows, signature))
+    c.execute("INSERT INTO inventory_reversals(billnum,state) VALUES(?,?)",
+              (num, json.dumps(state, allow_nan=False)))
+
+
+def purchase_reversal(c, num, wid, stocks):
+    """仅核对本单的原始批次和层。其他单据的价格来源在持有库存锁后另查。"""
+    state = _purchase_state(c, num, wid)
+    if not state:
+        return {}  # 旧单没有原价凭据，只按原流程撤销数量和成本。
+    rows = state["purchase"]
+    if set(rows) != {str(pid) for pid in stocks} or state["signature"] != _signature(c, num, rows, "purchase"):
+        raise HTTPException(409, "采购批次已耗用或原始记录不符，请先核对原单")
+    result, history = {}, {}
+    for pid, stock in stocks.items():
+        row = rows[str(pid)]
+        source = _price_source(c, pid, wid, num)
+        source_id = source["id"] if source else 0
+        if source_id > row["last"]:
+            continue  # 后面仍有采购或调入，不能覆盖新价格。
+        base_id, base_price = row["base"]
+        if source_id < base_id or stock["price"] != row["after"]["price"]:
+            _conflict()
+        if row["prior"] and (not source or source["billnum"] != row["prior"]):
+            # 允许前一笔先被撤销或改仓，但不能把缺失的流水当作已撤销的采购。
+            if c.execute("SELECT 1 FROM inv_batches WHERE billnum=? AND pid=? AND wid=? LIMIT 1",
+                         (row["prior"], pid, wid)).fetchone():
+                _conflict()
+        price = base_price
+        if source_id > base_id:
+            prior = _prior_purchase(c, source, pid, wid, history)
+            if not prior or prior["base"] != row["base"]:
+                _conflict()
+            price = source["price"]
+        exact = dict(stock) == row["after"] and _other_move(c, pid, wid, num) == row["previous"]
+        result[pid] = price, row["before"] if exact else None
+    c.execute("DELETE FROM inventory_reversals WHERE billnum=?", (num,))
+    return result
+
+
 def _restore_layers(c, num, wid):
     for table, moves, key in (("inv_batches", "batch_moves", "batch_id"), ("cost_layers", "cost_moves", "layer_id")):
         grouped = defaultdict(list)

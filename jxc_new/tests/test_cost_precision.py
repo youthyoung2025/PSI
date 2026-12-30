@@ -68,6 +68,79 @@ def test_sale_price_stays_on_document_and_movement_not_stock(app, method):
     assert price() == 0 and balance(client) == (7, 22)
 
 
+@pytest.mark.parametrize('method', ['fifo', 'moving'])
+@pytest.mark.parametrize('first', [0, 1])
+def test_purchase_undo_uses_only_surviving_prices(app, method, first):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    with closing(server.db()) as c:
+        c.execute('INSERT INTO stock(pid,wid,qty,price,cost) VALUES(2,1,0,4.25,0)')
+        c.commit()
+
+    def price():
+        return values(server, 'SELECT price FROM stock WHERE pid=2 AND wid=1')[0][0]
+
+    bills = [trade(client, 'purchase', (2, 5)), trade(client, 'purchase', (2, 7)),
+             trade(client, 'purchase', (2, 9), (1, 0))]
+    assert price() == 0
+    delete_bill(client, '/api/purchase/' + bills[first]).raise_for_status()
+    assert price() == 0
+    delete_bill(client, '/api/purchase/' + bills[2]).raise_for_status()
+    assert price() == (7 if first == 0 else 5)
+    delete_bill(client, '/api/purchase/' + bills[1 - first]).raise_for_status()
+    assert price() == 4.25 and balance(client) == (0, 0)
+
+
+@pytest.mark.parametrize('damage', ['state', 'stock', 'layer', 'prior_price', 'prior_state', 'prior_move'])
+def test_purchase_reversal_rejects_damaged_evidence_without_losing_receipt(app, damage):
+    client, server = app
+    post(client, 'cost_method', method='fifo')
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO suppliers(name) VALUES('S')")
+        c.commit()
+    earlier = trade(client, 'purchase', (2, 5))
+    data = dict(mdate=date.today().isoformat(), wid=1, supplier='S', request_id='purchase-proof',
+                items=[dict(pid=2, qty=1, price=7), dict(pid=1, qty=1, price=4)])
+    num = post(client, 'purchase', **data)['num']
+    with closing(server.db()) as c:
+        if damage == 'stock':
+            c.execute('UPDATE stock SET price=77 WHERE pid=2')
+        elif damage == 'layer':
+            c.execute('DELETE FROM cost_layers WHERE billnum=? AND pid=2', (num,))
+        elif damage == 'prior_price':
+            c.execute('UPDATE stock_moves SET price=77 WHERE billnum=?', (earlier,))
+        elif damage == 'prior_move':
+            c.execute('DELETE FROM stock_moves WHERE billnum=?', (earlier,))
+        else:
+            c.execute("UPDATE inventory_reversals SET state='{}' WHERE billnum=?",
+                      (earlier if damage == 'prior_state' else num,))
+        c.commit()
+    before = sale_state(server)
+    evidence = values(server, 'SELECT * FROM inventory_reversals ORDER BY billnum')
+    url = '/api/purchase/' + num
+    assert delete_bill(client, url).status_code == 409
+    assert edit_bill(client, url, json=dict(data, items=[dict(pid=2, qty=3, price=1)])).status_code == 409
+    assert sale_state(server) == before
+    assert values(server, 'SELECT * FROM inventory_reversals ORDER BY billnum') == evidence
+    assert post(client, 'purchase', **data)['num'] == num
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_legacy_purchase_does_not_invent_an_original_price(app, method):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    buy = trade(client, 'purchase', (3, 7))
+    with closing(server.db()) as c:
+        c.execute('DELETE FROM inventory_reversals WHERE billnum=?', (buy,))
+        c.execute('UPDATE stock SET price=17 WHERE pid=2')
+        c.commit()
+    later = trade(client, 'purchase', (2, 9))
+    delete_bill(client, '/api/purchase/' + later).raise_for_status()
+    assert values(server, 'SELECT price FROM stock WHERE pid=2') == [(17,)]
+    delete_bill(client, '/api/purchase/' + buy).raise_for_status()
+    assert values(server, 'SELECT price,qty FROM stock WHERE pid=2') == [(17, 0)]
+
+
 @pytest.mark.parametrize('source,target', [('moving', 'fifo'), ('fifo', 'moving')])
 @pytest.mark.parametrize('action', ['delete', 'edit'])
 def test_method_switch_cannot_mix_sale_reversal_layers(app, source, target, action):

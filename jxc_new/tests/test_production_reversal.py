@@ -8,6 +8,7 @@ import pytest
 from conftest import production_headers, production_review
 from test_inventory_sync import balances
 from test_mobile_web import mobile
+from test_workflows import delete_bill
 
 
 def post(client, path, **body):
@@ -77,6 +78,23 @@ def test_receipt_price_survives_edit_post_and_reverse(app, method, phone):
     edit_price(client, route, headers, [dict(line, price=9.125)]).raise_for_status()
     audit(client, num)
     assert balances(app)[1] == 24.25
+
+
+@pytest.mark.parametrize("method", ["fifo", "moving"])
+def test_receipt_reversal_after_purchase_is_removed(app, method):
+    client, server = app
+    post(client, "cost_method", method=method)
+    doc = post(client, "production/in_batch", wid=1, items=[dict(pid=2, qty=3, price=6)])["num"]
+    audit(client, doc)
+    before = balances(app)
+    purchase = post(client, "purchase", mdate=date.today().isoformat(), wid=1, supplier="S",
+                    items=[dict(pid=2, qty=1, price=9)])["num"]
+    assert production_review(client, doc, "待审核").status_code == 409
+    assert balances(app)[:2] == (4, 27)
+    delete_bill(client, "/api/purchase/" + purchase).raise_for_status()
+    assert balances(app) == before
+    audit(client, doc, "待审核")
+    assert stocks(server)[2] == 0 and not moves(server, doc)
 
 
 @pytest.mark.parametrize('phone', [False, True])
