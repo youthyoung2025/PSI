@@ -518,6 +518,95 @@ def test_reprice_rejects_unmatched_posting_and_keeps_original_receipt(trade, dam
     assert post(client, "sale", **body)["num"] == num
 
 
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+@pytest.mark.parametrize("missing", ["batchno", "discont", "memo", "all"])
+def test_incomplete_sale_lines_keep_original_batch_discount_and_memo(trade, method, missing):
+    client, server = trade
+    post(client, "cost_method", method=method)
+    post(client, "purchase", **order("purchase", line(1, 5, pid=2, batchno="A"), line(1, 9, pid=2, batchno="B")))
+    item = line(1, 15, pid=2, batchno="B", discont=80, memo="reserved")
+    num = post(client, "sale", **order("sale", item, paid=2, pay_account="现金账户"))["num"]
+    url = "/api/sale/" + num
+    old = client.get(url).json()
+    before = snapshot(server)
+    partial = {k: v for k, v in item.items() if k != missing} if missing != "all" else line(1, 15, pid=2)
+    edit_bill(client, url, json=order("sale", partial, memo="checked")).raise_for_status()
+    doc = client.get(url).json()
+    assert (doc["batch_moves"][0]["batchno"], doc["head"]["total"], doc["items"][0]["memo"]) == ("B", 12, "reserved")
+    assert doc["items"] == old["items"] and doc["batch_moves"] == old["batch_moves"]
+    after = snapshot(server)
+    for table in ("stock", "stock_moves", "inv_batches", "batch_moves", "cost_moves", "customers", "bank_accounts"):
+        assert before[table] == after[table], table
+    assert scalar(server, "SELECT money FROM customers") == 10
+    edit_bill(client, url, json=order("sale", line(1, 20, pid=2))).raise_for_status()
+    updated = client.get(url).json()
+    assert updated["items"] == [dict(old["items"][0], price=20, total=16)]
+    assert updated["batch_moves"] == old["batch_moves"]
+    assert scalar(server, "SELECT money FROM customers") == 14
+    edit_bill(client, url, json=order("sale", dict(item, discont=100, memo="", batchno=""))).raise_for_status()
+    cleared = client.get(url).json()
+    assert (cleared["batch_moves"][0]["batchno"], cleared["head"]["total"], cleared["items"][0]["memo"]) == ("A", 15, "")
+    assert scalar(server, "SELECT money FROM customers") == 13
+    delete_bill(client, url).raise_for_status()
+    assert balance(server) == 0 and scalar(server, "SELECT money FROM customers") == 0
+
+
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+def test_purchase_repricing_keeps_omitted_batch_and_memo_but_reposts_cost(trade, method):
+    client, server = trade
+    post(client, "cost_method", method=method)
+    original = line(2, 5, pid=2, batchno="factory-01", memo="received")
+    num = post(client, "purchase", **order("purchase", original))["num"]
+    url = "/api/purchase/" + num
+    edit_bill(client, url, json=order("purchase", line(2, 7, pid=2))).raise_for_status()
+    row, = client.get(url).json()["items"]
+    assert (row["price"], row["batchno"], row["memo"]) == (7, "factory-01", "received")
+    assert scalar(server, "SELECT batchno FROM inv_batches WHERE billnum=?", num) == "factory-01"
+    assert scalar(server, "SELECT money FROM suppliers") == 14
+    assert client.get("/api/cost/valuation").json()["total"] == 14
+    delete_bill(client, url).raise_for_status()
+    assert client.get("/api/cost/valuation").json()["total"] == 0
+
+
+def test_partial_edit_cannot_reuse_a_version_from_before_a_line_change(opened):
+    client, server, kind, url, maker, _, data = opened
+    first = line(1, 10, memo="latest", discont=0)
+    edit_bill(client, url, headers=maker, json=order(kind, first)).raise_for_status()
+    doc = client.get(url, headers=maker).json()
+    before = snapshot(server)
+    partial = order(kind, line(1, 12))
+    rejected(client.put(url, headers=confirm(maker, data["changes"]["edit"]), json=partial))
+    assert snapshot(server) == before
+    edit_bill(client, url, headers=maker, json=partial).raise_for_status()
+    row, = client.get(url, headers=maker).json()["items"]
+    assert row["memo"] == doc["items"][0]["memo"] == "latest"
+    assert row["total"] == (0 if kind == "sale" else 12)
+
+
+@pytest.mark.parametrize("kind", ["purchase", "sale"])
+def test_ambiguous_same_product_repricing_requires_per_line_terms(trade, kind):
+    client, server = trade
+    sale = kind == "sale"
+    if sale:
+        post(client, "purchase", **order("purchase", line(1, pid=2, batchno="A"), line(1, pid=2, batchno="B")))
+    a = line(1, 10, pid=2, memo="first", batchno="A", discont=0)
+    b = line(1, 15, pid=2, memo="second", batchno="B", discont=80)
+    body = order(kind, a, b, request_id="split")
+    num = post(client, kind, **body)["num"]
+    url = f"/api/{kind}/{num}"
+    before = snapshot(server)
+    changed = order(kind, line(1, 15, pid=2), line(1, 10, pid=2))
+    assert edit_bill(client, url, json=changed).status_code == 409
+    assert snapshot(server) == before and post(client, kind, **body)["num"] == num
+    original = client.get(url).json()["items"]
+    edit_bill(client, url, json=order(kind, line(1, 10, pid=2), line(1, 15, pid=2), memo="checked")).raise_for_status()
+    assert client.get(url).json()["items"] == original
+    edit_bill(client, url, json=order(kind, b, a)).raise_for_status()
+    doc = client.get(url).json()
+    assert doc["head"]["total"] == (12 if sale else 25)
+    assert [row["batchno"] for row in doc["items"]] == ["B", "A"]
+
+
 @pytest.mark.parametrize("kind", ["purchase", "sale"])
 def test_explicit_different_batch_is_not_a_memo_edit(trade, kind):
     client, server = trade

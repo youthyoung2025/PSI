@@ -5094,21 +5094,41 @@ def _retain_settlement(old, req, party):
         raise HTTPException(409, '随单收付有变动，请核对后同时提交已收付金额和账户，未指定账户请明确传空')
 
 
-def _same_trade_posting(old, rows, req, *, sale):
-    """按原行次核对库存依据；采购没有传批号时沿用原号，显式清空或换号仍须重记。"""
+def _prepare_trade_lines(old, rows, req, *, sale):
+    """明细仍按原行次对应时补齐未传字段，返回是否可以保留原库存过账。"""
     party = 'customer' if sale else 'supplier'
     if (old['wid'] != req.wid or old['mdate'] != req.mdate or old[party] != getattr(req, party)
             or not rows or len(rows) != len(req.items)):
         return False
+    groups = defaultdict(list)
     for row, item in zip(rows, req.items, strict=True):
         if (row['pid'], row['qty']) != (item.pid, item.qty):
             return False
-        # 采购单价参与成本计算，销售单价和折扣只改变成交金额。
-        if not sale and row['price'] != item.price:
-            return False
-        if (sale or 'batchno' in item.model_fields_set) and row['batchno'] != item.batchno:
-            return False
-    return True
+        groups[item.pid, item.qty].append((row, item))
+
+    # 同品同量的行改价、换批或改折扣时可能已经换序，不能猜测有差异的原字段属于哪一行。
+    terms = ('batchno', 'discont') if sale else ('batchno',)
+    for group in groups.values():
+        if len(group) == 1 or not any(
+                row['price'] != item.price or any(k in item.model_fields_set and row[k] != getattr(item, k) for k in terms)
+                for row, item in group):
+            continue
+        for field in (*terms, 'memo'):
+            if len({row[field] for row, _ in group}) > 1 and any(field not in item.model_fields_set for _, item in group):
+                raise HTTPException(409, '同商品同数量的多行明细可能已换序，请逐行确认批号、折扣和备注后再保存')
+
+    keep = True
+    for row, item in zip(rows, req.items, strict=True):
+        for field in ('batchno', 'memo'):
+            if field not in item.model_fields_set:
+                setattr(item, field, row[field] or '')
+        if sale and 'discont' not in item.model_fields_set:
+            if row['discont'] is None:
+                raise HTTPException(409, '原销售行缺少折扣，请先核对原单')
+            item.discont = row['discont']
+        if (row['batchno'] or '') != item.batchno or (not sale and row['price'] != item.price):
+            keep = False
+    return keep
 
 
 def _update_sale_terms(c, old, rows, req, lines):
@@ -5152,7 +5172,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _B
         _retain_settlement(old, req, 'supplier')
         partners.lock_reversal(c, user, 'suppliers', old['supplier'], req.supplier)
         order_flow.check_edit(c, 'purchase', num, req)
-        keep = _same_trade_posting(old, old_items, req, sale=False)
+        keep = _prepare_trade_lines(old, old_items, req, sale=False)
         cur = c.cursor()
         try:
             _reverse_purchase(c, num, old['wid'], old_items, new_items=req.items, check_only=keep)
@@ -5190,13 +5210,13 @@ def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPE
         _retain_settlement(old, req, 'customer')
         partners.lock_reversal(c, user, 'customers', old['customer'], req.customer)
         agreed = order_flow.check_edit(c, 'sale', num, req)
+        keep = _prepare_trade_lines(old, old_items, req, sale=True)
         cur = c.cursor()
         try:
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
             cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['customer']))
             # 先按原单扣除应收并确定实际售价。只有重记时才还原数量、检查可出库量。
             products, lines, total = _posting.prepare(c, req, user, sale=True, auto_price=not agreed, defer_outgoing=True)
-            keep = _same_trade_posting(old, old_items, req, sale=True)
             _restore_sale(c, num, old['wid'], old_items, check_only=keep)
             if not keep:
                 for it in old_items:

@@ -1,6 +1,16 @@
 # Android 安装包
 
-当前安装包：
+## PSI 2.9.62 测试版
+
+- [下载 JXC-Flutter-0.3.12-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.62/JXC-Flutter-0.3.12-android.apk) · [下载校验文件](https://github.com/youthyoung2025/PSI/releases/download/v2.9.62/JXC-Flutter-0.3.12-android.apk.sha256)
+- App 版本：`0.3.12+21`，最低 Android 7.0（API 24），支持 arm64-v8a、armeabi-v7a 和 x86_64
+- 包名：`com.jsh.jxc_mobile`，大小 53,750,431 字节
+- APK SHA-256：`7faaf4c611dfb1eb20586b956f9ffd59e8b74b2824e41db5b0410173a342fc45`
+- 签名证书 SHA-256：`8091ce836eb8d3260c42792b5a8b68db491d74b3edb2735f5c89a7d666a5e4a9`
+
+仅用于新版测试服务器。与 0.3.2 包名及调试证书相同，先处理未提交单据，再覆盖安装并在「我的」确认服务器和版本。没有自动安装功能。请勿在仍需连接旧服务端的生产设备上提前覆盖。Android 通常不允许直接降级安装。
+
+## PSI 2.9.7 配套旧版
 
 - [下载 JXC-Flutter-0.3.2-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.7/JXC-Flutter-0.3.2-android.apk) · [下载校验文件](https://github.com/youthyoung2025/PSI/releases/download/v2.9.7/JXC-Flutter-0.3.2-android.apk.sha256)
 - App 版本：`0.3.2+11`，最低 Android 7.0（API 24），支持 arm64-v8a、armeabi-v7a 和 x86_64

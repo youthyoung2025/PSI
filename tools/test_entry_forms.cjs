@@ -2988,6 +2988,48 @@ async function main() {
         }
         assert.deepEqual(actual,expected);
         console.log('Verified settlement dates, payment methods and matching bank entries on trade edits');
+        const baseline=await stock();
+        const part={pid,qty:1};
+        const lot='B-'+randomBytes(4).toString('hex');
+        const purchase='purchase/'+(await api('purchase',{mdate:'2021-05-12',wid:1,supplier:'试用供应商',
+          items:[{...part,price:10,batchno:lot}]})).num;
+        const num=(await api('sale',{mdate:'2021-05-12',wid:1,customer:'试用客户',
+          items:[{...part,price:15,batchno:lot,discont:80,memo:'指定批次'}]})).num;
+        const path='sale/'+num, initial=await api(path), endpoint=url+'/api/'+path;
+        assert.equal(initial.head.total,12);
+        assert.equal(initial.batch_moves[0].batchno,lot);
+        const sales=await open('sale',page);
+        await sales.locator('.vb-wrap').evaluate((_,num)=>window.__BILL_VM.loadBill(num),num);
+        await state(sales,'待审核','保存');
+        await sales.locator('.vb-head .el-form-item').filter({hasText:'备注'}).locator('input').fill('只改表头');
+        // Emulate an older integration dropping optional fields on a header-only edit.
+        let submitted;
+        const partial=async route=>{
+          if (route.request().method()!=='PUT') return route.continue();
+          const payload=route.request().postDataJSON();
+          submitted=payload.items[0];
+          payload.items=[{...part,price:15}];
+          return route.continue({postData:JSON.stringify(payload)});
+        };
+        await page.route(endpoint,partial);
+        const [saved]=await Promise.all([
+          page.waitForResponse(r=>r.url()===endpoint && r.request().method()==='PUT'),
+          btn(sales,'保存').click()
+        ]);
+        await page.unroute(endpoint,partial);
+        assert.equal(saved.status(),200);
+        assert.deepEqual([submitted.batchno,submitted.discont,submitted.memo],[lot,80,'指定批次']);
+        await state(sales,'待审核','保存');
+        const edited=await api(path);
+        assert.equal(edited.head.memo,'只改表头');
+        assert.equal(edited.head.total,12);
+        assert.deepEqual(edited.items,initial.items);
+        assert.deepEqual(edited.batch_moves,initial.batch_moves);
+        await shot(page,'terms-omitted-lines');
+        await api(path,null,'DELETE',edited.changes.delete);
+        await api(purchase,null,'DELETE',(await api(purchase)).changes.delete);
+        assert.equal(await stock(),baseline);
+        console.log('Verified original lot, 80% of 15 and line memo after partial submission');
       } finally {
         await page.close();
       }
