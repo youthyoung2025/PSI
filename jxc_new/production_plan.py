@@ -1,11 +1,16 @@
 # Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md.
 """Material plan snapshots and stock document links. All writes use the caller's transaction."""
+from collections import Counter, defaultdict
+import json
 import math
+import re
 import catalog_guard as catalog
 from fastapi import HTTPException
 from decimal import Decimal, localcontext
 from amounts import check, line, money_sum, ratio
-from quantities import qadd
+from inventory_sync import material_lines
+from quantities import qadd, qsum
+from transfer_cost import share, unlayered_cost
 
 
 def _scale(a, b, divisor):
@@ -102,6 +107,157 @@ def priced_lines(items, products, *, issue, original=()):
     return result, total
 
 
+def _legacy_amount(c, num, wid, pid, before, after, delta, moves):
+    # 旧签名包含后续会变的批次余量。改用原始快照、结转记录和过账单价交叉核对。
+    if delta > 0:
+        batches = [(r[0], r[1]) for r in c.execute(
+            'SELECT qty_in,price FROM inv_batches WHERE billnum=? AND wid=? AND pid=? ORDER BY id', (num, wid, pid))]
+        if batches != moves:
+            raise ValueError
+        amount = money_sum(*(line(qty, unit) for qty, unit in moves))
+        if after['cost_amount'] is not None:
+            old = before['cost_amount']
+            if old is None:
+                old = line(before['qty'], before['cost'] or 0)
+            if money_sum(old, amount) != after['cost_amount']:
+                raise ValueError
+        return amount
+    if after['cost_amount'] is not None:
+        old = before['cost_amount']
+        if old is None:
+            old = line(before['qty'], before['cost'] or 0)
+        qty, balance = before['qty'], old
+        for change, unit in moves:
+            amount = share(balance, -change, qty)
+            if ratio(amount, -change) != unit:
+                raise ValueError
+            qty, balance = qadd(qty, change), money_sum(balance, -amount)
+        if balance != after['cost_amount']:
+            raise ValueError
+        return money_sum(old, -balance)
+    layers = c.execute('SELECT m.qty,m.cost_amount,l.id FROM cost_moves m LEFT JOIN cost_layers l '
+                       'ON l.id=m.layer_id AND l.pid=m.pid AND l.wid=m.wid '
+                       'WHERE m.billnum=? AND m.pid=? AND m.wid=?', (num, pid, wid)).fetchall()
+    if any(not r['id'] or not r['qty'] or r['qty'] < 0 or r['cost_amount'] is None or r['cost_amount'] < 0
+           for r in layers):
+        raise ValueError
+    remaining = qadd(-delta, -qsum(r['qty'] for r in layers))
+    if remaining < 0:
+        raise ValueError
+    if remaining:
+        # 无分层的旧期初可以没有成本层，但已核销的实物批次必须有对应层。
+        used = c.execute('SELECT COALESCE(jxc_sum(qty),0) FROM batch_moves WHERE billnum=? AND pid=?',
+                         (num, pid)).fetchone()[0]
+        if used > qadd(-delta, -remaining):
+            raise ValueError
+    amount = money_sum(unlayered_cost(after['qty'], remaining, before['cost'] or 0),
+                       *(r['cost_amount'] for r in layers))
+    # 同一材料可跨多行、多层。流水每行单价向零截断至十位，实际总额必须落在该区间。
+    with localcontext() as ctx:
+        ctx.prec = 40
+        low = sum(Decimal(str(-q)) * Decimal(str(unit)) for q, unit in moves)
+        if not low <= Decimal(str(amount)) < low + Decimal(str(-delta)) * Decimal('1e-10'):
+            raise ValueError
+    return amount
+
+
+def _material_amounts(c, num, wid, raw, moves):
+    state = json.loads(raw)
+    rows = state['rows']
+    by_pid = defaultdict(list)
+    for pid, delta, unit in moves:
+        if not delta or not math.isfinite(delta) or unit is None or check(unit) < 0:
+            raise ValueError
+        by_pid[pid].append((delta, unit))
+    if (not re.fullmatch('[a-f0-9]{64}', state['signature']) or len(rows) != len(by_pid)
+            or {r[0] for r in rows} != by_pid.keys()):
+        raise ValueError
+    values = defaultdict(list)
+    lines = material_lines(num, wid, state)
+    if lines is not None:
+        if [tuple(row[:3]) for row in lines] != moves:
+            raise ValueError
+        for pid, delta, unit, amount in lines:
+            if amount is None or check(amount) < 0 or ratio(amount, abs(delta)) != unit:
+                raise ValueError
+            values[pid].append(amount)
+    results = {}
+    for pid, before, after, _ in rows:
+        delta = qsum(q for q, _ in by_pid[pid])
+        if not delta or min(before['qty'], after['qty']) < 0 or qadd(after['qty'], -before['qty']) != delta:
+            raise ValueError
+        amount = (money_sum(*values[pid]) if lines is not None else
+                  _legacy_amount(c, num, wid, pid, before, after, delta, by_pid[pid]))
+        if amount < 0:
+            raise ValueError
+        results[pid] = (delta, amount)
+    return results
+
+
+def material_balances(c, plan, current=''):
+    """在计划锁内按实际过账顺序复核，不能用后一次领料填上已退完批次的差额。"""
+    docs = defaultdict(list)
+    wid = plan['wid']
+    for r in c.execute("""
+        SELECT num,ptype AS kind,pid,wid,qty,inventory_tracked FROM productions
+        WHERE plan_num=? AND ptype='生产领料' AND audit='已审核' AND stock_applied=1
+        UNION ALL
+        SELECT m.num,m.btype,i.pid,m.wid,i.qty,m.inventory_tracked FROM misc_stock m
+        LEFT JOIN misc_stock_items i ON i.num=m.num WHERE m.plan_num=? AND m.btype='生产退料'
+        AND m.audit='已审核' AND m.stock_applied=1 AND m.num<>?""", (plan['num'], plan['num'], current)):
+        if r['wid'] != wid or r['inventory_tracked'] != 1 or not r['qty'] or r['qty'] < 0:
+            raise HTTPException(409, '计划领退料记录不完整，请核对原单')
+        direction = -1 if r['kind'] == '生产领料' else 1
+        docs[r['num']].append((r['kind'], r['pid'], wid, direction, r['qty']))
+
+    postings = {}
+    numbers = sorted(docs)
+    for start in range(0, len(numbers), 300):
+        group = numbers[start:start + 300]
+        marks = ','.join('?' for _ in group)
+        states = dict((r[0], r[1]) for r in c.execute(
+            f'SELECT billnum,state FROM inventory_reversals WHERE billnum IN ({marks})', group))
+        history = defaultdict(list)
+        first = {}
+        for r in c.execute(f'SELECT id,billnum,btype,pid,wid,direction,qty,price FROM stock_moves '
+                           f'WHERE billnum IN ({marks}) ORDER BY id', group):
+            first.setdefault(r['billnum'], r['id'])
+            history[r['billnum']].append((r['btype'], r['pid'], r['wid'], r['direction'], r['qty'], r['price']))
+        for num in group:
+            try:
+                if Counter(docs[num]) != Counter(m[:-1] for m in history[num]):
+                    raise ValueError
+                moves = [(pid, d * qty, price) for _, pid, _, d, qty, price in history[num]]
+                postings[first[num]] = _material_amounts(c, num, wid, states[num], moves)
+            except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+                raise HTTPException(409, '计划领退料成本或流水不完整，请核对原单') from None
+    balances = defaultdict(lambda: (0, 0))
+    for key in sorted(postings):
+        for pid, (delta, amount) in postings[key].items():
+            qty, value = balances[pid]
+            qty, value = qadd(qty, -delta), money_sum(value, -amount if delta > 0 else amount)
+            if qty < 0 or value < 0 or (not qty and value):
+                raise HTTPException(409, '计划领退料数量或金额不平，请先核对领料及后续退料')
+            balances[pid] = qty, value
+    return balances
+
+
+def return_amounts(c, plan, current, items):
+    """改退料单时原记录已回冲，本次明细尚未过账。"""
+    balances = material_balances(c, plan, current)
+    amounts = []
+    for item in items:
+        pid, qty = item['pid'], item['qty']
+        left, value = balances[pid]
+        if qty > left:
+            raise HTTPException(409, '退料超过已审核领料，请核对退料单')
+        # 按尚未退回的实际成本分摊，末次退完时全额带回尾差。
+        amount = share(value, qty, left)
+        balances[pid] = qadd(left, -qty), money_sum(value, -amount)
+        amounts.append(amount)
+    return amounts
+
+
 def summary(c, plan):
     num = plan['num']
     items = {r['pid']: dict(r, issued=0, returned=0, amount=0) for r in c.execute(
@@ -137,7 +293,7 @@ def summary(c, plan):
     return dict(received=received, items=list(items.values()), documents=list(docs.values()))
 
 
-def refresh(c, plan):
+def refresh(c, plan, *, reversing_issue=False):
     """Check the resulting balances while holding the plan lock, before committing stock."""
     if not plan:
         return
@@ -155,6 +311,8 @@ def refresh(c, plan):
             raise HTTPException(409, f'{name} 的退料超过已审核领料，请核对退料单')
         if received and not item['net']:
             raise HTTPException(409, f'{name} 没有已审核的净领料。请先审核领料单，撤销领料前请先反审相关入库单')
+    if reversing_issue and any(i['returned'] for i in data['items']):
+        material_balances(c, plan)
     if received:
         status = '已入库' if complete else '部分入库'
     elif all(i['net'] > 0 for i in data['items']):

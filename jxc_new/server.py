@@ -2760,32 +2760,20 @@ def _verify_posted(c, num, kind, wid, items, direction):
         raise HTTPException(409, '原库存流水缺失或与明细不符，请核对原单')
 
 
-def _return_costs(c, plan):
-    # 同一计划多次领料时，按已过账的实际领用成本加权退回。
-    if not plan:
-        return {}
-    rows = c.execute("""
-        SELECT sm.pid,jxc_sum(sm.qty) AS qty,jxc_sum(jxc_mul(sm.qty,sm.price)) AS amount
-        FROM stock_moves sm WHERE sm.direction=-1 AND sm.btype='生产领料'
-        AND sm.billnum IN (SELECT num FROM productions WHERE plan_num=? AND ptype='生产领料'
-                           AND audit='已审核' AND stock_applied=1 AND inventory_tracked=1)
-        GROUP BY sm.pid""", (plan['num'],))
-    return {r['pid']: bill_amount.ratio(r['amount'], r['qty']) for r in rows if r['qty']}
-
-
 def _post_document(c, num, kind, wid, day, items, direction, user, plan=None):
     _assert_clear(c, num)
     if direction < 0:
         _check_outgoing(c, wid, items)
     book = _inventory(c, num, wid, day, user, (i['pid'] for i in items))
-    costs = _return_costs(c, plan) if kind == '生产退料' else {}
-    for item in items:
+    returns = plans.return_amounts(c, plan, num, items) if plan and kind == '生产退料' else None
+    for index, item in enumerate(items):
         pid, qty = item['pid'], bill_amount.check(item['qty'])
         price = bill_amount.check(item.get('price') or 0)
         if qty <= 0 or price < 0:
             raise HTTPException(400, '数量须大于零，单价不能为负数')
-        unit = costs.get(pid, price or None)
-        book.move(pid, direction * qty, kind, unit_cost=unit)
+        amount = returns[index] if returns is not None else None
+        unit = bill_amount.ratio(amount, qty) if amount is not None else price or None
+        book.move(pid, direction * qty, kind, unit_cost=unit, return_amount=amount)
     book.save()
 
 
@@ -5379,7 +5367,7 @@ def _audit_production(user, num, req, expected, mobile_key=None):
                       (num, act, old_audit, req.status, user['username'], user.get('realname') or user['username'], req.auditor or '', datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
             c.execute('UPDATE productions SET audit=?, auditor=? WHERE num=?',
                       (req.status, user.get('realname') or user['username'], num))
-            plans.refresh(c, plan)
+            plans.refresh(c, plan, reversing_issue=ptype == '生产领料' and old_audit == '已审核')
             updated = _production_version(c, user, num)
             c.commit()
         except HTTPException:
@@ -6481,10 +6469,10 @@ def _reverse_purchase(c, num, wid, items):
         c.execute('UPDATE stock SET qty=?,cost=?,cost_amount=? WHERE pid=? AND wid=?', (left, cost, value, pid, wid))
 
 
-def cost_in(cur, c, pid, wid, qty, unit_cost, billnum='', mdate=''):
+def cost_in(cur, c, pid, wid, qty, unit_cost, billnum='', mdate='', *, exact_amount=None):
     """stock_add 已在事务内增加数量。按入库行账面金额增记成本。"""
     unit_cost = bill_amount.check(unit_cost)
-    value = bill_amount.line(qty, unit_cost)
+    value = bill_amount.line(qty, unit_cost) if exact_amount is None else bill_amount.check(exact_amount)
     if cost_method_get(c) == 'moving':
         row = c.execute('SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid)).fetchone()
         old_qty = qadd(row['qty'], -qty)

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
+import json
 from threading import Barrier
 import pytest
 from conftest import production_headers, production_review
@@ -24,6 +25,179 @@ def convert(client, plan):
 def single(client, plan='', pid=1, qty=1, kind='out'):
     return post(client, 'production/' + kind, plan_num=plan, mdate=date.today().isoformat(),
                 pid=pid, qty=qty, wid=1)['num']
+
+
+def cost_plan(app, method):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    with closing(server.db()) as c:
+        c.execute('DELETE FROM stock WHERE pid=1')
+        c.commit()
+    return plan_for(client, rate=30)
+
+
+def purchase_material(client, *lines):
+    post(client, 'purchase', mdate=date.today().isoformat(), wid=1, supplier='S',
+         items=[dict(pid=1, qty=q, price=p) for q, p in lines])
+
+
+def returned(plan, *amounts):
+    return dict(plan_num=plan, wid=1, mdate=date.today().isoformat(),
+                items=[dict(pid=1, qty=qty, price=99) for qty in amounts])
+
+
+def material_balance(client):
+    row = next(r for r in client.get('/api/stock2?wid=1').json() if r['pid'] == 1)
+    return row['qty'], row['amount']
+
+
+def legacy_evidence(server):
+    with closing(server.db()) as c:
+        for r in c.execute('SELECT billnum,state FROM inventory_reversals').fetchall():
+            state = json.loads(r['state'])
+            state.pop('materials', None)
+            state.pop('material_proof', None)
+            c.execute('UPDATE inventory_reversals SET state=? WHERE billnum=?', (json.dumps(state), r['billnum']))
+        c.commit()
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('first_return', [6, 10])
+def test_return_only_remaining_material_value(app, method, legacy, first_return):
+    client, server = app
+    plan = cost_plan(app, method)
+    purchase_material(client, (10, 3))
+    audit(client, single(client, plan, qty=10))
+    post(client, 'misc/scrt', **returned(plan, first_return))
+    purchase_material(client, (10, 9))
+    audit(client, single(client, plan, qty=first_return + 10))
+    assert material_balance(client) == (0, 0)
+    if legacy:
+        legacy_evidence(server)
+    late = post(client, 'misc/scrt', **returned(plan, 20))['num']
+    assert material_balance(client) == (20, 120)
+    assert client.get('/api/matplan/' + plan).json()['items'][0]['net'] == 0
+    with closing(server.db()) as c:
+        assert c.execute('SELECT price FROM stock_moves WHERE billnum=?', (late,)).fetchone()[0] == 6
+    client.delete('/api/misc/scrt/' + late).raise_for_status()
+    assert material_balance(client) == (0, 0)
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_material_return_exact_remainder_edit_and_delete(app, method, legacy):
+    client, server = app
+    plan = cost_plan(app, method)
+    purchase_material(client, (1, 1), (2, 2))
+    issue = single(client, plan, qty=3)
+    audit(client, issue)
+    if legacy:
+        legacy_evidence(server)
+    first = post(client, 'misc/scrt', **returned(plan, 1))['num']
+    assert material_balance(client) == (1, 1.6666666666)
+    if legacy:
+        legacy_evidence(server)
+    second = post(client, 'misc/scrt', **returned(plan, 1, 1))['num']
+    assert material_balance(client) == (3, 5)
+    assert client.post('/api/misc/scrt', json=returned(plan, 1)).status_code == 409
+    client.delete('/api/misc/scrt/' + second).raise_for_status()
+    assert material_balance(client) == (1, 1.6666666666)
+    url = '/api/misc/scrt/' + first
+    assert client.put(url, json=returned(plan, 4)).status_code == 409
+    assert material_balance(client) == (1, 1.6666666666)
+    client.put(url, json=returned(plan, 3)).raise_for_status()
+    assert material_balance(client) == (3, 5)
+    client.delete(url).raise_for_status()
+    audit(client, issue, '待审核')
+    assert material_balance(client) == (3, 5)
+
+
+@pytest.mark.parametrize('damage', ['state', 'moves', 'amount', 'layer', 'layer_value', 'snapshot', 'signature'])
+def test_return_missing_material_evidence_rolls_back(app, damage):
+    client, server = app
+    plan = cost_plan(app, 'moving' if damage == 'snapshot' else 'fifo')
+    purchase_material(client, (10, 4))
+    issue = single(client, plan, qty=3)
+    audit(client, issue)
+    if damage in ('layer', 'layer_value', 'snapshot', 'signature'):
+        legacy_evidence(server)
+    with closing(server.db()) as c:
+        if damage == 'state':
+            c.execute('DELETE FROM inventory_reversals WHERE billnum=?', (issue,))
+        elif damage == 'moves':
+            c.execute('UPDATE stock_moves SET qty=1 WHERE billnum=?', (issue,))
+        elif damage == 'layer':
+            c.execute('DELETE FROM cost_moves WHERE billnum=?', (issue,))
+        elif damage == 'layer_value':
+            c.execute('UPDATE cost_moves SET cost_amount=400 WHERE billnum=?', (issue,))
+        else:
+            state = json.loads(c.execute('SELECT state FROM inventory_reversals WHERE billnum=?', (issue,)).fetchone()[0])
+            if damage == 'amount':
+                state['materials'][0][3] = 400
+            elif damage == 'snapshot':
+                state['rows'][0][2]['cost_amount'] = 8
+            else:
+                state['signature'] = 'broken'
+            c.execute('UPDATE inventory_reversals SET state=? WHERE billnum=?', (json.dumps(state), issue))
+        c.commit()
+    assert client.post('/api/misc/scrt', json=returned(plan, 1)).status_code == 409
+    assert production_review(client, issue, '待审核').status_code == 409
+    assert material_balance(client) == (7, 28)
+    with closing(server.db()) as c:
+        assert not c.execute('SELECT 1 FROM misc_stock WHERE plan_num=?', (plan,)).fetchone()
+        assert not c.execute("SELECT 1 FROM stock_moves WHERE btype='生产退料'").fetchone()
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_material_return_cannot_reallocate_old_discrepancy(app, method, monkeypatch):
+    client, server = app
+    plan = cost_plan(app, method)
+    purchase_material(client, (10, 3))
+    audit(client, single(client, plan, qty=10))
+    post(client, 'misc/scrt', **returned(plan, 10))
+    purchase_material(client, (10, 9))
+    audit(client, single(client, plan, qty=20))
+    with monkeypatch.context() as patch:
+        # 旧版按累计领料均价 5 元退回 20 件，而本轮领用的实际成本是 120 元。
+        patch.setattr(server.plans, 'return_amounts', lambda *args: [100])
+        post(client, 'misc/scrt', **returned(plan, 20))
+    legacy_evidence(server)
+    assert material_balance(client) == (20, 100)
+    audit(client, single(client, plan, qty=4))
+    result = client.post('/api/misc/scrt', json=returned(plan, 4))
+    assert result.status_code == 409 and '不平' in result.json()['detail']
+    assert material_balance(client) == (16, 80)
+
+
+def test_material_return_blocks_reversal_of_higher_cost_issue(app):
+    client, _ = app
+    plan = cost_plan(app, 'fifo')
+    purchase_material(client, (1, 9), (1, 3), (1, 6))
+    high = single(client, plan, qty=1)
+    audit(client, high)
+    low = post(client, 'production/out_batch', plan_num=plan, mdate=date.today().isoformat(),
+               wid=1, dept='3', receiver='B', items=[dict(pid=1, qty=1)])
+    audit(client, low['num'])
+    num = post(client, 'misc/scrt', **returned(plan, 1))['num']
+    assert material_balance(client) == (2, 12)
+    blocked = production_review(client, high, '待审核')
+    assert blocked.status_code == 409 and '不平' in blocked.json()['detail']
+    assert material_balance(client) == (2, 12)
+    assert client.get('/api/production/' + high).json()['head']['audit'] == '已审核'
+    client.delete('/api/misc/scrt/' + num).raise_for_status()
+    audit(client, high, '待审核')
+    assert material_balance(client) == (2, 15)
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_competing_material_returns_never_double_the_balance(app, method):
+    client, _ = app
+    plan = cost_plan(app, method)
+    purchase_material(client, (1, 1), (2, 2))
+    audit(client, single(client, plan, qty=3))
+    race(client, ('misc/scrt', returned(plan, 3)), ('misc/scrt', returned(plan, 3)))
+    assert material_balance(client) == (3, 5)
 
 
 def race(client, *calls):

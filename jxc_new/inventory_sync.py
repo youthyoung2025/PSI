@@ -91,6 +91,7 @@ class Inventory:
         self.cost_in, self.cost_out = cost_in, cost_out
         self.batch_in, self.batch_out = batch_in, batch_out
         self.before, self.opening, self.changed, self.sequence = {}, {}, set(), 0
+        self.materials = []
         catalog.warehouses(c, wid)
         products = catalog.products(c, pids, active=False)
         for pid in sorted(products):
@@ -100,7 +101,7 @@ class Inventory:
             self.opening[pid] = verify_balance(c, pid, wid, row, method)
             self.before[pid] = row
 
-    def move(self, pid, delta, kind, trade_price=None, *, unit_cost=None):
+    def move(self, pid, delta, kind, trade_price=None, *, unit_cost=None, return_amount=None):
         c, wid, num, cur = self.c, self.wid, self.num, self.c.cursor()
         before = self.before[pid]
         qty = check(abs(delta))
@@ -115,9 +116,11 @@ class Inventory:
             unit = check(unit)
             if unit < 0:
                 _conflict()
-            amount = line(qty, unit)
+            amount = line(qty, unit) if return_amount is None else check(return_amount)
+            if return_amount is not None and (kind != '生产退料' or amount < 0 or unit != ratio(amount, qty)):
+                _conflict()
             self.stock_add(c, pid, wid, qty, before["price"], 1, tracked=True)
-            self.cost_in(cur, c, pid, wid, qty, unit, num, self.day)
+            self.cost_in(cur, c, pid, wid, qty, unit, num, self.day, exact_amount=return_amount)
             batch = self.batch_in(cur, c, pid, wid, qty, unit, num, self.day, f"{num}-{self.sequence}")
         else:
             unit, amount = self.cost_out(cur, c, pid, wid, qty, num, self.day, with_amount=True)
@@ -126,14 +129,33 @@ class Inventory:
         c.execute("INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) "
                   "VALUES(?,?,?,?,?,?,?,?,?)", (num, kind, pid, wid, qty, unit if trade_price is None else trade_price,
                                                 1 if delta > 0 else -1, self.operator, self.day))
+        if kind in ('生产领料', '生产退料'):
+            self.materials.append([pid, delta, unit, amount])
         return unit, amount, batch
 
     def save(self):
         rows = [[pid, self.before[pid], _stock(self.c, pid, self.wid), self.opening[pid]]
                 for pid in sorted(self.changed)]
         state = dict(rows=rows, signature=_signature(self.c, self.num, rows, self.method))
+        if self.materials:
+            # 批次余量会被后续单据改变。另存每行原始结转额，退料不依赖当前余量或截断后的均价。
+            state['materials'] = self.materials
+            state['material_proof'] = _material_proof(self.num, self.wid, state)
         self.c.execute("INSERT INTO inventory_reversals(billnum,state) VALUES(?,?)",
                        (self.num, json.dumps(state, allow_nan=False)))
+
+
+def _material_proof(num, wid, state):
+    fields = [num, wid, state['signature'], state['rows'], state['materials']]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def material_lines(num, wid, state):
+    if 'materials' not in state and 'material_proof' not in state:
+        return None
+    if state['material_proof'] != _material_proof(num, wid, state):
+        raise ValueError
+    return state['materials']
 
 
 def _signature(c, num, rows, method):
@@ -199,6 +221,7 @@ def reverse_posting(c, num, wid, method):
         rows, signature = state["rows"], state["signature"]
         if not isinstance(rows, list) or any(len(r) != 4 or type(r[0]) is not int for r in rows):
             _conflict()
+        material_lines(num, wid, state)
     except (ValueError, TypeError, KeyError):
         _conflict()
     balances = {pid: _stock(c, pid, wid) for pid, *_ in rows}
