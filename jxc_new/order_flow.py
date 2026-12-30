@@ -25,6 +25,7 @@ def validate_date(value):
             raise ValueError
     except ValueError:
         raise HTTPException(400, '请填写有效日期，格式为 YYYY-MM-DD') from None
+    return value
 
 
 def require(user, kind, *, convert=False, read=False):
@@ -36,8 +37,11 @@ def require(user, kind, *, convert=False, read=False):
 def items(c, kind, head):
     _, detail = tables(kind)
     rows = c.execute(f'SELECT pid,qty,price,total FROM {detail} WHERE num=? ORDER BY id', (head['num'],)).fetchall()
+    # 历史单据不经过新建请求的字段校验。转单前阻止将异常来源编号带到库存单据。
+    if any(type(key) is not int or not 0 < key <= 2**63-1 for key in (head['wid'], *(r['pid'] for r in rows))):
+        raise HTTPException(409, '订单或报价的仓库或商品编号异常，请核对原单')
     try:
-        if (not rows or any(not r['pid'] or r['price'] is None or amounts.check(r['qty']) <= 0 or amounts.check(r['price']) < 0
+        if (not rows or any(r['price'] is None or amounts.check(r['qty']) <= 0 or amounts.check(r['price']) < 0
                             or amounts.line(r['qty'], r['price']) != r['total'] for r in rows)
                 or amounts.money_sum(*(r['total'] for r in rows)) != head['total']):
             raise ValueError

@@ -24,7 +24,7 @@ from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFi
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from asset_cache import AssetCacheMiddleware
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 import dbcompat
 import catalog_guard as catalog
 import partner_guard as partners
@@ -914,6 +914,8 @@ def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = Fal
 
 # ---------- 销售出库 ----------
 _TRADE_REQUEST_ID = r'^[A-Za-z0-9._:-]{1,128}$'
+StockId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
+StockDay = Annotated[str, AfterValidator(order_flow.validate_date)]
 
 class TradeRequest(BaseModel):
     # 旧客户端可省略请求号。显式传入空号或无效值不能悄悄退回无保护的开单。
@@ -945,9 +947,9 @@ def trade_receipt(kind: Literal['sale', 'purchase', 'sale_return', 'purchase_ret
     return dict(result, request_id=request_id)
 
 class SaleItem(BaseModel):
-    pid: int; qty: Number; price: Number; discont: Number = 100; memo: str = ''; batchno: str = ''
+    pid: StockId; qty: Number; price: Number; discont: Number = 100; memo: str = ''; batchno: str = ''
 class SaleReq(TradeRequest):
-    mdate: str; customer: str; wid: int; keyman: str = ''; paytype: str = '现金'
+    mdate: StockDay; customer: str; wid: StockId; keyman: str = ''; paytype: str = '现金'
     paid: Number = 0; memo: str = ''; items: list[SaleItem]
     custom_num: str = ''; pay_date: str = ''; invoice_type: str = '未开票'
     deal_type: str = '现结'; contact: str = ''; mobile: str = ''
@@ -996,9 +998,9 @@ def sale_add(req: SaleReq, token: str = ''):
 
 # ---------- 采购入库 ----------
 class PurchaseItem(BaseModel):
-    pid: int; qty: Number; price: Number; memo: str = ''; batchno: str = ''
+    pid: StockId; qty: Number; price: Number; memo: str = ''; batchno: str = ''
 class PurchaseReq(TradeRequest):
-    mdate: str; supplier: str; wid: int; keyman: str = ''; paytype: str = '现金'
+    mdate: StockDay; supplier: str; wid: StockId; keyman: str = ''; paytype: str = '现金'
     paid: Number = 0; memo: str = ''; items: list[PurchaseItem]
     custom_num: str = ''; pay_date: str = ''; invoice_type: str = '未开票'
     deal_type: str = '现结'; contact: str = ''; mobile: str = ''
@@ -1441,9 +1443,6 @@ def users_del(uid: int, token: str = '', request: Request = None):
 
 
 # ---------- 盘点单 ----------
-StockId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
-
-
 class CheckItem(BaseModel):
     pid: StockId
     qty: Number
@@ -1557,10 +1556,10 @@ def check_add(req: CheckReq, token: str = ''):
 
 # ---------- 调拨单 ----------
 class TransferItem(BaseModel):
-    pid: int; qty: Number
+    pid: StockId; qty: Number
     memo: str = ''
 class TransferReq(BaseModel):
-    mdate: str; wid_from: int; wid_to: int; memo: str = ''; items: list[TransferItem]
+    mdate: StockDay; wid_from: StockId; wid_to: StockId; memo: str = ''; items: list[TransferItem]
 
 @app.post('/api/transfer')
 def transfer_add(req: TransferReq, token: str = ''):
@@ -1578,9 +1577,9 @@ def transfer_add(req: TransferReq, token: str = ''):
 
 # ---------- 退货 ----------
 class ReturnItem(BaseModel):
-    pid: int; qty: Number; price: Number; memo: str = ''
+    pid: StockId; qty: Number; price: Number; memo: str = ''
 class ReturnReq(TradeRequest):
-    mdate: str; partner: str; wid: int; keyman: str = ''; memo: str = ''; items: list[ReturnItem]
+    mdate: StockDay; partner: str; wid: StockId; keyman: str = ''; memo: str = ''; items: list[ReturnItem]
 
 @app.post('/api/sale_return')
 def sale_return(req: ReturnReq, token: str = ''):
@@ -2095,9 +2094,9 @@ def changepassword(req: PwdReq, token: str = ''):
 
 # ---------- 订单通用 ----------
 class POrderItem(BaseModel):
-    pid: int; qty: Number; price: Number
+    pid: StockId; qty: Number; price: Number
 class OrderBase(BaseModel):
-    mdate: str; wid: int; keyman: str = ''; memo: str = ''; items: list[POrderItem]
+    mdate: str; wid: StockId; keyman: str = ''; memo: str = ''; items: list[POrderItem]
 class POrderReq(OrderBase):
     partner: str
 class QuoteReq(OrderBase):
@@ -2701,9 +2700,9 @@ def _stock_actor(c, user, key, action):
 
 
 class MiscItem(BaseModel):
-    pid: int; qty: Number; price: Number = 0; memo: str = ''
+    pid: StockId; qty: Number; price: Number = 0; memo: str = ''
 class MiscReq(BaseModel):
-    mdate: str; wid: int; reason: str = ''; keyman: str = ''; partner: str = ''; items: list[MiscItem]
+    mdate: StockDay; wid: StockId; reason: str = ''; keyman: str = ''; partner: str = ''; items: list[MiscItem]
     plan_num: Optional[str] = None
 
 @app.get('/api/misc/{btype}')

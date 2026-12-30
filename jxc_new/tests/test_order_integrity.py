@@ -208,6 +208,28 @@ def test_contact_scope_matches_list_detail_queue_reports_and_receipts(trade, kin
 
 
 @pytest.mark.parametrize("kind", SOURCES)
+def test_invalid_source_stock_identity_does_not_consume_conversion(trade, kind):
+    client, server = trade
+    url, body = make(client, kind)
+    head, detail = server.order_flow.tables(kind)
+    before = balances(server)
+    for table, field in ((head, "wid"), (detail, "pid")):
+        with closing(server.db()) as c:
+            c.execute(f"UPDATE {table} SET {field}=-1 WHERE num=?", (body["num"],))
+            c.commit()
+        result = client.post(url, json=body)
+        assert result.status_code == 409 and "编号异常" in result.text
+        assert balances(server) == before
+        assert not scalar(server, "SELECT count(*) FROM trade_requests")
+        assert not scalar(server, "SELECT count(*) FROM order_links")
+        assert scalar(server, f"SELECT status FROM {head}") == server.order_flow.STATES[kind][0]
+        with closing(server.db()) as c:
+            c.execute(f"UPDATE {table} SET {field}=1 WHERE num=?", (body["num"],))
+            c.commit()
+    assert client.post(url, json=body).json()["billnum"]
+
+
+@pytest.mark.parametrize("kind", SOURCES)
 def test_wrong_source_line_subtotals_block_even_if_sum_is_unchanged(trade, kind):
     client, server = trade
     url, body = make(client, kind, line(1, 3), line(1, 5))

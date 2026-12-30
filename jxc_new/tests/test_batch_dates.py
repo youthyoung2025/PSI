@@ -5,8 +5,9 @@ from threading import Barrier
 
 import pytest
 
-from conftest import count_body
-from test_workflows import delete_bill, edit_bill
+from conftest import count_body, misc_headers
+from test_trade_session import books
+from test_workflows import change_headers, delete_bill, edit_bill, trade
 
 
 def item(qty, batch="", pid=2):
@@ -31,6 +32,59 @@ def batches(server):
     with closing(server.db()) as c:
         return [(r[0], r[1]) for r in c.execute(
             "SELECT batchno,qty_remain FROM inv_batches WHERE wid=1 AND pid=2 ORDER BY id")]
+
+
+def stock_documents(server):
+    state = books(server)
+    with closing(server.db()) as c:
+        for table in ("misc_stock", "misc_stock_items", "cost_layers", "products"):
+            state[table] = [dict(row) for row in c.execute(f"SELECT * FROM {table} ORDER BY 1")]
+    return state
+
+
+@pytest.mark.parametrize("path", [
+    "purchase", "sale", "purchase_return", "sale_return", "transfer", "porder/purchase", "porder/sale", "quote",
+    "misc/misc_in", "misc/misc_out", "misc/baoyi", "misc/baosun", "misc/scrt", "misc/wailiao", "misc/watui", "misc/wairu",
+])
+def test_document_identity_and_calendar_day_before_posting(trade, path):
+    client, server = trade
+    endpoint = "/api/" + path
+    doc = body(item(1, pid=1), day="2028-02-29", partner="S" if "purchase" in path else "C", customer="C", supplier="S")
+    if path == "transfer":
+        doc["wid_from"] = doc.pop("wid")
+        doc["wid_to"] = 2
+    if path in ("sale", "purchase", "purchase_return", "sale_return"):
+        doc["request_id"] = "stock-identity"
+    before = stock_documents(server)
+    for invalid in (True, "1", 1.0, 1.25, -1, 0, 2**63):
+        for key in (("wid_from", "wid_to") if path == "transfer" else ("wid",)):
+            assert client.post(endpoint, json=doc | {key: invalid}).status_code == 422
+        lines = [*doc["items"], item(1, pid=invalid)]
+        assert client.post(endpoint, json=doc | {"items": lines}).status_code == 422
+    for invalid in ("2027-02-29", "2028-02-29T00:00", "2028-02-29 ", "2028-2-29"):
+        assert client.post(endpoint, json=doc | {"mdate": invalid}).status_code == 400
+    assert stock_documents(server) == before
+    saved = submit(client, path, doc)
+    assert saved["num"]
+    if "request_id" in doc:
+        assert submit(client, path, doc)["num"] == saved["num"]
+    with closing(server.db()) as c:
+        for row in c.execute("SELECT pid,wid,mdate FROM stock_moves WHERE billnum=?", (saved["num"],)):
+            assert row["pid"] == 1 and row["wid"] in (1, 2) and row["mdate"] == doc["mdate"]
+
+
+@pytest.mark.parametrize("path", ["sale", "purchase", "misc/misc_in", "misc/misc_out", "misc/baosun"])
+def test_document_edit_rejects_wrong_identity_before_reversal(trade, path):
+    client, server = trade
+    doc = body(item(1, pid=1), customer="C", supplier="S")
+    url = f"/api/{path}/" + submit(client, path, doc)["num"]
+    headers = misc_headers(client, url) if path.startswith("misc/") else change_headers(client, url, "edit")
+    before = stock_documents(server)
+    for change, code in [({"mdate": "2025-01-01 00:00"}, 400), ({"wid": True}, 422),
+                         ({"items": [item(2, pid=True)]}, 422)]:
+        assert client.put(url, json=doc | change, headers=headers).status_code == code
+    assert stock_documents(server) == before
+    client.put(url, json=doc | {"items": [item(2, pid=1)]}, headers=headers).raise_for_status()
 
 
 def test_named_batch_rejects_cross_batch_and_rolls_back_edits(app):
