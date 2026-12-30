@@ -11,7 +11,7 @@ from threading import Barrier, Event
 import pytest
 
 from test_production_permissions import account
-from test_workflows import MONTH, identity, line, order, post, scalar, trade
+from test_workflows import MONTH, identity, line, order, post, review, scalar, trade
 
 
 @pytest.mark.parametrize("kind,party,sign", [("sale", "customers", 1), ("purchase", "suppliers", -1)])
@@ -145,10 +145,10 @@ def test_trade_receipt_lookup_is_read_only_and_personal(trade, kind, menu):
     for headers in (web, phone):
         assert client.get(lookup, headers=headers).json() == dict(
             first, request_id="check-me", replayed=True, audit="待审核")
-    post(client, f"{kind}/{first['num']}/audit", status="已审核")
+    review(client, f"{kind}/{first['num']}")
     assert client.get(lookup, headers=web).json()["audit"] == "已审核"
     assert client.post(url, json=body, headers=phone).json()["audit"] == "已审核"
-    post(client, f"{kind}/{first['num']}/audit", status="待审核")
+    review(client, f"{kind}/{first['num']}", "reverse")
     path = f"/api/users/{uid}/perms"
     for denied in (menu, kind):
         client.put(path, json={"perms": {"menu:" + denied: False}}).raise_for_status()

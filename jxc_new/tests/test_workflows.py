@@ -18,6 +18,17 @@ def post(client, path, **body):
     return response.json()
 
 
+def review(client, path, action="audit", headers=None):
+    response = client.get("/api/" + path, headers=headers)
+    response.raise_for_status()
+    body = response.json()["review"]
+    assert body["action"] == action
+    assert body["status"] == ("已审核" if action == "audit" else "待审核")
+    result = client.post("/api/" + path + "/audit", json=body, headers=headers)
+    assert result.is_success, result.text
+    return result.json()
+
+
 def scalar(server, sql, *args):
     with closing(server.db()) as c:
         return c.execute(sql, args).fetchone()[0]
@@ -71,7 +82,7 @@ def test_approval_sequence_and_recall(trade, kind, label):
     path = f"{kind}/{num}"
     url = f"/api/approve/{num}"
     pending = "/api/approvals/pending"
-    assert post(client, path + "/audit", status="已审核")["status"] == "审批中"
+    assert review(client, path)["status"] == "审批中"
     assert not client.get(pending, headers=b).json()
     step = client.get(pending, headers=a).json()[0]
     assert step["level"] == 1 and step["id"]
@@ -84,11 +95,11 @@ def test_approval_sequence_and_recall(trade, kind, label):
     assert second["level"] == 2
     assert client.post(url, headers=a, json=step).status_code == 409
     assert client.put("/api/" + path, json=order(kind, line(5))).status_code == 409
-    post(client, path + "/audit", status="待审核")
+    review(client, path, "recall")
     assert not client.get(pending, headers=b).json()
     assert client.post(url, headers=b, json=second).status_code == 409
     assert client.put("/api/" + path, json=order(kind, line(2))).is_success
-    post(client, path + "/audit", status="已审核")
+    review(client, path)
     fresh = client.get(pending, headers=a).json()[0]
     assert fresh["id"] != step["id"]
     assert client.post(url, headers=a, json=step).status_code == 409
@@ -108,7 +119,7 @@ def test_blank_approver_admin_only_and_double_click(trade):
     a = identity(client, "A")
     post(client, "approval_flow/销售单", levels=[dict(level=1), dict(level=2)])
     num = post(client, "sale", **order("sale"))["num"]
-    post(client, f"sale/{num}/audit", status="已审核")
+    review(client, f"sale/{num}")
     pending = "/api/approvals/pending"
     assert not client.get(pending, headers=a).json()
     step, = client.get(pending).json()
@@ -441,11 +452,11 @@ def test_quote_link_survives_edit_and_reopens_on_mobile_delete(trade):
     bill = post(client, "quote/tosale", num=quote, mdate=DAY)["billnum"]
     assert client.delete(url).status_code == 409
     assert client.put("/api/sale/" + bill, json=order("sale", line(3), memo="edited")).is_success
-    post(client, f"sale/{bill}/audit", status="已审核")
+    review(client, f"sale/{bill}")
     target = "/api/mobile/document/sale/" + bill
     assert client.delete(target, headers=phone).status_code == 409
     assert client.get(url).json()["head"]["status"] == "已下单"
-    post(client, f"sale/{bill}/audit", status="待审核")
+    review(client, f"sale/{bill}", "reverse")
     assert client.delete(target, headers=phone).is_success
     assert client.get(url).json()["head"]["status"] == "待下单"
     assert scalar(server, "SELECT COUNT(*) FROM order_links") == 0

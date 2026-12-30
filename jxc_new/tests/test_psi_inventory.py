@@ -40,7 +40,8 @@ def trade(client, kind, qty, price, batch=""):
     partner = {"supplier": "Test Supplier"} if kind == "purchase" else {"customer": "Test Customer"}
     item = dict(pid=PID, qty=qty, price=price, batchno=batch)
     num = post(client, kind, mdate=DAY, wid=1, items=[item], **partner)["num"]
-    assert post(client, f"{kind}/{num}/audit", status="已审核")["status"] == "已审核"
+    body = get(client, f"{kind}/{num}")["review"]
+    assert post(client, f"{kind}/{num}/audit", **body)["status"] == "已审核"
     return num
 
 

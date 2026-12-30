@@ -71,7 +71,8 @@ def test_mobile_order_approval_and_statement(app):
                        items=[dict(pid=1,qty=2,price=12)])).json()["num"]
     assert client.get("/api/mobile/queue").json() == [dict(key="sale_order", status="待出库", count=1)]
     num = client.post("/api/porder/sale/tobill", json=dict(num=order,mdate=day)).json()["billnum"]
-    assert client.post(f"/api/sale/{num}/audit",json={"status":"已审核"}).json()["status"] == "审批中"
+    body = client.get(f"/api/sale/{num}").json()["review"]
+    assert client.post(f"/api/sale/{num}/audit", json=body).json()["status"] == "审批中"
     assert not client.get("/api/mobile/queue").json()
     task = client.get("/api/mobile/workspace").json()["tasks"][0]
     assert task["num"] == num

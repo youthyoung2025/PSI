@@ -156,8 +156,8 @@ async function billEntryPage(kind, bar, grid) {
 
   // 工具条
   $('be_save').onclick = beSave;
-  $('be_audit').onclick = function(){ beAudit('已审核'); };
-  $('be_unaudit').onclick = function(){ beAudit('待审核'); };
+  $('be_audit').onclick = function(){ beAudit('audit'); };
+  $('be_unaudit').onclick = function(){ beAudit(BE.audit==='审批中'?'recall':'reverse'); };
   $('be_print').onclick = bePrint;
   if (kind === 'sale') $('be_print_ship').onclick = bePrintShip;
   $('be_query').onclick = function(){ nav(cfg.queryDate); };
@@ -173,7 +173,10 @@ async function billEntryPage(kind, bar, grid) {
 
   function updateMode() {
     $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
-    $('be_audit_badge').textContent = BE.mode === 'edit' ? '已保存' : '待保存';
+    $('be_audit_badge').textContent = BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
+    $('be_audit').disabled = BE.review?.action!=='audit';
+    $('be_unaudit').textContent = BE.audit==='审批中'?'撤回审批':'反审';
+    $('be_unaudit').disabled = !['recall','reverse'].includes(BE.review?.action);
   }
 
   function beNav(dir) {
@@ -184,9 +187,12 @@ async function billEntryPage(kind, bar, grid) {
   }
 
   async function beLoad(num) {
+    BE.review=null;
+    updateMode();
     const d = await api(cfg.api + '/' + num);
     const head = d.head, items = d.items;
     BE.mode = 'edit'; BE.num = num;
+    BE.audit=head.audit || '待审核'; BE.review=d.review;
     $('be_num').value = head.num;
     $('be_mdate').value = head.mdate;
     if ($('be_paydate')) $('be_paydate').value = head.pay_date || head.mdate;
@@ -313,12 +319,15 @@ async function billEntryPage(kind, bar, grid) {
     }).catch(function(e) { alert(e.message); });
   }
 
-  function beAudit(st) {
-    if (BE.mode !== 'edit') { alert('请先保存单据'); return; }
-    api(cfg.api + '/' + BE.num + '/audit', 'POST', { status: st }).then(function(result) {
-      $('be_audit_badge').textContent = result.status;
-      status('单据 ' + BE.num + ' ' + result.status);
-    }).catch(function(e) { alert(e.message); });
+  async function beAudit(action) {
+    if (BE.mode !== 'edit' || BE.review?.action!==action) return;
+    const num=BE.num, body=BE.review;
+    if (action!=='audit' && !confirm($('be_unaudit').textContent+' '+num+'？库存和往来不变。')) return;
+    BE.review=null;
+    updateMode();
+    try { await api(cfg.api + '/' + encodeURIComponent(num) + '/audit', 'POST', body); }
+    catch(e) { alert(e.message); }
+    if (BE.num===num) await beLoad(num).catch(e=>alert(e.message));
   }
 
   function bePrint() {

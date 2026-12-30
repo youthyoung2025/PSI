@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from test_mobile_web import mobile
 from test_production_permissions import account, grant
-from test_workflows import MONTH, identity, line, order, parallel, post, scalar, trade
+from test_workflows import MONTH, identity, line, order, parallel, post, review, scalar, trade
 
 
 WEB = {"X-JXC-Client": "desktop-web"}
@@ -333,7 +333,7 @@ def test_closed_approval_pauses_without_restarting_flow(trade, kind, title):
     _, assigned, phone = account(client, server, "checker")
     post(client, "approval_flow/" + title, levels=[dict(level=1, approver="admin"), dict(level=2, approver="checker")])
     num = post(client, kind, **order(kind, mdate=OTHER + "-01"))["num"]
-    post(client, f"{kind}/{num}/audit", status="已审核")
+    review(client, f"{kind}/{num}")
     path = "/api/approve/" + num
     first, = client.get("/api/approvals/pending").json()
     client.post(path, json=first).raise_for_status()
@@ -401,7 +401,10 @@ def test_shared_review_count_matches_open_documents_only(trade, key, query):
         assert client.get(detail, headers=phone).json()["head"]["period_closed"] is True
     def audit(num):
         base = "/api/" + key if key in ("sale", "purchase") else "/api/mobile/document/" + key
-        return client.post(base + "/" + num + "/audit", json={"status": "已审核"}, headers=phone)
+        body = {"status": "已审核"}
+        if key in ("sale", "purchase"):
+            body = client.get(base + "/" + num, headers=phone).json()["review"] or body
+        return client.post(base + "/" + num + "/audit", json=body, headers=phone)
     assert audit(closed).status_code == 409
     audit(active).raise_for_status()
     assert (key, False) not in work(client, phone)
@@ -433,7 +436,7 @@ def test_reopen_respects_current_customer_and_review_permissions(trade):
     post(client, "customers", name="D")
     post(client, "approval_flow/销售单", levels=[dict(level=1, approver="seller")])
     first = post(client, "sale", **order("sale"))["num"]
-    post(client, f"sale/{first}/audit", status="已审核")
+    review(client, f"sale/{first}")
     second = post(client, "sale", **order("sale"))["num"]
     other = post(client, "sale", **order("sale", customer="D"))["num"]
     step, = client.get("/api/approvals/pending", headers=pc).json()

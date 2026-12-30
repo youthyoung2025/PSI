@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from test_invoice_integrity import balances, race
 from test_production_permissions import account
-from test_workflows import DAY, MONTH, line, order, post, scalar, trade
+from test_workflows import DAY, MONTH, line, order, post, review, scalar, trade
 
 
 SOURCES = ("purchase", "sale", "quote")
@@ -261,9 +261,9 @@ def test_competing_operators_and_different_requests_post_once(trade, kind):
     assert scalar(server, "SELECT count(*) FROM trade_requests") == 1
     assert scalar(server, "SELECT count(*) FROM stock_moves") == 1
     num = scalar(server, "SELECT bill_num FROM order_links")
-    post(client, f"{target(kind)}/{num}/audit", status="已审核")
+    review(client, f"{target(kind)}/{num}")
     assert client.delete(f"/api/{target(kind)}/{num}").status_code == 409
-    post(client, f"{target(kind)}/{num}/audit", status="待审核")
+    review(client, f"{target(kind)}/{num}", "reverse")
     client.delete(f"/api/mobile/document/{target(kind)}/{num}", headers=phone).raise_for_status()
     assert balances(server)[:4] == (10, 0, 0, 0)
 

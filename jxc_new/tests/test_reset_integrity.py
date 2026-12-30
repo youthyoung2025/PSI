@@ -3,7 +3,7 @@ from contextlib import closing
 
 import pytest
 
-from test_workflows import DAY, MONTH, order, post, scalar, trade
+from test_workflows import DAY, MONTH, order, post, review, scalar, trade
 
 
 def reset_form(**selection):
@@ -38,7 +38,7 @@ def test_reset_rejects_conflicts_without_changing_the_ledger(trade, case):
     elif case == "approval":
         post(client, "approval_flow/销售单", levels=[dict(level=1, approver="A")])
         num = post(client, "sale", **order("sale"))["num"]
-        assert post(client, f"sale/{num}/audit", status="已审核")["status"] == "审批中"
+        assert review(client, f"sale/{num}")["status"] == "审批中"
     elif case == "stock":
         post(client, "purchase", **order("purchase"))
         options = dict(clear_stock=1, clear_bills=0)

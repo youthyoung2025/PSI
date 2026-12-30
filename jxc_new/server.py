@@ -332,7 +332,8 @@ async def _token_mw(request, call_next):
     path = request.url.path
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
-        with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data'))
+        with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
+                                      '/api/sale/', '/api/purchase/', '/api/approve/'))
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
@@ -942,22 +943,24 @@ def sale_list(token: str = '', for_bill: bool = False, pending: bool = False):
 
 @app.get('/api/sale/{num}')
 def sale_detail(num: str, token: str = ''):
-    scope, args = partners.customer_filter(auth(token), 'customer')
+    user = auth(token)
+    scope, args = partners.customer_filter(user, 'customer')
     with closing(db()) as c:
         _begin_snapshot(c)
         head = c.execute(f"SELECT doc.*, {period_read.column()} FROM sale_orders doc "
                          f"WHERE num=? AND num NOT LIKE 'CT%' AND {scope}", (num, *args)).fetchone()
         if not head:
             raise HTTPException(404, '单据不存在')
-        items = [dict(r) for r in c.execute(
-            'SELECT si.*, p.unit FROM sale_items si LEFT JOIN products p ON si.pid=p.id WHERE si.num=? ORDER BY si.id', (num,))]
+        head = period_read.record(head)
+        items = _bill_items(c, 'sale', num)
+        approval = _bill_review(c, user, '销售单', head, items)
         # 扣减流水按商品和实际批号汇总，不把自动扣减错误关联到同品多行中的某一行。
         moves = [dict(r) for r in c.execute("""
             SELECT m.pid,p.code AS pcode,p.name AS pname,p.unit,b.batchno,jxc_sum(m.qty) AS qty
             FROM batch_moves m LEFT JOIN inv_batches b ON b.id=m.batch_id
             LEFT JOIN products p ON p.id=m.pid WHERE m.billnum=?
             GROUP BY m.pid,p.code,p.name,p.unit,b.batchno ORDER BY MIN(m.id)""", (num,))]
-    return {'head': period_read.record(head), 'items': items, 'batch_moves': moves}
+    return {'head': head, 'items': items, 'batch_moves': moves, **approval}
 
 
 @app.post('/api/sale')
@@ -1017,7 +1020,6 @@ def purchase_detail(num: str, token: str = ''):
     is_ct = num.startswith('CT')
     scope, args = _sale_return_scope(user) if num.startswith('XT') else ('1=1', ())
     table = 'trade_purchases' if is_ct else 'purchase_orders'
-    detail = 'sale_items' if is_ct else 'purchase_items'
     with closing(db()) as c:
         _begin_snapshot(c)
         head = c.execute(f'SELECT doc.*, {period_read.column()} FROM {table} doc WHERE num=? AND {scope}',
@@ -1025,13 +1027,13 @@ def purchase_detail(num: str, token: str = ''):
         if not head:
             raise HTTPException(404, '单据不存在')
         head = period_read.record(head)
-        items = [dict(r) for r in c.execute(
-            f'SELECT pi.*, p.unit FROM {detail} pi LEFT JOIN products p ON pi.pid=p.id WHERE pi.num=? ORDER BY pi.id', (num,))]
+        items = _bill_items(c, 'sale' if is_ct else 'purchase', num)
+        approval = _bill_review(c, user, '采购单', head, items)
     if is_ct:
         head['total'] = -head['total']
     elif num.startswith('XT'):
         head['supplier'] = (head['supplier'] or '').removeprefix('销售退货:')
-    return {'head': dict(head), 'items': items}
+    return {'head': head, 'items': items, **approval}
 
 @app.post('/api/purchase')
 def purchase_add(req: PurchaseReq, token: str = ''):
@@ -1290,6 +1292,10 @@ def _protect_linked_username(c, name, other=None):
     # 本人制单、修改及删除权按原用户名判断。历史单据没有账号 ID，不能重分配该名称。
     if c.execute('SELECT 1 FROM productions WHERE operator IN (?,?) LIMIT 1', names).fetchone():
         raise HTTPException(409, '用户名关联生产单据，不能删除、改名或复用；离岗请停用原账号，新人请使用其他用户名')
+    if c.execute("SELECT 1 FROM sale_orders WHERE operator IN (?,?) AND num NOT LIKE 'CT%' "
+                 "UNION ALL SELECT 1 FROM purchase_orders WHERE operator IN (?,?) AND num NOT LIKE 'XT%' "
+                 "AND num NOT LIKE 'PD%' LIMIT 1", names + names).fetchone():
+        raise HTTPException(409, '用户名关联购销制单及撤回权限，不能删除、改名或复用；离岗请停用原账号')
 
 
 @app.post('/api/users')
@@ -4306,12 +4312,64 @@ class AuditReq(BaseModel):
     status: str
     auditor: str = ''
 
+
+class TradeAuditReq(AuditReq, extra='forbid'):
+    action: Literal['audit', 'recall', 'reverse'] = Field(default_factory=str)
+    expected: str = Field(default_factory=str, pattern=r'^[0-9a-f]{64}$')
+
+
 _BILL_TABLES = {'销售单': 'sale_orders', '采购单': 'purchase_orders'}
 _BILL_KEYS = {'销售单': 'sale', '采购单': 'purchase'}
 
 
 def _bill_readable(user, btype):
     return user['rights'].get(_BILL_KEYS.get(btype), {}).get('read', False)
+
+
+def _bill_items(c, key, num):
+    table = 'sale_items' if key == 'sale' else 'purchase_items'
+    return [dict(r) for r in c.execute(
+        f'SELECT i.*,p.unit FROM {table} i LEFT JOIN products p ON i.pid=p.id WHERE i.num=? ORDER BY i.id', (num,))]
+
+
+def _bill_review(c, user, btype, head, items, levels=None):
+    num = head['num']
+    if num.startswith(('CT', 'XT', 'PD')):
+        return {}
+    steps = [dict(r) for r in c.execute('SELECT * FROM bill_approvals WHERE billnum=? AND btype=? ORDER BY level,id',
+                                        (num, btype))]
+    logs = [dict(r) for r in c.execute('SELECT * FROM approval_logs WHERE billnum=? AND btype=? ORDER BY id',
+                                       (num, btype))]
+    result = {'steps': steps, 'logs': logs, 'review': None}
+    state = head['audit'] or '待审核'
+    action = {'待审核': 'audit', '审批中': 'recall', '已审核': 'reverse'}.get(state)
+    if (not action or head['period_closed'] or not _bill_readable(user, btype)
+            or not user['rights'][_BILL_KEYS[btype]].get('write')
+            or (action == 'recall' and not user['is_admin'] and user['username'] != head['operator'])):
+        return result
+    if levels is None:
+        levels = _flow_levels(c, btype) if action == 'audit' else []
+    # 同一单可多次回到相同状态。日志区分轮次，步骤区分级别，明细和流程防止审批未核对过的改动。
+    period = (head['mdate'] or '')[:7]
+    fields = [user['job_epoch'], user['id'], btype, action, _period_state(c, period)['revision'],
+              head, items, levels, steps, logs[-1]['id'] if logs else None]
+    result['review'] = {'action': action, 'status': '已审核' if action == 'audit' else '待审核',
+                        'expected': hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()}
+    return result
+
+
+def _bill_actor(c, user, btype, head, *, write=False):
+    _open_periods(c, head['mdate'])
+    _check_job_epoch(c, user['job_epoch'])
+    actor = _reviewer(c, user, lock=True)
+    if not _bill_readable(actor, btype):
+        raise HTTPException(403, '没有该单据的查询权限')
+    if write:
+        partners.check_document(actor, _BILL_KEYS[btype], read=True)
+    if btype == '销售单':
+        partners.check_contact(c, actor, head['customer'])
+    actor['job_epoch'] = user['job_epoch']
+    return actor
 
 
 def _locked_row(c, sql, args):
@@ -4347,13 +4405,19 @@ def _audit_bill(num, btype, req, user):
     partners.check_document(user, _BILL_KEYS[btype], read=True)
     with DB_LOCK, closing(db()) as c:
         head = _lock_bill(c, btype, num)
-        if btype == '销售单':
-            partners.check_contact(c, user, head['customer'])
-        _open_periods(c, head['mdate'])
-        old = head['audit'] or '待审核'
-        if req.status == '已审核' and old != '待审核':
-            return {'ok': 1, 'status': old}
-        levels = _flow_levels(c, btype) if req.status == '已审核' else []
+        actor = _bill_actor(c, user, btype, head, write=True)
+        if not req.action or not req.expected:
+            raise HTTPException(409, '购销审核需要核对原单，请刷新页面或升级客户端后重试')
+        if req.action == 'recall' and not actor['is_admin'] and actor['username'] != head['operator']:
+            raise HTTPException(403, '只有制单人或管理员可以撤回审批')
+        if req.action == 'audit' and c._is_pg:
+            # 包括无审批级别的情况，避免核对后、写入前切换到另一套流程。
+            c.execute('LOCK TABLE approval_flows IN SHARE MODE')
+        levels = _flow_levels(c, btype) if req.action == 'audit' else []
+        items = _bill_items(c, _BILL_KEYS[btype], num)
+        current = _bill_review(c, actor, btype, dict(head, period_closed=False), items, levels)
+        if current['review'] != {'action': req.action, 'status': req.status, 'expected': req.expected}:
+            raise HTTPException(409, '单据或审批流程已变更，请刷新原单后重新核对')
         if levels:
             _check_approvers(c, btype, levels, head)
         c.execute('DELETE FROM bill_approvals WHERE billnum=? AND btype=?', (num, btype))
@@ -4361,22 +4425,22 @@ def _audit_bill(num, btype, req, user):
         for i, lv in enumerate(levels):
             c.execute('INSERT INTO bill_approvals(billnum,btype,level,status,approver) VALUES(?,?,?,?,?)',
                       (num, btype, lv['level'], '待审批' if i == 0 else '未开始', lv['approver']))
-        auditor = (user['realname'] or user['username']) if status == '已审核' else ''
+        auditor = (actor['realname'] or actor['username']) if status == '已审核' else ''
         c.execute('UPDATE ' + _BILL_TABLES[btype] + ' SET audit=?,auditor=? WHERE num=?', (status, auditor, num))
-        action = '提交审批' if levels else ('反审' if status == '待审核' else '已审核')
-        if old != status:
-            _log_approval(c, num, btype, action, user['username'])
+        action = '提交审批' if levels else {'audit': '已审核', 'recall': '撤回审批', 'reverse': '反审'}[req.action]
+        level = next((s['level'] for s in current['steps'] if s['status'] == '待审批'), 1)
+        _log_approval(c, num, btype, action, actor['username'], level=level)
+        c.execute('INSERT INTO system_log(username,action,detail) VALUES(?,?,?)', (actor['username'], btype + action, num))
         c.commit()
-    _slog(user['username'], btype + action, num)
     return {'ok': 1, 'status': status, 'levels': len(levels)}
 
 
 @app.post('/api/purchase/{num}/audit')
-def purchase_audit(num: str, req: AuditReq, token: str = ''):
+def purchase_audit(num: str, req: TradeAuditReq, token: str = ''):
     return _audit_bill(num, '采购单', req, auth(token))
 
 @app.post('/api/sale/{num}/audit')
-def sale_audit(num: str, req: AuditReq, token: str = ''):
+def sale_audit(num: str, req: TradeAuditReq, token: str = ''):
     return _audit_bill(num, '销售单', req, auth(token))
 
 # ---------- 单据修改(PUT): 回冲后按新内容重记 ----------
@@ -5965,10 +6029,12 @@ def approval_flow_set(btype: str, req: FlowReq, token: str = ''):
         c.commit()
     return {'ok': 1, 'levels': len(req.levels)}
 
-def _reviewer(c, user):
-    account = c.execute('SELECT username,realname,is_admin FROM users WHERE username=? AND stop=0', (user['username'],)).fetchone()
-    if not account:
-        raise HTTPException(403, '审批账号不存在或已停用')
+def _reviewer(c, user, *, lock=False):
+    sql = 'SELECT id,username,realname,is_admin,perms FROM users WHERE username=? AND stop=0'
+    row = c.execute(sql + (' FOR SHARE' if lock and c._is_pg else ''), (user['username'],)).fetchone()
+    account = _configure_account(c, row) if row else None
+    if not account or account['id'] != user['id']:
+        raise HTTPException(403, '审批账号已变更或停用，请重新登录')
     return account
 
 
@@ -5983,7 +6049,7 @@ def approvals_pending(token: str = ''):
     with closing(db()) as c:
         _begin_snapshot(c)
         account = _reviewer(c, user)
-        customers, args = partners.customer_filter(user, 'customer')
+        customers, args = partners.customer_filter(account, 'customer')
         # 兼容旧流程中同时标为待审批的多级记录。
         rows = c.execute(f"""SELECT a.* FROM bill_approvals a
             JOIN (SELECT num, '销售单' AS btype FROM sale_orders doc
@@ -5994,7 +6060,7 @@ def approvals_pending(token: str = ''):
             WHERE a.status='待审批' AND a.id=(
               SELECT b.id FROM bill_approvals b WHERE b.billnum=a.billnum AND b.btype=a.btype
               AND b.status<>'已审批' ORDER BY b.level,b.id LIMIT 1) ORDER BY a.id""", args)
-        return [dict(r) for r in rows if _bill_readable(user, r['btype']) and _can_review(account, r)]
+        return [dict(r) for r in rows if _bill_readable(account, r['btype']) and _can_review(account, r)]
 
 @app.get('/api/approvals/{num}')
 def approvals_of_bill(num: str, token: str = ''):
@@ -6017,10 +6083,7 @@ def approve_bill(num: str, req: ApprovalStep, token: str = ''):
         raise HTTPException(403, '没有该单据的查询权限')
     with DB_LOCK, closing(db()) as c:
         head = _lock_bill(c, req.btype, num)
-        if req.btype == '销售单':
-            partners.check_contact(c, user, head['customer'])
-        _open_periods(c, head['mdate'])
-        account = _reviewer(c, user)
+        account = _bill_actor(c, user, req.btype, head)
         steps = c.execute("SELECT * FROM bill_approvals WHERE billnum=? AND btype=? AND status<>'已审批' ORDER BY level,id",
                           (num, req.btype)).fetchall()
         if (head['audit'] != '审批中' or not steps or steps[0]['status'] != '待审批'

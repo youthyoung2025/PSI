@@ -150,9 +150,24 @@ abstract class Api {
         (d.review || (d.type == 'order' && can(d.target, 'write')));
   }
 
-  bool canAct(Doc d, Data head, String action) {
+  bool canAct(Doc d, Data head, String action, {Object? review}) {
     if (!can(d.key) || (d.review && head['period_closed'] == true)) {
       return false;
+    }
+    if (d.type == 'bill' &&
+        const {'audit', 'recall', 'reverse'}.contains(action)) {
+      final required = switch (d.state(head)) {
+        '待审核' => 'audit',
+        '审批中' => 'recall',
+        _ => null,
+      };
+      return can(d.key, 'write') &&
+          action == required &&
+          review is Data &&
+          review['action'] == action &&
+          review['status'] == (action == 'audit' ? '已审核' : '待审核') &&
+          review['expected'] is String &&
+          RegExp(r'^[0-9a-f]{64}$').hasMatch(review['expected']);
     }
     if (d.type == 'production' &&
         (user.containsKey('production') || head.containsKey('actions'))) {
@@ -286,15 +301,25 @@ abstract class Api {
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
       if (d.type == 'bill') {
-        final steps = rows(await get('approvals/$id'));
-        out['steps'] = steps;
-        out['logs'] = await get('approval/logs/$id');
+        if (out['head']?['num'] != row['num']) {
+          throw const Problem('原单不匹配，请重新查询');
+        }
+        if (!out.containsKey('review')) {
+          out['steps'] = await get('approvals/$id');
+          out['logs'] = await get('approval/logs/$id');
+        }
+        final current = rows(out['steps'])
+            .where((a) => a['status'] != '已审批')
+            .firstOrNull;
         out['step'] = tasks
             .where(
               (t) =>
                   t['key'] == d.key &&
                   t['num'] == row['num'] &&
-                  steps.any((a) => a['id'] == t['id'] && a['status'] == '待审批'),
+                  out['head']['audit'] == '审批中' &&
+                  current?['status'] == '待审批' &&
+                  current?['id'] == t['id'] &&
+                  current?['level'] == t['level'],
             )
             .firstOrNull;
       }
@@ -372,6 +397,17 @@ abstract class Api {
     throw unknown;
   }
 
+  Future<Data> _reviewBill(Doc d, String id, Data body) async {
+    final result = await post('${d.detailPath}/$id/audit', {
+      for (final k in ['status', 'action', 'expected']) k: body[k],
+    });
+    final states = body['action'] == 'audit' ? {'已审核', '审批中'} : {'待审核'};
+    if (result['ok'] != 1 || !states.contains(result['status'])) {
+      throw const Problem('操作结果未确认，请核对原单', uncertain: true);
+    }
+    return result;
+  }
+
   Future<Data> action(Doc d, Data detail, String action) {
     if (d.review && detail['head']['period_closed'] == true) {
       throw const Problem('已结账，原单只读');
@@ -395,6 +431,13 @@ abstract class Api {
       case 'audit':
       case 'reverse':
       case 'recall':
+        if (d.type == 'bill') {
+          if (!canAct(d, detail['head'], action, review: detail['review'])) {
+            throw const Problem('购销审核状态已变化，请刷新原单并核对服务端版本');
+          }
+          return _reviewBill(d, id, detail['review']);
+        }
+        if (action == 'recall') throw const Problem('此单据不可撤回审批');
         if (d.type == 'production' && !canAct(d, detail['head'], action)) {
           throw const Problem('当前账号没有此单据的操作权限');
         }

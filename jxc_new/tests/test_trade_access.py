@@ -9,7 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from test_production_permissions import account
-from test_workflows import DAY, line, order, post, scalar, trade
+from test_workflows import DAY, line, order, post, review, scalar, trade
 
 
 def grant(client, uid, perms):
@@ -175,7 +175,7 @@ def test_sales_shared_queue_excludes_unavailable_customers(sales_scope):
     client, _, _, _, phone, sales, _ = sales_scope
     queue = "/api/mobile/queue"
     assert [r["count"] for r in client.get(queue, headers=phone).json() if r["key"] == "sale"] == [1]
-    post(client, f"sale/{sales['D']}/audit", status="已审核")
+    review(client, f"sale/{sales['D']}")
     assert not [r for r in client.get(queue, headers=phone).json() if r["key"] == "sale"]
     post(client, "custauth", username="seller", customers=["C"])
     assert [r["count"] for r in client.get(queue, headers=phone).json() if r["key"] == "sale"] == [1]
@@ -185,7 +185,7 @@ def test_sales_shared_queue_excludes_unavailable_customers(sales_scope):
 def test_sales_approval_history_follows_customer_changes(sales_scope, prefix):
     client, _, _, web, phone, sales, _ = sales_scope
     post(client, "approval_flow/销售单", levels=[dict(level=1, approver="A")])
-    post(client, f"sale/{sales['C']}/audit", status="已审核")
+    review(client, f"sale/{sales['C']}")
     path = f"/api/{prefix}/{sales['C']}"
     rows = client.get(path).json()
     assert rows
@@ -194,7 +194,7 @@ def test_sales_approval_history_follows_customer_changes(sales_scope, prefix):
     post(client, "custauth", username="seller", customers=["C"])
     for headers in (web, phone):
         assert client.get(path, headers=headers).json() == rows
-    post(client, f"sale/{sales['C']}/audit", status="待审核")
+    review(client, f"sale/{sales['C']}", "recall")
     client.delete("/api/sale/" + sales["C"]).raise_for_status()
     assert client.get(path, headers=web).json() == []
     if prefix == "approval/logs":
@@ -265,7 +265,7 @@ def test_write_only_can_create_but_cannot_review_or_recall(trade, kind, query, b
         num = client.post("/api/" + kind, headers=headers, json=order(kind)).json()["num"]
         url = f"/api/{kind}/{num}/audit"
         assert client.post(url, headers=headers, json={"status": "已审核"}).status_code == 403
-        post(client, f"{kind}/{num}/audit", status="已审核")
+        review(client, f"{kind}/{num}")
         assert client.post(url, headers=headers, json={"status": "待审核"}).status_code == 403
         assert scalar(server, f"SELECT audit FROM {kind}_orders WHERE num=?", num) == "已审核"
         assert scalar(server, "SELECT COUNT(*) FROM approval_logs WHERE btype=? AND billnum=?", btype, num) == 1
@@ -279,7 +279,7 @@ def test_revoked_approver_cannot_use_stale_step(trade, kind, query, btype):
     uid, web, phone = account(client, server, "approver")
     post(client, "approval_flow/" + btype, levels=[dict(level=1, approver="approver")])
     num = post(client, kind, **order(kind))["num"]
-    post(client, f"{kind}/{num}/audit", status="已审核")
+    review(client, f"{kind}/{num}")
     pending = "/api/approvals/pending"
     step, = client.get(pending, headers=web).json()
     approve = "/api/approve/" + num
@@ -307,7 +307,7 @@ def test_sales_approver_must_still_be_assigned_to_customer(trade):
     post(client, "customers", name="D")
     post(client, "approval_flow/销售单", levels=[dict(level=1, approver="approver")])
     num = post(client, "sale", **order("sale"))["num"]
-    post(client, f"sale/{num}/audit", status="已审核")
+    review(client, f"sale/{num}")
     pending = "/api/approvals/pending"
     step, = client.get(pending, headers=web).json()
     post(client, "custauth", username="approver", customers=["D"])
@@ -337,19 +337,20 @@ def test_ineligible_later_reviewer_does_not_strand_new_submissions(trade, kind, 
     client.post(url, json={"levels": both}).raise_for_status()
     num = post(client, kind, **order(kind))["num"]
     submit = f"/api/{kind}/{num}/audit"
+    confirmation = client.get(f"/api/{kind}/{num}").json()["review"]
     grant(client, uid, {kind: False})
-    result = client.post(submit, json={"status": "已审核"})
+    result = client.post(submit, json=confirmation)
     assert result.status_code == 409 and "2" in result.text
     grant(client, uid, {})
     if kind == "sale":
         post(client, "customers", name="D")
         post(client, "custauth", username="reviewer", customers=["D"])
-        assert client.post(submit, json={"status": "已审核"}).status_code == 409
+        assert client.post(submit, json=confirmation).status_code == 409
         post(client, "custauth", username="reviewer", customers=["C"])
     assert scalar(server, f"SELECT audit FROM {kind}_orders") == "待审核"
     assert scalar(server, "SELECT COUNT(*) FROM bill_approvals") == 0
     assert scalar(server, "SELECT COUNT(*) FROM approval_logs") == 0
-    assert client.post(submit, json={"status": "已审核"}).json()["status"] == "审批中"
+    assert client.post(submit, json=confirmation).json()["status"] == "审批中"
     assert scalar(server, "SELECT COUNT(*) FROM bill_approvals") == 2
     assert scalar(server, "SELECT COUNT(*) FROM stock_moves") == 1
 
@@ -364,7 +365,7 @@ def test_stale_flow_editor_cannot_disable_review(trade):
     assert client.post(url, json=dict(levels=[], expected=first)).status_code == 409
     assert client.get(url).json() == second
     num = post(client, "sale", **order("sale"))["num"]
-    assert post(client, f"sale/{num}/audit", status="已审核")["levels"] == 2
+    assert review(client, f"sale/{num}")["levels"] == 2
     client.post(url, json=dict(levels=[], expected=second)).raise_for_status()
     assert client.get(url).json() == []
     assert len(client.get("/api/approvals/" + num).json()) == 2
@@ -379,13 +380,13 @@ def test_configured_and_pending_reviewer_names_cannot_be_reassigned(trade):
     assert client.put(path, json=dict(username="other")).status_code == 409
     assert client.delete(path).status_code == 409
     num = post(client, "purchase", **order("purchase"))["num"]
-    audit = f"purchase/{num}/audit"
-    post(client, audit, status="已审核")
+    bill_path = f"purchase/{num}"
+    review(client, bill_path)
     post(client, flow, levels=[])
     assert client.put(path, json=dict(username="other")).status_code == 409
     assert client.delete(path).status_code == 409
     client.put(path, json=dict(username="reviewer", stop=1)).raise_for_status()
-    post(client, audit, status="待审核")
+    review(client, bill_path, "recall")
     client.delete(path).raise_for_status()
 
 

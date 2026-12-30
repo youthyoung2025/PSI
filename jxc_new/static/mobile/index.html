@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2916">
-  <script defer src="/static/amounts.js?v=2916"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2916"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2916"></script>
-  <script defer src="/static/mobile/business.js?v=2916"></script>
-  <script defer src="/static/mobile/app.js?v=2916"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2917">
+  <script defer src="/static/amounts.js?v=2917"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2917"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2917"></script>
+  <script defer src="/static/mobile/business.js?v=2917"></script>
+  <script defer src="/static/mobile/app.js?v=2917"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -231,6 +231,8 @@
             <div class="line"><b>{{head.num || head.name}}</b><span v-if="state" class="status" :class="{done:state.startsWith('已')}">{{state}}</span></div>
             <small v-if="head.period_closed">已结账 · 原单只读</small>
             <p v-if="uncertain && d.type==='order'" class="warning" role="alert">转单结果未确认，请先核对来源单及出入库记录。</p>
+            <p v-if="reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
+            <p v-else-if="d.type==='bill' && !head.period_closed && detail.review===undefined && can(d.key,'write') && ['待审核','审批中'].includes(state)" class="warning" role="alert">购销审核和撤回需升级服务器后操作。</p>
             <h2 class="balance" v-if="d.priced || d.funds">{{money(d.funds?head.amount:head.total!=null?amount(head):sumRows(detail.items))}}</h2>
             <h2 v-if="['stock','moves'].includes(d.type)" class="balance">{{qty(head.qty)}} {{head.unit}}</h2>
             <dl><template v-for="[name,val] in info"><dt>{{name}}</dt><dd>{{val}}</dd></template></dl>

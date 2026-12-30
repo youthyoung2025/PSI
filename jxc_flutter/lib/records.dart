@@ -498,15 +498,13 @@ class _DetailState extends State<Detail> {
           api.can(d.target, 'write'))
         'convert': '转${docs[d.target]!.label}',
       if (d.type == 'bill' &&
-          head['period_closed'] != true &&
-          state == '审批中' &&
-          head['operator'] == api.user['username'])
+          api.canAct(d, head, 'recall', review: data['review']))
         'recall': '撤回审批',
     },
     if (d.review &&
         state == '待审核' &&
         head['mobile_posted'] != true &&
-        api.canAct(d, head, 'audit'))
+        api.canAct(d, head, 'audit', review: data['review']))
       'audit': d.type == 'bill' ? '提交审核' : '确认审核',
     if (api.deleteImpact(d, head).isNotEmpty) 'delete': '删除单据',
     if (d.type == 'production' &&
@@ -542,7 +540,7 @@ class _DetailState extends State<Detail> {
       'convert' =>
         '按 ${api.user['today']} 整单转换，金额 ${money(head['total'])}，'
             '立即${d.target == 'sale' ? '扣减库存并记应收' : '增加库存并记应付'}。',
-      'recall' => '当前审批步骤将失效，单据恢复待审核。',
+      'recall' => '当前审批步骤将失效，单据恢复待审核，库存和往来不变。',
       'reverse' =>
         d.key == 'prod_out'
             ? '反审核将退回本单领用的原料，单据恢复待审核。'
@@ -752,6 +750,16 @@ class _DetailState extends State<Detail> {
 
   List<Widget> content() => [
     summary(),
+    if (d.type == 'bill' &&
+        !api.demo &&
+        !data.containsKey('review') &&
+        head['period_closed'] != true &&
+        api.can(d.key, 'write') &&
+        {'待审核', '审批中'}.contains(state))
+      const Padding(
+        padding: EdgeInsets.all(16),
+        child: Text('购销审核和撤回需升级服务器后操作。', style: TextStyle(color: orange)),
+      ),
     if (d.lines) ...[
       section(
         d.key == 'check' ? '盘点差异' : '商品明细',

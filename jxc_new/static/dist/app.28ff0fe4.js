@@ -2905,8 +2905,8 @@ async function billEntryPage(kind, bar, grid) {
 
   // 工具条
   $('be_save').onclick = beSave;
-  $('be_audit').onclick = function(){ beAudit('已审核'); };
-  $('be_unaudit').onclick = function(){ beAudit('待审核'); };
+  $('be_audit').onclick = function(){ beAudit('audit'); };
+  $('be_unaudit').onclick = function(){ beAudit(BE.audit==='审批中'?'recall':'reverse'); };
   $('be_print').onclick = bePrint;
   if (kind === 'sale') $('be_print_ship').onclick = bePrintShip;
   $('be_query').onclick = function(){ nav(cfg.queryDate); };
@@ -2922,7 +2922,10 @@ async function billEntryPage(kind, bar, grid) {
 
   function updateMode() {
     $('be_mode').textContent = BE.mode === 'edit' ? ('编辑单据: ' + BE.num) : '';
-    $('be_audit_badge').textContent = BE.mode === 'edit' ? '已保存' : '待保存';
+    $('be_audit_badge').textContent = BE.mode === 'edit' ? BE.audit || '已保存' : '待保存';
+    $('be_audit').disabled = BE.review?.action!=='audit';
+    $('be_unaudit').textContent = BE.audit==='审批中'?'撤回审批':'反审';
+    $('be_unaudit').disabled = !['recall','reverse'].includes(BE.review?.action);
   }
 
   function beNav(dir) {
@@ -2933,9 +2936,12 @@ async function billEntryPage(kind, bar, grid) {
   }
 
   async function beLoad(num) {
+    BE.review=null;
+    updateMode();
     const d = await api(cfg.api + '/' + num);
     const head = d.head, items = d.items;
     BE.mode = 'edit'; BE.num = num;
+    BE.audit=head.audit || '待审核'; BE.review=d.review;
     $('be_num').value = head.num;
     $('be_mdate').value = head.mdate;
     if ($('be_paydate')) $('be_paydate').value = head.pay_date || head.mdate;
@@ -3062,12 +3068,15 @@ async function billEntryPage(kind, bar, grid) {
     }).catch(function(e) { alert(e.message); });
   }
 
-  function beAudit(st) {
-    if (BE.mode !== 'edit') { alert('请先保存单据'); return; }
-    api(cfg.api + '/' + BE.num + '/audit', 'POST', { status: st }).then(function(result) {
-      $('be_audit_badge').textContent = result.status;
-      status('单据 ' + BE.num + ' ' + result.status);
-    }).catch(function(e) { alert(e.message); });
+  async function beAudit(action) {
+    if (BE.mode !== 'edit' || BE.review?.action!==action) return;
+    const num=BE.num, body=BE.review;
+    if (action!=='audit' && !confirm($('be_unaudit').textContent+' '+num+'？库存和往来不变。')) return;
+    BE.review=null;
+    updateMode();
+    try { await api(cfg.api + '/' + encodeURIComponent(num) + '/audit', 'POST', body); }
+    catch(e) { alert(e.message); }
+    if (BE.num===num) await beLoad(num).catch(e=>alert(e.message));
   }
 
   function bePrint() {
@@ -6013,7 +6022,7 @@ const __VUE_BILL_TPL = `
   <div class="vb-toolbar">
     <div class="entry-heading">
       <strong>{{cfg.title}}</strong>
-      <span class="entry-state" role="status" :class="{approved:audit==='已审核'}">{{ dirty ? '未保存修改' : audit }}{{periodClosed?' · 已结账':''}}</span>
+      <span class="entry-state" role="status" :class="{approved:!stale && audit==='已审核'}">{{ stale ? '待核对' : dirty ? '未保存修改' : audit }}{{!stale && periodClosed?' · 已结账':''}}</span>
       <span v-if="num" class="vb-num">{{ num }}</span>
     </div>
     <div class="entry-actions">
@@ -6021,12 +6030,12 @@ const __VUE_BILL_TPL = `
         <el-button icon="ArrowLeft" title="上一单" aria-label="上一单" :disabled="loading || !bills.length" @click="navBill(-1)"/>
         <el-button icon="ArrowRight" title="下一单" aria-label="下一单" :disabled="loading || !bills.length" @click="navBill(1)"/>
       </div>
-      <el-button v-if="canQuery && canPrint" icon="Printer" :disabled="loading || !num || dirty" @click="doPrint">打印</el-button>
+      <el-button v-if="canQuery && canPrint" icon="Printer" :disabled="loading || stale || !num || dirty" @click="doPrint">打印</el-button>
       <el-button icon="Refresh" :disabled="loading" @click="reset">重置</el-button>
       <el-button v-if="canQuery" icon="Search" @click="goQuery">单据查询</el-button>
       <div class="entry-commit">
-        <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || locked" @click="setAudit('已审核')">审核</el-button>
-        <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || !num || periodClosed || !locked" @click="setAudit('待审核')">{{ audit==='审批中' ? '撤回审批' : '反审' }}</el-button>
+        <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || locked || review?.action!=='audit'" @click="setAudit('audit')">审核</el-button>
+        <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || dirty || !num || periodClosed || review?.action!==undo" @click="setAudit(undo)">{{ undo==='recall' ? '撤回审批' : '反审' }}</el-button>
         <el-button type="primary" icon="Check" :disabled="loading || locked" @click="save">保存</el-button>
       </div>
     </div>
@@ -6034,6 +6043,10 @@ const __VUE_BILL_TPL = `
 
   <el-alert v-if="uncertain" type="warning" show-icon :closable="false" role="alert"
             title="上次保存结果待核对。请按日期、往来单位和金额查询原单，确认未入账后再保存。"/>
+  <el-alert v-else-if="stale" type="warning" show-icon :closable="false" role="alert" title="原单状态未确认，暂不可操作">
+    <el-button link type="primary" icon="Refresh" :disabled="loading" @click="loadBill(num)">重新读取</el-button>
+  </el-alert>
+  <el-alert v-else-if="reviewNotice" type="warning" show-icon role="alert" :title="reviewNotice" @close="reviewNotice=''"/>
   <div class="vb-head">
     <el-form :model="h" :disabled="locked" label-width="78px" class="vb-form">
       <el-form-item :label="cfg.partnerLabel">
@@ -6126,13 +6139,14 @@ function mountBillVue(kind, bar, grid) {
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
-        items: [], batchMoves: null
+        items: [], batchMoves: null, review:null, reviewNotice:'', stale:false
       };
     },
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
-      locked() { return !!this.num && (this.periodClosed || !this.canQuery || this.audit!=='待审核'); },
+      locked() { return !!this.num && (this.stale || this.periodClosed || !this.canQuery || this.audit!=='待审核'); },
+      undo() { return this.audit==='审批中' ? 'recall' : 'reverse'; },
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
       sumAmt() { try { return jxcUI.sum(this.items,r=>this.lineAmount(r)); } catch { return NaN; } },
       payable() { try { return jxcAmount.net(this.sumAmt,this.h.freight,this.h.misc_fee,this.h.discount); } catch { return NaN; } },
@@ -6173,6 +6187,7 @@ function mountBillVue(kind, bar, grid) {
       onPartner(v) { const p = partners.get(v); this.h.contact = p?.person||''; this.h.mobile = p?.mobile||''; },
       reset() {
         if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
+        this.review=null; this.stale=false; this.reviewNotice='';
         this.periodClosed=false; this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
       },
       async createBill(body) {
@@ -6220,9 +6235,9 @@ function mountBillVue(kind, bar, grid) {
           else { r = await this.createBill(body); }
           this.uncertain = false; this.attempt=null; this.num = r.num || this.num; this.audit=r.audit || '待审核'; this.savedFields=submitted;
           entryForms.success((r.replayed ? '已核实原单 ' : '已保存 ') + this.num);
-          await Promise.all([
+          if (this.canQuery) await Promise.all([
             this.loadBills().catch(()=>ElementPlus.ElMessage.warning('单据已保存，列表刷新失败')),
-            this.refreshBatchMoves()
+            this.readBill(this.num)
           ]);
         } catch(e) {
           if (e.uncertain) {
@@ -6235,29 +6250,31 @@ function mountBillVue(kind, bar, grid) {
           this.loading = false;
         }
       },
-      async refreshBatchMoves() {
-        if (kind !== 'sale' || !this.canQuery) return;
-        const num = this.num;
-        this.batchMoves = null;
-        const d = await api(cfg.api + '/' + encodeURIComponent(num)).catch(()=>null);
-        if (this.num === num) {
-          this.batchMoves = d?.batch_moves || null;
-          if (d?.head) this.periodClosed = !!d.head.period_closed;
-        }
-      },
-      async setAudit(st) {
-        if (!this.canQuery || !this.num || this.loading || this.dirty || this.periodClosed) return;
+      async setAudit(action) {
+        if (!this.canQuery || !this.num || this.loading || this.dirty || this.periodClosed || this.stale || this.review?.action!==action) return;
+        const num=this.num, body=this.review;
+        if (action!=='audit' && !window.confirm((action==='recall'?'撤回当前审批':'反审已审核单据')+' '+num+'？单据将恢复待审核，库存和往来不变。')) return;
         this.loading = true;
+        this.review = null;
+        this.reviewNotice = '';
+        let notice='', status='';
         try {
-          const result = await api(cfg.api + '/' + this.num + '/audit', 'POST', { status: st });
-          this.audit = result.status;
-          entryForms.success('单据状态为' + result.status);
+          const result = await api(cfg.api + '/' + encodeURIComponent(num) + '/audit', 'POST', body);
+          if (result?.ok!==1 || !(action==='audit'?['审批中','已审核']:['待审核']).includes(result.status)) throw new Error('操作结果未确认，请核对原单');
+          status = result.status;
         }
         catch(e) {
-          if (e.message.includes('已结账')) this.periodClosed = true;
-          ElementPlus.ElMessage.error(e.message);
+          notice = e.uncertain || e instanceof TypeError || e instanceof SyntaxError ?
+            '未收到明确结果，请核对当前状态和审核记录' : e.message;
         }
-        finally { this.loading = false; }
+        finally {
+          if (this.num===num) {
+            await this.readBill(num);
+            if (!this.stale && status===this.audit) entryForms.success('单据状态为' + status);
+            else if (!this.stale) this.reviewNotice=notice || '单据又有变更，请核对最新状态';
+          }
+          this.loading = false;
+        }
       },
       async doPrint() {
         try { await printBill(kind, this.num); }
@@ -6270,15 +6287,22 @@ function mountBillVue(kind, bar, grid) {
         this.idx=this.bills.indexOf(this.num);
       },
       async navBill(dir) {
-        if (!this.bills.length) return;
+        if (this.loading || !this.bills.length) return;
         if (!this.num) this.idx = 0; else { this.idx += dir; if (this.idx < 0) this.idx = 0; if (this.idx >= this.bills.length) this.idx = this.bills.length - 1; }
         await this.loadBill(this.bills[this.idx]);
       },
       async loadBill(num) {
+        if (this.loading || !this.canQuery) return;
+        this.loading = true;
+        try { await this.readBill(num); }
+        finally { this.loading=false; }
+      },
+      async readBill(num) {
         try {
-          this.loading = true;
-          const d = await api(cfg.api + '/' + num);
+          const d = await api(cfg.api + '/' + encodeURIComponent(num));
           const hd = d.head || {};
+          if (hd.num!==num || !Array.isArray(d.items) || !('review' in d)) throw new Error('请核对原单及服务器版本');
+          this.stale=false; this.review=d.review; this.reviewNotice='';
           this.periodClosed = !!hd.period_closed;
           this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
@@ -6291,8 +6315,11 @@ function mountBillVue(kind, bar, grid) {
           });
           this.items = (d.items||[]).map(it => ({ pid: it.pid, pcode: it.pcode, pname: it.pname, unit: it.unit||'', spec: it.spec||'', qty: it.qty, price: it.price, memo: it.memo||'', batchno: it.batchno||'', discont: it.discont ?? 100 }));
           this.savedFields = this.fields;
-        } catch(e) { ElementPlus.ElMessage.error('载入失败: ' + e.message); }
-        finally { this.loading=false; }
+        } catch(e) {
+          if (this.num===num) { this.review=null; this.stale=true; this.batchMoves=null; }
+          else ElementPlus.ElMessage.error(e instanceof TypeError?'网络连接失败，请重新读取原单':'载入失败: ' + e.message);
+          this.idx=this.bills.indexOf(this.num);
+        }
       }
     },
     async mounted() {
@@ -6795,10 +6822,10 @@ const __VUE_Q_TPL = `
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
     <el-table :data="curLogs" size="small" border max-height="220">
-      <el-table-column prop="created_at" label="时间" width="150"/>
+      <el-table-column label="时间" width="170"><template #default="s">{{ s.row.created_at || s.row.ts }}</template></el-table-column>
       <el-table-column label="操作人" width="120"><template #default="s">{{ s.row.realname || s.row.username }}</template></el-table-column>
       <el-table-column prop="action" label="操作" width="130"/>
-      <el-table-column label="状态" min-width="150"><template #default="s">{{ s.row.from_status ? s.row.from_status + ' → ' : '' }}{{ s.row.to_status || s.row.status }}</template></el-table-column>
+      <el-table-column v-if="curLogs.some(row=>row.to_status || row.status)" label="状态" min-width="150"><template #default="s">{{ s.row.from_status ? s.row.from_status + ' → ' : '' }}{{ s.row.to_status || s.row.status }}</template></el-table-column>
     </el-table>
   </div>
   <template #footer><el-button @click="dlg=false">关闭</el-button></template>

@@ -97,10 +97,10 @@ const __VUE_Q_TPL = `
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
     <el-table :data="curLogs" size="small" border max-height="220">
-      <el-table-column prop="created_at" label="时间" width="150"/>
+      <el-table-column label="时间" width="170"><template #default="s">{{ s.row.created_at || s.row.ts }}</template></el-table-column>
       <el-table-column label="操作人" width="120"><template #default="s">{{ s.row.realname || s.row.username }}</template></el-table-column>
       <el-table-column prop="action" label="操作" width="130"/>
-      <el-table-column label="状态" min-width="150"><template #default="s">{{ s.row.from_status ? s.row.from_status + ' → ' : '' }}{{ s.row.to_status || s.row.status }}</template></el-table-column>
+      <el-table-column v-if="curLogs.some(row=>row.to_status || row.status)" label="状态" min-width="150"><template #default="s">{{ s.row.from_status ? s.row.from_status + ' → ' : '' }}{{ s.row.to_status || s.row.status }}</template></el-table-column>
     </el-table>
   </div>
   <template #footer><el-button @click="dlg=false">关闭</el-button></template>

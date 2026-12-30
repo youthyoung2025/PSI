@@ -386,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.7'), findsOneWidget);
+    expect(find.text('0.3.8'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -672,9 +672,14 @@ void main() {
             'tasks': [if (audit == '审批中') step],
           },
           '/api/sale' => [head],
-          '/api/sale/$num' => {'head': head},
-          '/api/approvals/$num' => [if (audit == '审批中') step],
-          '/api/approval/logs/$num' => [],
+          '/api/sale/$num' => {
+            'head': head,
+            'review': closed
+                ? null
+                : {'action': 'recall', 'status': '待审核', 'expected': 'a' * 64},
+            'steps': [if (audit == '审批中') step],
+            'logs': [],
+          },
           _ => throw StateError(req.url.toString()),
         };
         return http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
@@ -703,6 +708,162 @@ void main() {
     await tap(t, '审批中');
     expect(find.text('查看往来'), findsOneWidget);
     expect(find.text('已结账 · 原单只读'), findsOneWidget);
+  });
+
+  for (final key in ['sale', 'purchase']) {
+    final d = docs[key]!;
+    final num = '${key == 'sale' ? 'XS' : 'CG'}20261229001';
+    final submit = {'action': 'audit', 'status': '已审核', 'expected': 'a' * 64};
+    final recall = {'action': 'recall', 'status': '待审核', 'expected': 'b' * 64};
+    test('${d.label}只发送原单确认，拒绝不匹配、缺失、反审及过期权限', () async {
+      final sent = <Data>[];
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          expect(req.url.path, '/api/$key/$num/audit');
+          expect(req.method, 'POST');
+          sent.add(jsonDecode(utf8.decode(req.bodyBytes)));
+          if (sent.length == 3) return http.Response('{}', 409);
+          if (sent.length == 4) return http.Response('{}', 502);
+          if (sent.length == 5) return http.Response('{}', 200);
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({'ok': 1, 'status': sent.length == 1 ? '审批中' : '待审核'}),
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      final rights = {'read': true, 'write': true};
+      api.user = {
+        'rights': {key: rights},
+      };
+      final head = <String, dynamic>{'num': num, 'audit': '待审核'};
+      final detail = <String, dynamic>{'head': head, 'review': submit};
+      expect((await api.action(d, detail, 'audit'))['status'], '审批中');
+      head['audit'] = '审批中';
+      for (final bad in [
+        null,
+        {},
+        submit,
+        {...recall, 'expected': ''},
+        {...recall, 'status': '已审核'},
+      ]) {
+        detail['review'] = bad;
+        expect(() => api.action(d, detail, 'recall'), throwsA(isA<Problem>()));
+      }
+      detail['review'] = recall;
+      expect(() => api.action(d, detail, 'reverse'), throwsA(isA<Problem>()));
+      rights['write'] = false;
+      expect(() => api.action(d, detail, 'recall'), throwsA(isA<Problem>()));
+      rights['write'] = true;
+      expect((await api.action(d, detail, 'recall'))['status'], '待审核');
+      for (final uncertain in [false, true, true]) {
+        await expectLater(
+          api.action(d, detail, 'recall'),
+          throwsA(
+            isA<Problem>().having((p) => p.uncertain, '结果未确认', uncertain),
+          ),
+        );
+      }
+      expect(sent, [submit, recall, recall, recall, recall]);
+    });
+    testWidgets('${d.label}撤回冲突重新查询，不能用旧按钮反审或重试', (t) async {
+      size(t, 320, 680);
+      var posts = 0, reads = 0;
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          if (req.method == 'POST') {
+            posts++;
+            expect(req.url.path, '/api/$key/$num/audit');
+            expect(jsonDecode(utf8.decode(req.bodyBytes)), recall);
+            return http.Response.bytes(
+              utf8.encode(jsonEncode({'detail': '审批流程已变更'})),
+              409,
+            );
+          }
+          if (req.url.path == '/api/mobile/workspace') {
+            return http.Response(
+              jsonEncode({
+                'username': 'admin',
+                'rights': {
+                  key: {'read': true, 'write': true},
+                },
+              }),
+              200,
+            );
+          }
+          expect(req.url.path, '/api/$key/$num');
+          reads++;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'head': {
+                  'num': num,
+                  'audit': posts > 0 ? '已审核' : '审批中',
+                  'operator': 'maker',
+                },
+                'review': posts > 0 ? {...recall, 'action': 'reverse'} : recall,
+                'steps': [],
+                'logs': [],
+                'items': [],
+              }),
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      await t.pumpWidget(MaterialApp(home: Detail(api, d, {'num': num})));
+      await t.pumpAndSettle();
+      await tap(t, '撤回审批');
+      expect(find.textContaining('库存和往来不变'), findsOneWidget);
+      await tap(t, '确认');
+      expect(find.text('已审核'), findsOneWidget);
+      expect(find.text('撤回审批'), findsNothing);
+      expect(find.text('反审核'), findsNothing);
+      expect(posts, 1);
+      expect(reads, 2);
+    });
+  }
+  testWidgets('旧服务端保留审批历史，不按制单人猜测撤回权限', (t) async {
+    const num = 'XS20261229003';
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        expect(req.method, 'GET');
+        final reply = switch (req.url.path) {
+          '/api/mobile/workspace' => {
+            'username': 'maker',
+            'rights': {
+              'sale': {'read': true, 'write': true},
+            },
+          },
+          '/api/sale/$num' => {
+            'head': {'num': num, 'audit': '审批中', 'operator': 'maker'},
+          },
+          '/api/approvals/$num' => [
+            {'level': 1, 'status': '待审批'},
+          ],
+          '/api/approval/logs/$num' => [],
+          _ => throw StateError(req.url.toString()),
+        };
+        return http.Response.bytes(utf8.encode(jsonEncode(reply)), 200);
+      }),
+    );
+    addTearDown(api.close);
+    await t.pumpWidget(
+      MaterialApp(home: Detail(api, docs['sale']!, {'num': num})),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('撤回审批'), findsNothing);
+    expect(find.textContaining('升级服务器'), findsOneWidget);
+    expect(find.text('待审批'), findsOneWidget);
   });
 
   testWidgets('窄屏菜单筛选、分组开关、取消修改和审批保留', (t) async {

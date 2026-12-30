@@ -96,6 +96,7 @@ async function main() {
           return d.accept();
         }
         if (d.type()==='confirm' && reverseNum && d.message().includes(reverseNum)) return d.accept();
+        if (d.type()==='confirm' && /^(撤回当前审批|反审已审核单据) (XS|CG)\d+？单据将恢复待审核，库存和往来不变。$/.test(d.message())) return d.accept();
         if (d.type()==='confirm' && /^转(销售出库|采购入库)？/.test(d.message()) &&
             d.message().includes('2026-12-01 整单转入')) return d.accept();
         if (!/已保存|已修改|已提交|调拨完成|^初始化完成, 已清空: 库存$/.test(d.message())) errors.push(d.message());
@@ -209,6 +210,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--approval')) {
+      await approvalConflict();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--sales-scope')) {
       await salesScope();
       assert.deepEqual(errors,[]);
@@ -588,6 +594,113 @@ async function main() {
         await page.close();
       }
     }
+    async function approvalConflict() {
+      const page=await login('admin',{timezoneId:'Asia/Shanghai'});
+      await api('users',{username:'other-entry',password,realname:'另一位录入员'});
+      const phone=await mobileLogin(), colleague=await mobileLogin('other-entry');
+      const mobileAction=name=>phone.locator('.actionbar').getByRole('button',{name,exact:true});
+      const mobileConfirm=phone.getByRole('dialog').getByRole('button',{name:'确认',exact:true});
+      const show=async (p,num)=>{
+        await p.locator('.group').getByRole('button',{name:'销售出库',exact:true}).click();
+        await p.locator('button.record').filter({hasText:num}).click();
+        await p.locator('.panel b').filter({hasText:num}).first().waitFor();
+      };
+      const flow='approval_flow/'+encodeURIComponent('销售单');
+      const previous=await api(flow);
+      try {
+        await page.clock.setFixedTime(new Date('2022-02-20T05:00:00Z'));
+        await api(flow,{levels:[{level:1,approver:'admin'}]});
+        const mdate='2022-02-09';
+        const num=(await api('sale',{mdate,customer:'试用客户',wid:1,items:[{pid,qty:1,price:12}]})).num;
+        const path='sale/'+num, audit=path+'/audit', target=url+'/api/'+audit;
+        const initial=await api(path), before=await stock(), written=[];
+        for (const p of [page,phone]) p.on('request',r=>{
+          if (r.url()===target && r.method()==='POST') written.push(r.postDataJSON());
+        });
+        await show(phone,num);
+        await mobileAction('提交审核').click();
+        await mobileConfirm.click();
+        await mobileAction('撤回审批').waitFor();
+        assert.deepEqual(written,[initial.review]);
+        const first=await api(path);
+        await show(colleague,num);
+        await colleague.getByText('审批中',{exact:true}).waitFor();
+        assert.equal(await colleague.getByRole('button',{name:'撤回审批'}).count(),0);
+        await shot(colleague,'recall-other');
+        const f=await open('sale',page);
+        await f.locator('.vb-wrap').evaluate((_,num)=>window.__BILL_VM.loadBill(num),num);
+        await state(f,'审批中','撤回审批');
+        await mobileAction('撤回审批').click();
+        await phone.getByText(/当前审批步骤将失效/).waitFor();
+        await shot(phone,'recall-confirm');
+        const step=(await api('approvals/pending')).find(s=>s.billnum===num);
+        const approve=await api('approve/'+num,step);
+        assert.equal(approve.audit,'已审核');
+        const approved=await api(path);
+        const [late]=await Promise.all([phone.waitForResponse(target),mobileConfirm.click()]);
+        assert.equal(late.status(),409);
+        await phone.locator('.panel .status').filter({hasText:'已审核'}).first().waitFor();
+        await phone.getByRole('alert').filter({hasText:'审批流程已变更'}).waitFor();
+        assert.equal(await phone.locator('.toast').count(),0);
+        assert.equal(await mobileAction('撤回审批').count(),0);
+        assert.deepEqual(written,[initial.review,first.review]);
+        assert.deepEqual(await api(path),approved);
+        await shot(phone,'recall-conflict');
+        await btn(f,'撤回审批').click();
+        await state(f,'已审核','反审');
+        await f.locator('.el-alert').filter({hasText:'审批流程已变更'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+audit+' 409');
+        assert.deepEqual(written.at(-1),first.review);
+        assert.deepEqual(await api(path),approved);
+        await shot(page,'recall-refresh');
+        // The reversal commits, but both its reply and the next read are lost.
+        await page.route(target,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await page.route(url+'/api/'+path,route=>route.abort('connectionreset'),{times:1});
+        await btn(f,'反审').click();
+        const retry=f.getByRole('button',{name:'重新读取'});
+        await retry.waitFor();
+        await f.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
+        assert.equal(await f.getByText(/Failed to fetch/).count(),0);
+        for (const name of ['反审','审核','保存','打印']) assert.ok(await btn(f,name).isDisabled());
+        assert.deepEqual(written.at(-1),approved.review);
+        await shot(page,'recall-lost-reply');
+        await retry.click();
+        await state(f,'待审核','审核');
+        assert.equal(written.length,4);
+        await btn(f,'审核').click();
+        await state(f,'审批中','撤回审批');
+        const round=await api(path);
+        assert.notEqual(round.review.expected,first.review.expected);
+        await btn(f,'撤回审批').click();
+        await state(f,'待审核','审核');
+        const current=await api(path);
+        assert.deepEqual(written.at(-1),round.review);
+        assert.equal(written.length,6);
+        assert.deepEqual(current.logs.map(log=>log.action),['提交审批','审批通过 L1','反审','提交审批','撤回审批']);
+        await btn(f,'单据查询').click();
+        const query=frame(page,'q_xs_out');
+        await query.locator('.el-table__row').filter({hasText:num}).first().getByRole('button',{name:'查看'}).click();
+        const dialog=query.getByRole('dialog');
+        await dialog.getByText('撤回审批',{exact:true}).waitFor();
+        await dialog.getByText('反审',{exact:true}).waitFor();
+        assert.doesNotMatch(await dialog.innerText(),/expected|review|[a-f0-9]{64}/);
+        await dialog.getByText('撤回审批',{exact:true}).scrollIntoViewIfNeeded();
+        await shot(page,'recall-history');
+        assert.equal(await stock(),before);
+        console.log('Verified mobile and desktop stale recalls, explicit reversal, lost reply and single-round history');
+      } catch(e) {
+        await shot(page,'recall-failure');
+        await shot(phone,'recall-phone-failure');
+        console.error(errors);
+        throw e;
+      } finally {
+        await api(flow,{levels:previous});
+        await Promise.all([phone.close(),colleague.close(),page.close()]);
+      }
+    }
     async function closedQueue() {
       const period='2023-04', mdate=period+'-10', items=[{pid,qty:1,price:12}];
       const page=await login('admin',{timezoneId:'Asia/Shanghai'});
@@ -612,7 +725,7 @@ async function main() {
         const closed=(await income(mdate)).num, openNum=(await income('2023-05-10')).num;
         await api('approval_flow/'+encodeURIComponent('销售单'),{levels:[{level:1,approver:'admin'}]});
         const sale=(await api('sale',{mdate,customer:'试用客户',wid:1,items})).num;
-        await api('sale/'+sale+'/audit',{status:'已审核'});
+        await api('sale/'+sale+'/audit',(await api('sale/'+sale)).review);
         const before=await stock();
         await page.evaluate(()=>nav('bizcenter'));
         await rows(pending,sale).first().waitFor();
@@ -1413,6 +1526,10 @@ async function main() {
         const flow = 'approval_flow/' + encodeURIComponent('采购单');
         await api(flow,{levels:[{level:1,approver:'admin'},{level:2,approver:'maker'}]});
         await btn(f,'审核').click();
+        await f.locator('.el-alert').filter({hasText:'审批流程已变更'}).waitFor();
+        assert.equal(errors.pop(),'/api/purchase/'+num+'/audit 409');
+        await state(f,'待审核','审核');
+        await btn(f,'审核').click();
         await state(f,'审批中','撤回审批');
         assert.ok(await btn(f,'保存').isDisabled());
         await btn(f,'撤回审批').click();
@@ -1687,6 +1804,7 @@ async function main() {
       await salesScope();
       await periodEditor();
       await closedQueue();
+      await approvalConflict();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');
