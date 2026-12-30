@@ -105,7 +105,7 @@ def _token_get(token, *, with_epoch=True):
     if not token:
         return None
     with closing(db()) as conn:
-        # 任务请求在验证登录的同一时点绑定账套，不给其他查询增加设置表读取。
+        # 需要在事务内复核账套的请求，在验证登录时一并读取标识。
         epoch = ',(SELECT value FROM settings WHERE key=?) AS job_epoch' if with_epoch else ''
         params = (_backup_tasks.JOB_EPOCH_KEY,) if with_epoch else ()
         row = conn.execute(
@@ -335,6 +335,9 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
+        if request.method in ('POST', 'PUT', 'DELETE') and path.startswith((
+                '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/', '/api/matplan/')):
+            with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
@@ -3052,12 +3055,15 @@ class LinkIssue(BaseModel):
 @app.post('/api/matplan/{num}/link')
 def link_issue(num: str, req: LinkIssue, token: str = ''):
     user = auth(token)
+    if not user['is_admin']:
+        raise HTTPException(403, '请由管理员核对并关联已有领料单')
     issue = req.issue_num.strip()
     with DB_LOCK, closing(db()) as c:
-        admin = _locked_row(c, 'SELECT is_admin FROM users WHERE username=? AND stop=0', (user['username'],))
-        if not admin or not admin['is_admin']:
-            raise HTTPException(403, '请由管理员核对并关联已有领料单')
         rows = _locked_production(c, issue)
+        _open_periods(c, rows[0]['mdate'])
+        user = _production_actor(c, user)
+        if not user['is_admin']:
+            raise HTTPException(403, '请由管理员核对并关联已有领料单')
         plan = plans.lock(c, num)
         if not plan or any(r['ptype'] != '生产领料' or r['audit'] != '已审核' or not r['stock_applied']
                            or r['plan_num'] or r['wid'] != plan['wid'] for r in rows):
@@ -4844,13 +4850,37 @@ class ProdItem(BaseModel):
     pid: int; qty: Number; price: Number = 0; memo: str = ''
 
 
-def _production_maker(c, user, key, dept):
-    # 和账号管理共用行锁，防止请求通过登录校验后、首次落单前账号被替换。
+def _production_actor(c, user):
+    # 等待原单或期间锁时，可能已换账套、撤权、重置密码或换成同名账号。
     current = _load_account(c, user['username'], lock=True)
     if current['id'] != user['id']:
-        raise HTTPException(403, '制单账号已变更，请重新登录')
+        raise HTTPException(403, '操作账号已变更，请重新登录')
+    _check_job_epoch(c, user.get('job_epoch'))
+    token = _ctx_token.get()
+    if token:
+        sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
+        args = (credentials.token_key(token), current['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        if not c.execute(sql + (' FOR SHARE' if c._is_pg else ''), args).fetchone():
+            raise HTTPException(401, '登录已失效，请重新登录')
+    return current
+
+
+def _production_maker(c, user, key, dept):
+    current = _production_actor(c, user)
     access.require_entry(current, key, dept)
     return current
+
+
+def _production_change(c, user, num, action, mobile_key, new_date=None):
+    rows = _locked_production(c, num)
+    access.require(user, rows, action, mobile_key)
+    dates = [rows[0]['mdate']]
+    if new_date:
+        dates.append(new_date)
+    _open_periods(c, *dates)
+    actor = _production_actor(c, user)
+    access.require(actor, rows, action, mobile_key)
+    return rows, actor
 
 
 @app.post('/api/production/in_batch')
@@ -4901,14 +4931,13 @@ def _audit_production(user, num, req, mobile_key=None):
     if req.status not in ('已审核', '待审核'):
         raise HTTPException(400, '生产单审核状态无效')
     with DB_LOCK, closing(db()) as c:
-        rows = _locked_production(c, num)
-        access.require(user, rows, 'audit' if req.status == '已审核' else 'reverse', mobile_key)
+        action = 'audit' if req.status == '已审核' else 'reverse'
+        rows, user = _production_change(c, user, num, action, mobile_key)
         old_audit = rows[0].get('audit') or '待审核'
         if old_audit == req.status:
             return {'ok': 1}
         head = rows[0]
         ptype = head['ptype']
-        _open_periods(c, head['mdate'])
         plan = plans.lock(c, head['plan_num'])
         try:
             if old_audit == '已审核':
@@ -4998,8 +5027,7 @@ def _update_production(user, num, req, mobile_key=None):
     receiver = (req.get('receiver') or '').strip()
     if not dept: raise HTTPException(400, '生产部门必填')
     with DB_LOCK, closing(db()) as c:
-        old = _locked_production(c, num)
-        access.require(user, old, 'edit', mobile_key)
+        old, user = _production_change(c, user, num, 'edit', mobile_key, req.get('mdate'))
         if mobile_key:
             if old[0]['audit'] != '待审核':
                 raise HTTPException(409, '只能修改待审核单据，请刷新后核对')
@@ -5013,7 +5041,6 @@ def _update_production(user, num, req, mobile_key=None):
         is_issue = ptype == '生产领料'
         if is_issue and not receiver: raise HTTPException(400, '领料人必填')
         old_applied = any(int(r.get('stock_applied') or 0) == 1 for r in old)
-        _open_periods(c, old[0]['mdate'], req.get('mdate') or old[0]['mdate'])
         plan_num = str(req.get('plan_num', old[0]['plan_num']) or '').strip()
         locked = {n: plans.lock(c, n) for n in sorted({old[0]['plan_num'] or '', plan_num}) if n}
         plans.validate(c, locked.get(plan_num), ptype, wid, items)
@@ -5050,15 +5077,13 @@ def production_delete(num: str, token: str = ''):
 
 def _delete_production(user, num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
-        rows = _locked_production(c, num)
-        access.require(user, rows, 'delete', mobile_key)
+        rows, _ = _production_change(c, user, num, 'delete', mobile_key)
         if mobile_key:
             for row in rows:
                 _check_pending_delete(row, 'ptype', _WEB_PROD[mobile_key])
             _check_unposted(c, num, rows[0]['stock_applied'])
         if any((r.get('audit') or '待审核') == '已审核' for r in rows):
             raise HTTPException(400, '已审核单据请先反审后再删除')
-        _open_periods(c, rows[0]['mdate'])
         plan = plans.lock(c, rows[0]['plan_num'])
         try:
             if any(int(r.get('stock_applied') or 0) == 1 for r in rows):

@@ -1,0 +1,231 @@
+"""A queued production action must still be authorized when it starts writing."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from threading import Event
+
+import pytest
+
+from test_production_permissions import account, body
+from test_production_plan import plan_for
+from test_production_reversal import audit, post, stocks
+
+
+def business_state(server):
+    tables = ('productions', 'production_audit_logs', 'stock', 'stock_moves', 'inv_batches',
+              'batch_moves', 'cost_moves', 'material_plans', 'material_plan_items',
+              'inventory_reversals', 'cost_layers', 'issue_requests', 'periods', 'vouchers')
+    with closing(server.db()) as c:
+        return {name: sorted(tuple(dict(row).values()) for row in c.execute('SELECT * FROM ' + name))
+                for name in tables}
+
+
+def before_lock(server, monkeypatch, change):
+    original = server._locked_production
+
+    def delayed(c, num):
+        with closing(server.db()) as other:
+            change(other)
+            other.commit()
+        return original(c, num)
+
+    monkeypatch.setattr(server, '_locked_production', delayed)
+
+
+@pytest.mark.parametrize('kind', ['in', 'out'])
+@pytest.mark.parametrize('mobile', [False, True])
+@pytest.mark.parametrize('action', ['audit', 'reverse', 'edit', 'delete'])
+def test_current_production_rights_are_required_at_commit(app, monkeypatch, kind, mobile, action):
+    client, server = app
+    key = 'prod_' + kind
+    rule = dict(scope='all', audit=True, reverse=True, edit='scope', delete='scope', create=False)
+    uid, desk, phone = account(client, server, 'staffer', {'production': {key: rule}})
+    num = post(client, 'production/' + kind + '_batch', **body('A'))['num']
+    if action == 'reverse':
+        audit(client, num)
+    url = '/api/mobile/document/' + key + '/' + num if mobile else '/api/production/' + num
+    headers = phone if mobile else desk
+    head = client.get(url, headers=headers).json()['head']
+    assert action in head['actions']
+    before = business_state(server)
+
+    def revoke(c):
+        rule[action] = 'none' if action in ('edit', 'delete') else False
+        c.execute('UPDATE users SET perms=? WHERE id=?', (json.dumps({'production': {key: rule}}), uid))
+
+    before_lock(server, monkeypatch, revoke)
+    if action == 'edit':
+        result = client.put(url, headers=headers, json=dict(body('B'), revision=head.get('revision'), memo='new'))
+    elif action == 'delete':
+        result = client.delete(url, headers=headers)
+    else:
+        status = '已审核' if action == 'audit' else '待审核'
+        result = client.post(url + '/audit', headers=headers, json={'status': status})
+    assert result.status_code == 403, result.text
+    assert business_state(server) == before
+    assert action not in client.get(url, headers=headers).json()['head']['actions']
+
+
+def test_link_respects_closed_issue_month(app):
+    client, server = app
+    plan = plan_for(client)
+    issue = post(client, 'production/out_batch', **dict(body('A'), mdate='2025-03-28'))['num']
+    audit(client, issue)
+    post(client, 'month_close/2025-03')
+    before = business_state(server)
+    url = '/api/matplan/' + plan + '/link'
+    result = client.post(url, json=dict(issue_num=issue))
+    assert result.status_code == 409 and '已结账' in result.text
+    assert business_state(server) == before
+    post(client, 'period_reopen/2025-03')
+    client.post(url, json=dict(issue_num=issue)).raise_for_status()
+    detail = client.get('/api/production/' + issue).json()
+    assert detail['head']['plan_num'] == plan and stocks(server) == {1: 9}
+    assert [row['action'] for row in detail['logs']] == ['审核', '关联计划']
+
+
+@pytest.mark.parametrize('change,code', [
+    ('stopped', 401), ('replaced', 403), ('logout', 401), ('expired', 401),
+    ('scope', 403), ('self_audit', 403), ('menu', 403), ('module', 403), ('restore', 409)
+])
+def test_late_reviewer_cannot_post_after_identity_or_scope_changes(app, monkeypatch, change, code):
+    client, server = app
+    rule = dict(scope='all', audit=True, self_audit=True)
+    perms = {'production': {'prod_out': rule}}
+    uid, desk, phone = account(client, server, 'reviewer', perms)
+    original = desk if change == 'self_audit' else {}
+    doc = client.post('/api/production/out_batch', json=body('A'), headers=original).json()['num']
+    path = '/api/mobile/document/prod_out/' + doc
+    assert 'audit' in client.get(path, headers=phone).json()['head']['actions']
+    before = business_state(server)
+
+    def update(c):
+        if change == 'stopped':
+            c.execute('UPDATE users SET stop=1 WHERE id=?', (uid,))
+        elif change == 'replaced':
+            c.execute('DELETE FROM users WHERE id=?', (uid,))
+            c.execute('INSERT INTO users(username,perms) VALUES (?,?)', ('reviewer', json.dumps(perms)))
+        elif change == 'logout':
+            c.execute("DELETE FROM auth_tokens WHERE username='reviewer'")
+        elif change == 'expired':
+            c.execute("UPDATE auth_tokens SET expires_at='2001-01-01 00:00:00' WHERE username='reviewer'")
+        elif change == 'restore':
+            c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            if change == 'scope':
+                rule.update(scope='department', department=2)
+            elif change == 'self_audit':
+                rule['self_audit'] = False
+            else:
+                perms['stock' if change == 'module' else 'menu:q_prod_out'] = False
+            c.execute('UPDATE users SET perms=? WHERE id=?', (json.dumps(perms), uid))
+
+    before_lock(server, monkeypatch, update)
+    result = client.post(path + '/audit', json={'status': '已审核'}, headers=phone)
+    assert result.status_code == code, result.text
+    assert business_state(server) == before
+
+
+def test_real_permission_update_while_mobile_edit_is_waiting(app, monkeypatch):
+    client, server = app
+    rule = dict(scope='all', edit='scope', create=False)
+    uid, _, phone = account(client, server, 'editor', {'production': {'prod_in': rule}})
+    num = post(client, 'production/in_batch', **body('A'))['num']
+    url = '/api/mobile/document/prod_in/' + num
+    head = client.get(url, headers=phone).json()['head']
+    data = dict(body('B', '2'), revision=head['revision'])
+    before = business_state(server)
+    started, proceed = Event(), Event()
+    original = server._locked_production
+
+    def pause(c, number):
+        started.set()
+        assert proceed.wait(15)
+        return original(c, number)
+
+    monkeypatch.setattr(server, '_locked_production', pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.put, url, json=data, headers=phone)
+        try:
+            assert started.wait(15)
+            rule.update(scope='department', department=3)
+            update = {'perms': {'production': {'prod_in': rule}}}
+            if server.dbcompat._PG:
+                client.put(f'/api/users/{uid}/perms', json=update).raise_for_status()
+            else:
+                # SQLite admits one write per app. Run the same admin handler on a separate connection.
+                token = client.headers['Authorization'].removeprefix('Bearer ')
+                assert server.users_perms(uid, server.PermsReq(**update), token) == {'ok': 1}
+        finally:
+            proceed.set()
+        assert future.result(timeout=15).status_code == 403
+    assert business_state(server) == before
+    client.put(url, json=dict(data, dept='3'), headers=phone).raise_for_status()
+    assert client.get(url, headers=phone).json()['head']['operator'] == 'admin'
+
+
+def test_audit_log_records_current_operator_name_without_changing_owner(app, monkeypatch):
+    client, server = app
+    uid, desk, _ = account(client, server, 'auditor', {'production': {'prod_out': dict(scope='all', audit=True)}})
+    num = post(client, 'production/out_batch', **body('A'))['num']
+    path = '/api/production/' + num
+    before_lock(server, monkeypatch, lambda c: c.execute("UPDATE users SET realname='New' WHERE id=?", (uid,)))
+    client.post(path + '/audit', headers=desk, json={'status': '已审核'}).raise_for_status()
+    result = client.get(path).json()
+    log, = result['logs']
+    assert result['head']['operator'] == 'admin' and result['head']['auditor'] == 'New'
+    assert log['realname'] == 'New' and log['username'] == 'auditor'
+    assert stocks(server) == {1: 9}
+
+
+@pytest.mark.parametrize('mode', ['lost_admin', 'replaced', 'restore'])
+def test_link_checks_identity_and_admin_after_lock(app, monkeypatch, mode):
+    client, server = app
+    uid, desk, _ = account(client, server, 'linker')
+    with closing(server.db()) as c:
+        c.execute('UPDATE users SET is_admin=1 WHERE id=?', (uid,))
+        c.commit()
+    plan = plan_for(client)
+    issue = post(client, 'production/out_batch', **body('A'))['num']
+    audit(client, issue)
+    before = business_state(server)
+
+    def change(c):
+        if mode == 'lost_admin':
+            c.execute('UPDATE users SET is_admin=0 WHERE id=?', (uid,))
+        elif mode == 'replaced':
+            c.execute('DELETE FROM users WHERE id=?', (uid,))
+            c.execute("INSERT INTO users(username,is_admin) VALUES ('linker',1)")
+        else:
+            c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+
+    before_lock(server, monkeypatch, change)
+    result = client.post('/api/matplan/' + plan + '/link', json=dict(issue_num=issue), headers=desk)
+    assert result.status_code == (409 if mode == 'restore' else 403)
+    assert business_state(server) == before
+
+
+@pytest.mark.parametrize('path', ['production/out', 'production/in', 'production/out_batch',
+                                  'production/in_batch', 'matplan/toling', 'replay'])
+def test_inflight_creation_or_replay_cannot_cross_ledger_reset(app, monkeypatch, path):
+    client, server = app
+    data = dict(body('A'), request_id='request', pid=1, qty=1)
+    if path == 'matplan/toling':
+        data['num'] = plan_for(client)
+    if path == 'replay':
+        path = 'production/out_batch'
+        post(client, path, **data)
+    before = business_state(server)
+    original = server._token_get
+
+    def after_auth(*args, **kwargs):
+        user = original(*args, **kwargs)
+        with closing(server.db()) as c:
+            c.execute("UPDATE settings SET value='reset' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+            c.commit()
+        return user
+
+    monkeypatch.setattr(server, '_token_get', after_auth)
+    result = client.post('/api/' + path, json=data)
+    assert result.status_code == 409 and '账套' in result.text
+    assert business_state(server) == before
