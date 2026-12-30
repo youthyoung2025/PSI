@@ -2433,7 +2433,9 @@ def _require_bom(user, *, importing=False):
 
 def _bom_rows(c, user, pid, review):
     stock = user['rights'].get('stock', {}).get('read')
-    warehouse = c.execute('SELECT id,name FROM warehouses ORDER BY id LIMIT 1').fetchone() if stock else None
+    warehouse = c.execute(
+        'SELECT id,name FROM warehouses WHERE COALESCE(stop,0)=0 ORDER BY id LIMIT 1'
+    ).fetchone() if stock else None
     fields = 'b.id,b.mid,p.code AS mcode,p.name AS mname,p.unit,b.qty'
     fields += ',COALESCE(s.qty,0) AS stock_qty' if warehouse else ',NULL AS stock_qty'
     if review:

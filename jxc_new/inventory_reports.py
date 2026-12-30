@@ -117,6 +117,12 @@ def summary(c, method):
     return [dict(r) for r in c.execute(sql)]
 
 
+# 账面数保留全部结存。仓库已停用或资料缺失时，其结存不能抵减生产需求。
+_PLANNING_STOCK = """SELECT s.pid, jxc_sum(s.qty) AS qty,
+                    jxc_sum(CASE WHEN w.id IS NOT NULL THEN s.qty ELSE 0 END) AS active_qty
+                    FROM stock s LEFT JOIN warehouses w ON w.id=s.wid AND COALESCE(w.stop,0)=0"""
+
+
 def requirements(c, pid, qty):
     """保留原有按一层 BOM 展开和缺料排序逻辑，按订单合并需求，一次查得用量与库存。"""
     if pid and qty:
@@ -130,8 +136,9 @@ def requirements(c, pid, qty):
            SELECT COALESCE(b.mid,d.pid) AS mid, jxc_mul(d.qty,COALESCE(b.qty,1)) AS need,
                   CASE WHEN b.mid IS NULL THEN d.src || '(无BOM,按成品计)' ELSE d.src END AS src
            FROM demand d LEFT JOIN boms b ON b.pid=d.pid),
-           balances AS (SELECT pid,jxc_sum(qty) AS qty FROM stock WHERE pid IN (SELECT mid FROM details) GROUP BY pid)
-           SELECT d.mid,d.need,d.src,p.code,p.name,p.unit,COALESCE(s.qty,0) AS stock
+           balances AS ({_PLANNING_STOCK} WHERE s.pid IN (SELECT mid FROM details) GROUP BY s.pid)
+           SELECT d.mid,d.need,d.src,p.code,p.name,p.unit,COALESCE(s.qty,0) AS stock,
+                  COALESCE(s.active_qty,0) AS active_stock
            FROM details d LEFT JOIN products p ON p.id=d.mid LEFT JOIN balances s ON s.pid=d.mid
            ORDER BY d.mid,d.src"""
     out = {}
@@ -139,13 +146,13 @@ def requirements(c, pid, qty):
         key = r['mid']
         if key not in out:
             out[key] = dict(pid=key, code=r['code'] or '', name=r['name'] or '', unit=r['unit'] or '',
-                            need=0, stock=r['stock'], short=0, src='')
+                            need=0, stock=r['stock'], active_stock=r['active_stock'], short=0, src='')
         line = out[key]
         line['need'] = money_sum(line['need'], r['need'])
         if len(line['src']) < 120:
             line['src'] = (line['src'] + ('; ' if line['src'] else '') + r['src'])[:120]
     for line in out.values():
-        line['short'] = max(0, money_sum(line['need'], -line['stock']))
+        line['short'] = max(0, money_sum(line['need'], -line['active_stock']))
     return sorted(out.values(), key=lambda x: -x['short'])
 
 
@@ -153,7 +160,7 @@ _TREE_LIMIT = 10000
 
 
 def bom_tree(c, pid, qty, depth):
-    """按路径展开含损耗的毛需求。同种材料的全仓库存只抵扣一次，不实际占用。"""
+    """按路径展开含损耗的毛需求。同种材料的在用仓库存只抵扣一次，不实际占用。"""
     if not 0 < pid <= 2**63 - 1 or qty <= 0 or not 1 <= depth <= 32:
         raise HTTPException(400, '请选择成品，计划数量须大于零，展开层数须为 1 至 32')
     root = c.execute('SELECT code,name,stop FROM products WHERE id=?', (pid,)).fetchone()
@@ -163,14 +170,14 @@ def bom_tree(c, pid, qty, depth):
         raise HTTPException(409, '成品已停用或编码缺失，请先核对产品资料')
 
     # UNION 按产品去重，旧数据有循环也能终止。原料复用时不重复查配方和库存。
-    sql = """WITH RECURSIVE nodes(pid) AS (
+    sql = f"""WITH RECURSIVE nodes(pid) AS (
                  SELECT CAST(? AS BIGINT)
                  UNION SELECT CAST(b.mid AS BIGINT) FROM boms b JOIN nodes n ON n.pid=b.pid
              ), balances AS (
-                 SELECT s.pid,jxc_sum(s.qty) AS qty FROM stock s JOIN nodes n ON n.pid=s.pid GROUP BY s.pid
+                 {_PLANNING_STOCK} JOIN nodes n ON n.pid=s.pid GROUP BY s.pid
              )
              SELECT b.pid,b.mid,b.qty,COALESCE(b.scrap,0) AS scrap,COALESCE(b.substitute,'') AS substitute,
-                    p.code,p.name,p.unit,p.stop,COALESCE(s.qty,0) AS stock
+                    p.code,p.name,p.unit,p.stop,COALESCE(s.qty,0) AS stock,COALESCE(s.active_qty,0) AS active_stock
              FROM boms b JOIN nodes n ON n.pid=b.pid
              LEFT JOIN products p ON p.id=b.mid LEFT JOIN balances s ON s.pid=b.mid
              ORDER BY b.pid,p.code,b.mid LIMIT ?"""
@@ -203,12 +210,12 @@ def bom_tree(c, pid, qty, depth):
                 raise HTTPException(409, '需求量小于最小计量精度，请核对 ' + row['code'])
             detail = dict(level=len(ancestors), code=row['code'], name=row['name'], unit=row['unit'],
                           qty_per=line(row['qty'], 1, rate), total_qty=total, stock=row['stock'],
-                          substitute=row['substitute'], path=path)
+                          active_stock=row['active_stock'], substitute=row['substitute'], path=path)
             # 明细列只计本路径新增的缺口，避免重复使用其他路径已抵扣的库存。
             item = summary.setdefault(mid, dict(detail, total_qty=0, short=0, occurrences=0))
             item['occurrences'] += 1
             item['total_qty'] = qadd(item['total_qty'], total)
-            shortage = max(qadd(item['total_qty'], -row['stock']), 0)
+            shortage = max(qadd(item['total_qty'], -row['active_stock']), 0)
             detail['short'] = qadd(shortage, -item['short'])
             item['short'] = shortage
             details.append(detail)

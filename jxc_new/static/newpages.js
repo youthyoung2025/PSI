@@ -224,16 +224,22 @@ async function loadProdList() {
 }
 
 /* ================= MRP ================= */
-function mrpTable(rows) {
-  return '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>运算时库存</th><th>缺口</th><th>需求来源</th></tr>' +
+function mrpTable(rows, history=false) {
+  // 历史结果没有在用仓快照，不能用当前仓库状态补算。
+  const legacy=history && rows.every(r=>!('active_stock' in r));
+  if (!legacy && rows.some(r=>!Number.isFinite(r.active_stock))) throw new Error('在用仓库存不完整，请核对服务版本并重新查询');
+  const stock=history?'运算时全仓库存':'全仓库存';
+  const gap=legacy?'<th>缺口（全仓）</th>':'<th>在用仓库存</th><th>缺口</th>';
+  return '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>'+stock+'</th>'+gap+'<th>需求来源</th></tr>' +
     rows.map(r=>'<tr><td>'+esc(r.code)+'</td><td>'+esc(r.name)+'</td><td style="text-align:right">'+jxcUI.num(r.need)+'</td>' +
       '<td style="text-align:right">'+jxcUI.num(r.stock)+'</td>' +
+      (legacy?'':'<td style="text-align:right">'+jxcUI.num(r.active_stock)+'</td>') +
       '<td style="text-align:right;color:'+(r.short>0?'#c0392b;font-weight:bold':'#27863f')+'">'+jxcUI.num(r.short)+'</td>' +
       '<td style="font-size:12px">'+esc(r.src)+'</td></tr>').join('')+'</table>';
 }
 
 async function mrpPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b><span>待出库销售订单 · 一级 BOM · 不含损耗 · 全部仓库</span>' +
+  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b><span>待出库销售订单 · 一级 BOM · 不含损耗 · 仅抵扣在用仓库存</span>' +
     '<button class="btn" id="mrp_run">'+entryForms.icon('DataAnalysis')+' 运算</button>' +
     '<button class="btn green" id="mrp_save" disabled>'+entryForms.icon('FolderChecked')+' 保存运算结果</button>' +
     (navGuard('mrp_log',true)?'<button class="btn gray" id="mrp_history">'+entryForms.icon('Clock')+' 运算记录</button>':'') +

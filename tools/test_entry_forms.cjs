@@ -1350,6 +1350,9 @@ async function main() {
         console.log('Verified plan roles, hidden stock, lost reply, late search, cross-tab refresh and reviewed deletion');
       } finally { release(); await page.close(); }
     }
+    function setMainWarehouse(stop) {
+      return api('warehouses/1',{name:'总仓库',stop},'PUT');
+    }
     async function bomTreeReview() {
       const before=await stock(), ids=[];
       for (const [code,name] of [['FG-005','装配件'],['CP-006','左组件'],['CP-007','右组件']]) {
@@ -1392,6 +1395,8 @@ async function main() {
         await f.getByText('FG-005 装配件',{exact:true}).click();
         await go.click();
         await rows.getByText('130',{exact:true}).waitFor();
+        await pane.getByText('在用仓库存',{exact:true}).waitFor();
+        assert.equal(await rows.getByText('100',{exact:true}).count(),2);
         assert.equal(await rows.count(),1);
         assert.equal(await rows.getByText('30',{exact:true}).count(),1);
         await shot(page,'bom-tree-summary');
@@ -1400,6 +1405,14 @@ async function main() {
         assert.equal(await rows.count(),2);
         assert.equal(await rows.filter({hasText:'FG-005/CP-006'}).getByText('0',{exact:true}).count(),1);
         await shot(page,'bom-tree-paths');
+        await setMainWarehouse(1);
+        await go.click();
+        await pane.getByText('在用仓库存',{exact:true}).waitFor();
+        await rows.getByText('100',{exact:true}).waitFor();
+        assert.equal(await rows.getByText('0',{exact:true}).count(),1);
+        assert.equal(await rows.getByText('130',{exact:true}).count(),2);
+        await shot(page,'bom-tree-closed-warehouse');
+        await setMainWarehouse(0);
         await qty.fill('0');
         await go.click();
         await pane.locator('.el-alert').filter({hasText:'计划数量必须大于零'}).waitFor();
@@ -1461,6 +1474,17 @@ async function main() {
         assert.equal((await api('mrp/runs')).length,1);
         await run.click();
         await f.locator('#grid').getByText('180',{exact:true}).waitFor();
+        await f.locator('#grid').getByText('80',{exact:true}).waitFor();
+        await setMainWarehouse(1);
+        await save.click();
+        await f.locator('#mrp_state').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/mrp/run 409');
+        assert.ok(await save.isDisabled());
+        assert.equal((await api('mrp/runs')).length,1);
+        await run.click();
+        await f.locator('#grid').getByText('0',{exact:true}).waitFor();
+        const amounts=table=>table.locator('tr').nth(1).locator('td').allTextContents().then(cells=>cells.slice(2,6));
+        assert.deepEqual(await amounts(f.locator('#grid')),['180','100','0','180']);
         await shot(page,'mrp-review');
         await page.route(endpoint,async route=>{
           assert.equal((await route.fetch()).status(),200);
@@ -1468,14 +1492,17 @@ async function main() {
         },{times:1});
         await save.evaluate(b=>{b.click(); b.click();});
         await f.locator('#mrp_state').filter({hasText:'保存结果未确认'}).waitFor();
-        assert.equal(writes.length,2);
+        assert.equal(writes.length,3);
         assert.ok(await save.isDisabled());
         const saved=(await api('mrp/runs')).find(r=>r.pid===0);
         assert.ok(saved);
+        await setMainWarehouse(0);
+        assert.equal((await api('mrp'))[0].short,80);
         await f.locator('#mrp_history').click();
         await history.locator(`[data-view="${saved.num}"]`).click();
-        await history.locator('#dlg').getByText('180',{exact:true}).waitFor();
-        await history.locator('#dlg').getByText('运算时库存',{exact:true}).waitFor();
+        await history.locator('#dlg').getByText('运算时全仓库存',{exact:true}).waitFor();
+        await history.locator('#dlg').getByText('在用仓库存',{exact:true}).waitFor();
+        assert.deepEqual(await amounts(history.locator('#dlg')),['180','100','0','180']);
         await shot(page,'mrp-history');
         await history.locator('#dlg').getByRole('button',{name:'关闭'}).click();
         const limited=await login('maker');
@@ -1487,6 +1514,16 @@ async function main() {
           await h.getByText(manual.num,{exact:true}).waitFor();
           assert.equal(await h.getByText(saved.num,{exact:true}).count(),0);
           assert.equal(await h.locator('[data-del]').count(),0);
+          await limited.route(url+'/api/mrp/runs/'+manual.num,async route=>{
+            const response=await route.fetch(), json=await response.json();
+            for (const item of json.result) delete item.active_stock;
+            await route.fulfill({response,json});
+          },{times:1});
+          await h.locator(`[data-view="${manual.num}"]`).click();
+          await h.locator('#dlg').getByText('缺口（全仓）',{exact:true}).waitFor();
+          assert.equal(await h.locator('#dlg').getByText('在用仓库存',{exact:true}).count(),0);
+          await shot(limited,'mrp-legacy-history');
+          await h.locator('#dlg').getByRole('button',{name:'关闭'}).click();
           await limited.evaluate(()=>nav('bom_query'));
           const b=frame(limited,'bom_query'), row=b.locator(`tr[data-pid="${product}"]`), plan=b.locator('#bq_qitao');
           await row.click();
@@ -1503,19 +1540,20 @@ async function main() {
           await dialog.locator('input').fill('2.5');
           await calculate.click();
           await b.locator('#dlg').getByText('7.5',{exact:true}).waitFor();
+          assert.deepEqual(await amounts(b.locator('#dlg')),['7.5','100','100','0']);
           await shot(limited,'mrp-manual');
         } finally { await limited.close(); }
         const remove=history.locator(`[data-del="${saved.num}"]`), dialog=history.locator('.el-message-box');
         await remove.click();
         await dialog.getByRole('button',{name:'取消'}).click();
-        assert.equal(writes.length,2);
+        assert.equal(writes.length,3);
         await remove.click();
         await dialog.getByRole('button',{name:'确认删除'}).click();
         await history.locator('#mrp_notice').filter({hasText:'共 1 条记录'}).waitFor();
         assert.equal(await remove.count(),0);
-        assert.equal(writes.length,3);
+        assert.equal(writes.length,4);
         assert.ok(writes.every(r=>r.headers()['x-jxc-expected']?.length===64));
-        assert.equal(new Set(writes.map(r=>r.headers()['x-jxc-expected'])).size,3);
+        assert.equal(new Set(writes.map(r=>r.headers()['x-jxc-expected'])).size,4);
         assert.equal(await stock(),before);
         await api('mrp/runs/'+manual.num,null,'DELETE');
         await api('porder/sale/'+order.num,null,'DELETE');
@@ -1557,6 +1595,12 @@ async function main() {
       try {
         await page.evaluate(()=>nav('bom'));
         await row.getByText('2.5',{exact:true}).waitFor();
+        await pane.locator('th').filter({hasText:'总仓库库存'}).waitFor();
+        await setMainWarehouse(1);
+        await btn('刷新').click();
+        await pane.locator('th').filter({hasText:'备用仓库库存'}).waitFor();
+        await setMainWarehouse(0);
+        await btn('刷新').click();
         await pane.locator('th').filter({hasText:'总仓库库存'}).waitFor();
         await btn('删除').click();
         await dialog.getByText(/树脂.*最后一项材料.*领料计划/).waitFor();

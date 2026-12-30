@@ -115,6 +115,88 @@ def test_mrp_single_snapshot(app):
     assert row['src'].count('销售订单') == 2
 
 
+def _warehouse_plan(client, server):
+    put(client, 'warehouses', name='Spare')
+    put(client, 'bom', pid=2, mid=1, qty=3)
+    put(client, 'porder/sale', partner='C', wid=1, mdate=date.today().isoformat(),
+        items=[dict(pid=2, qty=3, price=8)])
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,2,2.25)")
+        c.commit()
+
+
+def _stop_warehouse(client, wid, stop=1):
+    name = next(r['name'] for r in get(client, 'warehouses') if r['id'] == wid)
+    client.put(f'/api/warehouses/{wid}', json=dict(name=name, stop=stop)).raise_for_status()
+
+
+@pytest.mark.parametrize('query', ['mrp', 'mrp?pid=2&qty=3', 'bom_tree/2?qty=3'])
+def test_planning_excludes_stopped_stock_but_keeps_open_demand(app, query):
+    client, server = app
+    _warehouse_plan(client, server)
+
+    def check(shortage):
+        data = get(client, query)
+        row, = data['summary'] if isinstance(data, dict) else data
+        assert (row.get('need', row.get('total_qty')), row['stock'], row['short']) == (9, 12.25, shortage)
+        return row
+
+    check(0)
+    _stop_warehouse(client, 1)
+    assert check(6.75)['active_stock'] == 2.25
+    _stop_warehouse(client, 2)
+    assert check(9)['active_stock'] == 0
+    _stop_warehouse(client, 1, 0)
+    assert check(0)['active_stock'] == 10
+    assert get(client, 'bom_cost/2')[0]['stock'] == 12.25
+    assert sorted(r['qty'] for r in get(client, 'stock2')) == [2.25, 10]
+
+
+def test_no_bom_fallback_keeps_ledger_but_not_orphaned_or_closed_stock(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute("UPDATE warehouses SET stop=NULL WHERE id=1")
+        c.execute("INSERT INTO warehouses(name,stop) VALUES ('Closed',1),('Spare',0)")
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,2,-1),(1,3,0.1),(1,999,5)")
+        c.commit()
+    row, = get(client, 'mrp?pid=1&qty=10.1000000001')
+    assert (row['stock'], row['active_stock'], row['short']) == (14.1, 10.1, 0.0000000001)
+    assert '无BOM' in row['src']
+
+
+def test_mrp_review_rejects_warehouse_change_and_preserves_saved_scope(app):
+    client, server = app
+    _warehouse_plan(client, server)
+    before = get(client, 'mrp?review=1')
+    _stop_warehouse(client, 1)
+    web = {'X-JXC-Client': 'desktop-web', 'X-JXC-Expected': before['expected']}
+    assert client.post('/api/mrp/run', headers=web, json={}).status_code == 409
+    assert get(client, 'mrp/runs') == []
+    current = get(client, 'mrp?review=1')
+    web['X-JXC-Expected'] = current['expected']
+    saved = client.post('/api/mrp/run', headers=web, json={}).json()
+    assert saved['num'].endswith('001') and saved['rows'] == current['rows']
+    _stop_warehouse(client, 1, 0)
+    assert get(client, 'mrp')[0]['short'] == 0
+    row, = get(client, 'mrp/runs/' + saved['num'])['result']
+    assert (row['stock'], row['active_stock'], row['short']) == (12.25, 2.25, 6.75)
+
+
+def test_bom_maintenance_never_previews_a_stopped_warehouse(app):
+    client, server = app
+    _warehouse_plan(client, server)
+    stamp = get(client, 'bom/2?review=1')['expected']
+    _stop_warehouse(client, 1)
+    review = get(client, 'bom/2?review=1')
+    assert (review['warehouse'], review['rows'][0]['stock_qty']) == ('Spare', 2.25)
+    assert get(client, 'bom/2')[0]['stock_qty'] == 2.25
+    _stop_warehouse(client, 2)
+    empty = get(client, 'bom/2?review=1')
+    assert empty['warehouse'] is None and empty['rows'][0]['stock_qty'] is None
+    assert get(client, 'bom/2')[0]['stock_qty'] is None
+    assert stamp == review['expected'] == empty['expected']
+
+
 @pytest.mark.parametrize('pid,qty', [(2, 0), (2, -1), (0, 4), (-1, 2), (999, 1), (2**63, 1)])
 def test_mrp_invalid_plan_never_defaults_to_orders(app, pid, qty):
     client, server = app
@@ -325,6 +407,20 @@ def test_bom_tree_reused_stock_is_counted_once(app):
         assert len(queries) == 2
         assert [r['short'] for r in data['details'] if r['code'] == 'A'] == [0.75, 14]
         assert next(r['short'] for r in data['summary'] if r['code'] == 'A') == 14.75
+
+
+def test_shared_material_excludes_closed_stock_across_paths(app):
+    client, server = app
+    _shared_material(server)
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO warehouses(name) VALUES ('Spare')")
+        c.execute("INSERT INTO stock(pid,wid,qty) VALUES (1,2,6.25)")
+        c.commit()
+    _stop_warehouse(client, 1)
+    data = get(client, 'bom_tree/2')
+    material, = [r for r in data['summary'] if r['code'] == 'A']
+    assert (material['stock'], material['active_stock'], material['short']) == (16.25, 6.25, 6.75)
+    assert [r['short'] for r in data['details'] if r['code'] == 'A'] == [0, 6.75]
 
 
 def test_bom_tree_fractional_plan_and_compounded_scrap(app):

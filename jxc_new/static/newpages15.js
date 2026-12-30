@@ -35,7 +35,7 @@ async function bomQueryPage(bar, grid) {
       }
       let h='<h3>齐套计算 · '+esc(item.code)+' '+esc(item.name)+' · '+jxcUI.num(qty)+'</h3>'+mrpTable(rows);
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
-      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 不含损耗 · 全部仓库 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
+      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 不含损耗 · 仅抵扣在用仓库存 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
       h += '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
     } catch (e) {

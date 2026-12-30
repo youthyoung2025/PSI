@@ -443,7 +443,7 @@ async function mrpLogPage(bar, grid) {
       dlgOpen('<h3 id="mrp_detail">MRP运算 '+esc(d.num)+'</h3>' +
         '<div class="billhead"><label>运算时间</label><span>'+esc(d.makedate || d.mdate)+'</span>' +
         '<label>说明</label><span>'+esc(d.note)+'</span><label>操作员</label><span>'+esc(d.operator)+'</span></div>' +
-        mrpTable(d.result)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
+        mrpTable(d.result,true)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
     } catch (e) {
       if (id===detailId && refresh.isConnected) message(e.message,true);
     }

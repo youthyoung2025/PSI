@@ -152,7 +152,7 @@ const __VUE_BIZ_TPL = `
         <span>计划数量</span>
         <el-input v-model="bomQty" aria-label="计划数量" inputmode="decimal" class="decimal-field" style="width:120px" @input="clearBom" @keyup.enter="loadBom"/>
         <el-button type="primary" :loading="bomLoading" :disabled="!bomPid" @click="loadBom">齐套分析</el-button>
-        <span class="vb-tip">多级毛需求 · 含损耗 · 全部仓库</span>
+        <span class="vb-tip">多级毛需求 · 含损耗 · 仅抵扣在用仓库存</span>
       </div>
       <el-alert v-if="bomError" type="error" :closable="false" :title="bomError"/>
       <el-alert v-else-if="bomTree && !bomTree.summary.length" type="warning" :closable="false" :title="bomTree.root+' 暂无 BOM'"/>
@@ -175,6 +175,7 @@ const __VUE_BIZ_TPL = `
         <el-table-column v-else prop="occurrences" label="路径数" width="75" align="right"/>
         <el-table-column prop="total_qty" :label="bomView==='details'?'本项需求':'总需求'" min-width="110" align="right" :formatter="$decimal.column"/>
         <el-table-column v-if="bomView==='summary'" prop="stock" label="全仓库存" min-width="110" align="right" :formatter="$decimal.column"/>
+        <el-table-column v-if="bomView==='summary'" prop="active_stock" label="在用仓库存" min-width="110" align="right" :formatter="$decimal.column"/>
         <el-table-column :label="bomView==='details'?'新增缺口':'总缺口'" min-width="110" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#bf3c26':'#237452',fontWeight:600}">{{$decimal.num(s.row.short)}}</span></template></el-table-column>
         <el-table-column v-if="bomView==='details'" prop="substitute" label="替代料" width="100"/>
       </biz-list>
@@ -516,6 +517,7 @@ function mountBizCenter(bar, grid) {
           const tree=await api('/api/bom_tree/'+this.bomPid+'?qty='+encodeURIComponent(qty)+'&depth=32');
           if (id!==bomRequest) return;
           if (tree.qty!==qty || !Array.isArray(tree.summary) || !Array.isArray(tree.details)) throw new Error('未能核对齐套结果，请重新查询');
+          if (tree.summary.some(r=>!Number.isFinite(r.active_stock))) throw new Error('在用仓库存不完整，请核对服务版本并重新查询');
           this.bomView='summary';
           this.bomTree=Vue.markRaw(tree);
         } catch(e) {

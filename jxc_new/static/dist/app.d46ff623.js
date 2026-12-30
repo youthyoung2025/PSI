@@ -495,16 +495,22 @@ async function loadProdList() {
 }
 
 /* ================= MRP ================= */
-function mrpTable(rows) {
-  return '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>运算时库存</th><th>缺口</th><th>需求来源</th></tr>' +
+function mrpTable(rows, history=false) {
+  // 历史结果没有在用仓快照，不能用当前仓库状态补算。
+  const legacy=history && rows.every(r=>!('active_stock' in r));
+  if (!legacy && rows.some(r=>!Number.isFinite(r.active_stock))) throw new Error('在用仓库存不完整，请核对服务版本并重新查询');
+  const stock=history?'运算时全仓库存':'全仓库存';
+  const gap=legacy?'<th>缺口（全仓）</th>':'<th>在用仓库存</th><th>缺口</th>';
+  return '<table><tr><th>编码</th><th>材料/商品</th><th>需求量</th><th>'+stock+'</th>'+gap+'<th>需求来源</th></tr>' +
     rows.map(r=>'<tr><td>'+esc(r.code)+'</td><td>'+esc(r.name)+'</td><td style="text-align:right">'+jxcUI.num(r.need)+'</td>' +
       '<td style="text-align:right">'+jxcUI.num(r.stock)+'</td>' +
+      (legacy?'':'<td style="text-align:right">'+jxcUI.num(r.active_stock)+'</td>') +
       '<td style="text-align:right;color:'+(r.short>0?'#c0392b;font-weight:bold':'#27863f')+'">'+jxcUI.num(r.short)+'</td>' +
       '<td style="font-size:12px">'+esc(r.src)+'</td></tr>').join('')+'</table>';
 }
 
 async function mrpPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b><span>待出库销售订单 · 一级 BOM · 不含损耗 · 全部仓库</span>' +
+  bar.innerHTML = '<b style="color:#2b528c">MRP运算</b><span>待出库销售订单 · 一级 BOM · 不含损耗 · 仅抵扣在用仓库存</span>' +
     '<button class="btn" id="mrp_run">'+entryForms.icon('DataAnalysis')+' 运算</button>' +
     '<button class="btn green" id="mrp_save" disabled>'+entryForms.icon('FolderChecked')+' 保存运算结果</button>' +
     (navGuard('mrp_log',true)?'<button class="btn gray" id="mrp_history">'+entryForms.icon('Clock')+' 运算记录</button>':'') +
@@ -1934,7 +1940,7 @@ async function mrpLogPage(bar, grid) {
       dlgOpen('<h3 id="mrp_detail">MRP运算 '+esc(d.num)+'</h3>' +
         '<div class="billhead"><label>运算时间</label><span>'+esc(d.makedate || d.mdate)+'</span>' +
         '<label>说明</label><span>'+esc(d.note)+'</span><label>操作员</label><span>'+esc(d.operator)+'</span></div>' +
-        mrpTable(d.result)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
+        mrpTable(d.result,true)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
     } catch (e) {
       if (id===detailId && refresh.isConnected) message(e.message,true);
     }
@@ -3511,7 +3517,7 @@ async function bomQueryPage(bar, grid) {
       }
       let h='<h3>齐套计算 · '+esc(item.code)+' '+esc(item.name)+' · '+jxcUI.num(qty)+'</h3>'+mrpTable(rows);
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
-      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 不含损耗 · 全部仓库 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
+      h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 不含损耗 · 仅抵扣在用仓库存 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
       h += '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
     } catch (e) {
@@ -7976,7 +7982,7 @@ const __VUE_BIZ_TPL = `
         <span>计划数量</span>
         <el-input v-model="bomQty" aria-label="计划数量" inputmode="decimal" class="decimal-field" style="width:120px" @input="clearBom" @keyup.enter="loadBom"/>
         <el-button type="primary" :loading="bomLoading" :disabled="!bomPid" @click="loadBom">齐套分析</el-button>
-        <span class="vb-tip">多级毛需求 · 含损耗 · 全部仓库</span>
+        <span class="vb-tip">多级毛需求 · 含损耗 · 仅抵扣在用仓库存</span>
       </div>
       <el-alert v-if="bomError" type="error" :closable="false" :title="bomError"/>
       <el-alert v-else-if="bomTree && !bomTree.summary.length" type="warning" :closable="false" :title="bomTree.root+' 暂无 BOM'"/>
@@ -7999,6 +8005,7 @@ const __VUE_BIZ_TPL = `
         <el-table-column v-else prop="occurrences" label="路径数" width="75" align="right"/>
         <el-table-column prop="total_qty" :label="bomView==='details'?'本项需求':'总需求'" min-width="110" align="right" :formatter="$decimal.column"/>
         <el-table-column v-if="bomView==='summary'" prop="stock" label="全仓库存" min-width="110" align="right" :formatter="$decimal.column"/>
+        <el-table-column v-if="bomView==='summary'" prop="active_stock" label="在用仓库存" min-width="110" align="right" :formatter="$decimal.column"/>
         <el-table-column :label="bomView==='details'?'新增缺口':'总缺口'" min-width="110" align="right"><template #default="s"><span :style="{color: s.row.short>0?'#bf3c26':'#237452',fontWeight:600}">{{$decimal.num(s.row.short)}}</span></template></el-table-column>
         <el-table-column v-if="bomView==='details'" prop="substitute" label="替代料" width="100"/>
       </biz-list>
@@ -8340,6 +8347,7 @@ function mountBizCenter(bar, grid) {
           const tree=await api('/api/bom_tree/'+this.bomPid+'?qty='+encodeURIComponent(qty)+'&depth=32');
           if (id!==bomRequest) return;
           if (tree.qty!==qty || !Array.isArray(tree.summary) || !Array.isArray(tree.details)) throw new Error('未能核对齐套结果，请重新查询');
+          if (tree.summary.some(r=>!Number.isFinite(r.active_stock))) throw new Error('在用仓库存不完整，请核对服务版本并重新查询');
           this.bomView='summary';
           this.bomTree=Vue.markRaw(tree);
         } catch(e) {
