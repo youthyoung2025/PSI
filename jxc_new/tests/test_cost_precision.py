@@ -53,6 +53,63 @@ def default_price(client):
     return next(p['price_in'] for p in client.get('/api/products?for_bill=1').json() if p['id'] == 2)
 
 
+def stock_history(server):
+    with closing(server.db()) as c:
+        return {table: sorted(tuple(dict(row).values()) for row in c.execute(f'SELECT * FROM {table}'))
+                for table in ('products', 'stock', 'stock_moves', 'inv_batches', 'batch_moves', 'cost_layers',
+                              'cost_moves', 'inventory_reversals', 'customers', 'suppliers', 'bank_accounts')}
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('lot', ['A', ''])
+def test_purchase_memo_keeps_original_order_of_receipts(app, method, lot):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    a = trade(client, 'purchase', (1, 5), lot=lot)
+    b = trade(client, 'purchase', (1, 9), lot='B')
+    url = '/api/purchase/' + a
+    original = client.get(url).json()['items'][0]
+    before = stock_history(server)
+    item = line(1, 5, pid=2, memo='line note')
+    if lot:
+        item['batchno'] = lot
+    edit_bill(client, url, json=order('purchase', item, memo='received')).raise_for_status()
+    current = client.get(url).json()
+    after = stock_history(server)
+    sale = trade(client, 'sale', (1, 12))
+    batch = client.get('/api/sale/' + sale).json()['batch_moves'][0]
+    assert (default_price(client), batch['batchno'], balance(client)) == (
+        9, original['batchno'], (1, 9 if method == 'fifo' else 7))
+    assert current['items'] == [dict(original, memo='line note')] and current['head']['memo'] == 'received'
+    assert before == after
+    for path in ('sale/' + sale, 'purchase/' + b, 'purchase/' + a):
+        delete_bill(client, '/api/' + path).raise_for_status()
+    assert balance(client) == (0, 0)
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('change', ['header', 'line'])
+def test_sale_memo_preserves_posted_cost_and_allocation(app, method, change):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    trade(client, 'purchase', (1, 5), lot='A')
+    first = trade(client, 'sale', (1, 10))
+    trade(client, 'purchase', (1, 9), lot='B')
+    second = trade(client, 'sale', (1, 12))
+    delete_bill(client, '/api/sale/' + first).raise_for_status()
+    url = '/api/sale/' + second
+    original = client.get(url).json()
+    before = stock_history(server)
+    memo, detail = ('delivery', '') if change == 'header' else ('', 'delivered')
+    edit_bill(client, url, json=order('sale', line(1, 12, pid=2, memo=detail), memo=memo)).raise_for_status()
+    current = client.get(url).json()
+    assert (current['items'][0]['cost_amount'], current['batch_moves'][0]['batchno'], balance(client)) == (9, 'B', (1, 5))
+    assert current['head']['memo'] == memo and current['items'] == [dict(original['items'][0], memo=detail)]
+    assert stock_history(server) == before
+    delete_bill(client, url).raise_for_status()
+    assert balance(client) == (2, 14)
+
+
 @pytest.mark.parametrize('method', ['moving', 'fifo'])
 @pytest.mark.parametrize('price', [0, 7])
 def test_deleted_purchase_not_used_to_price_next_production_receipt(app, method, price):

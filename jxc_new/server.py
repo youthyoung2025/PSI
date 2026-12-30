@@ -1220,13 +1220,12 @@ def sale_del(num: str, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     partners.check_document(user, 'sale', read=True)
     with DB_LOCK, closing(db()) as c:
-        head, user = _editable_bill(c, user, '销售单', num, 'delete', expected)
+        head, user, items = _editable_bill(c, user, '销售单', num, 'delete', expected)
         partners.lock_reversal(c, user, 'customers', head['customer'])
         invoicing.check_link(c, num, '客户发票', head['customer'], None)
         if _ctx_web_user.get():
             _check_pending_delete(head)
         _restore_order(c, 'sale', num)
-        items = c.execute('SELECT pid,qty,price,batchno,cost,cost_amount FROM sale_items WHERE num=?', (num,)).fetchall()
         _restore_sale(c, num, head['wid'], items)
         cur = c.cursor()
         for it in items:
@@ -1248,13 +1247,12 @@ def purchase_del(num: str, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     partners.check_document(user, 'purchase', read=True)
     with DB_LOCK, closing(db()) as c:
-        head, user = _editable_bill(c, user, '采购单', num, 'delete', expected)
+        head, user, items = _editable_bill(c, user, '采购单', num, 'delete', expected)
         partners.lock_reversal(c, user, 'suppliers', head['supplier'])
         invoicing.check_link(c, num, '供应商发票', head['supplier'], None)
         if _ctx_web_user.get():
             _check_pending_delete(head)
         _restore_order(c, 'purchase', num)
-        items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
         _reverse_purchase(c, num, head['wid'], items)
         cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
@@ -4977,7 +4975,7 @@ def _bill_review(c, user, btype, head, items, levels=None):
     result['review'] = {'action': action, 'status': '已审核' if action == 'audit' else '待审核',
                         'expected': stamp(action, levels)}
     if state == '待审核':
-        # 改单会重建有独立行号的明细，即使金额、内容不变，原确认也只能使用一次。
+        # 重记时更换明细行号，保留原过账时记一次修改日志。相同内容也不能复用原确认。
         result['changes'] = {intent: stamp(intent, []) for intent in ('edit', 'delete')}
     return result
 
@@ -5028,7 +5026,7 @@ def _editable_bill(c, user, btype, num, intent, expected, *new_dates):
     c.execute('DELETE FROM bill_approvals WHERE billnum=? AND btype=?', (num, btype))
     # 保留已用请求号，只有修改或删除真正提交后，原开单回执才失效。
     c.execute('UPDATE trade_requests SET billnum=NULL WHERE billnum=?', (num,))
-    return head, actor
+    return head, actor, items
 
 
 def _audit_bill(num, btype, req, user):
@@ -5075,21 +5073,48 @@ def purchase_audit(num: str, req: TradeAuditReq, token: str = ''):
 def sale_audit(num: str, req: TradeAuditReq, token: str = ''):
     return _audit_bill(num, '销售单', req, auth(token))
 
-# ---------- 单据修改(PUT): 回冲后按新内容重记 ----------
+def _same_trade_posting(old, rows, req, *, sale):
+    """按原行次核对库存依据；采购没有传批号时沿用原号，显式清空或换号仍须重记。"""
+    party = 'customer' if sale else 'supplier'
+    if (old['wid'] != req.wid or old['mdate'] != req.mdate or old[party] != getattr(req, party)
+            or not rows or len(rows) != len(req.items)):
+        return False
+    for row, item in zip(rows, req.items, strict=True):
+        if (row['pid'], row['qty'], row['price']) != (item.pid, item.qty, item.price):
+            return False
+        if sale and row['discont'] != item.discont:
+            return False
+        if (sale or 'batchno' in item.model_fields_set) and row['batchno'] != item.batchno:
+            return False
+    return True
+
+
+def _keep_trade_lines(c, user, old, rows, req, lines, total, btype):
+    if old['total'] != total or any(row['total'] != amount for row, amount in zip(rows, lines, strict=True)):
+        raise HTTPException(409, '原单金额与明细不符，请先核对原单')
+    table = _BILL_KEYS[btype] + '_items'
+    for row, item in zip(rows, req.items, strict=True):
+        if row['memo'] != item.memo:
+            c.execute(f'UPDATE {table} SET memo=? WHERE id=? AND num=?', (item.memo, row['id'], old['num']))
+    _log_approval(c, old['num'], btype, '修改单据', user['username'], level=0)
+
+
+# ---------- 单据修改(PUT): 库存依据不变时保留原批次和已结转成本 ----------
 @app.put('/api/purchase/{num}')
 def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _BILL_EXPECTED):
     user = auth(token)
     partners.check_document(user, 'purchase', read=True)
     if not req.items: raise HTTPException(400, '明细为空')
     with DB_LOCK, closing(db()) as c:
-        old, user = _editable_bill(c, user, '采购单', num, 'edit', expected, req.mdate)
+        old, user, old_items = _editable_bill(c, user, '采购单', num, 'edit', expected, req.mdate)
         partners.lock_reversal(c, user, 'suppliers', old['supplier'], req.supplier)
         order_flow.check_edit(c, 'purchase', num, req)
-        old_items = c.execute('SELECT pid,qty,price FROM purchase_items WHERE num=?', (num,)).fetchall()
+        keep = _same_trade_posting(old, old_items, req, sale=False)
         cur = c.cursor()
         try:
-            _reverse_purchase(c, num, old['wid'], old_items, new_items=req.items)
-            cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
+            _reverse_purchase(c, num, old['wid'], old_items, new_items=req.items, check_only=keep)
+            if not keep:
+                cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
             cur.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['supplier']))
             products, lines, total = _posting.prepare(c, req, user, sale=False)
@@ -5099,8 +5124,11 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _B
                         (req.mdate, req.supplier, req.wid, req.keyman, total, req.paid, req.paytype, req.memo,
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
             cur.execute('UPDATE suppliers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(pay, -req.paid), req.supplier))
-            cur.execute('DELETE FROM purchase_items WHERE num=?', (num,))
-            _posting.purchase_stock(c, num, req, user, products, lines)
+            if keep:
+                _keep_trade_lines(c, user, old, old_items, req, lines, total, '采购单')
+            else:
+                cur.execute('DELETE FROM purchase_items WHERE num=?', (num,))
+                _posting.purchase_stock(c, num, req, user, products, lines)
             funds.settle_trade(c, user, num, sale=False, req=req, old=old)
             c.commit()
         except HTTPException:
@@ -5115,34 +5143,39 @@ def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPE
     user = auth(token)
     partners.check_document(user, 'sale', read=True)
     with DB_LOCK, closing(db()) as c:
-        old, user = _editable_bill(c, user, '销售单', num, 'edit', expected, req.mdate)
+        old, user, old_items = _editable_bill(c, user, '销售单', num, 'edit', expected, req.mdate)
         partners.lock_reversal(c, user, 'customers', old['customer'], req.customer)
         agreed = order_flow.check_edit(c, 'sale', num, req)
-        old_items = c.execute('SELECT pid,qty,price,discont,batchno,cost,cost_amount FROM sale_items WHERE num=?', (num,)).fetchall()
         cur = c.cursor()
         try:
-            _restore_sale(c, num, old['wid'], old_items)
-            for it in old_items:
-                stock_add(c, it['pid'], old['wid'], it['qty'], None, +1, tracked=True)
-            cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
             cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['customer']))
-            # 原单应收已在本事务中撤销，按新建单据的相同规则核对本次额度。
-            products, lines, total = _posting.prepare(c, req, user, sale=True, auto_price=not agreed)
+            # 先按原单扣除应收并确定实际售价。只有重记时才还原数量、检查可出库量。
+            products, lines, total = _posting.prepare(c, req, user, sale=True, auto_price=not agreed, defer_outgoing=True)
+            keep = _same_trade_posting(old, old_items, req, sale=True)
+            _restore_sale(c, num, old['wid'], old_items, check_only=keep)
+            if not keep:
+                for it in old_items:
+                    stock_add(c, it['pid'], old['wid'], it['qty'], None, +1, tracked=True)
+                cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
+                _check_outgoing(c, req.wid, req.items)
             pay = _payable(total, req.freight, req.misc_fee, req.discount)
             invoicing.check_link(c, num, '客户发票', req.customer, pay)
             cur.execute('UPDATE sale_orders SET mdate=?,customer=?,wid=?,keyman=?,total=?,paid=?,paytype=?,memo=?,custom_num=?,pay_date=?,invoice_type=?,deal_type=?,contact=?,mobile=?,pay_account=?,freight=?,misc_fee=?,discount=? WHERE num=?',
                         (req.mdate, req.customer, req.wid, req.keyman, total, req.paid, req.paytype, req.memo,
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
             cur.execute('UPDATE customers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(pay, -req.paid), req.customer))
-            cur.execute('DELETE FROM sale_items WHERE num=?', (num,))
-            _reserve_sale_batches(c, num, req)
-            for it, amount in zip(req.items, lines, strict=True):
-                product = products[it.pid]
-                _sale_line(c, num, req, it, amount, product['code'], product['name'])
-                stock_add(c, it.pid, req.wid, it.qty, None, -1, tracked=True)
-                cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
-                            (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username'], req.mdate))
+            if keep:
+                _keep_trade_lines(c, user, old, old_items, req, lines, total, '销售单')
+            else:
+                cur.execute('DELETE FROM sale_items WHERE num=?', (num,))
+                _reserve_sale_batches(c, num, req)
+                for it, amount in zip(req.items, lines, strict=True):
+                    product = products[it.pid]
+                    _sale_line(c, num, req, it, amount, product['code'], product['name'])
+                    stock_add(c, it.pid, req.wid, it.qty, None, -1, tracked=True)
+                    cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
+                                (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username'], req.mdate))
             funds.settle_trade(c, user, num, sale=True, req=req, old=old)
             c.commit()
         except HTTPException:
@@ -6621,11 +6654,14 @@ def _fifo_sale_restore_cost(c, pid, wid, stock, lines, layers, unlayered):
     raise HTTPException(409, '期初库存的成本已变化，无法按原金额撤销销售，请核对后续业务')
 
 
-def _restore_sale(c, num, wid, items):
+def _restore_sale(c, num, wid, items, *, check_only=False):
     moving = cost_method_get(c) == 'moving'
     by_product = defaultdict(list)
+    named = defaultdict(list)
     for item in items:
         by_product[item['pid']].append(item)
+        if item['batchno']:
+            named[item['pid'], item['batchno']].append(item['qty'])
     movements = {}
     for table, sql in (
         ('batch_moves', 'SELECT * FROM batch_moves WHERE billnum=?'),
@@ -6639,6 +6675,8 @@ def _restore_sale(c, num, wid, items):
             movements[table][move['pid']].append(move)
     for pid, lines in sorted(by_product.items()):
         stock = _locked_row(c, 'SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid))
+        if check_only and (not stock or stock['qty'] < 0):
+            raise HTTPException(409, '原销售库存记录异常，请先核对原单')
         batches = movements['batch_moves'][pid]
         layers = movements['cost_moves'][pid]
         sold = qsum(r['qty'] for r in lines)
@@ -6655,18 +6693,22 @@ def _restore_sale(c, num, wid, items):
             qty = qsum([stock['qty'] if stock else 0, *(line['qty'] for line in lines)])
             value = bill_amount.money_sum(_cost_amount(stock), *(_cost_amount(line) for line in lines))
             cost = bill_amount.ratio(value, qty) if qty else 0
+            if check_only:
+                continue
             if stock:
                 c.execute('UPDATE stock SET cost=?,cost_amount=? WHERE pid=? AND wid=?', (cost, value, pid, wid))
             else:
                 c.execute('INSERT INTO stock(pid,wid,qty,cost,cost_amount) VALUES(?,?,0,?,?)', (pid, wid, cost, value))
         else:
             cost = _fifo_sale_restore_cost(c, pid, wid, stock, lines, layers, qadd(sold, -consumed))
-            c.execute('UPDATE stock SET cost=?,cost_amount=NULL WHERE pid=? AND wid=?', (cost, pid, wid))
+            if not check_only:
+                c.execute('UPDATE stock SET cost=?,cost_amount=NULL WHERE pid=? AND wid=?', (cost, pid, wid))
     # 旧销售没有记录 FIFO 分摊来源，不能从当前层余额猜原来用了哪一层。
     for item in items:
         if item['batchno'] is None and c.execute(
                 'SELECT 1 FROM cost_layers WHERE pid=? AND wid=? LIMIT 1', (item['pid'], wid)).fetchone():
             raise HTTPException(409, '历史销售单无成本层分摊记录，请先核对成本')
+    allocated = defaultdict(list)
     for table, source, key in (('inv_batches', 'batch_moves', 'batch_id'), ('cost_layers', 'cost_moves', 'layer_id')):
         grouped = defaultdict(list)
         for pid, parts in movements[source].items():
@@ -6680,7 +6722,9 @@ def _restore_sale(c, num, wid, items):
             if table == 'inv_batches':
                 if balance > row['qty_in']:
                     raise HTTPException(409, '原批次记录不匹配，请先核对')
-                c.execute('UPDATE inv_batches SET qty_remain=? WHERE id=?', (balance, record))
+                allocated[pid, row['batchno']].extend(move['qty'] for move in changes)
+                if not check_only:
+                    c.execute('UPDATE inv_batches SET qty_remain=? WHERE id=?', (balance, record))
             else:
                 amounts = [move['cost_amount'] for move in changes]
                 if None in amounts:  # 旧单没有逐层金额，沿用原层单价恢复。
@@ -6690,12 +6734,17 @@ def _restore_sale(c, num, wid, items):
                     if value is None:
                         value = bill_amount.line(row['qty_remain'], row['unit_cost'])
                     value = bill_amount.money_sum(value, *amounts)
-                c.execute('UPDATE cost_layers SET qty_remain=?,cost_amount=? WHERE id=?', (balance, value, record))
-    c.execute('DELETE FROM batch_moves WHERE billnum=?', (num,))
-    c.execute('DELETE FROM cost_moves WHERE billnum=?', (num,))
+                if not check_only:
+                    c.execute('UPDATE cost_layers SET qty_remain=?,cost_amount=? WHERE id=?', (balance, value, record))
+    # 同一批号可分多次入库，未指定的行也可能分到该批。实际扣减至少覆盖指定数量。
+    if any(qsum(allocated[key]) < qsum(qtys) for key, qtys in named.items()):
+        raise HTTPException(409, '指定批号的扣减记录与销售明细不符，请核对原单')
+    if not check_only:
+        c.execute('DELETE FROM batch_moves WHERE billnum=?', (num,))
+        c.execute('DELETE FROM cost_moves WHERE billnum=?', (num,))
 
 
-def _reverse_purchase(c, num, wid, items, *, new_items=()):
+def _reverse_purchase(c, num, wid, items, *, new_items=(), check_only=False):
     from inventory_sync import purchase_reversal
     grouped = defaultdict(list)
     for item in items:
@@ -6706,7 +6755,7 @@ def _reverse_purchase(c, num, wid, items, *, new_items=()):
                                (pid, wid)) for pid in sorted(grouped)}
     if not stocks or not all(stocks.values()):
         raise HTTPException(409, '采购明细或库存记录缺失，请先核对原单')
-    originals = purchase_reversal(c, num, wid, stocks, products)
+    originals = purchase_reversal(c, num, wid, stocks, products, check_only=check_only)
     for pid, lines in sorted(grouped.items()):
         stock = stocks[pid]
         qty = qsum(r['qty'] for r in lines)
@@ -6719,20 +6768,18 @@ def _reverse_purchase(c, num, wid, items, *, new_items=()):
                 or qsum(r['qty_in'] for r in batches) != qty
                 or (layers and qsum(r['qty_remain'] for r in layers) != qty)):
             raise HTTPException(409, '采购批次已耗用或记录不完整，不能直接修改或删除')
-        c.execute('DELETE FROM inv_batches WHERE billnum=? AND pid=? AND wid=?', (num, pid, wid))
-        c.execute('DELETE FROM cost_layers WHERE billnum=? AND pid=? AND wid=?', (num, pid, wid))
         left = qadd(stock['qty'], -qty)
         if layers:
-            # 与 cost_in 一致：未建层的期初库存仍按原单价计价。
+            # 在删除前排除本单，保留原层的改单也执行相同校验。期初层的单号可以为空。
             remaining = c.execute(
-                'SELECT COALESCE(jxc_sum(qty_remain),0) FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0',
-                (pid, wid)).fetchone()[0]
+                'SELECT COALESCE(jxc_sum(qty_remain),0) FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 '
+                'AND (billnum IS NULL OR billnum<>?)', (pid, wid, num)).fetchone()[0]
             if remaining > left:
                 raise HTTPException(409, '剩余成本层超过库存，请先核对成本')
             cost = stock['cost'] if left > remaining else 0
             if left and left == remaining:
-                last = c.execute('SELECT unit_cost FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 ORDER BY id DESC LIMIT 1',
-                                 (pid, wid)).fetchone()
+                last = c.execute('SELECT unit_cost FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 '
+                                 'AND (billnum IS NULL OR billnum<>?) ORDER BY id DESC LIMIT 1', (pid, wid, num)).fetchone()
                 cost = bill_amount.cut(last[0])
             value = None
         else:
@@ -6750,8 +6797,11 @@ def _reverse_purchase(c, num, wid, items, *, new_items=()):
             if before['qty'] != left or (method == 'moving' and _cost_amount(before) != value):
                 raise HTTPException(409, '采购前后库存金额不符，请先核对成本')
             cost, value = before['cost'], before['cost_amount']
-        c.execute('UPDATE stock SET qty=?,price=?,cost=?,cost_amount=? WHERE pid=? AND wid=?',
-                  (left, price, cost, value, pid, wid))
+        if not check_only:
+            c.execute('DELETE FROM inv_batches WHERE billnum=? AND pid=? AND wid=?', (num, pid, wid))
+            c.execute('DELETE FROM cost_layers WHERE billnum=? AND pid=? AND wid=?', (num, pid, wid))
+            c.execute('UPDATE stock SET qty=?,price=?,cost=?,cost_amount=? WHERE pid=? AND wid=?',
+                      (left, price, cost, value, pid, wid))
 
 
 def cost_in(cur, c, pid, wid, qty, unit_cost, billnum='', mdate='', *, exact_amount=None):

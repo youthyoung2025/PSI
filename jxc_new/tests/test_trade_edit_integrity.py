@@ -163,6 +163,102 @@ def test_same_confirmation_cannot_post_twice(opened):
     check_ledger(server, kind, 0)
 
 
+def test_repeated_memo_edit_never_revives_confirmations_or_receipts(opened):
+    client, server, kind, url, maker, phone, data = opened
+    changed = order(kind, memo="note")
+    first = confirm(maker, data["changes"]["edit"])
+    assert parallel(lambda: client.put(url, json=changed, headers=first)) == [200, 409]
+    assert edit_bill(client, url, headers=phone, json=order(kind)).status_code == 403
+    edit_bill(client, url, headers=maker, json=order(kind)).raise_for_status()
+    after = client.get(url, headers=maker).json()
+    assert (after["items"], after["head"]) == (data["items"], data["head"])
+    assert [(r["action"], r["username"]) for r in after["logs"]] == [("修改单据", "owner")] * 2
+    assert client.post(url + "/audit", json=data["review"], headers=maker).status_code == 409
+    rejected(client.put(url, json=changed, headers=first))
+    rejected(client.delete(url, headers=confirm(maker, data["changes"]["delete"])))
+    assert client.post("/api/" + kind, headers=maker, json=order(kind, request_id="original")).status_code == 409
+    review(client, url[5:], headers=phone)
+    check_ledger(server, kind, 1)
+
+
+@pytest.mark.parametrize("kind,menu", [("sale", "shoukuan"), ("purchase", "fukuan")])
+def test_paid_memo_edit_keeps_bank_invoice_and_checked_lines_together(trade, kind, menu):
+    client, server = trade
+    opening(server)
+    _, restricted, _ = account(client, server, "limited", {"menu:" + menu: False})
+    body = order(kind, line(1, 4), line(1, 6), paid=3, pay_account="现金账户", request_id="paid")
+    num = post(client, kind, **body)["num"]
+    url = f"/api/{kind}/{num}"
+    post(client, "invoices", **invoice(kind, billnum=num))
+    before = snapshot(server)
+    doc = client.get(url).json()
+    changed = body | {"memo": "note", "items": [dict(row, memo=str(i)) for i, row in enumerate(body["items"])]}
+    assert edit_bill(client, url, headers=restricted, json=changed).status_code == 403
+    assert edit_bill(client, url, json=changed | {"discount": 6}).status_code in (400, 409)
+    assert edit_bill(client, url, json=changed | {"pay_account": "unknown"}).status_code == 400
+    assert snapshot(server) == before
+    assert post(client, kind, **body)["num"] == num
+    edit_bill(client, url, json=changed).raise_for_status()
+    after = snapshot(server)
+    for table in ("stock", "stock_moves", "inv_batches", "batch_moves", "cost_moves", "bank_accounts",
+                  "customers", "suppliers", "invoices"):
+        assert before[table] == after[table], table
+    assert scalar(server, "SELECT memo FROM bank_bills WHERE num=?", num) == "note"
+    assert len(after["bank_bills"]) == 1
+    updated = client.get(url).json()
+    assert updated["items"] == [dict(row, memo=str(i)) for i, row in enumerate(doc["items"])]
+    assert client.post("/api/" + kind, json=body).status_code == 409
+
+
+@pytest.mark.parametrize("kind", ["purchase", "sale"])
+def test_explicit_different_batch_is_not_a_memo_edit(trade, kind):
+    client, server = trade
+    if kind == "sale":
+        post(client, "purchase", **order("purchase", line(1, pid=2, batchno="A"), line(1, pid=2, batchno="B")))
+    item = line(1, pid=2, batchno="A")
+    num = post(client, kind, **order(kind, item))["num"]
+    url = f"/api/{kind}/{num}"
+    first = client.get(url).json()["items"][0]
+    for batch in ("B", ""):
+        edit_bill(client, url, json=order(kind, dict(item, batchno=batch), memo="changed")).raise_for_status()
+        detail = client.get(url).json()
+        row, = detail["items"]
+        assert row["id"] != first["id"]
+        if kind == "purchase":
+            assert row["batchno"] == "B" if batch else row["batchno"].startswith(num + "-")
+            assert scalar(server, "SELECT batchno FROM inv_batches WHERE billnum=?", num) == row["batchno"]
+        else:
+            assert row["batchno"] == batch and detail["batch_moves"][0]["batchno"] == (batch or "A")
+        first = row
+
+
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+@pytest.mark.parametrize("damage", ["missing", "wrong", "partial"])
+def test_memo_edit_rejects_consumed_receipt_and_missing_named_issue(trade, method, damage):
+    client, server = trade
+    post(client, "cost_method", method=method)
+    item = line(1, pid=2, batchno="LOT")
+    buy = post(client, "purchase", **order("purchase", item))["num"]
+    sold = post(client, "sale", **order("sale", item, request_id="named"))["num"]
+    before = snapshot(server)
+    assert edit_bill(client, "/api/purchase/" + buy, json=order("purchase", item, memo="note")).status_code == 409
+    assert before == snapshot(server)
+    with closing(server.db()) as c:
+        if damage == "missing":
+            c.execute("DELETE FROM batch_moves WHERE billnum=?", (sold,))
+        elif damage == "wrong":
+            c.execute("UPDATE inv_batches SET batchno='OTHER' WHERE billnum=?", (buy,))
+        else:
+            c.execute("UPDATE batch_moves SET qty=0.5 WHERE billnum=?", (sold,))
+        c.commit()
+    before = snapshot(server)
+    url = "/api/sale/" + sold
+    assert edit_bill(client, url, json=order("sale", item, memo="note")).status_code == 409
+    assert delete_bill(client, url).status_code == 409
+    assert before == snapshot(server)
+    assert post(client, "sale", **order("sale", item, request_id="named"))["num"] == sold
+
+
 @pytest.mark.parametrize("intent", ["edit", "delete"])
 def test_recheck_write_access_inside_transaction(opened, intent, monkeypatch):
     client, server, kind, url, maker, phone, data = opened

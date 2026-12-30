@@ -193,7 +193,7 @@ class PostingService:
             raise HTTPException(409, '该请求已保存且内容不同，请先核对原单')
         return {'num': row['num'], 'total': row['total'], 'audit': row['audit'] or '待审核', 'replayed': True}
 
-    def prepare(self, c, req, user, *, sale, auto_price=True):
+    def prepare(self, c, req, user, *, sale, auto_price=True, defer_outgoing=False):
         if not req.items:
             raise HTTPException(400, '明细为空')
         partners.check_document(user, 'sale' if sale else 'purchase')
@@ -201,7 +201,7 @@ class PostingService:
                                req.customer if sale else req.supplier, balance=True)
         catalog.warehouses(c, req.wid)
         products = catalog.products(c, (it.pid for it in req.items), update_price=not sale)
-        if sale:
+        if sale and not defer_outgoing:
             self.check_outgoing(c, req.wid, req.items)
         for index, it in enumerate(req.items, 1):
             if sale and auto_price and not it.price:

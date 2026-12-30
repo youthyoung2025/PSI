@@ -293,11 +293,12 @@ def _catalog_base(c, pid, num, price, history):
     return [source["id"] if source else 0, price], None
 
 
-def _reverse_catalog(c, pid, num, row, price, history):
+def _reverse_catalog(c, pid, num, row, price, history, *, check_only):
     # 档案进价跨仓，调拨、销售等仓库流水不参与。旧采购没有档案原价时保留现值。
     limit = _manual_limit(c, pid)
-    if limit and not c.execute("SELECT 1 FROM stock_moves WHERE pid=? AND billnum<>? AND id<=? "
-                               "AND direction=1 AND btype='采购入库' LIMIT 1", (pid, num, limit)).fetchone():
+    if not check_only and limit and not c.execute(
+            "SELECT 1 FROM stock_moves WHERE pid=? AND billnum<>? AND id<=? "
+            "AND direction=1 AND btype='采购入库' LIMIT 1", (pid, num, limit)).fetchone():
         c.execute("DELETE FROM inventory_reversals WHERE billnum=?", (_manual_key(pid),))
     if not row or "catalog" not in row or row["last"] <= limit or price != row["after"]["price"]:
         return
@@ -314,7 +315,8 @@ def _reverse_catalog(c, pid, num, row, price, history):
         if not prior or prior.get("catalog") != row["catalog"]:
             _conflict()
         value = source["price"]
-    c.execute("UPDATE products SET price_in=? WHERE id=?", (value, pid))
+    if not check_only:
+        c.execute("UPDATE products SET price_in=? WHERE id=?", (value, pid))
 
 
 def save_purchase(c, num, wid, before, products):
@@ -338,12 +340,12 @@ def save_purchase(c, num, wid, before, products):
               (num, json.dumps(state, allow_nan=False)))
 
 
-def purchase_reversal(c, num, wid, stocks, products):
+def purchase_reversal(c, num, wid, stocks, products, *, check_only=False):
     """仅核对本单的原始批次和层。其他单据的价格来源在持有库存锁后另查。"""
     state = _purchase_state(c, num, wid)
     if not state:
         for pid in stocks:
-            _reverse_catalog(c, pid, num, None, products[pid]["price_in"], {})
+            _reverse_catalog(c, pid, num, None, products[pid]["price_in"], {}, check_only=check_only)
         return {}  # 旧单没有原价凭据，只按原流程撤销数量和成本。
     rows = state["purchase"]
     if set(rows) != {str(pid) for pid in stocks} or state["signature"] != _signature(c, num, rows, "purchase"):
@@ -351,7 +353,7 @@ def purchase_reversal(c, num, wid, stocks, products):
     result, history = {}, {}
     for pid, stock in stocks.items():
         row = rows[str(pid)]
-        _reverse_catalog(c, pid, num, row, products[pid]["price_in"], history)
+        _reverse_catalog(c, pid, num, row, products[pid]["price_in"], history, check_only=check_only)
         source = _price_source(c, pid, wid, num)
         source_id = source["id"] if source else 0
         if source_id > row["last"]:
@@ -372,7 +374,8 @@ def purchase_reversal(c, num, wid, stocks, products):
             price = source["price"]
         exact = dict(stock) == row["after"] and _other_move(c, pid, wid, num) == row["previous"]
         result[pid] = price, row["before"] if exact else None
-    c.execute("DELETE FROM inventory_reversals WHERE billnum=?", (num,))
+    if not check_only:
+        c.execute("DELETE FROM inventory_reversals WHERE billnum=?", (num,))
     return result
 
 
