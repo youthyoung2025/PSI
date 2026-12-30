@@ -79,11 +79,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2929">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2929">
-<link rel="stylesheet" href="/static/forms.css?v=2929">
-<link rel="stylesheet" href="/static/workspace.css?v=2929">
-<link rel="stylesheet" href="/static/desktop280.css?v=2929">
+<link rel="stylesheet" href="/static/theme.css?v=2930">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2930">
+<link rel="stylesheet" href="/static/forms.css?v=2930">
+<link rel="stylesheet" href="/static/workspace.css?v=2930">
+<link rel="stylesheet" href="/static/desktop280.css?v=2930">
 </head>
 <body>
 
@@ -605,7 +605,7 @@ function navGuard(pg, silent) {
   if (pg === 'prod_out' && window.__PROD_OUT_EDIT__ || pg === 'prod_in' && window.__PROD_IN_EDIT__) return true;
   if (ME && !ME.is_admin && ME.perms) {
     if (ME.perms.products === false && ['sale','sale_order','sale_return','quote','purchase','purchase_order','purchase_return',
-      'check','transfer','misc_in','misc_out','baoyi','baosun','wailiao','watui','wairu','matplan','scrt'].includes(pg)) return false;
+      'check','transfer','misc_in','misc_out','baoyi','baosun','wailiao','watui','wairu','matplan','scrt','bom'].includes(pg)) return false;
     if (pg?.startsWith('r2_') && !reportSourceAllowed(pg,ME.perms)) return false;
     if (ME.perms.customers === false && ['sale','sale_order','sale_return','quote','c_inv','c_prepaid','shoukuan','payment'].includes(pg)) return false;
     if (ME.perms.suppliers === false && ['purchase','purchase_order','purchase_return','s_inv','s_prepaid','fukuan','receipt'].includes(pg)) return false;
@@ -1646,22 +1646,22 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=2929"></script>
-<script src="/static/vendor/vue.global.prod.js?v=2929"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=2929"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=2929"></script>
-<script src="/static/forms.js?v=2929"></script>
-<script src="/static/dist/app.91a0e3a4.js?v=2929"></script>
-<script src="/static/vue_menu.js?v=2929"></script>
-<script src="/static/vue_warehouse.js?v=2929"></script>
-<script src="/static/vue_crud.js?v=2929"></script>
-<script src="/static/vue_bom_pages.js?v=2929"></script>
-<script src="/static/vue_settings.js?v=2929"></script>
-<script src="/static/vue_users.js?v=2929"></script>
-<script src="/static/vue_invoice.js?v=2929"></script>
-<script src="/static/vue_page_shell.js?v=2929"></script>
-<script src="/static/workspace.js?v=2929"></script>
-<script src="/static/desktop280.js?v=2929"></script>
+<script src="/static/amounts.js?v=2930"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2930"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2930"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2930"></script>
+<script src="/static/forms.js?v=2930"></script>
+<script src="/static/dist/app.c900a183.js?v=2930"></script>
+<script src="/static/vue_menu.js?v=2930"></script>
+<script src="/static/vue_warehouse.js?v=2930"></script>
+<script src="/static/vue_crud.js?v=2930"></script>
+<script src="/static/vue_bom_pages.js?v=2930"></script>
+<script src="/static/vue_settings.js?v=2930"></script>
+<script src="/static/vue_users.js?v=2930"></script>
+<script src="/static/vue_invoice.js?v=2930"></script>
+<script src="/static/vue_page_shell.js?v=2930"></script>
+<script src="/static/workspace.js?v=2930"></script>
+<script src="/static/desktop280.js?v=2930"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

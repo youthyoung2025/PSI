@@ -346,14 +346,15 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
-        if path.startswith(('/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
+        if path.startswith(('/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
         if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
                 'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
-                'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers'):
+                'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
+                'bom', 'bom_item', 'import'):
             with_epoch = True
         if path in ('/api/users', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers') or (
@@ -2200,35 +2201,96 @@ def porder_sale_tobill(req: ToBillReq, token: str = ''):
     return _convert_order('sale', req, auth(token))
 
 # ---------- BOM ----------
-class BomReq(BaseModel):
-    pid: int; mid: int; qty: Number = 1
+class BomReq(BaseModel, extra='forbid'):
+    pid: int = Field(gt=0, strict=True)
+    mid: int = Field(gt=0, strict=True)
+    qty: Number = 1
+
+
+def _require_bom(user, *, importing=False):
+    if user['is_admin']:
+        return
+    if any(user['perms'].get(key) is False for key in ('products', 'stock', 'menu:bom')):
+        raise HTTPException(403, '没有产品 BOM 维护权限')
+    if importing and user['perms'].get('menu:dataimport') is False:
+        raise HTTPException(403, '没有数据导入权限')
+
+
+def _bom_rows(c, user, pid, review):
+    stock = user['rights'].get('stock', {}).get('read')
+    warehouse = c.execute('SELECT id,name FROM warehouses ORDER BY id LIMIT 1').fetchone() if stock else None
+    fields = 'b.id,b.mid,p.code AS mcode,p.name AS mname,p.unit,b.qty'
+    fields += ',COALESCE(s.qty,0) AS stock_qty' if warehouse else ',NULL AS stock_qty'
+    if review:
+        fields += ',b.version,b.scrap,b.substitute,p.stop'
+    sql = f'SELECT {fields} FROM boms b LEFT JOIN products p ON b.mid=p.id '
+    if warehouse:
+        sql += 'LEFT JOIN stock s ON s.pid=b.mid AND s.wid=? '
+    rows = [dict(r) for r in c.execute(sql + 'WHERE b.pid=? ORDER BY b.id', (warehouse['id'], pid) if warehouse else (pid,))]
+    if not review:
+        return rows
+    parent = c.execute('SELECT code,name,unit FROM products WHERE id=? AND COALESCE(stop,0)=0', (pid,)).fetchone()
+    if not parent:
+        raise HTTPException(409, '成品不存在或已停用，请重新选择')
+    # 实时库存不属于配方。正常入库、出库不应使配方变更失效。
+    parts = [{k: v for k, v in row.items() if k != 'stock_qty'} for row in rows]
+    stamp = ['bom', user['job_epoch'], user['id'], pid, dict(parent), parts]
+    return {'pid': pid, **dict(parent), 'rows': rows, 'warehouse': warehouse['name'] if warehouse else None,
+            'expected': hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()}
+
+
+def _bom_writer(c, user, *, importing=False):
+    _require_bom(_settings_actor(c, user), importing=importing)
+    # 跨成品的循环引用也要串行校验。普通查询不受这个写锁影响。
+    if c._is_pg:
+        c.execute('LOCK TABLE boms IN SHARE ROW EXCLUSIVE MODE')
+
+
+def _check_bom_review(c, user, pid, request):
+    if request is None:
+        return
+    expected = request.headers.getlist('X-JXC-Expected')
+    packaged = request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+    if (packaged or expected) and expected != [_bom_rows(c, user, pid, True)['expected']]:
+        raise HTTPException(409, '成品、材料清单、操作员或账套已变化，请刷新核对 BOM')
+
 
 @app.get('/api/bom/{pid}')
-def bom_list(pid: int, token: str = ''):
-    auth(token)
-    c = db()
-    minwid = c.execute('SELECT MIN(id) FROM warehouses').fetchone()[0] or 0
-    rows = [dict(r) for r in c.execute(
-        "SELECT b.id, b.mid, p.code AS mcode, p.name AS mname, p.unit, b.qty, COALESCE(s.qty,0) AS stock_qty "
-        "FROM boms b JOIN products p ON b.mid=p.id LEFT JOIN stock s ON s.pid=b.mid AND s.wid=? WHERE b.pid=?", (minwid, pid))]
-    c.close()
-    return rows
+def bom_list(pid: int, token: str = '', review: bool = False):
+    user = auth(token)
+    _require_bom(user)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        return _bom_rows(c, user, pid, review)
 
-@app.post('/api/bom')
-def bom_add(req: BomReq, token: str = ''):
-    auth(token)
+
+def _save_bom(user, req, request, **options):
+    _require_bom(user)
     with DB_LOCK, closing(db()) as c:
-        catalog.save_bom(c, req.pid, req.mid, req.qty)
+        _bom_writer(c, user)
+        _check_bom_review(c, user, req.pid, request)
+        catalog.save_bom(c, req.pid, req.mid, req.qty, **options)
         c.commit()
     return {'ok': 1}
 
+
+@app.post('/api/bom')
+def bom_add(req: BomReq, token: str = '', request: Request = None):
+    return _save_bom(auth(token), req, request)
+
+
 @app.delete('/api/bom/{bid}')
-def bom_del(bid: int, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db()
-        c.execute('DELETE FROM boms WHERE id=?', (bid,))
-        c.commit(); c.close()
+def bom_del(bid: int, token: str = '', request: Request = None):
+    user = auth(token)
+    _require_bom(user)
+    with DB_LOCK, closing(db()) as c:
+        _bom_writer(c, user)
+        row = c.execute('SELECT pid FROM boms WHERE id=?', (bid,)).fetchone()
+        if not row:
+            raise HTTPException(409, '该材料已移除，请刷新核对 BOM')
+        _check_bom_review(c, user, row['pid'], request)
+        c.execute('DELETE FROM boms WHERE id=? AND pid=?', (bid, row['pid']))
+        c.commit()
     return {'ok': 1}
 
 # ---------- 生产入库/领料 ----------
@@ -3964,6 +4026,39 @@ IMPORT_FIELDS = {
 class ImportReq(BaseModel):
     kind: str; rows: list[dict]
 
+
+def _import_bom(user, rows):
+    _require_bom(user, importing=True)
+    added = 0
+    with DB_LOCK, closing(db()) as c:
+        _bom_writer(c, user, importing=True)
+        for row in rows:
+            codes = [row.get(k) for k in ('pcode', 'mcode')]
+            if not all(isinstance(code, str) and code.strip() for code in codes) or codes[0] == codes[1]:
+                continue
+            if row.get('qty') is None or not str(row['qty']).strip():
+                continue
+            sql = 'SELECT id,code FROM products WHERE code IN (?,?) ORDER BY id'
+            refs = {r['code']: r['id'] for r in c.execute(sql + (' FOR SHARE' if c._is_pg else ''), codes)}
+            if len(refs) != 2:
+                continue
+            pid, mid = (refs[s] for s in codes)
+            if c.execute('SELECT 1 FROM boms WHERE pid=? AND mid=?', (pid, mid)).fetchone():
+                continue
+            qty = bill_amount.check(row['qty'])
+            try:
+                catalog.save_bom(c, pid, mid, qty)
+            except HTTPException as exc:
+                if exc.status_code != 400:
+                    raise
+                continue
+            added += 1
+        c.commit()
+    skipped = len(rows) - added
+    _slog(user['username'], '数据导入', f'bom 新增{added} 跳过{skipped}')
+    return {'added': added, 'skipped': skipped}
+
+
 @app.post('/api/import')
 def import_data(req: ImportReq, token: str = ''):
     user = auth(token)
@@ -3971,6 +4066,8 @@ def import_data(req: ImportReq, token: str = ''):
     if not user['is_admin'] and user['perms'].get('menu:dataimport') is False:
         raise HTTPException(403, '没有数据导入权限')
     fields = IMPORT_FIELDS[req.kind]
+    if req.kind == 'bom':
+        return _import_bom(user, req.rows)
     if req.kind in ('customers', 'suppliers'):
         partners.check_menu(user, req.kind)
         with DB_LOCK, closing(db()) as c:
@@ -4004,13 +4101,6 @@ def import_data(req: ImportReq, token: str = ''):
                     if not vals[0]:
                         skipped += 1; continue
                     cur.execute('INSERT INTO staff(name,sex,position,phone,idcard) VALUES(?,?,?,?,?)', vals)
-                elif req.kind == 'bom':
-                    pc = cur.execute('SELECT id FROM products WHERE code=?', (vals[0],)).fetchone()
-                    mc = cur.execute('SELECT id FROM products WHERE code=?', (vals[1],)).fetchone()
-                    if not pc or not mc or pc['id'] == mc['id']:
-                        skipped += 1; continue
-                    qty = bill_amount.check(1 if vals[2] in ('', None) else vals[2])
-                    catalog.save_bom(c, pc['id'], mc['id'], qty)
                 added += 1
             except bill_amount.AmountError:
                 c.rollback(); c.close()
@@ -6585,28 +6675,20 @@ def bom_tree(pid: int, qty: Number = 1, depth: int = 6, token: str = ''):
 
 @app.get('/api/bom_version/{pid}')
 def bom_version_list(pid: int, token: str = ''):
-    auth(token)
+    _require_bom(auth(token))
     c = db()
     rows = [dict(r) for r in c.execute('SELECT DISTINCT COALESCE(version,"V1") AS version FROM boms WHERE pid=? ORDER BY version', (pid,))]
     c.close()
     return rows
 
-class BomItemUpd(BaseModel):
-    pid: int
-    mid: int
-    qty: Number = 1
+class BomItemUpd(BomReq):
     version: str = 'V1'
     scrap: Number = 0
     substitute: str = ''
 
 @app.post('/api/bom_item')
-def bom_item_set(req: BomItemUpd, token: str = ''):
-    auth(token)
-    with DB_LOCK, closing(db()) as c:
-        catalog.save_bom(c, req.pid, req.mid, req.qty, version=req.version,
-                         scrap=req.scrap, substitute=req.substitute)
-        c.commit()
-    return {'ok': 1}
+def bom_item_set(req: BomItemUpd, token: str = '', request: Request = None):
+    return _save_bom(auth(token), req, request, version=req.version, scrap=req.scrap, substitute=req.substitute)
 
 
 

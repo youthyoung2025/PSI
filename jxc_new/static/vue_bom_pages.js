@@ -6,26 +6,27 @@
 
   var BOM_TPL = `
 <div class="vcfg-wrap">
-  <div class="vcfg-head"><span class="vcfg-title">产品BOM管理</span><span class="vcfg-sub">设置成品的材料组成，供生产入库 / MRP 使用</span></div>
+  <div class="vcfg-head"><span class="vcfg-title">产品BOM管理</span><span class="vcfg-sub" v-if="review">{{ rows.length }} 项材料</span></div>
   <div class="vcfg-form">
     <span class="vcfg-label">成品</span>
-    <el-select-v2 v-model="pid" filterable clearable placeholder="选择成品" style="width:260px" @change="pageNo=1; loadList()" :options="products"/>
+    <el-select-v2 v-model="pid" filterable clearable placeholder="选择成品" style="width:240px" :disabled="saving" @change="selectParent" :options="products"/>
     <span class="vcfg-label">材料</span>
-    <el-select-v2 v-model="mid" filterable clearable placeholder="选择材料" style="width:260px" :options="products"/>
+    <el-select-v2 v-model="mid" filterable clearable placeholder="选择材料" style="width:240px" :disabled="!ready" :options="products"/>
     <span class="vcfg-label">用量</span>
-    <el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(qty)" @update:model-value="qty=$event" style="width:110px"/>
-    <el-button type="primary" :icon="Plus" @click="add">添加材料</el-button>
-    <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
+    <el-input inputmode="decimal" aria-label="单件用量" class="decimal-field" :disabled="!ready" v-model="qty" style="width:128px"/>
+    <el-button type="primary" :icon="existing ? Check : Plus" :disabled="!ready || !mid || mid===pid || !qty.trim()" @click="change()">{{ existing ? '修改用量' : '添加材料' }}</el-button>
+    <el-button :icon="Refresh" :disabled="saving" @click="loadList(true)">刷新</el-button>
   </div>
+  <el-alert v-if="notice" :title="notice" type="warning" show-icon :closable="false"/>
   <div class="vcfg-table" v-loading="loading">
-    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" empty-text="该成品暂无BOM">
+    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" :empty-text="notice ? '待核对' : pid ? '该成品暂无BOM' : '未选择成品'">
       <el-table-column prop="mcode" label="材料编码" width="140"/>
       <el-table-column prop="mname" label="材料名称" min-width="220"/>
       <el-table-column prop="unit" label="单位" width="90"/>
-      <el-table-column prop="qty" label="单件用量" width="110" align="right" :formatter="$decimal.column"/>
-      <el-table-column prop="stock_qty" label="当前库存" width="110" align="right" :formatter="$decimal.column"/>
+      <el-table-column prop="qty" label="单件用量" width="155" align="right" :formatter="$decimal.column"/>
+      <el-table-column v-if="review?.warehouse" prop="stock_qty" :label="review.warehouse+'库存'" width="165" align="right" :formatter="$decimal.column"/>
       <el-table-column label="操作" width="90" align="center">
-        <template #default="s"><el-button link type="danger" :icon="Delete" @click="del(s.row)">删除</el-button></template>
+        <template #default="s"><el-button link type="danger" :icon="Delete" :disabled="!ready" @click="change(s.row)">删除</el-button></template>
       </el-table-column>
     </el-table>
   </div>
@@ -142,35 +143,76 @@
     var app = Vue.createApp({
       mixins: [jxcPagedList('rows')],
       template: BOM_TPL,
-      data: function () { return { products: [], pid: null, mid: null, qty: 1, rows: [], rowRequest: 0, loading: false }; },
+      data: function () { return { products: [], pid: null, mid: null, qty: '1', review: null, rowRequest: 0, loading: false, saving: false, notice: '' }; },
+      computed: {
+        rows() { return this.review?.rows || []; },
+        existing() { return this.rows.find(r=>r.mid===this.mid); },
+        ready() { return !!this.review?.expected && this.review.pid===this.pid && !this.loading && !this.saving; }
+      },
       methods: {
-        async loadAll() {
-          try { this.products = await productOptions(false); } catch (e) { ElementPlus.ElMessage.error(e.message); }
-          if (!this.pid && this.products.length) this.pid = this.products[0].value;
+        selectParent() {
+          this.pageNo = 1;
+          this.mid = null;
+          this.qty = '1';
+          this.loadList();
+        },
+        async loadList(refresh=false) {
+          if (this.saving) return;
+          const id = ++this.rowRequest;
+          this.loading = true;
+          this.review = null;
+          this.notice = '';
+          try {
+            if (refresh) {
+              const options = await productOptions(false);
+              if (id!==this.rowRequest) return;
+              this.products = options;
+              if (!this.pid && options.length) this.pid = options[0].value;
+              if (this.mid && !options.some(p=>p.value===this.mid)) this.mid = null;
+            }
+            if (!this.pid) return;
+            const data = await reviewBom(this.pid);
+            if (id!==this.rowRequest || this.pid!==data.pid) return;
+            if (!this.products.some(p=>p.value===data.pid && p.label===data.code+' '+data.name)) {
+              throw new Error('成品已变化，请刷新核对');
+            }
+            this.review = Vue.markRaw(data);
+          } catch(e) {
+            if (id===this.rowRequest) this.notice = '材料清单未确认：'+e.message;
+          } finally {
+            if (id===this.rowRequest) this.loading = false;
+          }
+        },
+        async change(row) {
+          if (!this.ready || (row && !this.rows.includes(row))) return;
+          if (!row && (!this.mid || this.mid===this.pid || !this.qty.trim())) return;
+          const review = this.review;
+          let sent = false;
+          this.saving = true;
+          try {
+            const body = row ? null : {pid:this.pid,mid:this.mid,qty:jxcUI.atLeast(this.qty,0.0000000001)};
+            if (row || this.existing) {
+              const text = bomChangeNote(review,row || this.existing,body?.qty);
+              await ElementPlus.ElMessageBox.confirm(text, row ? '删除材料' : '修改用量', {
+                type:'warning', confirmButtonText:row ? '确认删除' : '确认修改', cancelButtonText:'取消'
+              });
+            }
+            if (this.review!==review || review.pid!==this.pid) return;
+            sent = true;
+            await writeBom(review,row,body);
+            if (!row) { this.mid = null; this.qty = '1'; }
+            ElementPlus.ElMessage.success(row ? '已删除' : '已保存');
+          } catch(e) {
+            if (sent) {
+              this.review = null;
+              this.notice = e.uncertain ? '处理结果未确认，请刷新并核对材料清单。' : e.message;
+            } else if (e instanceof Error) ElementPlus.ElMessage.error(e.message);
+            return;
+          } finally { this.saving = false; }
           await this.loadList();
-        },
-        loadList() {
-          return loadDetails(this, this.pid ? '/api/bom/' + this.pid : '');
-        },
-        async add() {
-          if (!this.pid || !this.mid) { ElementPlus.ElMessage.warning('请选择成品和材料'); return; }
-          try {
-            await api('/api/bom', 'POST', { pid: this.pid, mid: this.mid, qty: jxcUI.atLeast(this.qty, 0.0000000001) });
-            ElementPlus.ElMessage.success('已保存');
-            this.mid = null; this.qty = 1;
-            await this.loadList();
-          } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        },
-        async del(r) {
-          try {
-            await ElementPlus.ElMessageBox.confirm('确定删除材料「' + r.mname + '」?', '提示', { type: 'warning' });
-            await api('/api/bom/' + r.id, 'DELETE');
-            ElementPlus.ElMessage.success('已删除');
-            await this.loadList();
-          } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
         }
       },
-      mounted() { this.loadAll(); }
+      mounted() { this.loadList(true); }
     });
     app.config.globalProperties.$decimal = jxcUI;
     app.use(ElementPlus);

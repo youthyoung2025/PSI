@@ -39,6 +39,147 @@ def test_bom_import_does_not_overwrite_valid_quantity_with_zero(app):
     assert client.get("/api/bom/2").json()[0]["qty"] == 2
 
 
+def _bom_review(client, headers=None, pid=2):
+    data = client.get(f"/api/bom/{pid}?review=1", headers=headers)
+    data.raise_for_status()
+    review = data.json()
+    assert review["pid"] == pid and len(review["expected"]) == 64 and "job_epoch" not in review
+    return review
+
+
+def _bom_headers(review, user=None):
+    return {**(user or {}), "X-JXC-Client": "desktop-web", "X-JXC-Expected": review["expected"]}
+
+
+BOM = dict(pid=2, mid=1, qty=2)
+BOM_IMPORT = dict(kind="bom", rows=[dict(pcode="B", mcode="A", qty=0.1)])
+
+
+@pytest.mark.parametrize("denied", ["stock", "products", "menu:bom"])
+def test_restricted_bom_cannot_remove_plan_requirement_or_change_demand(app, denied):
+    client, server = app
+    _, web, _ = account(client, server, "clerk", {denied: False})
+    client.post("/api/bom", json=BOM).raise_for_status()
+    before = _bom_review(client)
+    for path in ("/api/bom/2", "/api/bom/2?review=1", "/api/bom_version/2"):
+        assert client.get(path, headers=web).status_code == 403
+    for path in ("/api/bom", "/api/bom_item"):
+        assert client.post(path, json=dict(BOM, qty=0.1), headers=web).status_code == 403
+    assert client.post("/api/import", json=BOM_IMPORT, headers=web).status_code == 403
+    assert client.delete("/api/bom/" + str(before["rows"][0]["id"]), headers=web).status_code == 403
+    assert _bom_review(client) == before
+    receipt = dict(wid=1, mdate=DAY, items=[dict(pid=2, qty=3, price=5)])
+    assert client.post("/api/production/in_batch", json=receipt).status_code == 409
+    plan = client.post("/api/matplan", json=dict(mdate=DAY, wid=1, pid=2, qty=10)).json()["num"]
+    with closing(server.db()) as c:
+        assert c.execute("SELECT qty FROM material_plan_items WHERE num=?", (plan,)).fetchone()[0] == 20
+        assert not c.execute("SELECT 1 FROM productions").fetchone()
+        assert not c.execute("SELECT 1 FROM stock_moves").fetchone()
+
+
+@pytest.mark.parametrize("action", ["bom", "bom_item", "delete", "import"])
+@pytest.mark.parametrize("change,code", [("logout", 401), ("restore", 409), ("revoke", 403)])
+def test_bom_checks_login_book_and_menus_in_transaction(app, monkeypatch, action, change, code):
+    client, server = app
+    uid, web, _ = account(client, server, "clerk")
+    if action != "import":
+        client.post("/api/bom", json=BOM).raise_for_status()
+    before = _bom_review(client, web)
+
+    def invalidate(c):
+        if change == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE username='clerk'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            perms = '{"menu:dataimport":false}' if action == "import" else '{"menu:bom":false}'
+            c.execute("UPDATE users SET perms=? WHERE id=?", (perms, uid))
+
+    _before_write(server, monkeypatch, invalidate)
+    headers = _bom_headers(before, web)
+    if action == "delete":
+        result = client.delete("/api/bom/" + str(before["rows"][0]["id"]), headers=headers)
+    elif action == "import":
+        result = client.post("/api/import", json=BOM_IMPORT, headers=web)
+    else:
+        result = client.post("/api/" + action, json=dict(BOM, qty=3), headers=headers)
+    assert result.status_code == code
+    assert _bom_review(client)["rows"] == before["rows"]
+
+
+def test_bom_snapshot_tracks_recipe_not_inventory(app):
+    client, server = app
+    _, web, _ = account(client, server, "clerk", {"menu:stock": False, "menu:dataimport": False})
+    blank = _bom_review(client)
+    assert client.post("/api/import", json=BOM_IMPORT, headers=web).status_code == 403
+    for h in ({"X-JXC-Client": "desktop-web"}, {"X-JXC-Expected": ""}, _bom_headers(blank, web),
+              _bom_headers(_bom_review(client, pid=1))):
+        assert client.post("/api/bom", json=BOM, headers=h).status_code == 409
+    client.post("/api/bom", json=BOM, headers=_bom_headers(blank)).raise_for_status()
+    current = _bom_review(client, web)
+    assert current["warehouse"] is None and current["rows"][0]["stock_qty"] is None
+    assert client.get("/api/bom/2", headers=web).json()[0]["stock_qty"] is None
+    assert _bom_review(client)["rows"][0]["stock_qty"] == 10
+    with closing(server.db()) as c:
+        c.execute("UPDATE stock SET qty=8 WHERE pid=1")
+        c.commit()
+    assert _bom_review(client, web) == current
+    path = "/api/bom/" + str(current["rows"][0]["id"])
+    update = dict(BOM, version="V2", scrap=2.25, substitute="alt")
+    client.post("/api/bom_item", json=update, headers=_bom_headers(current, web)).raise_for_status()
+    for h in (_bom_headers(current, web), {"X-JXC-Client": "desktop-web"}):
+        assert client.post("/api/bom", json=dict(BOM, qty=1), headers=h).status_code == 409
+        assert client.delete(path, headers=h).status_code == 409
+    result = _bom_review(client, web)
+    assert result["rows"][0]["scrap"] == 2.25
+    assert result["rows"][0]["version"] == "V2"
+    client.delete(path, headers=_bom_headers(result, web)).raise_for_status()
+    assert client.delete(path, headers=_bom_headers(result, web)).status_code == 409
+    assert _bom_review(client)["rows"] == []
+
+
+def test_bom_import_skips_existing_empty_and_cyclic_components(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO products(code,name) VALUES ('C','Assembly')")
+        c.commit()
+    client.post("/api/bom", json=BOM).raise_for_status()
+    rows = [dict(pcode=p, mcode=m, qty=q) for p, m, q in
+            [("B", "A", 4), ("C", "B", ""), ("C", "B", 3), ("C", "B", 5), ("A", "C", 6)]]
+    assert client.post("/api/import", json=dict(kind="bom", rows=rows)).json() == dict(added=1, skipped=4)
+    assert client.get("/api/bom/3").json()[0]["qty"] == 3
+    assert client.get("/api/bom/2").json()[0]["qty"] == 2
+    assert client.get("/api/bom/1").json() == []
+    for path in ("/api/bom", "/api/bom_item"):
+        result = client.post(path, json=dict(pid=1, mid=3, qty=6))
+        assert result.status_code == 400 and "循环引用" in result.text
+
+
+@pytest.mark.parametrize("race", ["cycle", "replace", "delete"])
+def test_bom_concurrent_changes_only_one_wins(app, race):
+    client, server = app
+    _, web, _ = account(client, server, "clerk")
+    if race == "delete":
+        client.post("/api/bom", json=BOM).raise_for_status()
+    views = [_bom_review(client), _bom_review(client, web, 1 if race == "cycle" else 2)]
+    start = Barrier(2)
+
+    def submit(i):
+        h = _bom_headers(views[i], web if i else {})
+        start.wait(timeout=20)
+        if i and race == "delete":
+            return client.delete("/api/bom/" + str(views[i]["rows"][0]["id"]), headers=h).status_code
+        body = dict(pid=1, mid=2, qty=3) if i and race == "cycle" else dict(BOM, qty=4+i)
+        return client.post("/api/bom", json=body, headers=h).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(submit, [0, 1]))
+    assert sorted(outcomes) == [200, 400 if race == "cycle" else 409]
+    winner = outcomes.index(200)
+    expected = [] if winner and race == "delete" else [3 if winner and race == "cycle" else 4+winner]
+    assert [r["qty"] for pid in (1, 2) for r in client.get(f"/api/bom/{pid}").json()] == expected
+
+
 def test_reject_phantom_goods_in_auxiliary_records(app):
     client, server = app
     for path, data in [

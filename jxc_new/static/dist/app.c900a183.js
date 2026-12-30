@@ -393,40 +393,90 @@ async function loadPoList(kind) {
 }
 
 /* ================= BOM ================= */
+async function reviewBom(pid) {
+  const data = await api('/api/bom/'+pid+'?review=1');
+  if (data?.pid!==pid || !data.expected || !Array.isArray(data.rows)) throw new Error('材料清单未确认，请刷新');
+  return data;
+}
+
+function bomChangeNote(review, row, qty) {
+  const title = review.code+' '+review.name+'，材料 '+row.mcode+' '+row.mname;
+  if (qty!==undefined) return title+'，单件用量从 '+jxcUI.num(row.qty)+' 改为 '+jxcUI.num(qty)+'？';
+  return title+'，单件用量 '+jxcUI.num(row.qty)+'，确认删除？'+(review.rows.length===1 ?
+    '这是最后一项材料，删除后成品将按无 BOM 产品处理，新建生产入库将不再强制关联领料计划。' : '');
+}
+
+async function writeBom(review, row, body) {
+  if (!review?.expected || (row ? !review.rows.includes(row) : body.pid!==review.pid)) throw new Error('请刷新核对 BOM');
+  const result = row ? await api('/api/bom/'+row.id,'DELETE',null,review.expected) :
+    await api('/api/bom','POST',body,review.expected);
+  if (result?.ok!==1) throw Object.assign(new Error('未收到有效回执'),{uncertain:true});
+}
+
 async function bomPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">产品BOM管理</b> <span style="font-size:12px;color:#888">设置成品的材料组成，用于领用计划、用量分析和 MRP</span>';
-  const products = await apiGet('/api/products');
+  bar.innerHTML = '<b style="color:#2b528c">产品BOM管理</b> <button class="btn" id="bom_refresh">刷新</button>';
+  const products = await apiGet('/api/products?for_bill=1');
   const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = '<div style="padding:10px">' +
     '<div class="frm" style="max-width:600px;grid-template-columns:90px 1fr 90px 1fr 60px auto">' +
     '<label>成品</label><select id="bom_pid">' + prodOpts + '</select>' +
-    '<label>材料</label><select id="bom_mid">' + prodOpts + '</select>' +
+    '<label>材料</label><select id="bom_mid"><option value="">选择材料</option>' + prodOpts + '</select>' +
     '<label>用量</label><input id="bom_qty" type="number" step="any" value="1">' +
     '<label></label><button class="btn green" id="bom_add">添加材料</button></div>' +
     '<div id="bom_list" style="margin-top:14px"></div></div>';
-  $('bom_add').onclick = function() {
-    api('/api/bom', 'POST', { pid: parseInt($('bom_pid').value), mid: parseInt($('bom_mid').value), qty: pageDecimal('bom_qty', 1) })
-      .then(function(){ loadBomList(); }).catch(function(e){ alert(e.message); });
-  };
-  $('bom_pid').onchange = loadBomList;
-  if (products.length) loadBomList();
-}
-async function loadBomList() {
-  const pid = parseInt($('bom_pid').value);
-  const rows = await api('/api/bom/' + pid);
-  const el = $('bom_list');
-  if (!el) return;
-  let h = '<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th><th>当前库存</th><th>删除</th></tr>';
-  rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.mcode) + '</td><td>' + esc(r.mname) + '</td><td>' + esc(r.unit) + '</td><td>' + jxcUI.num(r.qty) + '</td><td>' + jxcUI.num(r.stock_qty) + '</td>' +
-      '<td><button class="btn red" style="padding:2px 8px" data-bid="' + r.id + '">删</button></td></tr>';
-  });
-  el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">该成品暂无BOM</div>');
-  el.querySelectorAll('button[data-bid]').forEach(function(b) {
-    b.onclick = function() {
-      api('/api/bom/' + b.dataset.bid, 'DELETE').then(function(){ loadBomList(); }).catch(function(e){ alert(e.message); });
-    };
-  });
+  const pid=$('bom_pid'), mid=$('bom_mid'), qty=$('bom_qty'), add=$('bom_add'), refresh=$('bom_refresh'), el=$('bom_list');
+  let review=null, seq=0, saving=false;
+  function lock() {
+    pid.disabled=refresh.disabled=saving;
+    mid.disabled=qty.disabled=add.disabled=saving || !review;
+    el.querySelectorAll('button').forEach(b=>b.disabled=add.disabled);
+  }
+  async function load() {
+    if (saving) return;
+    const id=++seq;
+    review=null;
+    el.textContent='';
+    lock();
+    if (!pid.value) return;
+    try {
+      const data=await reviewBom(Number(pid.value));
+      if (id!==seq) return;
+      if (pid.selectedOptions[0].textContent!==data.code+' '+data.name) throw new Error('成品已变化，请重新打开页面');
+      review=data;
+      const stock=data.warehouse ? '<th>'+esc(data.warehouse)+'库存</th>' : '';
+      el.innerHTML='<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th>'+stock+'<th>操作</th></tr>'+
+        data.rows.map(r=>'<tr><td>'+esc(r.mcode)+'</td><td>'+esc(r.mname)+'</td><td>'+esc(r.unit)+'</td><td>'+jxcUI.num(r.qty)+'</td>'+
+          (stock ? '<td>'+jxcUI.num(r.stock_qty)+'</td>' : '')+'<td><button class="btn red">删除</button></td></tr>').join('')+'</table>'+
+        (data.rows.length ? '' : '该成品暂无 BOM');
+      el.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>change(data.rows[i]));
+    } catch(e) {
+      if (id===seq) { review=null; el.textContent=e.message; }
+    } finally { lock(); }
+  }
+  async function change(row) {
+    if (saving || !review || (row && !review.rows.includes(row))) return;
+    let sent=false;
+    try {
+      if (!row && !mid.value) return alert('请选择材料');
+      const body=row ? null : {pid:Number(pid.value),mid:Number(mid.value),qty:jxcUI.atLeast(qty.value,0.0000000001)};
+      const existing=row || review.rows.find(r=>r.mid===body.mid);
+      if (existing && !confirm(bomChangeNote(review,existing,body?.qty))) return;
+      sent=saving=true;
+      lock();
+      await writeBom(review,row,body);
+      if (!row) { mid.value=''; qty.value='1'; }
+    } catch(e) {
+      if (!sent) return alert(e.message);
+      review=null;
+      el.textContent=e.uncertain ? '结果未确认，请刷新核对 BOM' : e.message;
+      return;
+    } finally { saving=false; lock(); }
+    await load();
+  }
+  add.onclick=()=>change();
+  refresh.onclick=load;
+  pid.onchange=()=>{ mid.value=''; qty.value='1'; load(); };
+  await load();
 }
 
 /* ================= 生产入库/领料 ================= */

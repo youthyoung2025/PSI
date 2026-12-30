@@ -44,6 +44,11 @@ def save_bom(c, pid, mid, qty, *, version=None, scrap=0, substitute=''):
     if qty <= 0 or scrap < 0:
         raise HTTPException(400, 'BOM 用量必须大于零，损耗不能为负数')
     products(c, [pid, mid])
+    # UNION 去重，让存在历史循环的账套也能终止查询并逐条修复。
+    if c.execute('WITH RECURSIVE parts(id) AS (SELECT mid FROM boms WHERE pid=? '
+                 'UNION SELECT b.mid FROM boms b JOIN parts p ON b.pid=p.id) '
+                 'SELECT 1 FROM parts WHERE id=? LIMIT 1', (mid, pid)).fetchone():
+        raise HTTPException(400, 'BOM 循环引用：材料已直接或间接包含该成品')
     if version is None:
         c.execute('INSERT INTO boms(pid,mid,qty) VALUES(?,?,?) '
                   'ON CONFLICT(pid,mid) DO UPDATE SET qty=excluded.qty', (pid, mid, qty))

@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--bom-review')) {
+      await bomReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--tier-prices')) {
       await tierPrices();
       assert.deepEqual(errors,[]);
@@ -281,7 +286,99 @@ async function main() {
     await businessModes();
     await serialRegistry();
     await tierPrices();
+    await bomReview();
     await settings();
+    async function bomReview() {
+      const material=(await api('products',{name:'树脂',code:'RA-003',pym:'SZ',sort:'原料',unit:'千克'})).id;
+      const data={pid,mid:material,qty:2.5};
+      await api('bom',data);
+      const before=await stock(), endpoint=url+'/api/bom', detail=endpoint+'/'+pid+'?review=1';
+      const username='bom-editor';
+      await api('users',{username,password});
+      const operator=async ()=>(await api('users')).find(u=>u.username===username);
+      const editor=await operator();
+      await api(`users/${editor.id}/perms`,{perms:{'menu:stock':false}},'PUT',editor.expected);
+      const limited=await login(username);
+      try {
+        const f=frame(limited,'bom');
+        await limited.evaluate(()=>nav('bom'));
+        await f.locator('.el-table__row').filter({hasText:'RA-003'}).waitFor();
+        assert.equal(await f.locator('th').filter({hasText:'库存'}).count(),0);
+      } finally {
+        await limited.close();
+        await api('users/'+editor.id,null,'DELETE',(await operator()).expected);
+      }
+      const page=await login('admin'), f=frame(page,'bom'), pane=f.locator('#vue-bom-app');
+      const btn=name=>pane.getByRole('button',{name,exact:true});
+      const dialog=f.locator('.el-message-box');
+      const choose=name=>dialog.getByRole('button',{name,exact:true}).click();
+      const row=pane.locator('.el-table__row').filter({hasText:'RA-003'});
+      const qty=pane.getByRole('textbox',{name:'单件用量'});
+      const writes=[];
+      page.on('request',r=>{
+        if (r.url().startsWith(endpoint) && r.method()!=='GET') writes.push(r);
+      });
+      try {
+        await page.evaluate(()=>nav('bom'));
+        await row.getByText('2.5',{exact:true}).waitFor();
+        await pane.locator('th').filter({hasText:'总仓库库存'}).waitFor();
+        await btn('删除').click();
+        await dialog.getByText(/树脂.*最后一项材料.*领料计划/).waitFor();
+        await shot(page,'bom-last-component');
+        await choose('取消');
+        assert.equal(writes.length,0);
+        await pane.getByText('选择材料',{exact:true}).click();
+        await f.locator('.el-select-dropdown:visible').getByText('RA-003 树脂',{exact:true}).click();
+        await qty.fill('3.125');
+        await api('bom_item',{...data,qty:4,version:'V2',scrap:1});
+        await btn('修改用量').click();
+        await dialog.getByText(/从 2\.5 改为 3\.125/).waitFor();
+        await choose('确认修改');
+        await pane.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/bom 409');
+        assert.equal(await qty.inputValue(),'3.125');
+        assert.ok(await qty.isDisabled());
+        assert.equal(await row.count(),0);
+        await btn('刷新').click();
+        await row.getByText('4',{exact:true}).waitFor();
+        assert.equal(await qty.inputValue(),'3.125');
+        await page.route(endpoint,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await btn('修改用量').click();
+        await dialog.getByText(/从 4 改为 3\.125/).waitFor();
+        await choose('确认修改');
+        await pane.locator('.el-alert').filter({hasText:'结果未确认'}).waitFor();
+        assert.equal(writes.length,2);
+        assert.ok(await qty.isDisabled());
+        await btn('刷新').click();
+        await row.getByText('3.125',{exact:true}).waitFor();
+        const [actual]=(await api('bom/'+pid+'?review=1')).rows;
+        assert.equal(actual.qty,3.125);
+        assert.equal(actual.version,'V2');
+        assert.equal(actual.scrap,1);
+        await shot(page,'bom-reviewed');
+        await btn('删除').click();
+        await choose('确认删除');
+        await pane.getByText('该成品暂无BOM',{exact:true}).waitFor();
+        assert.equal(writes.length,3);
+        await f.locator('body').evaluate(()=>bomPage(document.getElementById('bar'),document.getElementById('grid')));
+        assert.match(await f.locator('#bom_list').textContent(),/该成品暂无 BOM/);
+        await f.locator('#bom_mid').selectOption(String(material));
+        await f.locator('#bom_qty').fill('1.75');
+        await Promise.all([page.waitForResponse(detail),f.locator('#bom_add').click()]);
+        await f.locator('#bom_list').getByText('1.75',{exact:true}).waitFor();
+        assert.equal(writes.length,4);
+        assert.ok(writes.every(r=>r.headers()['x-jxc-expected']?.length===64));
+        assert.equal(new Set(writes.map(r=>r.headers()['x-jxc-expected'])).size,4);
+        assert.equal(await stock(),before);
+        const [component]=await api('bom/'+pid);
+        await api('bom/'+component.id,null,'DELETE');
+        await api('products/'+material,null,'DELETE');
+        console.log('Verified BOM stock privacy, last item, stale change, lost reply, deletion and fallback');
+      } finally { await page.close(); }
+    }
     async function tierPrices() {
       const limited=await login('maker'), hits=[];
       limited.on('request',r=>{ if (r.url().includes('/api/price_tiers')) hits.push(r.url()); });
