@@ -355,7 +355,8 @@ async def _token_mw(request, call_next):
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
-                'bom', 'bom_item', 'import', 'products', 'product_img'):
+                'bom', 'bom_item', 'import', 'products', 'product_img',
+                'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
         if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
@@ -836,6 +837,12 @@ class PartnerEdit(PartnerReq):
     name: str = ''
 
 
+def _partner_writer(c, user, key):
+    current = _inventory_actor(c, user)
+    partners.check_menu(current, key)
+    return current
+
+
 def partner_routes(table, prefix):
     @app.get(f'/api/{prefix}')
     def _list(token: str = '', for_bill: bool = False, for_query: bool = False):
@@ -855,6 +862,7 @@ def partner_routes(table, prefix):
         user = auth(token)
         partners.check_menu(user, table)
         with DB_LOCK, closing(db()) as c:
+            user = _partner_writer(c, user, table)
             partners.lock_names(c, table)
             req.name = req.name.strip()
             partners.check_new_name(c, user, table, req.name, creating=True)
@@ -866,6 +874,7 @@ def partner_routes(table, prefix):
         user = auth(token)
         partners.check_menu(user, table)
         with DB_LOCK, closing(db()) as c:
+            user = _partner_writer(c, user, table)
             partners.lock_names(c, table)
             old = partners.locked_profile(c, user, table, pid)
             data = req.model_dump(exclude_unset=True)
@@ -885,6 +894,7 @@ def partner_routes(table, prefix):
         user = auth(token)
         partners.check_menu(user, table)
         with DB_LOCK, closing(db()) as c:
+            user = _partner_writer(c, user, table)
             partners.require_unused(c, table, partners.locked_profile(c, user, table, pid))
             c.execute(f'DELETE FROM {table} WHERE id=?', (pid,))
             c.commit()
@@ -3208,7 +3218,7 @@ def quote_tosale(req: ToBillReq, token: str = ''):
 
 # ---------- 客户协议价 ----------
 class CustPriceReq(BaseModel):
-    customer: str; pid: int; price: Number
+    customer: str; pid: StockId; price: Number
 
 
 def _customer_items(user, key, customer):
@@ -3227,8 +3237,9 @@ def _customer_items(user, key, customer):
 def _delete_customer_item(user, key, item_id):
     partners.check_menu(user, key)
     table = 'customer_prices' if key == 'custprice' else 'customer_partno'
-    where, args = partners.customer_filter(user, 'customer')
     with DB_LOCK, closing(db()) as c:
+        user = _partner_writer(c, user, key)
+        where, args = partners.customer_filter(user, 'customer')
         if not c.execute(f'DELETE FROM {table} WHERE id=? AND {where}', (item_id, *args)).rowcount:
             raise HTTPException(404, '资料不存在或未授权')
         c.commit()
@@ -3246,6 +3257,7 @@ def custprice_set(req: CustPriceReq, token: str = ''):
     if req.price < 0:
         raise HTTPException(400, '协议价不能为负数')
     with DB_LOCK, closing(db()) as c:
+        user = _partner_writer(c, user, 'custprice')
         partners.entry(c, user, 'customers', req.customer, required=True)
         catalog.products(c, [req.pid])
         c.execute('INSERT INTO customer_prices(customer,pid,price) VALUES(?,?,?) '
@@ -4548,7 +4560,7 @@ def _customer_choices(c, user, fields, *, active=False, order='id'):
 
 # ---------- 客户料号维护 ----------
 class PartNoReq(BaseModel):
-    customer: str; pid: int; partno: str = ''
+    customer: str; pid: StockId; partno: str = ''
 
 @app.get('/api/partno')
 def partno_list(customer: str = '', token: str = ''):
@@ -4559,6 +4571,7 @@ def partno_set(req: PartNoReq, token: str = ''):
     user = auth(token)
     partners.check_menu(user, 'partno')
     with DB_LOCK, closing(db()) as c:
+        user = _partner_writer(c, user, 'partno')
         partners.entry(c, user, 'customers', req.customer, required=True)
         catalog.products(c, [req.pid])
         c.execute('INSERT INTO customer_partno(customer,pid,partno) VALUES(?,?,?) '

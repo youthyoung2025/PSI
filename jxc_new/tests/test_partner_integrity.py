@@ -1,6 +1,7 @@
 """Partner edits must not erase balances or detach documents stored by name."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 import sys
 from threading import Barrier
 from types import SimpleNamespace
@@ -9,10 +10,121 @@ import pytest
 
 from test_mobile_web import mobile
 from test_production_permissions import account
+from test_stock_access import _before_write
 from test_workflows import DAY, delete_bill, edit_bill, line, order, post, scalar, trade
 
 
 PARTIES = [("customers", "sale", "C"), ("suppliers", "purchase", "S")]
+
+
+def _change_access(server, monkeypatch, headers, uid, key, change):
+    def invalidate(c):
+        if change == "logout":
+            token = server.credentials.token_key(headers["Authorization"].removeprefix("Bearer "))
+            result = c.execute("DELETE FROM auth_tokens WHERE token=?", (token,))
+        elif change == "restore":
+            result = c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        elif change == "disabled":
+            result = c.execute("UPDATE users SET stop=1 WHERE id=?", (uid,))
+        elif change == "demoted":
+            result = c.execute("UPDATE users SET is_admin=0 WHERE id=?", (uid,))
+        else:
+            perm = "menu:" + key if change == "menu" else ("suppliers" if key == "suppliers" else "customers")
+            result = c.execute("UPDATE users SET perms=? WHERE id=?", (json.dumps({perm: False}), uid))
+        assert result.rowcount == 1
+
+    _before_write(server, monkeypatch, invalidate)
+
+
+@pytest.mark.parametrize("table", ["customers", "suppliers"])
+@pytest.mark.parametrize("action,change,code", [
+    ("add", "menu", 403), ("mobile", "menu", 403), ("edit", "menu", 403), ("delete", "menu", 403),
+    ("add", "disabled", 401), ("mobile", "logout", 401), ("edit", "logout", 401), ("delete", "module", 403),
+    ("add", "restore", 409), ("mobile", "restore", 409), ("edit", "restore", 409), ("delete", "restore", 409),
+])
+def test_profile_rechecks_writer(trade, monkeypatch, table, action, change, code):
+    client, server = trade
+    uid, web, phone = account(client, server, "clerk")
+    headers = phone if action == "mobile" else web
+    url = "/api/" + table
+    post(client, table, name="Opening", money=16)
+    before = client.get(url).json()
+    _change_access(server, monkeypatch, headers, uid, table, change)
+    if action == "delete":
+        result = client.delete(url + "/1", headers=headers)
+    elif action == "edit":
+        result = client.put(url + "/2", headers=headers, json=dict(phone="123", stop=1))
+    else:
+        result = client.post(url, headers=headers, json=dict(name="New", money=16))
+    assert result.status_code == code
+    assert client.get(url).json() == before
+    if change == "logout":
+        other = web if action == "mobile" else phone
+        client.post(url, headers=other, json=dict(name="New", money=16)).raise_for_status()
+        assert client.get(url).json()[-1]["money"] == 16
+
+
+@pytest.mark.parametrize("key", ["custprice", "partno"])
+@pytest.mark.parametrize("action,change,code", [
+    ("add", "menu", 403), ("replace", "menu", 403), ("delete", "menu", 403), ("replace", "module", 403),
+    ("replace", "logout", 401), ("delete", "disabled", 401), ("add", "restore", 409), ("delete", "restore", 409),
+])
+def test_customer_item_rechecks_writer(trade, monkeypatch, key, action, change, code):
+    client, server = trade
+    uid, web, _ = account(client, server, "clerk")
+    url = "/api/" + key
+    initial = dict(price=6) if key == "custprice" else dict(partno="old")
+    updated = dict(price=0) if key == "custprice" else dict(partno="new")
+    post(client, key, customer="C", pid=1, **initial)
+    before = client.get(url).json()
+    _change_access(server, monkeypatch, web, uid, key, change)
+    if action == "delete":
+        result = client.delete(url + "/1", headers=web)
+    else:
+        payload = dict(customer="C", pid=2 if action == "add" else 1, **updated)
+        result = client.post(url, headers=web, json=payload)
+    assert result.status_code == code
+    assert client.get(url).json() == before
+
+
+@pytest.mark.parametrize("key", ["customers", "custprice", "partno"])
+@pytest.mark.parametrize("action", ["save", "delete"])
+def test_demoted_writer_obeys_customer_scope(trade, monkeypatch, key, action):
+    client, server = trade
+    uid, web, _ = account(client, server, "clerk")
+    post(client, "customers", name="D")
+    post(client, "custauth", username="clerk", customers=["D"])
+    url = "/api/" + key
+    if key != "customers":
+        post(client, key, customer="C", pid=1, **(dict(price=6) if key == "custprice" else dict(partno="old")))
+    with closing(server.db()) as c:
+        c.execute("UPDATE users SET is_admin=1 WHERE id=?", (uid,))
+        c.commit()
+    before = client.get(url).json()
+    assert client.get(url, headers=web).json() == before
+    _change_access(server, monkeypatch, web, uid, key, "demoted")
+    if action == "delete":
+        assert client.delete(url + "/1", headers=web).status_code == 404
+    elif key == "customers":
+        assert client.put(url + "/1", headers=web, json=dict(phone="123")).status_code == 404
+    else:
+        data = dict(customer="C", pid=1, **(dict(price=0) if key == "custprice" else dict(partno="new")))
+        assert client.post(url, headers=web, json=data).status_code == 403
+    assert client.get(url).json() == before
+
+
+@pytest.mark.parametrize("key,field,initial,updated", [("custprice", "price", 6, 0), ("partno", "partno", "A", "B")])
+def test_customer_item_requires_exact_product_id(trade, key, field, initial, updated):
+    client, _ = trade
+    url = "/api/" + key
+    post(client, key, customer="C", pid=1, **{field: initial})
+    for pid in [True, False, "1", 1.0, 0, -1, 2**63]:
+        body = {"customer": "C", "pid": pid, field: updated}
+        assert client.post(url, json=body).status_code == 422
+    assert client.get(url).json()[0][field] == initial
+    post(client, key, customer="C", pid=1, **{field: updated})
+    row, = client.get(url).json()
+    assert row[field] == updated
 
 
 @pytest.mark.parametrize("table,kind,name", PARTIES)
