@@ -355,7 +355,7 @@ async def _token_mw(request, call_next):
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit'):
             with_epoch = True
-        if path == '/api/backup/config' and request.method == 'POST':
+        if path == '/api/users' or (path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -1273,7 +1273,7 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
 
 # ==================== 第二阶段: 操作员/盘点/调拨/退货/收付款/迁移 ====================
 
-class UserReq(BaseModel):
+class UserReq(BaseModel, extra='forbid'):
     username: str; password: str = ''; realname: str = ''
     is_admin: int = 0; stop: int = 0
 
@@ -1299,18 +1299,32 @@ def _lock_admin_change(c, user):
         raise HTTPException(403, '管理员权限已变更，请重新登录')
 
 
+_ACCOUNT_COLUMNS = 'id,username,realname,is_admin,stop,perms'
+
+
+def _account_stamp(actor, row):
+    # 使用权限原文，避免历史开关在显示时转为布尔值后掩盖并发变更。
+    fields = ['account', actor['job_epoch'], actor['id'], dict(row)]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
 @app.get('/api/users')
 def users_list(token: str = ''):
-    _account_admin(token)
+    actor = _account_admin(token)
     with closing(db()) as c:
-        users = [dict(r) for r in c.execute('SELECT id,username,realname,is_admin,stop,perms FROM users ORDER BY id')]
-    for user in users:
-        try:
-            perms = _permission_flags(json.loads(user['perms'] or '{}'))
-        except ValueError:
-            # 保留损坏配置供管理员核查，不影响其他账号的列表。
-            continue
-        user['perms'] = json.dumps(perms, ensure_ascii=False)
+        _begin_snapshot(c)
+        _check_job_epoch(c, actor['job_epoch'])
+        users = [dict(r) for r in c.execute(f'SELECT {_ACCOUNT_COLUMNS} FROM users ORDER BY id')]
+        for user in users:
+            user['expected'] = _account_stamp(actor, user)
+            try:
+                perms = _permission_flags(json.loads(user['perms'] or '{}'))
+                access.validate(c, perms.get('production', {}))
+            except (ValueError, HTTPException):
+                # 不让损坏的权限在网页中被当作默认全选。
+                user['perms_invalid'] = True
+                continue
+            user['perms'] = json.dumps(perms, ensure_ascii=False)
     return users
 
 
@@ -1358,23 +1372,29 @@ def _protect_last_admin(c, old):
             raise HTTPException(400, '至少保留一个在用管理员')
 
 
-def _account_for_update(c, user, uid):
+def _account_for_update(c, user, uid, request):
     _lock_admin_change(c, user)
-    row = _locked_row(c, 'SELECT id,username,is_admin,stop FROM users WHERE id=?', (uid,))
+    row = _locked_row(c, f'SELECT {_ACCOUNT_COLUMNS} FROM users WHERE id=?', (uid,))
     if not row:
         raise HTTPException(404, '操作员不存在')
+    if request is not None:
+        expected = request.headers.getlist('X-JXC-Expected')
+        packaged = request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+        if (expected or packaged) and expected != [_account_stamp(user, row)]:
+            raise HTTPException(409, '操作员资料、授权或账套已变化，请刷新列表后重新核对',
+                                headers={'X-JXC-Conflict': 'account-version'})
     return row
 
 
 @app.put('/api/users/{uid}')
-def users_upd(uid: int, req: UserReq, token: str = ''):
+def users_upd(uid: int, req: UserReq, token: str = '', request: Request = None):
     user = _account_admin(token)
     name = req.username.strip()
     if not name:
         raise HTTPException(400, '用户名必填')
     password = _new_hash(req.password) if req.password else None
     with DB_LOCK, closing(db()) as c:
-        old = _account_for_update(c, user, uid)
+        old = _account_for_update(c, user, uid, request)
         if not req.is_admin or req.stop:
             _protect_last_admin(c, old)
         if name != old['username'] and c.execute('SELECT 1 FROM users WHERE username=?', (name,)).fetchone():
@@ -1394,10 +1414,10 @@ def users_upd(uid: int, req: UserReq, token: str = ''):
 
 
 @app.delete('/api/users/{uid}')
-def users_del(uid: int, token: str = ''):
+def users_del(uid: int, token: str = '', request: Request = None):
     user = _account_admin(token)
     with DB_LOCK, closing(db()) as c:
-        old = _account_for_update(c, user, uid)
+        old = _account_for_update(c, user, uid, request)
         _protect_last_admin(c, old)
         if c.execute('SELECT 1 FROM customer_auth WHERE username=? LIMIT 1', (old['username'],)).fetchone():
             raise HTTPException(409, '账号关联客户授权，请改为停用')
@@ -1852,21 +1872,20 @@ def cat_del(cid: int, token: str = ''):
         c.commit(); c.close()
     return {'ok': 1}
 
-class PermsReq(BaseModel):
+class PermsReq(BaseModel, extra='forbid'):
     perms: dict
 
 @app.put('/api/users/{uid}/perms')
-def users_perms(uid: int, req: PermsReq, token: str = ''):
+def users_perms(uid: int, req: PermsReq, token: str = '', request: Request = None):
     user = _account_admin(token)
     _permission_flags(req.perms, saving=True)
     with DB_LOCK, closing(db()) as c:
-        _lock_admin_change(c, user)
-        row = _locked_row(c, 'SELECT is_admin,perms FROM users WHERE id=?', (uid,))
-        if not row or row[0]:
+        row = _account_for_update(c, user, uid, request)
+        if row['is_admin']:
             raise HTTPException(400, '请选择普通操作员')
         if 'production' not in req.perms:
             try:
-                old = _permission_flags(json.loads(row[1] or '{}'))
+                old = _permission_flags(json.loads(row['perms'] or '{}'))
             except ValueError:
                 raise HTTPException(409, '原权限配置损坏，请核对并一并提交生产权限') from None
             if 'production' in old:

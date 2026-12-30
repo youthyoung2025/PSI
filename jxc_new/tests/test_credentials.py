@@ -5,8 +5,8 @@ import json
 from threading import Barrier
 
 import pytest
-from conftest import TEST_PASSWORD
-from test_production_permissions import account
+from conftest import TEST_PASSWORD, production_headers
+from test_production_permissions import account, body as production_body
 from test_reset_integrity import reset_form
 from test_stock_access import _before_write
 from test_workflows import scalar, trade
@@ -225,3 +225,127 @@ def test_two_admins_cannot_demote_each_other_or_remove_the_survivor(app):
     assert client.delete(path, headers=headers).status_code == 400
     assert client.put(path, headers=headers, json=dict(username=survivor, stop=1)).status_code == 400
     client.get("/api/users", headers=headers).raise_for_status()
+
+
+def _operator(client, uid, headers=None):
+    response = client.get('/api/users', headers=headers)
+    response.raise_for_status()
+    row, = [r for r in response.json() if r['id'] == uid]
+    assert len(row['expected']) == 64 and not {'job_epoch', 'password', 'token'} & row.keys()
+    return row
+
+
+def _edit_headers(client, uid, token=None):
+    headers = {'X-JXC-Client': 'desktop-web'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    headers['X-JXC-Expected'] = _operator(client, uid, headers)['expected']
+    return headers
+
+
+def test_old_menu_editor_cannot_regrant_production_self_audit(app):
+    client, server = app
+    client.post('/api/users', json=dict(username='second', password=TEST_PASSWORD, is_admin=1)).raise_for_status()
+    second = login(client, 'second', TEST_PASSWORD).json()['token']
+    original = {'menu:sale': True, 'production': {'prod_out': dict(audit=True, self_audit=True)}}
+    uid, worker, phone = account(client, server, 'operator', original)
+    url = f'/api/users/{uid}/perms'
+    num = client.post('/api/production/out_batch', headers=worker, json=production_body('A')).json()['num']
+    a, b = _edit_headers(client, uid), _edit_headers(client, uid, second)
+    assert a['X-JXC-Expected'] != b['X-JXC-Expected']
+    limited = {'menu:sale': False, 'production': {'prod_out': dict(audit=True, self_audit=False)}}
+    client.put(url, headers=a, json=dict(perms=limited)).raise_for_status()
+    late = client.put(url, headers=b, json=dict(perms={**original, 'menu:purchase': False}))
+    assert late.status_code == 409 and late.headers['X-JXC-Conflict'] == 'account-version'
+    assert json.loads(_operator(client, uid)['perms']) == limited
+    for headers, path in ((worker, '/api/production/' + num), (phone, '/api/mobile/document/prod_out/' + num)):
+        review = production_headers(client, path, headers)
+        assert client.post(path + '/audit', headers=review, json=dict(status='已审核')).status_code == 403
+    assert client.get('/api/mobile/queue', headers=phone).json() == []
+    assert scalar(server, 'SELECT qty FROM stock WHERE pid=1') == 10
+    client.put(url, headers=_edit_headers(client, uid, second),
+               json=dict(perms={**limited, 'menu:purchase': False})).raise_for_status()
+    assert json.loads(_operator(client, uid)['perms']) == {**limited, 'menu:purchase': False}
+
+
+@pytest.mark.parametrize('action', ['perms', 'profile', 'delete'])
+def test_account_edit_rechecks_target_and_book(app, action):
+    client, server = app
+    uid, _, _ = account(client, server, 'operator')
+    other, _, _ = account(client, server, 'peer')
+    path = f'/api/users/{uid}'
+    method, url, body = {
+        'perms': ('PUT', path + '/perms', dict(perms={'menu:purchase': False})),
+        'profile': ('PUT', path, dict(username='operator', realname='Changed', is_admin=1)),
+        'delete': ('DELETE', path, None),
+    }[action]
+
+    def conflict(headers):
+        before = admin_state(server)
+        result = client.request(method, url, json=body, headers=headers)
+        assert result.status_code == 409 and result.headers['X-JXC-Conflict'] == 'account-version'
+        assert admin_state(server) == before
+
+    stale = _edit_headers(client, uid)
+    conflict({'X-JXC-Client': 'desktop-web'})
+    conflict({'X-JXC-Expected': ''})
+    conflict({'X-JXC-Expected': 'bad'})
+    conflict(_edit_headers(client, other))
+    conflict([('X-JXC-Expected', stale['X-JXC-Expected'])] * 2)
+    client.post('/api/users', json=dict(username='second', password=TEST_PASSWORD, is_admin=1)).raise_for_status()
+    token = login(client, 'second', TEST_PASSWORD).json()['token']
+    conflict({**stale, 'Authorization': 'Bearer ' + token})
+    assert _edit_headers(client, uid) == stale
+    with closing(server.db()) as c:
+        c.execute("UPDATE settings SET value='changed' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        c.commit()
+    conflict(stale)
+    for changes in [dict(stop=1), dict(realname='Alias'), dict(is_admin=1), dict(username='renamed')]:
+        stale = _edit_headers(client, uid)
+        client.put(path, json={'username': 'operator', **changes}, headers=stale).raise_for_status()
+        conflict(stale)
+    client.put(path, json=dict(username='operator'), headers=_edit_headers(client, uid)).raise_for_status()
+    stale = _edit_headers(client, uid)
+    client.put(path + '/perms', json=dict(perms={'stock': False}), headers=stale).raise_for_status()
+    conflict(stale)
+    client.request(method, url, json=body, headers=_edit_headers(client, uid)).raise_for_status()
+
+
+def test_concurrent_admins_only_one_menu_change_commits(app):
+    client, server = app
+    uid, _, _ = account(client, server, 'operator')
+    client.post('/api/users', json=dict(username='second', password=TEST_PASSWORD, is_admin=1)).raise_for_status()
+    second = login(client, 'second', TEST_PASSWORD).json()['token']
+    headers = [_edit_headers(client, uid), _edit_headers(client, uid, second)]
+    changes = [{'menu:sale': False}, {'menu:purchase': False}]
+    start = Barrier(2)
+
+    def submit(index):
+        start.wait(timeout=20)
+        return client.put(f'/api/users/{uid}/perms', headers=headers[index],
+                          json=dict(perms=changes[index])).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        statuses = list(pool.map(submit, [0, 1]))
+    assert sorted(statuses) == [200, 409]
+    assert json.loads(_operator(client, uid)['perms']) == changes[statuses.index(200)]
+
+
+def test_permission_confirmation_keeps_legacy_flags_and_rules(app):
+    client, server = app
+    production = {'prod_out': dict(scope='self', audit=False)}
+    uid, _, _ = account(client, server, 'operator', {'export': 0, 'production': production})
+    row = _operator(client, uid)
+    assert json.loads(row['perms'])['export'] is False
+    url = f'/api/users/{uid}/perms'
+    for extra in ('expected', 'expecetd'):
+        assert client.put(url, json={'perms': {}, extra: row['expected']}).status_code == 422
+    client.put(url, headers=_edit_headers(client, uid), json=dict(perms={'export': 0})).raise_for_status()
+    assert json.loads(_operator(client, uid)['perms']) == {'export': False, 'production': production}
+    for broken in ('{', 'null', '[]', '{"production":null}', '{"production":{"prod_in":{"audit":"0"}}}'):
+        with closing(server.db()) as c:
+            c.execute('UPDATE users SET perms=? WHERE id=?', (broken, uid))
+            c.commit()
+        bad = _operator(client, uid)
+        assert bad['perms_invalid'] and bad['perms'] == broken
+        assert _operator(client, uid)['expected'] == bad['expected']

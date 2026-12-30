@@ -9,8 +9,8 @@
     <span class="vuser-title">操作员管理</span>
     <el-button type="primary" :icon="Plus" @click="openAdd">新增用户</el-button>
     <el-button :icon="Edit" @click="editAlias">管理员别名</el-button>
-    <el-button :icon="Key" :disabled="!current || current.is_admin" @click="openPerm(current)">修改权限</el-button>
-    <el-button :icon="Refresh" @click="load">刷新</el-button>
+    <el-button :icon="Key" :disabled="!current || current.is_admin || current.perms_invalid" @click="openPerm(current)">修改权限</el-button>
+    <el-button :icon="Refresh" :disabled="loading" @click="load">刷新</el-button>
     <el-input v-model="kw" placeholder="按用户名 / 姓名查询" clearable style="width:240px;margin-left:auto"/>
     <span class="vuser-count">共 {{ filtered.length }} 个操作员</span>
   </div>
@@ -30,28 +30,34 @@
       <el-table-column label="操作" width="220" align="center" fixed="right">
         <template #default="s">
           <el-button link type="primary" :icon="Edit" @click="openEdit(s.row)">修改</el-button>
-          <el-button link type="primary" :icon="Key" :disabled="s.row.is_admin" @click="openPerm(s.row)">权限</el-button>
+          <el-button link type="primary" :icon="Key" :disabled="s.row.is_admin || s.row.perms_invalid" @click="openPerm(s.row)">权限</el-button>
           <el-button link type="danger" :icon="Delete" @click="delRow(s.row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
   </div>
 
-  <el-dialog v-model="dlg" :title="form.id ? '修改操作员' : '新增操作员'" width="520px" destroy-on-close>
-    <el-form ref="fref" :model="form" :rules="rules" label-width="90px">
+  <el-dialog v-model="dlg" :title="form.id ? '修改操作员' : '新增操作员'" width="520px" destroy-on-close
+             :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving" @closed="editorClosed">
+    <el-alert v-if="conflict" type="warning" :closable="false" :title="conflict" show-icon/>
+    <el-form ref="fref" :model="form" :rules="rules" label-width="90px" :disabled="saving || !!conflict">
       <el-form-item label="用户名" prop="username"><el-input v-model="form.username" :disabled="!!form.id"/></el-form-item>
       <el-form-item label="密码"><el-input v-model="form.password" type="password" autocomplete="new-password" show-password :placeholder="form.id ? '留空不修改' : '必填，6 至 256 个字符'"/></el-form-item>
       <el-form-item label="姓名"><el-input v-model="form.realname"/></el-form-item>
       <el-form-item label="管理员"><el-switch v-model="form.is_admin" :active-value="1" :inactive-value="0"/></el-form-item>
       <el-form-item label="状态"><el-switch v-model="form.stop" :active-value="1" :inactive-value="0" active-text="停用" inactive-text="正常"/></el-form-item>
     </el-form>
-    <template #footer><el-button @click="dlg=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存</el-button></template>
+    <template #footer><el-button :disabled="saving" @click="dlg=false">{{ conflict ? '关闭并刷新' : '取消' }}</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!!conflict" @click="save">保存</el-button></template>
   </el-dialog>
 
-  <el-dialog v-model="permDlg" :title="'操作员权限 · ' + (permUserRow?.realname || permUserRow?.username || '')"
-             width="min(780px, 96vw)" top="4vh" destroy-on-close>
+  <el-dialog v-model="permDlg" :title="'操作员权限 · ' + (permUserRow?.username || '') + (permUserRow?.realname ? ' (' + permUserRow.realname + ')' : '')"
+             width="min(780px, 96vw)" top="4vh" destroy-on-close :show-close="!savingPerm"
+             :close-on-click-modal="false" :close-on-press-escape="!savingPerm" @closed="editorClosed">
+    <el-alert v-if="conflict" type="warning" :closable="false" :title="conflict" show-icon/>
     <el-tabs v-model="permissionTab">
       <el-tab-pane label="菜单权限" name="menus">
+        <div :inert="savingPerm || !!conflict ? '' : null">
         <div class="vperm-head">
           <span class="vperm-tip">{{checkedKeys.length}} 个菜单已启用</span>
           <el-button text type="primary" @click="toggleAll(true)">全选</el-button>
@@ -61,9 +67,10 @@
           <el-tree ref="permTree" :data="menuTree" show-checkbox node-key="key" :default-checked-keys="checkedKeys"
                    @check="syncMenus" :props="{ label: 'label', children: 'children' }" default-expand-all/>
         </div>
+        </div>
       </el-tab-pane>
       <el-tab-pane label="生产单据" name="production">
-        <div class="vperm-docs">
+        <div class="vperm-docs" :inert="savingPerm || !!conflict ? '' : null">
           <section v-for="d in production" :key="d.key" class="vperm-doc">
             <div class="vperm-line">
               <strong>{{d.label}}</strong>
@@ -101,14 +108,17 @@
         </div>
       </el-tab-pane>
     </el-tabs>
-    <template #footer><el-button @click="permDlg=false">取消</el-button><el-button type="primary" :loading="savingPerm" @click="savePerm">保存权限</el-button></template>
+    <template #footer><el-button :disabled="savingPerm" @click="permDlg=false">{{ conflict ? '关闭并刷新' : '取消' }}</el-button>
+      <el-button type="primary" :loading="savingPerm" :disabled="!!conflict" @click="savePerm">保存权限</el-button></template>
   </el-dialog>
 </div>`;
 
   function parsePerms(v) {
     if (!v) return {};
-    if (typeof v === 'object') return v;
-    try { return JSON.parse(v); } catch (e) { return {}; }
+    try {
+      const result = typeof v === 'object' ? v : JSON.parse(v);
+      return result && typeof result === 'object' && !Array.isArray(result) ? result : null;
+    } catch (e) { return null; }
   }
   function moduleFor(pg) {
     if (typeof PAGE_MODULE !== 'undefined' && PAGE_MODULE[pg]) return PAGE_MODULE[pg];
@@ -138,7 +148,7 @@
       template: TPL,
       data: function () {
         return {
-          rows: [], kw: '', current: null, loading: false, saving: false,
+          rows: [], kw: '', current: null, loading: false, saving: false, conflict: '', loadId: 0,
           dlg: false, form: {}, rules: { username: [{ required: true, message: '用户名必填', trigger: 'blur' }] },
           permDlg: false, permUserRow: null, menuTree: [], checkedKeys: [], savingPerm: false,
           permissionTab: 'menus', production: [], departments: []
@@ -155,34 +165,55 @@
       },
       methods: {
         async load() {
+          const id = ++this.loadId;
           this.loading = true;
+          this.current = null;
           try {
-            this.rows = await apiGet('/api/users');
-            this.departments = await apiGet('/api/departments');
+            const [rows, departments] = await Promise.all([apiGet('/api/users'), apiGet('/api/departments')]);
+            if (id !== this.loadId) return;
+            this.rows = rows;
+            this.departments = departments;
+          } catch (e) {
+            if (id !== this.loadId) return;
+            this.rows = [];
+            this.departments = [];
+            ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          } finally {
+            if (id === this.loadId) this.loading = false;
           }
-          catch (e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
-          this.loading = false;
+        },
+        editorClosed() {
+          this.form.password = '';
+          if (this.conflict) {
+            this.conflict = '';
+            this.load();
+          }
+        },
+        saveError(e) {
+          if (e.uncertain || e.stale) this.conflict = e.message;
+          else ElementPlus.ElMessage.error('保存失败: ' + e.message);
         },
         emptyForm() { return { id: 0, username: '', password: '', realname: '', is_admin: 0, stop: 0 }; },
         openAdd() { this.form = this.emptyForm(); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
         openEdit(r) { this.form = Object.assign(this.emptyForm(), r, { password: '' }); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
         async save() {
+          if (this.saving || this.conflict) return;
           var self = this;
           await this.$refs.fref.validate(async function (ok) {
-            if (!ok) return;
+            if (!ok || self.saving || self.conflict || !self.dlg) return;
             if (!self.form.id && !self.form.password) { ElementPlus.ElMessage.warning('请为新操作员设置密码'); return; }
             self.saving = true;
             var body = { username: self.form.username.trim(), realname: self.form.realname || '', is_admin: self.form.is_admin ? 1 : 0, stop: self.form.stop ? 1 : 0 };
             if (self.form.password) body.password = self.form.password;
             try {
-              if (self.form.id) await api('/api/users/' + self.form.id, 'PUT', body);
+              if (self.form.id) await api('/api/users/' + self.form.id, 'PUT', body, self.form.expected);
               else await api('/api/users', 'POST', body);
               ElementPlus.ElMessage.success('操作员已保存');
               self.dlg = false;
               self.form.password = '';
               if (body.password && body.username === ME.username) passwordChanged();
               else await self.load();
-            } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
+            } catch (e) { self.saveError(e); }
             self.saving = false;
           });
         },
@@ -192,33 +223,42 @@
           try {
             var res = await ElementPlus.ElMessageBox.prompt('管理员显示别名', '管理员别名', { inputValue: admin.realname || admin.username });
             if (!res || !res.value) return;
-            await api('/api/users/' + admin.id, 'PUT', { username: admin.username, realname: res.value.trim(), is_admin: admin.is_admin, stop: admin.stop ? 1 : 0, password: '' });
+            await api('/api/users/' + admin.id, 'PUT', { username: admin.username, realname: res.value.trim(), is_admin: admin.is_admin, stop: admin.stop ? 1 : 0, password: '' }, admin.expected);
             ElementPlus.ElMessage.success('已保存');
             await this.load();
-          } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('保存失败: ' + (e.message || e)); }
+          } catch (e) {
+            if (e !== 'cancel') ElementPlus.ElMessage.error('保存失败: ' + (e.message || e));
+            if (e.uncertain || e.stale) await this.load();
+          }
         },
         async delRow(r) {
           try {
-            await ElementPlus.ElMessageBox.confirm('确定删除操作员「' + (r.realname || r.username) + '」?', '提示', { type: 'warning' });
-            await api('/api/users/' + r.id, 'DELETE');
+            await ElementPlus.ElMessageBox.confirm('确定删除操作员「' + r.username + (r.realname ? ' (' + r.realname + ')' : '') + '」?', '提示', { type: 'warning' });
+            await api('/api/users/' + r.id, 'DELETE', null, r.expected);
             ElementPlus.ElMessage.success('已删除');
             this.current = null;
             await this.load();
-          } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
+          } catch (e) {
+            if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e));
+            if (e.uncertain || e.stale) await this.load();
+          }
         },
         parsePerms: parsePerms,
         permSummary(r) {
           var p = parsePerms(r.perms);
+          if (!p || r.perms_invalid) return '权限配置异常，请核对';
           var keys = Object.keys(p).filter(function (k) { return k.indexOf('menu:') === 0; });
           if (!keys.length) return '全部菜单（未单独限制）';
           var off = keys.filter(function (k) { return p[k] === false; }).length;
           return off ? ('已限制 ' + off + ' 个菜单') : '全部菜单可用';
         },
         openPerm(r) {
+          if (this.savingPerm || this.loading || this.permDlg) return;
           if (!r) { ElementPlus.ElMessage.warning('请先选择操作员'); return; }
           if (!this.menuTree.length) return ElementPlus.ElMessage.error('菜单加载失败，请刷新后再设置权限');
-          this.permUserRow = r;
           var p = parsePerms(r.perms);
+          if (!p || r.perms_invalid) return ElementPlus.ElMessage.error('权限配置异常，请核对');
+          this.permUserRow = r;
           var checked = [];
           this.menuTree.forEach(function (g) {
             g.children.forEach(function (c) {
@@ -233,11 +273,11 @@
             const stock = p.stock !== false;
             const entry = stock && p.products !== false;
             const read = stock && p['menu:q_' + key] !== false;
-            const enabled = entry && p['menu:' + key] !== false;
+            const enabled = entry && p['menu:' + key] !== false && p.production?.[key]?.create !== false;
             const change = enabled ? 'self' : 'none';
             const rule = Object.assign({scope:'self',department:null,edit:change,delete:change,
                 audit:false,reverse:false,self_audit:false}, p.production?.[key]);
-            rule.create = enabled && rule.create !== false;
+            rule.create = enabled;
             if (!rule.create) checked = checked.filter(k=>k!=='menu:'+key);
             return {key,label,stock,entry,read,rule};
           });
@@ -266,12 +306,13 @@
           this.syncMenus();
         },
         async savePerm() {
-          if (!this.permUserRow || !this.menuTree.length || !this.$refs.permTree) return;
+          if (this.savingPerm || this.conflict || !this.permUserRow || !this.menuTree.length || !this.$refs.permTree) return;
           var checked = this.$refs.permTree.getCheckedKeys();
           var on = {};
           checked.forEach(function (k) { if (k.indexOf('menu:') === 0) on[k] = true; });
           var old = parsePerms(this.permUserRow.perms);
-          var perms = Object.assign({}, old);
+          if (!old) return ElementPlus.ElMessage.error('权限配置异常，请核对');
+          var perms = {...old};
           this.menuTree.forEach(function (g) {
             g.children.forEach(function (c) { perms[c.key] = !!on[c.key]; });
           });
@@ -289,11 +330,11 @@
           }
           this.savingPerm = true;
           try {
-            await api('/api/users/' + this.permUserRow.id + '/perms', 'PUT', { perms: perms });
+            await api('/api/users/' + this.permUserRow.id + '/perms', 'PUT', { perms: perms }, this.permUserRow.expected);
             ElementPlus.ElMessage.success('操作员权限已保存');
             this.permDlg = false;
             await this.load();
-          } catch (e) { ElementPlus.ElMessage.error('保存权限失败: ' + e.message); }
+          } catch (e) { this.saveError(e); }
           this.savingPerm = false;
         }
       },

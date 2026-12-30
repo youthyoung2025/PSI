@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--perm-version')) {
+      await permissionVersion();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--misc-version')) {
       await miscVersion();
       assert.deepEqual(errors,[]);
@@ -257,7 +262,103 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    await permissionVersion();
     await settings();
+    async function permissionVersion() {
+      const username='shift-editor';
+      await api('users',{username,realname:'领料员',password});
+      const read=async ()=>(await api('users')).find(u=>u.username===username);
+      const path='users/'+(await read()).id, target=url+'/api/'+path;
+      const original={'menu:sale':true,production:{prod_out:{audit:true,self_audit:true},prod_in:{create:false}}};
+      await api(path+'/perms',{perms:original},'PUT',(await read()).expected);
+      const page=await login('admin'), f=frame(page,'users');
+      const row=f.locator('.vuser-table tr').filter({hasText:username});
+      const dialog=f.locator('.el-dialog:visible');
+      const action=name=>dialog.getByRole('button',{name,exact:true});
+      const check=name=>dialog.locator('.el-tree-node__content').filter({hasText:name}).locator('.el-checkbox');
+      const save=action('保存权限');
+      const close=async ()=>{
+        await Promise.all([page.waitForResponse(url+'/api/users'),action('关闭并刷新').click()]);
+        await dialog.waitFor({state:'hidden'});
+        await f.locator('.vuser-table .el-loading-mask').waitFor({state:'hidden'});
+      };
+      const changes=[];
+      page.on('request',req=>{
+        if (req.url().startsWith(target) && req.method()==='PUT') changes.push(req.headers()['x-jxc-expected']);
+      });
+      try {
+        const first=await read();
+        await page.evaluate(()=>nav('users'));
+        await row.getByRole('button',{name:'权限',exact:true}).click();
+        await check('采购入库单').click();
+        const limited={...original,'menu:sale':false,production:{...original.production,prod_out:{audit:true,self_audit:false}}};
+        await api(path+'/perms',{perms:limited},'PUT',first.expected);
+        await save.click();
+        await dialog.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+path+'/perms 409');
+        assert.deepEqual(changes,[first.expected]);
+        assert.ok(await save.isDisabled());
+        assert.equal(await check('采购入库单').locator('input').isChecked(),false);
+        assert.equal(await check('销售出库单').locator('input').isChecked(),true);
+        assert.deepEqual(JSON.parse((await read()).perms),limited);
+        await dialog.getByRole('tab',{name:'生产单据'}).click();
+        await shot(page,'operator-permissions-conflict');
+        await close();
+        await row.getByRole('button',{name:'权限',exact:true}).click();
+        assert.equal(await check('销售出库单').locator('input').isChecked(),false);
+        await check('采购入库单').click();
+        const fresh=await read();
+        await page.route(target+'/perms',async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await save.click();
+        await dialog.locator('.el-alert').filter({hasText:'操作结果未确认'}).waitFor();
+        assert.ok(await save.isDisabled());
+        await save.evaluate(b=>b.click());
+        assert.deepEqual(changes,[first.expected,fresh.expected]);
+        const saved=JSON.parse((await read()).perms);
+        assert.equal(saved['menu:purchase'],false);
+        assert.equal(saved['menu:sale'],false);
+        assert.equal(saved.production.prod_out.self_audit,false);
+        assert.equal(saved.production.prod_in.edit,'none');
+        assert.equal(saved.production.prod_in.delete,'none');
+        await close();
+        await row.getByRole('button',{name:'修改',exact:true}).click();
+        const name=dialog.locator('.el-form-item').filter({hasText:'姓名'}).locator('input');
+        await name.fill('旧窗口');
+        const beforeStop=await read();
+        await api(path,{username,realname:'已停用',stop:1},'PUT',beforeStop.expected);
+        await action('保存').click();
+        await dialog.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+path+' 409');
+        assert.equal(await name.inputValue(),'旧窗口');
+        assert.equal((await read()).stop,1);
+        assert.ok(await action('保存').isDisabled());
+        await shot(page,'operator-profile-conflict');
+        await close();
+        await row.getByText('已停用',{exact:true}).waitFor();
+        await row.getByRole('button',{name:'修改',exact:true}).click();
+        await name.fill('仓库领料');
+        await Promise.all([page.waitForResponse(url+'/api/users'),action('保存').click()]);
+        await row.getByText('仓库领料',{exact:true}).waitFor();
+        assert.equal((await read()).stop,1);
+        // The module-only fallback must not discard the hidden menu or production rules.
+        await f.locator('body').evaluate(()=>usersPage(document.getElementById('bar'),document.getElementById('grid')));
+        await f.locator('tr').filter({hasText:username}).locator('[data-perm]').click();
+        await f.locator('.permchk[data-k="reports"]').uncheck();
+        const [result]=await Promise.all([page.waitForResponse(target+'/perms'),f.locator('#perm_save').click()]);
+        assert.equal(result.status(),200);
+        const legacy=JSON.parse((await read()).perms);
+        assert.equal(legacy.reports,false);
+        for (const [key,value] of Object.entries(saved)) assert.deepEqual(legacy[key],value,key);
+        assert.ok(changes.every(v=>v && v.length===64));
+        console.log('Verified competing operator edits, account suspension, lost permission reply and fallback rules');
+      } finally {
+        await page.close();
+        await api(path,null,'DELETE',(await read()).expected);
+      }
+    }
     const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
     async function download(f,table,filters,page=pc) {
       const [doc,res] = await Promise.all([
