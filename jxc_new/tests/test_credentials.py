@@ -1,8 +1,15 @@
 """Password migration, authorization and session regression checks."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
+from threading import Barrier
 
 import pytest
 from conftest import TEST_PASSWORD
+from test_production_permissions import account
+from test_reset_integrity import reset_form
+from test_stock_access import _before_write
+from test_workflows import scalar, trade
 
 
 def login(client, username, password):
@@ -113,3 +120,108 @@ def test_background_tasks_never_create_admin_tokens(app, monkeypatch):
     tasks._collect(kind, dict(requested_by='admin', user_id=user['id'], scope=server._export_scope(user, kind),
                              epoch=user['job_epoch']))
     assert server._ctx_user.get() is None
+
+
+def admin_state(server):
+    with closing(server.db()) as c:
+        rows = {name: [dict(r) for r in c.execute(f"SELECT * FROM {name} ORDER BY 1,2")]
+                for name in ("customers", "customer_auth", "stock", "user_prefs", "settings")}
+        rows["users"] = [dict(r) for r in c.execute(
+            "SELECT id,username,realname,is_admin,perms,stop FROM users WHERE username<>'admin' ORDER BY id")]
+        rows["settings"] = [r for r in rows["settings"] if r["key"] != server._backup_tasks.JOB_EPOCH_KEY]
+    return rows
+
+
+@pytest.mark.parametrize("change,code", [("logout", 401), ("restore", 409), ("demote", 403)])
+@pytest.mark.parametrize("action", ["create", "update", "delete", "perms", "contacts", "backup", "reset"])
+def test_admin_write_requires_current_role_and_session(trade, monkeypatch, change, code, action):
+    client, server = trade
+    uid = scalar(server, "SELECT id FROM users WHERE username='A'")
+    path = f"/api/users/{uid}"
+    method, url, data = {
+        "create": ("POST", "/api/users", dict(username="operator", password="test-operator")),
+        "update": ("PUT", path, dict(username="A", realname="renamed", stop=1)),
+        "delete": ("DELETE", path, None),
+        "perms": ("PUT", path + "/perms", dict(perms={"menu:sale": False})),
+        "contacts": ("POST", "/api/custauth", dict(username="A", customers=["C"])),
+        "backup": ("POST", "/api/backup/config", dict(hour=7, keep_days=30, max_files=12)),
+        "reset": ("POST", "/api/init_data", reset_form()),
+    }[action]
+    if change == "demote":
+        client.post("/api/users", json=dict(username="other", password="admin-test", is_admin=1)).raise_for_status()
+    before = admin_state(server)
+
+    def invalidate(c):
+        if change == "demote":
+            c.execute("UPDATE users SET is_admin=0 WHERE username='admin'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            c.execute("DELETE FROM auth_tokens WHERE username='admin'")
+
+    _before_write(server, monkeypatch, invalidate)
+    result = client.request(method, url, json=data)
+    assert result.status_code == code, (action, result.status_code, admin_state(server) != before)
+    assert admin_state(server) == before
+    assert scalar(server, "SELECT qty FROM stock WHERE pid=1 AND wid=1") == 10
+
+
+@pytest.mark.parametrize("route,body", [
+    ("company", dict(name="Factory")), ("sysconfig", dict(kv={"sys_bill_rows": "15"})),
+    ("userprefs", dict(kv={"ui_theme": "green"})), ("credit_mode", dict(mode="block")),
+    ("customer_credit/1", dict(credit_limit=35)), ("changepassword", dict(old=TEST_PASSWORD, new="test-new-password")),
+])
+def test_settings_after_logout_are_not_applied(trade, monkeypatch, route, body):
+    client, server = trade
+    before = admin_state(server)
+    _before_write(server, monkeypatch, lambda c: c.execute("DELETE FROM auth_tokens WHERE username='admin'"))
+    result = client.post("/api/" + route, json=body)
+    assert result.status_code == 401, (route, result.status_code)
+    assert admin_state(server) == before
+    assert login(client, "admin", TEST_PASSWORD).is_success
+
+
+@pytest.mark.parametrize("route,body,menu", [
+    ("company", dict(name="Factory"), "menu:company"),
+    ("company", dict(name="Factory"), "products"),
+    ("credit_mode", dict(mode="block"), "menu:bizcenter"),
+    ("customer_credit/1", dict(credit_limit=35), "customers"),
+])
+def test_settings_recheck_current_menu(trade, monkeypatch, route, body, menu):
+    client, server = trade
+    uid, web, _ = account(client, server, "staff")
+    before = admin_state(server)
+    _before_write(server, monkeypatch, lambda c: c.execute(
+        "UPDATE users SET perms=? WHERE id=?", (json.dumps({menu: False}), uid)))
+    url = "/api/" + route
+    assert client.post(url, json=body, headers=web).status_code == 403
+    client.put(f"/api/users/{uid}/perms", json=dict(perms={})).raise_for_status()
+    assert admin_state(server) == before
+    client.post(url, json=body, headers=web).raise_for_status()
+    assert admin_state(server) != before
+
+
+def test_two_admins_cannot_demote_each_other_or_remove_the_survivor(app):
+    client, server = app
+    client.post("/api/users", json=dict(username="other", password="admin-test", is_admin=1)).raise_for_status()
+    users = {r["username"]: r["id"] for r in client.get("/api/users").json()}
+    logins = {"admin": client.headers["Authorization"],
+              "other": "Bearer " + login(client, "other", "admin-test").json()["token"]}
+    start = Barrier(2)
+
+    def demote(actor):
+        target = "other" if actor == "admin" else "admin"
+        start.wait(timeout=20)
+        return client.put(f"/api/users/{users[target]}", json=dict(username=target, is_admin=0),
+                          headers={"Authorization": logins[actor]}).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = dict(zip(logins, pool.map(demote, logins), strict=True))
+    assert sorted(results.values()) in ([200, 401], [200, 403])
+    survivor, = [name for name, code in results.items() if code == 200]
+    assert scalar(server, "SELECT count(*) FROM users WHERE is_admin=1 AND stop=0") == 1
+    headers = {"Authorization": logins[survivor]}
+    path = f"/api/users/{users[survivor]}"
+    assert client.delete(path, headers=headers).status_code == 400
+    assert client.put(path, headers=headers, json=dict(username=survivor, stop=1)).status_code == 400
+    client.get("/api/users", headers=headers).raise_for_status()

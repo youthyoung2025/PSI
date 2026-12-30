@@ -352,7 +352,10 @@ async def _token_mw(request, call_next):
         if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
                 'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
-                'income_expense', 'invoices', 'approval_flow'):
+                'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
+                'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit'):
+            with_epoch = True
+        if path == '/api/backup/config' and request.method == 'POST':
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -1282,8 +1285,18 @@ def _new_hash(password):
 
 
 def _account_admin(token):
-    if not auth(token).get('is_admin'):
+    user = auth(token)
+    if not user.get('is_admin'):
         raise HTTPException(403, '仅管理员可管理操作员')
+    return user
+
+
+def _lock_admin_change(c, user):
+    # 先串行化授权，再锁发起人和目标账号，避免两位管理员互相变更时反向等锁。
+    if c._is_pg:
+        c.execute('SELECT pg_advisory_xact_lock(72872,3)')
+    if not _settings_actor(c, user)['is_admin']:
+        raise HTTPException(403, '管理员权限已变更，请重新登录')
 
 
 @app.get('/api/users')
@@ -1320,11 +1333,12 @@ def _protect_linked_username(c, name, other=None):
 
 @app.post('/api/users')
 def users_add(req: UserReq, token: str = ''):
-    _account_admin(token)
+    user = _account_admin(token)
     if not req.username.strip():
         raise HTTPException(400, '用户名必填')
     password = _new_hash(req.password)
     with DB_LOCK, closing(db()) as c:
+        _lock_admin_change(c, user)
         if c.execute('SELECT 1 FROM customer_auth WHERE username=? LIMIT 1', (req.username.strip(),)).fetchone():
             raise HTTPException(409, '该用户名仍有关联的客户授权，请核对原账号')
         _protect_linked_username(c, req.username.strip())
@@ -1344,9 +1358,8 @@ def _protect_last_admin(c, old):
             raise HTTPException(400, '至少保留一个在用管理员')
 
 
-def _account_for_update(c, uid):
-    if c._is_pg:
-        c.execute('SELECT pg_advisory_xact_lock(72872,3)')
+def _account_for_update(c, user, uid):
+    _lock_admin_change(c, user)
     row = _locked_row(c, 'SELECT id,username,is_admin,stop FROM users WHERE id=?', (uid,))
     if not row:
         raise HTTPException(404, '操作员不存在')
@@ -1355,13 +1368,13 @@ def _account_for_update(c, uid):
 
 @app.put('/api/users/{uid}')
 def users_upd(uid: int, req: UserReq, token: str = ''):
-    _account_admin(token)
+    user = _account_admin(token)
     name = req.username.strip()
     if not name:
         raise HTTPException(400, '用户名必填')
     password = _new_hash(req.password) if req.password else None
     with DB_LOCK, closing(db()) as c:
-        old = _account_for_update(c, uid)
+        old = _account_for_update(c, user, uid)
         if not req.is_admin or req.stop:
             _protect_last_admin(c, old)
         if name != old['username'] and c.execute('SELECT 1 FROM users WHERE username=?', (name,)).fetchone():
@@ -1382,9 +1395,9 @@ def users_upd(uid: int, req: UserReq, token: str = ''):
 
 @app.delete('/api/users/{uid}')
 def users_del(uid: int, token: str = ''):
-    _account_admin(token)
+    user = _account_admin(token)
     with DB_LOCK, closing(db()) as c:
-        old = _account_for_update(c, uid)
+        old = _account_for_update(c, user, uid)
         _protect_last_admin(c, old)
         if c.execute('SELECT 1 FROM customer_auth WHERE username=? LIMIT 1', (old['username'],)).fetchone():
             raise HTTPException(409, '账号关联客户授权，请改为停用')
@@ -1794,10 +1807,10 @@ def company_get(token: str = ''):
 @app.post('/api/company')
 def company_set(req: CompanyReq, token: str = ''):
     user = auth(token)
-    if not user['is_admin'] and user['perms'].get('menu:company') is False:
-        raise HTTPException(403, '没有公司信息设置权限')
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
+        current = _settings_actor(c, user)
+        if not current['is_admin'] and (current['perms'].get('products') is False or current['perms'].get('menu:company') is False):
+            raise HTTPException(403, '没有公司信息设置权限')
         for k, v in [('company_name', req.name), ('company_addr', req.address),
                      ('company_phone', req.phone), ('company_bank', req.bank),
                      ('company_banknum', req.banknum), ('company_taxnum', req.taxnum),
@@ -1805,7 +1818,7 @@ def company_set(req: CompanyReq, token: str = ''):
                      ('company_city', req.city), ('company_town', req.town),
                      ('company_person', req.person)]:
             c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=?', (k, v, v))
-        c.commit(); c.close()
+        c.commit()
     return {'ok': 1}
 
 class CatReq(BaseModel):
@@ -1844,10 +1857,10 @@ class PermsReq(BaseModel):
 
 @app.put('/api/users/{uid}/perms')
 def users_perms(uid: int, req: PermsReq, token: str = ''):
-    u = auth(token)
-    if not u.get('is_admin'): raise HTTPException(400, '仅管理员可设置权限')
+    user = _account_admin(token)
     _permission_flags(req.perms, saving=True)
     with DB_LOCK, closing(db()) as c:
+        _lock_admin_change(c, user)
         row = _locked_row(c, 'SELECT is_admin,perms FROM users WHERE id=?', (uid,))
         if not row or row[0]:
             raise HTTPException(400, '请选择普通操作员')
@@ -1961,10 +1974,11 @@ class PwdReq(BaseModel):
 
 @app.post('/api/changepassword')
 def changepassword(req: PwdReq, token: str = ''):
-    username = auth(token)['username']
+    user = auth(token)
+    username = user['username']
     with closing(db()) as conn:
         row = conn.execute('SELECT id,password FROM users WHERE username=? AND stop=0', (username,)).fetchone()
-    if not row or not credentials.verify(username, row['password'], req.old)[0]:
+    if not row or row['id'] != user['id'] or not credentials.verify(username, row['password'], req.old)[0]:
         raise HTTPException(400, '原密码错误')
     if req.old == req.new:
         raise HTTPException(400, '新密码不能与原密码相同')
@@ -1973,6 +1987,7 @@ def changepassword(req: PwdReq, token: str = ''):
         current = _locked_row(conn, 'SELECT password FROM users WHERE id=? AND username=? AND stop=0', (row['id'], username))
         if not current or current['password'] != row['password']:
             raise HTTPException(409, '账号已变更，请重新登录')
+        _check_write_session(conn, user)
         conn.execute('UPDATE users SET password=? WHERE id=?', (new_hash, row['id']))
         conn.execute('DELETE FROM auth_tokens WHERE username=?', (username,))
         conn.commit()
@@ -3706,6 +3721,7 @@ def _settings_actor(c, user):
     current = _load_account(c, user['username'], lock=True)
     if current['id'] != user['id']:
         raise HTTPException(403, '操作员已变更，请重新登录')
+    _check_write_session(c, user)
     return current
 
 
@@ -3826,12 +3842,12 @@ def backup_config_set(req: BackupConfigReq, token: str = ''):
     user = auth(token); _backup_admin(user)
     if req.hour < 0 or req.hour > 23: raise HTTPException(400, '备份小时必须在 0-23')
     if req.keep_days < 0 or req.max_files < 0: raise HTTPException(400, '保留天数/文件数不能为负数')
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
+        _backup_admin(_settings_actor(c, user))
         for k, v in [('backup_hour', req.hour), ('backup_keep_days', req.keep_days), ('backup_max_files', req.max_files)]:
             v = str(v)
             c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=?', (k, v, v))
-        c.commit(); c.close()
+        c.commit()
     _slog(user['username'], '修改备份配置', 'hour=%s keep_days=%s max_files=%s' % (req.hour, req.keep_days, req.max_files))
     return {'ok': 1}
 
@@ -3903,7 +3919,6 @@ def init_data(req: InitReq, token: str = ''):
     if req.confirm != 'RESET': raise HTTPException(400, '请输入确认文本 RESET')
     with DB_LOCK, closing(db()) as c:
         reset_guard.lock(c)
-        _check_job_epoch(c, user['job_epoch'])
         if not _settings_actor(c, user)['is_admin']:
             raise HTTPException(403, '仅管理员可初始化')
         cleared = reset_guard.clear(c, req)
@@ -4159,9 +4174,10 @@ def custauth_list(username: str = '', token: str = ''):
 
 @app.post('/api/custauth')
 def custauth_set(req: CustAuthReq, token: str = ''):
-    user = auth(token)
+    user = _account_admin(token)
     customers = list(dict.fromkeys(req.customers))
     with DB_LOCK, closing(db()) as c:
+        _lock_admin_change(c, user)
         if not _locked_row(c, 'SELECT id FROM users WHERE username=?', (req.username,)):
             raise HTTPException(404, '操作员不存在')
         if req.expected is not None:
@@ -5851,6 +5867,8 @@ def customer_credit_set(cid: int, req: CreditReq, token: str = ''):
     if req.credit_limit < 0:
         raise HTTPException(400, '信用额度不能为负数')
     with DB_LOCK, closing(db()) as c:
+        user = _settings_actor(c, user)
+        _require_biz(user, 'customers')
         partners.locked_profile(c, user, 'customers', cid)
         c.execute('UPDATE customers SET credit_limit=? WHERE id=?', (req.credit_limit, cid))
         c.commit()
@@ -5868,10 +5886,12 @@ def credit_mode_get(token: str = ''):
 
 @app.post('/api/credit_mode')
 def credit_mode_set(req: CreditModeReq, token: str = ''):
-    _require_biz(auth(token), 'customers')
+    user = auth(token)
+    _require_biz(user, 'customers')
     if req.mode not in ('off', 'warn', 'block'):
         raise HTTPException(400, '信用管控模式无效')
     with DB_LOCK, closing(db()) as c:
+        _require_biz(_settings_actor(c, user), 'customers')
         c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                   ('credit_mode', req.mode))
         c.commit()
