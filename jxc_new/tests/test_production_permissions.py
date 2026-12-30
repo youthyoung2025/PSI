@@ -100,6 +100,11 @@ def test_production_batches_follow_document_visibility(app):
     for url in ('/api/batches', '/api/cost/layers', '/api/batch_moves/' + nums[1]):
         assert client.get(url).json()
         assert client.get(url, headers=peer).json() == []
+    for headers in (None, peer):
+        valuation = client.get('/api/cost/valuation?review=1', headers=headers).json()
+        assert valuation.pop('layers') == client.get('/api/cost/layers', headers=headers).json()
+        assert len(valuation.pop('expected')) == 64
+        assert valuation == client.get('/api/cost/valuation', headers=headers).json()
     grant(client, uid, 'prod_in', dict(scope='all'))
     assert client.get('/api/batches', headers=peer).json()[0]['billnum'] == nums[0]
     assert client.get('/api/batch_moves/' + nums[1], headers=peer).json() == []

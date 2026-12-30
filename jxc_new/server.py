@@ -355,7 +355,8 @@ async def _token_mw(request, call_next):
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit'):
             with_epoch = True
-        if path == '/api/users' or (path == '/api/backup/config' and request.method == 'POST'):
+        if path in ('/api/users', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method') or (
+                path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -3768,15 +3769,18 @@ def sysconfig_get(token: str = '', section: Literal['', 'sms'] = ''):
 def sysconfig_set(req: SysConfigReq, token: str = ''):
     user = auth(token)
     with DB_LOCK, closing(db()) as c:
-        keys = _config_keys(_settings_actor(c, user), writing=True)
+        actor = _settings_actor(c, user)
+        keys = _config_keys(actor, writing=True)
         if req.kv.keys() - keys - {'cost_method', 'credit_mode'}:
             raise HTTPException(403, '没有权限或该设置需通过专用入口修改')
         for k, v in req.kv.items():
             if k == 'cost_method':
+                _require_biz_stock(actor)
                 if str(v) != cost_method_get(c):
                     raise HTTPException(409, '请通过成本核算设置变更计价方式')
                 continue
             if k == 'credit_mode':
+                _require_biz(actor, 'customers')
                 if str(v) != _setting_get(c, k, 'warn'):
                     raise HTTPException(409, '请通过信用看板变更信用模式')
                 continue
@@ -5893,24 +5897,46 @@ def customer_credit_set(cid: int, req: CreditReq, token: str = ''):
         c.commit()
     return {'ok': 1}
 
-class CreditModeReq(BaseModel):
+class _ModeChange(BaseModel, extra='forbid'):
+    expected: str = Field(default_factory=str, pattern=r'^[0-9a-f]{64}$')
+
+
+def _mode_stamp(user, name, value):
+    fields = [name, user['job_epoch'], user['id'], value]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def _check_mode(request, user, key, current, expected):
+    packaged = request is not None and request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+    if (packaged or expected) and expected != _mode_stamp(user, key, current):
+        raise HTTPException(409, '设置、操作员或账套已变化，请刷新后重新核对')
+
+
+class CreditModeReq(_ModeChange):
     mode: str   # off | warn | block
 
 @app.get('/api/credit_mode')
-def credit_mode_get(token: str = ''):
-    c = db()
-    v = _setting_get(c, 'credit_mode', 'warn')
-    c.close()
-    return {'mode': v}
+def credit_mode_get(token: str = '', review: bool = False):
+    user = auth(token)
+    _require_biz(user, 'customers')
+    with closing(db()) as c:
+        result = {'mode': _setting_get(c, 'credit_mode', 'warn')}
+        if review:
+            result['expected'] = _mode_stamp(user, 'credit_mode', result['mode'])
+        return result
 
 @app.post('/api/credit_mode')
-def credit_mode_set(req: CreditModeReq, token: str = ''):
+def credit_mode_set(req: CreditModeReq, token: str = '', request: Request = None):
     user = auth(token)
     _require_biz(user, 'customers')
     if req.mode not in ('off', 'warn', 'block'):
         raise HTTPException(400, '信用管控模式无效')
     with DB_LOCK, closing(db()) as c:
         _require_biz(_settings_actor(c, user), 'customers')
+        if c._is_pg:
+            # 首次设置时还没有可锁的配置行。
+            c.execute('SELECT pg_advisory_xact_lock(72872,4)')
+        _check_mode(request, user, 'credit_mode', _setting_get(c, 'credit_mode', 'warn'), req.expected)
         c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                   ('credit_mode', req.mode))
         c.commit()
@@ -5968,25 +5994,34 @@ def cost_method_get(c):
         c.execute('SELECT pg_advisory_xact_lock_shared(72872,2)')
     return _setting_get(c, 'cost_method', 'moving')
 
+def _require_biz_stock(user):
+    _require_biz(user, 'stock')
+    _require_stock_document(user, 'stock')
+
+
 @app.get('/api/cost_method')
 def api_cost_method_get(token: str = ''):
-    c = db(); v = cost_method_get(c); c.close()
-    return {'method': v}
+    _require_biz_stock(auth(token))
+    with closing(db()) as c:
+        return {'method': cost_method_get(c)}
 
-class CostMethodReq(BaseModel):
+class CostMethodReq(_ModeChange):
     method: str  # moving | fifo
 
 @app.post('/api/cost_method')
-def api_cost_method_set(req: CostMethodReq, token: str = ''):
-    auth(token)
+def api_cost_method_set(req: CostMethodReq, token: str = '', request: Request = None):
+    user = auth(token)
+    _require_biz_stock(user)
     if req.method not in ('moving', 'fifo'):
         raise HTTPException(400, '请选择移动加权或先进先出')
     with DB_LOCK, closing(db()) as c:
+        # 与过账顺序一致，先锁操作员再锁计价方法。SQLite 在锁定操作员时开始写事务。
+        _require_biz_stock(_settings_actor(c, user))
         if c._is_pg:
             c.execute('SELECT pg_advisory_xact_lock(72872,2)')
-        else:
-            c.execute('BEGIN IMMEDIATE')
-        if req.method != _setting_get(c, 'cost_method', 'moving'):
+        current = _setting_get(c, 'cost_method', 'moving')
+        _check_mode(request, user, 'cost_method', current, req.expected)
+        if req.method != current:
             if c.execute('SELECT 1 FROM inv_batches WHERE qty_remain>0 LIMIT 1').fetchone():
                 raise HTTPException(409, '存在未耗尽的入库批次，直接切换会使库存估值与成本层不符，请先核对和结清批次')
             c.execute("INSERT INTO settings(key,value) VALUES('cost_method',?) "
@@ -6170,22 +6205,33 @@ def cost_out(cur, c, pid, wid, qty, billnum='', mdate='', *, with_amount=False):
     unit = bill_amount.ratio(amount, qty)
     return (unit, amount) if with_amount else unit
 
-@app.get('/api/cost/layers')
-def cost_layers(pid: int = 0, wid: int = 0, token: str = ''):
-    scope, args = access.movement_condition(auth(token), 'l')
-    c = db()
+def _cost_layers(c, user, pid=0, wid=0):
+    scope, args = access.movement_condition(user, 'l')
     sql = 'SELECT l.*, p.code, p.name, w.name AS warehouse FROM cost_layers l JOIN products p ON l.pid=p.id JOIN warehouses w ON l.wid=w.id WHERE ' + scope
     if pid: sql += ' AND l.pid=?'; args.append(pid)
     if wid: sql += ' AND l.wid=?'; args.append(wid)
-    rows = [dict(r) for r in c.execute(sql + ' ORDER BY l.id DESC LIMIT 500', args)]
-    c.close()
-    return rows
+    return [dict(r) for r in c.execute(sql + ' ORDER BY l.id DESC LIMIT 500', args)]
+
+
+@app.get('/api/cost/layers')
+def cost_layers(pid: int = 0, wid: int = 0, token: str = ''):
+    user = auth(token)
+    _require_biz_stock(user)
+    with closing(db()) as c:
+        return _cost_layers(c, user, pid, wid)
 
 @app.get('/api/cost/valuation')
-def cost_valuation(token: str = ''):
-    auth(token)
+def cost_valuation(token: str = '', review: bool = False):
+    user = auth(token)
+    _require_biz_stock(user)
     with closing(db()) as c:
-        return transfer_cost.valuation(c, cost_method_get(c))
+        if review:
+            _begin_snapshot(c)
+        result = transfer_cost.valuation(c, cost_method_get(c))
+        if review:
+            result['layers'] = _cost_layers(c, user)
+            result['expected'] = _mode_stamp(user, 'cost_method', result['method'])
+        return result
 
 
 # ==================== B2: 审批流引擎 ====================
@@ -6412,7 +6458,9 @@ def batch_out(cur, c, pid, wid, qty, billnum):
 
 @app.get('/api/batches')
 def batch_list(pid: int = 0, wid: int = 0, only_remain: int = 0, token: str = ''):
-    scope, args = access.movement_condition(auth(token), 'b')
+    user = auth(token)
+    _require_biz_stock(user)
+    scope, args = access.movement_condition(user, 'b')
     c = db()
     conds = [scope]
     if pid: conds.append('b.pid=?'); args.append(pid)
@@ -6427,7 +6475,9 @@ def batch_list(pid: int = 0, wid: int = 0, only_remain: int = 0, token: str = ''
 
 @app.get('/api/batch_moves/{billnum}')
 def batch_moves_of(billnum: str, token: str = ''):
-    scope, args = access.movement_condition(auth(token))
+    user = auth(token)
+    _require_biz_stock(user)
+    scope, args = access.movement_condition(user)
     with closing(db()) as c:
         return [dict(r) for r in c.execute('SELECT sm.* FROM batch_moves sm WHERE sm.billnum=? AND '
                                            + scope + ' ORDER BY sm.id', [billnum, *args])]

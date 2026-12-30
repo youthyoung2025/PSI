@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--business-modes')) {
+      await businessModes();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--perm-version')) {
       await permissionVersion();
       assert.deepEqual(errors,[]);
@@ -263,7 +268,101 @@ async function main() {
       return;
     }
     await permissionVersion();
+    await businessModes();
     await settings();
+    async function businessModes() {
+      const username='credit-reader';
+      await api('users',{username,password});
+      const operator=async ()=>(await api('users')).find(u=>u.username===username);
+      const reader=await operator();
+      await api(`users/${reader.id}/perms`,{perms:{'menu:stock':false}},'PUT',reader.expected);
+      const limited=await login(username);
+      const hits=[];
+      limited.on('request',req=>{
+        if (/\/api\/(cost[\/_]|batches)/.test(req.url())) hits.push(req.url());
+      });
+      try {
+        const center=frame(limited,'bizcenter');
+        await limited.evaluate(()=>nav('bizcenter'));
+        await center.locator('#pane-pending .el-alert').filter({hasText:'当前待审批'}).waitFor();
+        for (const name of ['成本核算','批次台账']) assert.equal(await center.getByRole('tab',{name}).count(),0);
+        await center.getByRole('tab',{name:'信用看板'}).click();
+        await center.locator('#pane-credit .el-select').filter({hasText:'仅提示'}).waitFor();
+        await center.getByRole('tab',{name:'月结凭证'}).click();
+        await center.locator('#pane-gl').getByText('未结账',{exact:true}).waitFor();
+        assert.deepEqual(hits,[]);
+      } finally {
+        await limited.close();
+        await api('users/'+reader.id,null,'DELETE',(await operator()).expected);
+      }
+      const page=await login('admin');
+      const f=frame(page,'bizcenter'), cost=f.locator('#pane-cost'), credit=f.locator('#pane-credit');
+      const settings=url+'/api/credit_mode', valuation=url+'/api/cost/valuation?review=1';
+      const posted=[];
+      page.on('request',req=>{
+        if (req.method()==='POST' && (req.url()===settings || req.url()===url+'/api/cost_method')) posted.push(req.postDataJSON());
+      });
+      const choose=async name=>{
+        await credit.locator('.el-select').click();
+        await f.getByRole('option',{name,exact:true}).click();
+      };
+      const refresh=()=>f.locator('.vp-toolbar').getByRole('button',{name:'刷新'}).click();
+      try {
+        await page.evaluate(()=>nav('bizcenter'));
+        await f.getByRole('tab',{name:'成本核算'}).click();
+        await cost.locator('.el-radio-button.is-active').filter({hasText:'移动加权'}).waitFor();
+        await cost.getByText('先进先出(FIFO)',{exact:true}).click();
+        await cost.locator('.el-alert').filter({hasText:'未耗尽'}).waitFor();
+        assert.equal(errors.pop(),'/api/cost_method 409');
+        await cost.locator('.el-radio-button.is-active').filter({hasText:'移动加权'}).waitFor();
+        assert.equal((await api('cost_method')).method,'moving');
+        await shot(page,'cost-method-rejected');
+        await page.route(valuation,route=>route.fulfill({status:403,json:{detail:'无权查询库存'}}),{times:1});
+        await refresh();
+        await cost.locator('.el-alert').filter({hasText:'未确认'}).waitFor();
+        assert.equal(errors.pop(),'/api/cost/valuation 403');
+        assert.equal(await cost.locator('.el-radio-button input:enabled').count(),0);
+        assert.equal(await cost.locator('.el-table__row').count(),0);
+        assert.equal(await cost.locator('.vb-amt').textContent(),'待核对');
+        let release;
+        const pause=new Promise(resolve=>release=resolve);
+        await page.route(valuation,async route=>{
+          await pause;
+          await route.fulfill({status:200,json:{method:'fifo',total:79,rows:[],layers:[],expected:'f'.repeat(64)}});
+        },{times:1});
+        try {
+          await Promise.all([page.waitForRequest(valuation),refresh()]);
+          await Promise.all([page.waitForResponse(valuation),refresh()]);
+          await cost.locator('.vb-amt').filter({hasText:'1000'}).waitFor();
+          const late=page.waitForResponse(valuation);
+          release();
+          await (await late).finished();
+          await cost.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+          assert.equal(await cost.locator('.vb-amt').textContent(),'1000');
+          assert.equal(await cost.locator('.el-radio-button.is-active').textContent(),'移动加权');
+        } finally { release(); }
+        await f.getByRole('tab',{name:'信用看板'}).click();
+        await credit.locator('.el-select').filter({hasText:'仅提示'}).waitFor();
+        await api('credit_mode',{mode:'block'});
+        await choose('关闭');
+        await credit.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/credit_mode 409');
+        await credit.locator('.el-select').filter({hasText:'超额拦截'}).waitFor();
+        assert.equal((await api('credit_mode')).mode,'block');
+        await page.route(settings,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await choose('仅提示');
+        await credit.locator('.el-alert').filter({hasText:'保存结果未确认'}).waitFor();
+        await credit.locator('.el-select').filter({hasText:'仅提示'}).waitFor();
+        assert.equal((await api('credit_mode')).mode,'warn');
+        assert.deepEqual(posted.map(r=>r.method || r.mode),['fifo','off','warn']);
+        assert.ok(posted.every(r=>r.expected?.length===64));
+        await shot(page,'credit-mode-recovery');
+      } finally { await page.close(); }
+      console.log('Verified inventory isolation, rejected method change, independent credit review and lost reply');
+    }
     async function permissionVersion() {
       const username='shift-editor';
       await api('users',{username,realname:'领料员',password});

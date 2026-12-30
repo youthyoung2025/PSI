@@ -5,7 +5,7 @@ const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
   <div class="vp-toolbar"><b style="color:#2f6fb3;font-size:15px">业务增强中心</b>
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
-    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving" @click="tab==='gl' ? loadGl() : loadAll()">刷新</el-button>
+    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving || modes.cost.saving || modes.credit.saving" @click="tab==='gl' ? loadGl() : loadAll()">刷新</el-button>
   </div>
   <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl(); if(name==='pending') loadPending()}" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
@@ -44,19 +44,20 @@ const __VUE_BIZ_TPL = `
       </el-table>
     </el-tab-pane>
     <!-- 成本核算 -->
-    <el-tab-pane lazy label="成本核算" name="cost">
+    <el-tab-pane v-if="canCost" lazy label="成本核算" name="cost">
+      <el-alert v-if="modes.cost.notice" :title="modes.cost.notice" type="warning" :closable="false" show-icon/>
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>核算方法</span>
-        <el-radio-group v-model="costMethod" @change="saveCost">
+        <el-radio-group :model-value="modes.cost.value" :disabled="!modes.cost.expected || modes.cost.saving" @change="v=>saveMode('cost',v)">
           <el-radio-button value="moving">移动加权</el-radio-button>
           <el-radio-button value="fifo">先进先出(FIFO)</el-radio-button>
         </el-radio-group>
-        <span class="vb-tip">库存估值合计: <b class="vb-amt">{{ $decimal.num(valuation.total) }}</b></span>
+        <span class="vb-tip">库存估值合计: <b class="vb-amt">{{ modes.cost.expected ? $decimal.num(valuation.total) : '待核对' }}</b></span>
       </div>
       <el-row :gutter="12">
         <el-col :span="12">
           <div style="font-weight:600;margin-bottom:6px">库存成本估值</div>
-          <biz-list :rows="valuation.rows" max-height="380">
+          <biz-list :rows="valuation.rows" max-height="380" :empty-text="modes.cost.expected ? '暂无库存' : '待核对'">
             <el-table-column prop="code" label="编码" width="100"/>
             <el-table-column prop="name" label="名称" min-width="130"/>
             <el-table-column prop="warehouse" label="仓库" width="90"/>
@@ -67,7 +68,7 @@ const __VUE_BIZ_TPL = `
         </el-col>
         <el-col :span="12">
           <div style="font-weight:600;margin-bottom:6px">FIFO 批次层</div>
-          <biz-list :rows="layers" max-height="380">
+          <biz-list :rows="layers" max-height="380" :empty-text="modes.cost.expected ? '暂无成本层' : '待核对'">
             <el-table-column prop="code" label="编码" width="100"/>
             <el-table-column prop="name" label="名称" min-width="120"/>
             <el-table-column prop="qty_remain" label="剩余" width="80" align="right" :formatter="$decimal.column"/>
@@ -79,14 +80,16 @@ const __VUE_BIZ_TPL = `
     </el-tab-pane>
     <!-- 信用看板 -->
     <el-tab-pane v-if="canCredit" lazy label="信用看板" name="credit">
+      <el-alert v-if="modes.credit.notice" :title="modes.credit.notice" type="warning" :closable="false" show-icon/>
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
         <span>管控模式</span>
-        <el-select v-model="creditMode" style="width:150px" @change="saveCreditMode">
+        <el-select :model-value="modes.credit.value" :disabled="!modes.credit.expected || modes.credit.saving"
+                   placeholder="待核对" style="width:150px" @change="v=>saveMode('credit',v)">
           <el-option label="关闭" value="off"/><el-option label="仅提示" value="warn"/><el-option label="超额拦截" value="block"/>
         </el-select>
-        <span class="vb-tip">超额客户: <b style="color:#d9534f">{{ credit.filter(c=>c.over).length }}</b> / {{ credit.length }}</span>
+        <span v-if="modes.credit.expected" class="vb-tip">超额客户: <b style="color:#d9534f">{{ credit.filter(c=>c.over).length }}</b> / {{ credit.length }}</span>
       </div>
-      <biz-list :rows="credit">
+      <biz-list :rows="credit" :empty-text="modes.credit.expected ? '暂无客户' : '待核对'">
         <el-table-column prop="name" label="客户" min-width="160"/>
         <el-table-column prop="receivable" label="应收(欠款)" width="130" align="right"><template #default="s">{{ $decimal.money(s.row.receivable) }}</template></el-table-column>
         <el-table-column prop="credit_limit" label="信用额度" width="130" align="right"><template #default="s">{{ $decimal.money(s.row.credit_limit) }}</template></el-table-column>
@@ -119,13 +122,14 @@ const __VUE_BIZ_TPL = `
       </el-table>
     </el-tab-pane>
     <!-- 批次台账 -->
-    <el-tab-pane lazy label="批次台账" name="batch">
+    <el-tab-pane v-if="canCost" lazy label="批次台账" name="batch">
+      <el-alert v-if="batchError" :title="batchError" type="warning" :closable="false" show-icon/>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>仅看有剩余</span><el-switch v-model="batchOnlyRemain" @change="loadBatches"/>
         <el-button :icon="Refresh" @click="loadBatches">刷新</el-button>
         <span class="vb-tip">共 {{batches.length}} 批</span>
       </div>
-      <biz-list :rows="batches" max-height="440">
+      <biz-list :rows="batches" max-height="440" :empty-text="batchError ? '待核对' : '暂无批次'">
         <el-table-column prop="batchno" label="批次号" width="200"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
@@ -220,11 +224,13 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0, glRequest = 0, pendingRequest = 0;
+  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0;
+  const modeState = () => ({ value:'', expected:'', notice:'', saving:false, request:0 });
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
     computed: {
       canManageFlow() { return !!ME?.is_admin; },
+      canCost() { return !!ME?.is_admin || (ME?.perms?.stock !== false && ME?.perms?.['menu:stock'] !== false && ME?.perms?.['menu:bizcenter'] !== false); },
       canCredit() { return !!ME?.is_admin || ME?.perms?.customers !== false; },
       canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; },
       ledger() { return this.gl?.ledger; },
@@ -245,7 +251,8 @@ function mountBizCenter(bar, grid) {
     },
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
       pendingLoading:true, pendingError:'', approving:false,
-      costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
+      modes: {cost:modeState(), credit:modeState()}, valuation: { rows: [] }, layers: [], credit: [], batchError:'',
+      prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
       snPid: null, snList: '', serials: [] }; },
     methods: {
@@ -264,15 +271,10 @@ function mountBizCenter(bar, grid) {
         }
       },
       async loadAll() {
-        await this.loadPending();
-        this.costMethod = (await api('/api/cost_method')).method;
-        const v = await api('/api/cost/valuation'); this.valuation = v;
-        this.layers = await api('/api/cost/layers').catch(()=>[]);
-        if (this.canCredit) {
-          this.creditMode = (await api('/api/credit_mode')).mode;
-          this.credit = await api('/api/customers_credit').catch(()=>[]);
-        }
-        await this.loadFlow();
+        const requests = [this.loadPending(), this.loadFlow()];
+        if (this.canCost) requests.push(this.loadMode('cost'), this.loadBatches());
+        if (this.canCredit) requests.push(this.loadMode('credit'));
+        await Promise.all(requests);
       },
       async approve(row) {
         if (this.approving || this.glSaving || !this.pending.includes(row)) return;
@@ -316,14 +318,48 @@ function mountBizCenter(bar, grid) {
         catch(e) { ElementPlus.ElMessage.error(e.message); }
         finally { this.flowSaving = false; }
       },
-      async saveCost(v) { await api('/api/cost_method','POST',{method:v}); ElementPlus.ElMessage.success('成本方法: ' + (v==='fifo'?'FIFO':'移动加权')); this.loadAll(); },
-      async saveCreditMode(v) {
+      async loadMode(kind, notice='') {
+        const state = this.modes[kind], cost = kind === 'cost';
+        if (state.saving) return;
+        const id = ++state.request;
+        state.value = state.expected = '';
+        state.notice = notice;
+        if (cost) { this.valuation = {rows:[]}; this.layers = []; }
+        else this.credit = [];
         try {
-          await api('/api/credit_mode','POST',{mode:v});
-          ElementPlus.ElMessage.success('信用模式已更新');
+          // 计价方式、金额及成本层使用同一份库存快照。
+          const [review, customers] = cost ? [await api('/api/cost/valuation?review=1')] :
+            await Promise.all([api('/api/credit_mode?review=1'),api('/api/customers_credit')]);
+          if (id !== state.request) return;
+          const value = cost ? review.method : review.mode;
+          if (!review.expected || !(cost ? ['moving','fifo'] : ['off','warn','block']).includes(value) ||
+              !(cost ? Array.isArray(review.rows) && Array.isArray(review.layers) && review.total != null : Array.isArray(customers))) {
+            throw new Error('返回数据不完整');
+          }
+          if (cost) { this.valuation = review; this.layers = review.layers; }
+          else this.credit = customers;
+          state.value = value;
+          state.expected = review.expected;
         } catch (e) {
-          ElementPlus.ElMessage.error(e.message);
-          this.creditMode = (await api('/api/credit_mode')).mode;
+          if (id === state.request) state.notice = notice + '当前设置未确认，请刷新核对：' + e.message;
+        }
+      },
+      async saveMode(kind, value) {
+        const state = this.modes[kind], cost = kind === 'cost';
+        if (!state.expected || state.saving || state.value === value) return;
+        state.saving = true;
+        let notice = '';
+        try {
+          const body = cost ? {method:value} : {mode:value};
+          const result = await api(cost ? '/api/cost_method' : '/api/credit_mode','POST',{...body,expected:state.expected});
+          if (result?.ok !== 1) throw new Error('未收到有效回执');
+          ElementPlus.ElMessage.success(cost ? '计价方式已更新' : '信用模式已更新');
+        } catch (e) {
+          notice = e instanceof TypeError || e instanceof SyntaxError || e.message === '未收到有效回执'
+            ? '保存结果未确认，请核对当前设置。' : e.message + '。';
+        } finally {
+          state.saving = false;
+          await this.loadMode(kind, notice);
         }
       },
       async loadTiers() {
@@ -336,7 +372,18 @@ function mountBizCenter(bar, grid) {
         catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
       async delTier(row) { await api('/api/price_tiers/' + row.id, 'DELETE'); this.loadTiers(); },
-      async loadBatches() { this.batches = await api('/api/batches?only_remain=' + (this.batchOnlyRemain?1:0)).catch(()=>[]); },
+      async loadBatches() {
+        const id = ++batchRequest;
+        this.batches = [];
+        this.batchError = '';
+        if (!this.canCost) return;
+        try {
+          const rows = await api('/api/batches?only_remain=' + (this.batchOnlyRemain?1:0));
+          if (id === batchRequest) this.batches = rows;
+        } catch (e) {
+          if (id === batchRequest) this.batchError = '批次台账查询失败：' + e.message;
+        }
+      },
       async loadBom() {
         if (!this.bomPid) { ElementPlus.ElMessage.warning('请选择成品'); return; }
         try {
@@ -421,7 +468,7 @@ function mountBizCenter(bar, grid) {
         try {
           const { value } = await ElementPlus.ElMessageBox.prompt('设置 [' + row.name + '] 信用额度 (0=不限)', '信用额度', { inputValue: String(row.credit_limit||0) });
           await api('/api/customer_credit/' + row.id, 'POST', { credit_limit: jxcAmount.check(value) });
-          ElementPlus.ElMessage.success('已保存'); this.loadAll();
+          ElementPlus.ElMessage.success('已保存'); this.loadMode('credit');
         } catch(e) { if (e instanceof Error) ElementPlus.ElMessage.error(e.message); }
       }
     },
@@ -429,7 +476,6 @@ function mountBizCenter(bar, grid) {
       const products = await api('/api/products?for_bill=1').catch(()=>[]);
       this.prods = Vue.markRaw(products.map(p => Object.freeze({ value: p.id, label: p.code+' '+p.name })));
       await this.loadAll();
-      await this.loadBatches();
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

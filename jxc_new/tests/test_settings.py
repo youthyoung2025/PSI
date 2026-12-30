@@ -1,14 +1,125 @@
 """Shared configuration must not override privileged or operator-specific settings."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
+from threading import Barrier
 
 import pytest
 from fastapi import HTTPException
 
 from test_production_permissions import account
+from test_stock_access import _before_write
 
 
 def save(client, headers=None, **values):
     return client.post("/api/sysconfig", headers=headers, json=dict(kv=values))
+
+
+@pytest.mark.parametrize("denied", ["stock", "menu:stock", "menu:bizcenter", "customers"])
+def test_business_settings_and_stock_detail_follow_current_menus(app, denied):
+    client, server = app
+    uid, web, _ = account(client, server, "operator", {denied: False})
+    cost = 200 if denied == "customers" else 403
+    credit = 403 if denied in ("menu:bizcenter", "customers") else 200
+    for url in ("cost_method", "cost/valuation", "cost/valuation?review=1", "cost/layers",
+                "batches", "batches?only_remain=1", "batch_moves/unknown"):
+        assert client.get("/api/" + url, headers=web).status_code == cost, url
+    for url in ("credit_mode", "credit_mode?review=1", "customers_credit"):
+        assert client.get("/api/" + url, headers=web).status_code == credit
+    assert save(client, web, cost_method="moving").status_code == cost
+    assert save(client, web, credit_mode="warn").status_code == credit
+    assert client.post("/api/cost_method", headers=web, json=dict(method="fifo")).status_code == cost
+    assert client.post("/api/credit_mode", headers=web, json=dict(mode="block")).status_code == credit
+    assert client.get("/api/cost_method").json() == {"method": "fifo" if cost == 200 else "moving"}
+    assert client.get("/api/credit_mode").json() == {"mode": "block" if credit == 200 else "warn"}
+    client.put(f"/api/users/{uid}/perms", json=dict(perms={})).raise_for_status()
+    client.get("/api/cost/valuation?review=1", headers=web).raise_for_status()
+    client.get("/api/credit_mode?review=1", headers=web).raise_for_status()
+
+
+@pytest.mark.parametrize("change,code", [
+    ("logout", 401), ("restore", 409), ("stock", 403), ("menu:stock", 403), ("menu:bizcenter", 403),
+])
+def test_cost_change_rechecks_operator_before_writing(app, monkeypatch, change, code):
+    client, server = app
+    uid, web, _ = account(client, server, "operator")
+    reviewed = client.get("/api/cost/valuation?review=1", headers=web).json()
+
+    def invalidate(c):
+        if change == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE username='operator'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='another' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            c.execute("UPDATE users SET perms=? WHERE id=?", (json.dumps({change: False}), uid))
+
+    _before_write(server, monkeypatch, invalidate)
+    result = client.post("/api/cost_method", headers=web, json=dict(method="fifo", expected=reviewed["expected"]))
+    assert result.status_code == code
+    assert client.get("/api/cost_method").json() == {"method": "moving"}
+    assert client.get("/api/cost/valuation").json()["total"] == reviewed["total"]
+
+
+@pytest.mark.parametrize("key,view,field,old,new", [
+    ("cost_method", "cost/valuation", "method", "moving", "fifo"),
+    ("credit_mode", "credit_mode", "mode", "warn", "block"),
+])
+def test_business_review_binds_setting_actor_and_book(app, key, view, field, old, new):
+    client, server = app
+    _, other, _ = account(client, server, "operator")
+    headers = {"X-JXC-Client": "desktop-web"}
+    url = "/api/" + key
+
+    def read(route=view):
+        result = client.get("/api/" + route + "?review=1", headers=headers)
+        result.raise_for_status()
+        assert "job_epoch" not in result.json()
+        return result.json()["expected"]
+
+    stale = read()
+    other_setting = read("credit_mode" if key == "cost_method" else "cost/valuation")
+    payload = {field: new}
+    assert client.post(url, headers=headers, json=payload).status_code == 409
+    for invalid in ({"expected": ""}, {"expected": None}, {"expected": "invalid"}, {"expectd": stale}):
+        assert client.post(url, json={**payload, **invalid}).status_code == 422
+    assert client.post(url, json=dict(payload, expected=other_setting)).status_code == 409
+    assert client.post(url, json=dict(payload, expected=stale), headers=other).status_code == 409
+    with closing(server.db()) as c:
+        c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        c.commit()
+    assert client.post(url, json=dict(payload, expected=stale), headers=headers).status_code == 409
+    assert client.get(url).json() == {field: old}
+    fresh = read()
+    client.post(url, json=dict(payload, expected=fresh), headers=headers).raise_for_status()
+    assert client.post(url, json={field: old, "expected": fresh}, headers=headers).status_code == 409
+    assert client.get(url).json() == {field: new}
+    client.post(url, json={field: old, "expected": read()}, headers=headers).raise_for_status()
+    assert client.get(url).json() == {field: old}
+
+
+@pytest.mark.parametrize("key,view,field,choices", [
+    ("cost_method", "cost/valuation", "method", ["fifo", "fifo"]),
+    ("credit_mode", "credit_mode", "mode", ["off", "block"]),
+])
+def test_simultaneous_mode_change_only_one_commit(app, key, view, field, choices):
+    client, server = app
+    _, web, _ = account(client, server, "operator")
+    url = "/api/" + key
+    with closing(server.db()) as c:
+        c.execute("DELETE FROM settings WHERE key=?", (key,))
+        c.commit()
+    headers = [{}, web]
+    stamps = [client.get("/api/" + view + "?review=1", headers=h).json()["expected"] for h in headers]
+    start = Barrier(2)
+
+    def submit(i):
+        start.wait(timeout=20)
+        return client.post(url, headers=headers[i], json={field: choices[i], "expected": stamps[i]}).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        statuses = list(pool.map(submit, [0, 1]))
+    assert sorted(statuses) == [200, 409]
+    assert client.get(url).json() == {field: choices[statuses.index(200)]}
 
 
 def test_generic_settings_cannot_change_backup_retention(app):
