@@ -5251,20 +5251,17 @@ def production_in_batch(req: dict, token: str = ''):
     with DB_LOCK:
         c = db()
         cur = c.cursor()
-        total_amt = 0
         try:
             _open_periods(c, mdate)
             user = _production_maker(c, user, 'prod_in', dept)
             plan = plans.lock(c, req.get('plan_num'))
             products = plans.validate(c, plan, '生产入库', wid, items)
+            lines, total_amt = plans.priced_lines(items, products, issue=False)
             num = _next_production_num(c, 'SCR')
-            for it in items:
-                pid = it['pid']; qty = bill_amount.check(it['qty']); price = bill_amount.check(it.get('price', 0))
-                if not price: price = products[pid]['price_in'] or 0
-                if price < 0: raise HTTPException(400, '成品入库单价不能为负数')
+            for it in lines:
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,audit,price,stock_applied,keyman,plan_num) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                            (num, mdate, '生产入库', pid, wid, qty, user['username'], memo or it.get('memo', ''), dept, '待审核', price, 0, keyman, plan['num'] if plan else ''))
-                total_amt = bill_amount.money_sum(total_amt, bill_amount.line(qty, price))
+                            (num, mdate, '生产入库', it['pid'], wid, it['qty'], user['username'], memo or it.get('memo', ''),
+                             dept, '待审核', it['price'], 0, keyman, plan['num'] if plan else ''))
             expected = _production_version(c, user, num)
             c.commit()
         except HTTPException:
@@ -5410,7 +5407,8 @@ def _update_production(user, num, req, expected, mobile_key=None):
         old_applied = any(int(r.get('stock_applied') or 0) == 1 for r in old)
         plan_num = str(req.get('plan_num', old[0]['plan_num']) or '').strip()
         locked = {n: plans.lock(c, n) for n in sorted({old[0]['plan_num'] or '', plan_num}) if n}
-        plans.validate(c, locked.get(plan_num), ptype, wid, items)
+        products = plans.validate(c, locked.get(plan_num), ptype, wid, items)
+        lines, _ = plans.priced_lines(items, products, issue=is_issue, original=old)
         cur = c.cursor()
         try:
             # 修改前回冲原单据已执行的库存（兼容旧版本保存即扣库存的单据）
@@ -5420,13 +5418,11 @@ def _update_production(user, num, req, expected, mobile_key=None):
             if is_issue:
                 _check_outgoing(c, wid, items)
             c.execute('DELETE FROM productions WHERE num=?', (num,))
-            for it in items:
-                pid = it['pid']; qty = bill_amount.check(it['qty']); price = bill_amount.check(it.get('price') or 0)
-                if price < 0: raise HTTPException(400, '单价不能为负数')
+            for it in lines:
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                            (num, req.get('mdate') or old[0].get('mdate'), ptype, pid, wid, qty,
+                            (num, req.get('mdate') or old[0].get('mdate'), ptype, it['pid'], wid, it['qty'],
                              old[0].get('operator') or user['username'], it.get('memo', req.get('memo', '')),
-                             dept, receiver, old[0].get('audit') or '待审核', price, 0, req.get('keyman', '') or old[0].get('keyman', '')))
+                             dept, receiver, old[0].get('audit') or '待审核', it['price'], 0, req.get('keyman', '') or old[0].get('keyman', '')))
             c.execute('UPDATE productions SET plan_num=? WHERE num=?', (plan_num, num))
             for plan in locked.values():
                 plans.refresh(c, plan)
@@ -5596,21 +5592,18 @@ def _save_issue(c, user, req, plan, prefix, digest):
     dept, receiver = req['dept'].strip(), req['receiver'].strip()
     memo, keyman = req.get('memo', ''), req.get('keyman', '')
     products = plans.validate(c, plan, '生产领料', wid, items)
+    lines, total = plans.priced_lines(items, products, issue=True)
     # 相同物料的并发保存先按顺序锁定库存，再核对刚提交的单据。
     _check_outgoing(c, wid, items)
     now = datetime.now()
     _check_recent_issues(c, user, mdate, wid, dept, receiver, items, now, digest, req.get('duplicate_confirmation'))
     num = _next_production_num(c, prefix)
-    total = 0
-    for it in items:
-        pid, qty = int(it['pid']), bill_amount.check(it['qty'])
-        price = products[pid]['price_in'] or 0
+    for it in lines:
         c.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman,plan_num,makedate) '
                   'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                  (num, mdate, '生产领料', pid, wid, qty, user['username'], memo or it.get('memo', ''),
-                   dept, receiver, '待审核', price, 0, keyman, plan['num'] if plan else '',
+                  (num, mdate, '生产领料', it['pid'], wid, it['qty'], user['username'], memo or it.get('memo', ''),
+                   dept, receiver, '待审核', it['price'], 0, keyman, plan['num'] if plan else '',
                    now.strftime('%Y-%m-%d %H:%M:%S')))
-        total = bill_amount.money_sum(total, bill_amount.line(qty, price))
     plans.refresh(c, plan)
     return {'num': num, 'total': total, 'audit': '待审核', 'materials': len(items)}
 

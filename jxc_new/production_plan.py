@@ -78,6 +78,30 @@ def linked(c, num):
                           "SELECT 1 FROM misc_stock WHERE plan_num=? LIMIT 1", (num, num)).fetchone())
 
 
+def priced_lines(items, products, *, issue, original=()):
+    # 领料估价由系统确定。入库可填正成本；零或缺省优先沿用同一商品的原单价。
+    previous = {}
+    for row in original:
+        previous.setdefault(row['pid'], set()).add(row['price'] or 0)
+    result, total = [], 0
+    for item in items:
+        pid, qty = item['pid'], check(item['qty'])
+        price = check(item.get('price'))
+        if price < 0:
+            raise HTTPException(400, '生产单价不能为负数')
+        if issue or not price:
+            prices = previous.get(pid)
+            if prices and len(prices) > 1:
+                message = '同一材料存在多个领料估价，请核对原单' if issue else '同一成品存在多个原单价，请逐行填写入库成本'
+                raise HTTPException(409, message)
+            price = check(next(iter(prices)) if prices else products[pid]['price_in'] or 0)
+            if price < 0:
+                raise HTTPException(400, '请核对生产原单价或商品进价')
+        total = money_sum(total, line(qty, price))
+        result.append(dict(item, qty=qty, price=price))
+    return result, total
+
+
 def summary(c, plan):
     num = plan['num']
     items = {r['pid']: dict(r, issued=0, returned=0, amount=0) for r in c.execute(

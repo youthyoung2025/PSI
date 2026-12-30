@@ -6,6 +6,8 @@ from threading import Barrier
 
 import pytest
 from conftest import production_headers, production_review
+from test_inventory_sync import balances
+from test_mobile_web import mobile
 
 
 def post(client, path, **body):
@@ -33,6 +35,111 @@ def moves(server, num):
     with closing(server.db()) as c:
         return [(r["pid"], r["wid"], r["qty"], r["direction"]) for r in c.execute(
             "SELECT * FROM stock_moves WHERE billnum=? ORDER BY id", (num,))]
+
+
+def edit_price(client, route, headers, items, **fields):
+    head = client.get(route, headers=headers).json()['head']
+    body = dict(wid=1, dept='3', revision=head.get('revision'), items=items, **fields)
+    return client.put(route, headers={**headers, 'X-JXC-Expected': head['expected']}, json=body)
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('phone', [False, True])
+def test_receipt_price_survives_edit_post_and_reverse(app, method, phone):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    with closing(server.db()) as c:
+        c.execute('UPDATE products SET price_in=10 WHERE id=2')
+        c.commit()
+    first = post(client, 'production/in_batch', wid=1, items=[dict(pid=2, qty=1, price=6)])
+    audit(client, first['num'])
+    before = balances(app)
+    assert before == (1, 6, 1, int(method == 'fifo'))
+    line = dict(pid=2, qty=2)
+    made = post(client, 'production/in_batch', wid=1, items=[dict(line, price=0)])
+    assert made['total'] == 20
+    num = made['num']
+    route = ('/api/mobile/document/prod_in/' if phone else '/api/production/') + num
+    headers = mobile(client) if phone else {}
+    with closing(server.db()) as c:
+        c.execute('UPDATE products SET price_in=17 WHERE id=2')
+        c.commit()
+    for row in (line, dict(line, price=0)):
+        edit_price(client, route, headers, [row], memo='note').raise_for_status()
+        assert client.get(route, headers=headers).json()['items'][0]['price'] == 10
+        assert balances(app) == before
+    audit(client, num)
+    assert balances(app) == (3, 26, 3, 3 if method == 'fifo' else 0)
+    with closing(server.db()) as c:
+        assert c.execute('SELECT price FROM stock_moves WHERE billnum=?', (num,)).fetchone()[0] == 10
+    audit(client, num, '待审核')
+    assert balances(app) == before
+    edit_price(client, route, headers, [dict(line, price=9.125)]).raise_for_status()
+    audit(client, num)
+    assert balances(app)[1] == 24.25
+
+
+@pytest.mark.parametrize('phone', [False, True])
+def test_issue_estimate_is_fixed_but_stock_uses_actual_cost(app, phone):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute('UPDATE products SET price_in=10 WHERE id=2')
+        c.commit()
+    incoming = post(client, 'production/in_batch', wid=1, items=[dict(pid=2, qty=4, price=6)])
+    audit(client, incoming['num'])
+    before = balances(app)
+    day = date.today().isoformat()
+    post(client, 'bom', pid=1, mid=2, qty=1)
+    plan = post(client, 'matplan', wid=1, pid=1, qty=2, mdate=day)['num']
+    issue = post(client, 'matplan/toling', num=plan, dept='3', receiver='A', mdate=day)
+    assert issue['total'] == 20
+    num = issue['num']
+    headers = mobile(client) if phone else {}
+    route = ('/api/mobile/document/prod_out/' if phone else '/api/production/') + num
+    with closing(server.db()) as c:
+        c.execute('UPDATE products SET price_in=17 WHERE id=2')
+        c.commit()
+    for line in (dict(pid=2, qty=2), dict(pid=2, qty=2, price=999)):
+        edit_price(client, route, headers, [line], receiver='A').raise_for_status()
+        assert client.get(route, headers=headers).json()['items'][0]['price'] == 10
+        assert balances(app) == before
+    audit(client, num)
+    assert client.get('/api/matplan/' + plan).json()['items'][0]['amount'] == 20
+    assert balances(app)[:2] == (2, 12)
+    with closing(server.db()) as c:
+        assert c.execute('SELECT price FROM stock_moves WHERE billnum=?', (num,)).fetchone()[0] == 6
+    audit(client, num, '待审核')
+    assert balances(app) == before
+
+
+def test_receipt_edit_requires_explicit_prices_when_original_prices_differ(app):
+    client, server = app
+    rows = [dict(pid=2, qty=1, price=n) for n in (6, 9)]
+    num = post(client, 'production/in_batch', wid=1, items=rows)['num']
+    route = '/api/production/' + num
+    original = client.get(route).json()
+    for price, status in ((0, 409), (-1, 400)):
+        assert edit_price(client, route, {}, [rows[0], dict(rows[1], price=price)]).status_code == status
+        assert client.get(route).json() == original
+        assert not moves(server, num)
+    edit_price(client, route, {}, rows[::-1]).raise_for_status()
+    audit(client, num)
+    assert balances(app)[:2] == (2, 15)
+
+
+def test_issue_switching_material_uses_new_catalog_price(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute('UPDATE products SET price_in=id*5')
+        c.execute('INSERT INTO stock(pid,wid,qty) VALUES (2,1,3)')
+        c.commit()
+    issue = post(client, 'production/out_batch', wid=1, dept='3', receiver='A', mdate=date.today().isoformat(),
+                 items=[dict(pid=1, qty=1, price=999)])
+    assert issue['total'] == 5
+    route = '/api/production/' + issue['num']
+    edit_price(client, route, {}, [dict(pid=2, qty=1, price=999)], receiver='A').raise_for_status()
+    assert client.get(route).json()['items'][0]['price'] == 10
+    assert stocks(server) == {1: 10, 2: 3}
 
 
 def old_receipt(server, *, single=False, material=True):
