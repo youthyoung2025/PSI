@@ -7071,9 +7071,9 @@ const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
   <div class="vp-toolbar"><b style="color:#2f6fb3;font-size:15px">业务增强中心</b>
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
-    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving" @click="loadAll">刷新</el-button>
+    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving" @click="tab==='gl' ? loadGl() : loadAll()">刷新</el-button>
   </div>
-  <el-tabs v-model="tab" style="padding:0 12px;flex:1;overflow:auto">
+  <el-tabs v-model="tab" @tab-change="name=>{if(name==='gl') loadGl()}" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
     <el-tab-pane lazy label="审批待办" name="pending">
       <el-alert :title="'当前待审批 ' + pending.length + ' 张单据'" type="info" :closable="false" style="margin-bottom:8px"/>
@@ -7224,26 +7224,33 @@ const __VUE_BIZ_TPL = `
     </el-tab-pane>
     <!-- 月结凭证 -->
     <el-tab-pane v-if="canLedger" lazy label="月结凭证" name="gl">
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-        <span>期间</span><el-input v-model="glPeriod" placeholder="2026-11" style="width:120px"/>
-        <el-button type="success" @click="doClose">期末结账(生成凭证)</el-button>
-        <el-button type="warning" plain @click="doReopen">反结账</el-button>
-        <el-button @click="loadGl">查询</el-button>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+        <span>期间</span>
+        <el-date-picker v-model="glPeriod" type="month" value-format="YYYY-MM" format="YYYY-MM" aria-label="会计期间"
+          :editable="false" :clearable="false" :disabled="!!glSaving" style="width:140px" @change="loadGl"/>
+        <el-button :loading="glLoading" :disabled="!!glSaving" @click="loadGl">查询</el-button>
+        <el-tag v-if="gl" :type="gl.status==='已结账'?'success':'info'">{{gl.status}}</el-tag>
+        <span v-if="gl" class="vb-tip">凭证 {{vouchers.length}} 张<span v-if="gl.closed_at"> · {{gl.closed_at}}</span></span>
+        <el-button type="success" :disabled="!canClose" :loading="glSaving==='close'" @click="changeGl(false)">期末结账</el-button>
+        <el-button type="warning" plain :disabled="!canReopen" :loading="glSaving==='reopen'" @click="changeGl(true)">反结账</el-button>
         <span v-if="ledger" class="vb-tip">试算: 借 {{$decimal.num(ledger.total_debit)}} / 贷 {{$decimal.num(ledger.total_credit)}} →
           <b :style="{color: ledger.balanced?'#2fa353':'#d9534f'}">{{ledger.balanced?'平衡':'不平衡'}}</b></span>
       </div>
-      <el-row :gutter="10">
-        <el-col :span="14">
+      <el-alert v-if="glNotice" :title="glNotice" type="warning" show-icon @close="glNotice=''" style="margin-bottom:10px"/>
+      <el-alert v-if="glError" :title="glError" type="error" :closable="false" style="margin-bottom:10px"/>
+      <el-row :gutter="10" v-if="gl" style="margin:0;row-gap:12px">
+        <el-col :xs="24" :sm="24" :lg="16">
+          <div style="font-weight:600;margin-bottom:6px">本期凭证</div>
           <biz-list :rows="vouchers" max-height="400">
             <el-table-column prop="vno" label="凭证号" width="130"/>
-            <el-table-column prop="vdate" label="日期" width="100"/>
+            <el-table-column prop="vdate" label="日期" width="115"/>
             <el-table-column prop="summary" label="摘要" min-width="150"/>
-            <el-table-column prop="debit_acct" label="借方科目" width="110"/>
-            <el-table-column prop="credit_acct" label="贷方科目" width="110"/>
+            <el-table-column prop="debit_acct" label="借方科目" width="120"/>
+            <el-table-column prop="credit_acct" label="贷方科目" width="120"/>
             <el-table-column prop="amount" label="金额" width="100" align="right"><template #default="s">{{$decimal.money(s.row.amount)}}</template></el-table-column>
           </biz-list>
         </el-col>
-        <el-col :span="10">
+        <el-col :xs="24" :sm="24" :lg="8">
           <div style="font-weight:600;margin-bottom:6px">科目试算平衡</div>
           <biz-list :rows="ledger?ledger.rows:[]" max-height="400">
             <el-table-column prop="acct" label="科目" min-width="110"/>
@@ -7278,13 +7285,18 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0;
+  let flowRequest = 0, glRequest = 0;
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
     computed: {
       canManageFlow() { return !!ME?.is_admin; },
       canCredit() { return !!ME?.is_admin || ME?.perms?.customers !== false; },
-      canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; }
+      canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; },
+      ledger() { return this.gl?.ledger; },
+      vouchers() { return this.gl?.vouchers || []; },
+      glReady() { return this.canLedger && !this.glSaving && !this.glLoading && !this.glError && this.gl?.period === this.glPeriod; },
+      canClose() { return this.glReady && this.gl.status === '未结账'; },
+      canReopen() { return this.glReady && this.gl.status === '已结账'; }
     },
     components: {
       // 各表独立翻页，仅切分渲染数据。库存估值、试算等仍展示服务端全量合计。
@@ -7297,7 +7309,9 @@ function mountBizCenter(bar, grid) {
       }
     },
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
-      costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null, glPeriod: '', vouchers: [], ledger: null, snPid: null, snList: '', serials: [] }; },
+      costMethod: 'moving', valuation: { rows: [], total: 0 }, layers: [], creditMode: 'warn', credit: [], prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
+      glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
+      snPid: null, snList: '', serials: [] }; },
     methods: {
       async loadAll() {
         this.pending = await api('/api/approvals/pending').catch(()=>[]);
@@ -7379,19 +7393,62 @@ function mountBizCenter(bar, grid) {
         } catch(e) { ElementPlus.ElMessage.error(e.message); }
       },
       async loadGl() {
-        if (!this.glPeriod) this.glPeriod = (new Date()).toISOString().slice(0,7);
-        this.vouchers = await api('/api/vouchers?period=' + this.glPeriod).catch(()=>[]);
-        this.ledger = await api('/api/ledger/' + this.glPeriod).catch(()=>null);
+        if (!this.canLedger || this.glSaving) return;
+        const id = ++glRequest, period = this.glPeriod;
+        this.gl = null;
+        this.glError = '';
+        this.glNotice = '';
+        this.glLoading = true;
+        try {
+          const review = await api('/api/periods/' + encodeURIComponent(period));
+          if (id !== glRequest || period !== this.glPeriod) return;
+          if (review?.period !== period || !review.expected || !review.ledger || !Array.isArray(review.vouchers)) {
+            throw new Error('期间数据不完整，请重新查询');
+          }
+          this.gl = review;
+          if (review.status === '未结账' && review.vouchers.length) {
+            this.glError = '未结账期间已有凭证，已暂停结账。请核对原凭证。';
+          }
+        } catch (e) {
+          if (id === glRequest && period === this.glPeriod) {
+            const reason = e instanceof TypeError ? '连接中断，请重新查询' : e.message;
+            this.glError = period + ' 月结查询失败：' + reason;
+          }
+        } finally {
+          if (id === glRequest) this.glLoading = false;
+        }
       },
-      async doClose() {
-        if (!this.glPeriod) { ElementPlus.ElMessage.warning('请填期间'); return; }
-        try { const r = await api('/api/month_close/' + this.glPeriod, 'POST', {}); ElementPlus.ElMessage.success('已结账, 生成凭证 ' + r.vouchers + ' 张'); this.loadGl(); }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
-      },
-      async doReopen() {
-        if (!this.glPeriod) return;
-        try { await api('/api/period_reopen/' + this.glPeriod, 'POST', {}); ElementPlus.ElMessage.success('已反结账'); this.loadGl(); }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
+      async changeGl(reopen) {
+        if (reopen ? !this.canReopen : !this.canClose) return;
+        const {period, expected, vouchers} = this.gl;
+        const action = reopen ? '反结账' : '期末结账';
+        const note = reopen ? '将撤销本期 ' + vouchers.length + ' 张凭证，解锁本期单据。'
+                            : '将按已入账业务生成凭证，锁定本期单据。';
+        this.glSaving = reopen ? 'reopen' : 'close';
+        this.glNotice = '';
+        let submitted = false, notice = '';
+        try {
+          await ElementPlus.ElMessageBox.confirm(period + ' ' + note, '确认' + action, {
+            type: 'warning', confirmButtonText: '确认' + action, cancelButtonText: '取消'
+          });
+          if (period !== this.glPeriod || expected !== this.gl?.expected) return;
+          submitted = true;
+          const r = await api((reopen ? '/api/period_reopen/' : '/api/month_close/') + period, 'POST', {expected});
+          if (r?.ok !== 1) throw new Error('未收到有效回执');
+          ElementPlus.ElMessage.success(period + (reopen ? ' 已反结账' : ' 已结账，生成凭证 ' + r.vouchers + ' 张'));
+        } catch (e) {
+          if (submitted) {
+            const reason = e instanceof TypeError || e instanceof SyntaxError || e.message === '未收到有效回执'
+              ? '未收到有效回执，请核对最新期间状态' : e.message;
+            notice = period + ' ' + action + '：' + reason;
+          }
+        } finally {
+          this.glSaving = '';
+          if (submitted) {
+            await this.loadGl();
+            if (period === this.glPeriod) this.glNotice = notice;
+          }
+        }
       },
       async loadSerials() { this.serials = await api('/api/serials' + (this.snPid ? '?pid=' + this.snPid : '')).catch(()=>[]); },
       parseSns() { return this.snList.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean); },
@@ -7418,10 +7475,8 @@ function mountBizCenter(bar, grid) {
     async mounted() {
       const products = await api('/api/products?for_bill=1').catch(()=>[]);
       this.prods = Vue.markRaw(products.map(p => Object.freeze({ value: p.id, label: p.code+' '+p.name })));
-      this.glPeriod = (new Date()).toISOString().slice(0,7);
       await this.loadAll();
       await this.loadBatches();
-      if (this.canLedger) await this.loadGl();
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

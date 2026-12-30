@@ -331,7 +331,7 @@ async def _token_mw(request, call_next):
     path = request.url.path
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
-        with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/init_data'))
+        with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data'))
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
             return JSONResponse({'detail': '未登录或登录超时'}, status_code=401)
@@ -419,9 +419,13 @@ def auth(token: str):
     return u
 
 
+def _can_biz(user, module):
+    return user['is_admin'] or (user['perms'].get(module) is not False and
+                                user['perms'].get('menu:bizcenter') is not False)
+
+
 def _require_biz(user, module):
-    if not user['is_admin'] and (user['perms'].get(module) is False or
-                                 user['perms'].get('menu:bizcenter') is False):
+    if not _can_biz(user, module):
         raise HTTPException(403, '没有该业务模块的操作权限')
 
 
@@ -3667,17 +3671,19 @@ def userprefs_set(req: UserPrefsReq, token: str = ''):
 # ---------- 系统日志 ----------
 @app.get('/api/syslog')
 def syslog_list(username: str = '', action: str = '', token: str = ''):
-    auth(token)
-    c = db()
+    user = auth(token)
+    if not user['is_admin'] and user['perms'].get('menu:syslog') is False:
+        raise HTTPException(403, '没有系统日志查询权限')
     sql = 'SELECT * FROM system_log WHERE 1=1'
     args = []
+    if not _can_biz(user, 'bank'):
+        sql += " AND action NOT IN ('期末结账','反结账')"
     if username:
         sql += ' AND username=?'; args.append(username)
     if action:
         sql += ' AND action=?'; args.append(action)
-    rows = [dict(r) for r in c.execute(sql + ' ORDER BY id DESC LIMIT 500', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(sql + ' ORDER BY id DESC LIMIT 500', args)]
 
 # ---------- 数据备份（全库） ----------
 BACKUP_DIR = _backup_tasks.BACKUP_DIR
@@ -6195,13 +6201,14 @@ def periods_list(token: str = ''):
 @app.get('/api/vouchers')
 def vouchers_list(period: str = '', token: str = ''):
     _require_biz(auth(token), 'bank')
-    c = db()
-    if period:
-        rows = [dict(r) for r in c.execute('SELECT * FROM vouchers WHERE period=? ORDER BY id', (period,))]
-    else:
-        rows = [dict(r) for r in c.execute('SELECT * FROM vouchers ORDER BY id DESC LIMIT 500')]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        if period:
+            return _period_vouchers(c, period)
+        return [dict(r) for r in c.execute('SELECT * FROM vouchers ORDER BY id DESC LIMIT 500')]
+
+
+def _period_vouchers(c, period):
+    return [dict(r) for r in c.execute('SELECT * FROM vouchers WHERE period=? ORDER BY id', (period,))]
 
 def _add_voucher(c, period, vno_seq, summary, debit, credit, amount, source, srcnum, vdate):
     if not amount: return vno_seq
@@ -6210,12 +6217,16 @@ def _add_voucher(c, period, vno_seq, summary, debit, credit, amount, source, src
               (period, vno, vdate, summary, debit, credit, bill_amount.cut(amount), source, srcnum, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
     return vno_seq + 1
 
-def _period_lock(c, period, *, exclusive=False):
+def _validate_period(period):
     try:
         if len(period) != 7 or date.fromisoformat(period + '-01').isoformat()[:7] != period:
             raise ValueError
     except (ValueError, TypeError):
         raise HTTPException(400, '期间格式应为 YYYY-MM')
+
+
+def _period_lock(c, period, *, exclusive=False):
+    _validate_period(period)
     # 尚无 periods 行的月份也需要互斥。记账之间共享，结账和反结账独占。
     if c._is_pg:
         fn = 'pg_advisory_xact_lock' if exclusive else 'pg_advisory_xact_lock_shared'
@@ -6240,19 +6251,47 @@ def _open_periods(c, *dates):
             raise HTTPException(409, period + ' 已结账，请先反结账')
 
 
-@app.post('/api/month_close/{period}')
-def month_close(period: str, token: str = ''):
-    """期末结账: 按期间生成凭证并锁定"""
-    user = auth(token)
-    _require_biz(user, 'bank')
-    return _close_period(period, user['username'], user['id'], user['job_epoch'])
+class PeriodChange(BaseModel, extra='forbid'):
+    # 旧集成可以不传，显式提交的空值、无效值或拼错的字段不能退回无条件操作。
+    expected: str = Field(default_factory=str, pattern=r'^[0-9a-f]{64}$')
 
 
-def _open_revision(c, period):
-    row = c.execute('SELECT status,revision FROM periods WHERE period=?', (period,)).fetchone()
-    if row and row['status'] == '已结账':
+def _period_expected(request, req):
+    value = req.expected if req else ''
+    if not value and request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web'):
+        raise HTTPException(409, '月结页面已更新，请刷新后重新核对期间')
+    return value
+
+
+def _period_state(c, period):
+    row = c.execute('SELECT status,closed_at,revision FROM periods WHERE period=?', (period,)).fetchone()
+    if not row:
+        return {'status': '未结账', 'closed_at': None, 'revision': 0}
+    if row['status'] not in ('已结账', '未结账'):
+        raise HTTPException(409, '期间状态异常，请先核对账套')
+    return dict(row)
+
+
+def _period_stamp(period, state, uid, epoch):
+    # 恢复备份可能使期间修订号回到原值；页面只持有摘要，不接触内部账套标识。
+    fields = [epoch, uid, period, state['status'], state['revision']]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def _reviewed_period(c, period, uid, epoch, expected):
+    state = _period_state(c, period)
+    if expected and expected != _period_stamp(period, state, uid, epoch):
+        raise HTTPException(409, '期间、账套或操作员已变更，请重新核对')
+    return state
+
+
+def _open_revision(c, period, uid, epoch, expected):
+    state = _reviewed_period(c, period, uid, epoch, expected)
+    if state['status'] == '已结账':
         raise HTTPException(400, '该期间已结账')
-    return row['revision'] if row else 0
+    if c.execute('SELECT 1 FROM vouchers WHERE period=? LIMIT 1', (period,)).fetchone():
+        raise HTTPException(409, '未结账期间已有凭证，请先核对，原凭证已保留')
+    return state['revision']
 
 
 def _check_job_epoch(c, epoch):
@@ -6260,24 +6299,50 @@ def _check_job_epoch(c, epoch):
         raise HTTPException(409, '账套已变更，请重新核对并提交')
 
 
-def _period_actor(c, period, username, uid, epoch):
-    _period_lock(c, period, exclusive=True)
-    if c._is_pg:
-        c.execute('SELECT pg_advisory_xact_lock_shared(72872,0)')
+def _period_account(c, username, uid, epoch, *, lock=False):
     _check_job_epoch(c, epoch)
-    account = _load_account(c, username, lock=True)
+    account = _load_account(c, username, lock=lock)
     if account['id'] != uid:
         raise HTTPException(403, '月结发起账号已变更')
     _require_biz(account, 'bank')
 
 
-def _close_period(period, username, uid, epoch, *, revision=None):
+def _period_actor(c, period, username, uid, epoch):
+    _period_lock(c, period, exclusive=True)
+    if c._is_pg:
+        c.execute('SELECT pg_advisory_xact_lock_shared(72872,0)')
+    _period_account(c, username, uid, epoch, lock=True)
+
+
+@app.get('/api/periods/{period}')
+def period_review(period: str, token: str = ''):
+    user = auth(token)
+    _require_biz(user, 'bank')
+    _validate_period(period)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        _period_account(c, user['username'], user['id'], user['job_epoch'])
+        state = _period_state(c, period)
+        return {'period': period, 'status': state['status'],
+                'closed_at': state['closed_at'] if state['status'] == '已结账' else None,
+                'expected': _period_stamp(period, state, user['id'], user['job_epoch']),
+                'vouchers': _period_vouchers(c, period), 'ledger': _period_ledger(c, period)}
+
+
+@app.post('/api/month_close/{period}')
+def month_close(period: str, request: Request, req: Optional[PeriodChange] = None, token: str = ''):
+    """期末结账: 按期间生成凭证并锁定"""
+    user = auth(token)
+    _require_biz(user, 'bank')
+    return _close_period(period, user['username'], user['id'], user['job_epoch'], expected=_period_expected(request, req))
+
+
+def _close_period(period, username, uid, epoch, *, revision=None, expected=''):
     with DB_LOCK, closing(db()) as c:
         _period_actor(c, period, username, uid, epoch)
-        current = _open_revision(c, period)
+        current = _open_revision(c, period, uid, epoch, expected)
         if revision is not None and current != revision:
             raise HTTPException(409, '提交后期间已变更，请重新核对并提交月结')
-        c.execute('DELETE FROM vouchers WHERE period=?', (period,))
         seq = 1
         # 1) 购销随保存记账，审核仅复核。退货与独立收付款另记。
         for sale in (True, False):
@@ -6298,32 +6363,46 @@ def _close_period(period, username, uid, epoch, *, revision=None):
                   "ON CONFLICT(period) DO UPDATE SET status=excluded.status,closed_at=excluded.closed_at,revision=excluded.revision",
                   (period, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), current + 1))
         n = c.execute('SELECT COUNT(*) AS n FROM vouchers WHERE period=?', (period,)).fetchone()['n']
-        c.commit(); c.close()
+        c.execute('INSERT INTO system_log(username,action,detail) VALUES(?,?,?)',
+                  (username, '期末结账', f'{period} 生成凭证 {n} 张，期间版本 {current + 1}'))
+        c.commit()
     return {'ok': 1, 'period': period, 'vouchers': n}
 
 @app.post('/api/period_reopen/{period}')
-def period_reopen(period: str, token: str = ''):
+def period_reopen(period: str, request: Request, req: Optional[PeriodChange] = None, token: str = ''):
     user = auth(token)
     _require_biz(user, 'bank')
+    expected = _period_expected(request, req)
     with DB_LOCK, closing(db()) as c:
         _period_actor(c, period, user['username'], user['id'], user['job_epoch'])
-        c.execute("UPDATE periods SET status='未结账',revision=revision+1 WHERE period=?", (period,))
-        c.execute('DELETE FROM vouchers WHERE period=?', (period,))
-        c.commit(); c.close()
+        state = _reviewed_period(c, period, user['id'], user['job_epoch'], expected)
+        if state['status'] != '已结账':
+            raise HTTPException(409, '该期间未结账，不能反结账')
+        changed = c.execute("UPDATE periods SET status='未结账',closed_at=NULL,revision=revision+1 "
+                            "WHERE period=? AND status='已结账' AND revision=?", (period, state['revision']))
+        if changed.rowcount != 1:
+            raise HTTPException(409, '期间已变更，请重新核对')
+        n = c.execute('DELETE FROM vouchers WHERE period=?', (period,)).rowcount
+        c.execute('INSERT INTO system_log(username,action,detail) VALUES(?,?,?)',
+                  (user['username'], '反结账', f"{period} 撤销凭证 {n} 张，期间版本 {state['revision'] + 1}"))
+        c.commit()
     return {'ok': 1}
 
 @app.get('/api/ledger/{period}')
 def ledger(period: str, token: str = ''):
     """期间试算平衡表(按科目汇总借贷)"""
     _require_biz(auth(token), 'bank')
-    c = db()
+    with closing(db()) as c:
+        return _period_ledger(c, period)
+
+
+def _period_ledger(c, period):
     rows = [dict(r) for r in c.execute(
         'SELECT acct, jxc_sum(debit) AS debit, jxc_sum(credit) AS credit FROM ('
         ' SELECT debit_acct AS acct, amount AS debit, 0 AS credit FROM vouchers WHERE period=?'
         ' UNION ALL'
         ' SELECT credit_acct AS acct, 0 AS debit, amount AS credit FROM vouchers WHERE period=?) x'
         ' GROUP BY acct ORDER BY acct', (period, period))]
-    c.close()
     td = bill_amount.money_sum(*(r['debit'] for r in rows))
     tc = bill_amount.money_sum(*(r['credit'] for r in rows))
     return {'rows': rows, 'total_debit': td, 'total_credit': tc, 'balanced': abs(td - tc) < 0.01}
@@ -6732,22 +6811,23 @@ def job_export(req: JobExportReq, token: str = ''):
     return _enqueue(q, user, 'tasks.export_excel', req.kind, params, export_kind=req.kind, timeout=600)
 
 
-class JobMonthReq(BaseModel):
+class JobMonthReq(PeriodChange):
     period: str
 
 
 @app.post('/api/jobs/month_close')
-def job_month_close(req: JobMonthReq, token: str = ''):
+def job_month_close(req: JobMonthReq, request: Request, token: str = ''):
     user = auth(token)
     _require_biz(user, 'bank')
+    expected = _period_expected(request, req)
     q = _rq_queue()
     if q is None:
-        res = month_close(req.period, token=token)
+        res = _close_period(req.period, user['username'], user['id'], user['job_epoch'], expected=expected)
         return {'mode': 'sync', 'status': 'finished', 'result': res}
     with closing(db()) as c:
         _period_lock(c, req.period)
         _check_job_epoch(c, user['job_epoch'])
-        revision = _open_revision(c, req.period)
+        revision = _open_revision(c, req.period, user['id'], user['job_epoch'], expected)
     return _enqueue(q, user, 'tasks.month_close_job', req.period, user['username'], user['id'], revision,
                     user['job_epoch'], timeout=900)
 

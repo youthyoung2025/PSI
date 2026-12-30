@@ -214,6 +214,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--period')) {
+      await periodEditor();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     await settings();
     const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
     async function download(f,table,filters) {
@@ -575,6 +580,107 @@ async function main() {
         throw e;
       } finally {
         await phone.close();
+        await page.close();
+      }
+    }
+    async function periodEditor() {
+      const page = await login('admin',{timezoneId:'Asia/Shanghai'});
+      const period = '2024-11', later = '2024-12', review = 'periods/'+period;
+      const close = 'month_close/'+period, reopen = 'period_reopen/'+period;
+      const pathFor = name=>url+'/api/'+name;
+      const income = amount=>api('income_expense',{mdate:period+'-20',account:'备用金账户',ietype:'收入',amount,category:'利息'});
+      const center = frame(page,'bizcenter'), pane = center.locator('#pane-gl');
+      const button = text=>pane.getByRole('button',{name:text,exact:true});
+      const confirm = text=>center.locator('.el-message-box').getByRole('button',{name:text,exact:true});
+      const periodInput = pane.locator('.el-date-editor input');
+      const writes = [];
+      page.on('request',req=>{
+        if ([pathFor(close),pathFor(reopen)].includes(req.url()) && req.method()==='POST') {
+          writes.push({path:req.url(), body:req.postDataJSON()});
+        }
+      });
+      let release;
+      const pause = new Promise(resolve=>release=resolve);
+      try {
+        await income(12.34);
+        await page.clock.setFixedTime(new Date('2024-11-30T16:15:00Z'));
+        await page.evaluate(()=>nav('bizcenter'));
+        const lateURL = pathFor('periods/'+later);
+        await page.route(lateURL,async route=>{
+          const response = await route.fetch();
+          await pause;
+          await route.fulfill({response});
+        },{times:1});
+        await Promise.all([page.waitForRequest(lateURL),center.getByRole('tab',{name:'月结凭证'}).click()]);
+        assert.equal(await periodInput.inputValue(),later);
+        assert.ok(await button('期末结账').isDisabled() && await button('反结账').isDisabled());
+        await periodInput.click();
+        await center.locator('.el-month-table:visible td').nth(10).click();
+        await pane.getByText('未结账',{exact:true}).waitFor();
+        const received = page.waitForResponse(lateURL);
+        release();
+        await (await received).finished();
+        await periodInput.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)))));
+        assert.equal(await periodInput.inputValue(),period);
+        assert.ok(await button('期末结账').isEnabled() && await button('反结账').isDisabled());
+        await button('期末结账').click();
+        await center.locator('.el-message-box').getByText(/2024-11 .*生成凭证/).waitFor();
+        await confirm('取消').click();
+        assert.deepEqual(writes,[]);
+        const first = await api(review);
+        await page.route(pathFor(close),async route=>{
+          const response = await route.fetch();
+          assert.equal(response.status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await button('期末结账').click();
+        await confirm('确认期末结账').click();
+        await center.getByText(/未收到有效回执/).waitFor();
+        await pane.getByText('已结账',{exact:true}).waitFor();
+        assert.deepEqual(writes,[{path:pathFor(close),body:{expected:first.expected}}]);
+        assert.ok(await button('期末结账').isDisabled() && await button('反结账').isEnabled());
+        const old = await api(review);
+        assert.equal(old.ledger.total_debit,12.34);
+        await pane.getByText(/凭证 1 张/).waitFor();
+        await button('反结账').click();
+        await center.locator('.el-message-box').getByText(/2024-11 .*撤销本期 1 张凭证/).waitFor();
+        await shot(page,'period-confirm');
+        await api(reopen,{expected:old.expected});
+        await income(4);
+        await api(close,{expected:(await api(review)).expected});
+        const newer = await api(review);
+        const [blocked] = await Promise.all([page.waitForResponse(pathFor(reopen)),confirm('确认反结账').click()]);
+        assert.equal(blocked.status(),409);
+        assert.equal(errors.pop(),'/api/'+reopen+' 409');
+        assert.deepEqual(writes[1],{path:pathFor(reopen),body:{expected:old.expected}});
+        await pane.getByText(/凭证 2 张/).waitFor();
+        assert.deepEqual(await api(review),newer);
+        await pane.getByText(/借 16.34 .*贷 16.34/).waitFor();
+        await pane.getByText(/期间、账套或操作员已变更/).waitFor();
+        await shot(page,'period-refreshed');
+        await page.setViewportSize({width:1024,height:768});
+        await shot(page,'period-compact');
+        assert.ok(await pane.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await page.setViewportSize({width:1440,height:860});
+        await button('反结账').click();
+        await center.locator('.el-message-box').getByText(/2024-11 .*撤销本期 2 张凭证/).waitFor();
+        await confirm('确认反结账').click();
+        await pane.getByText('未结账',{exact:true}).waitFor();
+        assert.equal(writes.length,3);
+        assert.deepEqual(writes[2],{path:pathFor(reopen),body:{expected:newer.expected}});
+        assert.deepEqual((await api(review)).vouchers,[]);
+        await page.route(pathFor(review),route=>route.abort('connectionreset'),{times:1});
+        await button('查询').click();
+        await pane.getByText(/月结查询失败/).waitFor();
+        assert.ok(await button('期末结账').isDisabled() && await button('反结账').isDisabled());
+        await center.getByRole('button',{name:'刷新',exact:true}).click();
+        await pane.getByText('未结账',{exact:true}).waitFor();
+        console.log('Verified local month, stale responses, cancellation, lost receipt, guarded reopening and query failure');
+      } catch(e) {
+        await shot(page,'period-failure');
+        throw e;
+      } finally {
+        release();
         await page.close();
       }
     }
@@ -1425,6 +1531,7 @@ async function main() {
       await checkConversion('sale',false,true);
       await checkConversion('quote',true,true);
       await salesScope();
+      await periodEditor();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');
