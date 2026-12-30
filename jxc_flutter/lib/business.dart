@@ -433,7 +433,7 @@ class Draft {
     }
     if (d.funds) {
       final n = valid(f['amount'], '金额', positive: true);
-      if (!exactInput(f['amount'], n, decimals: 2)) {
+      if (d.type != 'invoice' && !exactInput(f['amount'], n, decimals: 2)) {
         throw const Problem('金额最多两位小数');
       }
       body['amount'] = n;

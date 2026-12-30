@@ -56,7 +56,7 @@ for (const [group, color, pages] of groups) {
     const priced = lines && !['transfer','check'].includes(type)
     const funds = ['bank','prepaid','expense','invoice'].includes(type)
     const review = ['bill','prepaid','expense','transfer','check','production'].includes(type) || ['misc_in','misc_out'].includes(key)
-    const receipt = type === 'bill' || type === 'return' || (funds && type !== 'invoice')
+    const receipt = type === 'bill' || type === 'return' || funds
     docs[key] = {key, label, icon, color, group, path, party, type, kind, lines, priced, funds, review, receipt,
       query:query || path, partnerLabel:party === 'customer' ? '客户' : '供应商'}
   }
@@ -116,6 +116,7 @@ const stateOf = (d,r) => {
 function rowText(d,r) {
   const name = r.name || partner(r) || r.dept || r.warehouse || r.category || r.account || r.reason || d.label
   const sub = [r.num || r.billnum || r.code, dateOf(r), r.plan_num]
+  if (d.type==='invoice') sub.push(r.invoicenum,r.billnum)
   let value = ''
   if (d.key === 'prod_out') sub.push(r.receiver, r.warehouse)
   if (d.type === 'transfer') sub.push(r.wname_from + ' → ' + r.wname_to)

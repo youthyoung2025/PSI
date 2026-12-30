@@ -195,7 +195,8 @@ def summary(c, kind, d1, d2, *, include_empty=False):
         args.append(d2)
     invoices = {r['partner']: r['amount'] or 0 for r in c.execute(sql + ' GROUP BY partner', args)}
     result = []
-    for name in sorted(groups, key=lambda n: n or ''):
+    # 当期可能只补开以前已结清的单据，没有往来流水和期初欠款。
+    for name in sorted(groups.keys() | invoices.keys(), key=lambda n: n or ''):
         s = totals(groups[name], opening.get(name, 0))
         invoiced = invoices.get(name, 0)
         s.update(partner=name, owed=s['total_owed'], invoiced=invoiced, uninvoiced=money_sum(s['payable'], -invoiced))

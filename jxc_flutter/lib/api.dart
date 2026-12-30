@@ -408,27 +408,43 @@ class ServerApi extends Api {
       'fundbill',
       'income_expense',
     }.contains(path);
+    final invoice = path == 'invoices';
     final returned = path == 'purchase_return' || path == 'sale_return';
-    if (!funds && !returned && path != 'purchase' && path != 'sale') {
+    if (!funds &&
+        !invoice &&
+        !returned &&
+        path != 'purchase' &&
+        path != 'sale') {
       return await _send('POST', path, {}, body);
     }
-    final kind = s(body[path == 'income_expense' ? 'ietype' : 'btype']);
-    final key = funds
+    final kindField = switch (path) {
+      'income_expense' => 'ietype',
+      'invoices' => 'itype',
+      _ => 'btype',
+    };
+    final kind = s(body[kindField]);
+    final key = funds || invoice
         ? catalog
               .where((d) => d.path == path && d.kind == kind)
               .firstOrNull
               ?.key
         : path;
-    if (key == null) throw const Problem('未知资金单据类型');
+    if (key == null) throw const Problem('未知财务单据类型');
     final expected = returned ? linesTotal(rows(body['items'])) : null;
     final prefix = path == 'sale_return' ? 'XT' : 'CT';
+    bool validNumber(dynamic number) =>
+        number is String &&
+        number.trim().isNotEmpty &&
+        (!invoice ||
+            (key == 'c_inv' ? RegExp(r'^KP\d{11,}$') : RegExp(r'^GP\d{11,}$'))
+                .hasMatch(number));
     final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
     try {
       final Data result = await _send('POST', path, {}, {
         ...body,
         'request_id': id,
       });
-      if (result['num'] is! String || s(result['num']).isEmpty) {
+      if (!validNumber(result['num'])) {
         throw const Problem('保存结果待核对，请先查询原单。', uncertain: true);
       }
       return result;
@@ -436,23 +452,36 @@ class ServerApi extends Api {
       if (!e.uncertain || !can(key) || !can(key, 'write')) rethrow;
       // 旧服务器可能没有回执接口。只查询，不能自动重发开单请求。
       try {
-        final receipt = await get(
-          funds ? 'bank/receipt' : 'trade-receipt/$path',
-          {'request_id': id, if (funds) 'btype': kind},
-        );
+        final lookup = invoice
+            ? 'invoices/receipt'
+            : funds
+            ? 'bank/receipt'
+            : 'trade-receipt/$path';
+        final receipt = await get(lookup, {
+          'request_id': id,
+          if (funds) 'btype': kind,
+          if (invoice) 'itype': kind,
+        });
         if (receipt is Data &&
             receipt['request_id'] == id &&
             receipt['replayed'] == true &&
+            validNumber(receipt['num']) &&
+            (!invoice ||
+                (receipt['itype'] == kind &&
+                    receipt['mdate'] == body['mdate'] &&
+                    receipt['partner'] == body['partner'] &&
+                    receipt['amount'] is num &&
+                    receipt['amount'] == body['amount'] &&
+                    receipt['billnum'] == s(body['billnum']) &&
+                    receipt['invoicenum'] == s(body['invoicenum']))) &&
             (!funds ||
                 (receipt['btype'] == kind &&
                     receipt['amount'] is num &&
                     receipt['amount'] == body['amount'])) &&
-            receipt['num'] is String &&
             (!returned ||
                 (receipt['kind'] == path &&
                     receipt['total'] == expected &&
-                    RegExp('^$prefix[0-9]{11,}\$').hasMatch(receipt['num']))) &&
-            s(receipt['num']).isNotEmpty) {
+                    RegExp('^$prefix[0-9]{11,}\$').hasMatch(receipt['num'])))) {
           return receipt;
         }
       } on InvalidSession {

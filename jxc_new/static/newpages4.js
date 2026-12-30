@@ -54,32 +54,39 @@ async function financeSummaryPage(kind, title, bar, grid) {
 
 /* ---- 发票管理 ---- */
 async function invoicePage(itype, title, bar, grid) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const partnerLbl = itype === '客户发票' ? '客户' : '供应商';
   const src = itype === '客户发票' ? 'customers' : 'suppliers';
-  const rows0 = await api('/api/' + src);
-  bar.innerHTML = '<b style="color:#2b528c">' + title + '</b> <button class="btn" onclick="nav(\'' + (itype === '客户发票' ? 'c_inv' : 's_inv') + '\')">刷新</button>';
+  const query = itype === '客户发票' ? 'q_c_inv' : 'q_s_inv';
+  const canRead = navGuard(query,true);
+  const tools = entryForms.toolbar(bar,grid,{prefix:'iv',title,query,funds:true});
+  const rows0 = await api('/api/' + src + '?for_bill=1');
+  if (!tools.active()) return;
   grid.innerHTML = '<div style="padding:10px;max-width:640px"><div class="frm">' +
     '<label>日期</label><input id="iv_date" type="date" value="' + today + '">' +
-    '<label>' + partnerLbl + '</label><select id="iv_partner">' + rows0.map(function(s){ return '<option value="' + esc(s.name) + '">' + esc(s.name) + '</option>'; }).join('') + '</select>' +
-    '<label>发票金额</label><input id="iv_amount" type="number" step="any" value="0">' +
+    '<label>' + partnerLbl + '</label><select id="iv_partner"><option value="">请选择</option>' + rows0.map(function(s){ return '<option value="' + esc(s.name) + '">' + esc(s.name) + '</option>'; }).join('') + '</select>' +
+    '<label>发票金额</label><input id="iv_amount" type="number" step="any">' +
     '<label>关联单号</label><input id="iv_billnum" placeholder="可空">' +
     '<label>发票号码</label><input id="iv_invoicenum" placeholder="可空">' +
     '<label>备注</label><input id="iv_memo"></div>' +
-    '<div class="dlgbtns"><button class="btn green" id="iv_save">登记发票</button></div>' +
-    '<div style="margin-top:16px"><b style="color:#2b528c">' + title + '列表</b></div><div id="iv_list"></div></div>';
-  $('iv_save').onclick = function() {
-    api('/api/invoices', 'POST', { mdate: $('iv_date').value, itype: itype, partner: $('iv_partner').value,
+    (canRead ? '<div style="margin-top:16px"><b style="color:#2b528c">' + title + '列表</b></div><div id="iv_list"></div>' : '') + '</div>';
+  $('iv_save').onclick = () => tools.run(async () => {
+    const r = await entryForms.postInvoice({mdate:$('iv_date').value,itype,partner:$('iv_partner').value,
       amount: pageDecimal('iv_amount'), billnum: $('iv_billnum').value,
-      invoicenum: $('iv_invoicenum').value, memo: $('iv_memo').value })
-    .then(function(r) { alert('发票已登记! 单号: ' + r.num); loadInvList(); })
-    .catch(function(e) { alert(e.message); });
-  };
+      invoicenum: $('iv_invoicenum').value, memo: $('iv_memo').value },canRead);
+    if (!tools.active()) return;
+    for (const key of ['amount','billnum','invoicenum','memo']) $('iv_'+key).value='';
+    entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
+    await loadInvList();
+  });
+  let sequence=0;
   loadInvList();
   function loadInvList() {
-    api('/api/invoices?itype=' + encodeURIComponent(itype)).then(function(rows) {
+    if (!canRead) return;
+    const ticket=++sequence;
+    return api('/api/invoices?itype=' + encodeURIComponent(itype)).then(function(rows) {
       const el = $('iv_list');
-      if (!el) return;
+      if (!tools.active() || ticket!==sequence || !el) return;
       let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>' + partnerLbl + '</th><th>金额</th><th>关联单号</th><th>发票号码</th><th>备注</th></tr>';
       rows.forEach(function(r) {
         h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
@@ -88,11 +95,14 @@ async function invoicePage(itype, title, bar, grid) {
       });
       el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无发票记录</div>');
       el.querySelectorAll('button[data-del]').forEach(function(b) {
-        b.onclick = function() {
+        b.onclick = () => tools.run(async () => {
           if (!confirm('删除发票 ' + b.dataset.del + ' ?')) return;
-          api('/api/invoices/' + b.dataset.del, 'DELETE').then(function(){ loadInvList(); }).catch(function(e){ alert(e.message); });
-        };
+          await api('/api/invoices/' + encodeURIComponent(b.dataset.del), 'DELETE');
+          await loadInvList();
+        });
       });
+    }).catch(e=>{
+      if (tools.active() && ticket===sequence) $('iv_list').textContent='加载发票失败：'+e.message;
     });
   }
 }

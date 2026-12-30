@@ -419,7 +419,7 @@ async function main() {
     }
     async function loseReply(page,key,save,kind) {
       const target = `${url}/api/${key}`;
-      const lookup = kind ? '/api/bank/receipt' : `/api/trade-receipt/${key}`;
+      const lookup = key==='invoices' ? '/api/invoices/receipt' : kind ? '/api/bank/receipt' : `/api/trade-receipt/${key}`;
       const attempts = [];
       const reads = [];
       const observe = req=>{
@@ -444,7 +444,7 @@ async function main() {
         const receipt = await response.json();
         assert.match(receipt.request_id,/^[a-f0-9]{32}$/);
         assert.equal(receipt.replayed,true);
-        assert.equal(receipt.btype,kind);
+        assert.equal(key==='invoices'?receipt.itype:receipt.btype,kind);
         if (key.endsWith('_return')) {
           assert.equal(receipt.kind,key);
           assert.equal(receipt.total,(await api('purchase/'+receipt.num)).head.total);
@@ -454,6 +454,156 @@ async function main() {
       } finally {
         page.off('request',observe);
         await page.unroute(target,discard);
+      }
+    }
+    async function invoiceDesktop() {
+      const page=await login('admin',{timezoneId:'Asia/Shanghai'});
+      await page.clock.setFixedTime(new Date('2026-11-30T16:15:00Z'));
+      const before=await stock(), balance=await cash();
+      const f=await open('c_inv',page);
+      const input=label=>f.locator('.vinv-form .el-form-item').filter({hasText:label}).locator('input').first();
+      try {
+        assert.equal(await input('开票日期').inputValue(),'2026-12-01');
+        await f.locator('.vinv-form .el-select').click();
+        await f.getByRole('option',{name:'试用客户',exact:true}).click();
+        await input('发票金额').fill('0.1234567891');
+        await input('发票号码').fill('DESK-01');
+        const saved=await loseReply(page,'invoices',btn(f,'保存'),'客户发票');
+        const row=f.locator('.vinv-table .el-table__row').filter({hasText:saved}).first();
+        await row.waitFor();
+        assert.match(await row.innerText(),/0\.1234567891/);
+        assert.equal(await input('发票号码').inputValue(),'');
+        const records=await api('invoices');
+        assert.equal(records.filter(r=>r.invoicenum==='DESK-01').length,1);
+        await shot(page,'invoice-desktop');
+        const attempts=[];
+        let request;
+        await page.route(/\/api\/invoices(?:$|\/receipt\?)/,async route=>{
+          attempts.push(route.request().method());
+          if (route.request().method()==='POST') {
+            request=route.request().postDataJSON();
+            return route.abort('connectionreset');
+          }
+          return route.fulfill({json:{...request,num:saved,billnum:'XS-other',replayed:true}});
+        });
+        await input('发票金额').fill('5');
+        await input('发票号码').fill('DESK-02');
+        await btn(f,'保存').click();
+        await btn(f,'待核对').waitFor();
+        assert.ok(await btn(f,'待核对').isDisabled());
+        assert.ok(await input('发票金额').isDisabled());
+        await f.locator('.vinv-wrap .el-alert').filter({hasText:'发票登记结果未确认'}).waitFor();
+        await f.locator('.entry-feedback').waitFor({state:'hidden'});
+        await btn(f,'待核对').evaluate(el=>el.click());
+        assert.equal(await input('发票号码').inputValue(),'DESK-02');
+        assert.deepEqual(attempts,['POST','GET']);
+        assert.deepEqual(await api('invoices'),records);
+        assert.equal(await cash(),balance);
+        assert.equal(await stock(),before);
+        await shot(page,'invoice-mismatch');
+        console.log('Verified desktop invoice, local month boundary and wrong linked bill rejection');
+      } finally {
+        await page.close();
+      }
+    }
+    async function invoiceFallback() {
+      const page=await login('admin');
+      await page.route(/\/static\/vue_invoice\.js/,r=>r.fulfill({contentType:'application/javascript',body:''}));
+      try {
+        const f=await open('s_inv',page);
+        await f.locator('#iv_partner').selectOption('试用供应商');
+        assert.equal(await f.locator('.paired-fields label[for="iv_amount"] + input').count(),1);
+        await f.locator('#iv_amount').fill('9.25');
+        await f.locator('#iv_invoicenum').fill('FALLBACK-01');
+        const saved=await loseReply(page,'invoices',btn(f,'保存'),'供应商发票');
+        await f.locator('#iv_list tr').filter({hasText:saved}).waitFor();
+        assert.equal(await f.locator('#iv_invoicenum').inputValue(),'');
+        assert.equal((await api('invoices')).filter(r=>r.invoicenum==='FALLBACK-01').length,1);
+        await shot(page,'invoice-fallback');
+        console.log('Verified fallback supplier invoice after lost response');
+      } finally {
+        await page.close();
+      }
+    }
+    async function invoiceMobile(side) {
+      const page=await mobileLogin();
+      const sale=side==='sale', kind=sale?'客户发票':'供应商发票';
+      const now=new Date(), mdate=new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+      const source=await api(side,{wid:1,mdate,items:[{pid,qty:1,price:15}],
+        [sale?'customer':'supplier']:sale?'试用客户':'试用供应商'});
+      const before=await stock(), balance=await cash();
+      try {
+        await page.locator('.group').getByRole('button',{name:sale?'销售出库':'采购入库',exact:true}).click();
+        await page.locator('button.record').filter({hasText:source.num}).first().click();
+        await page.getByRole('button',{name:'登记发票'}).click();
+        assert.equal(await page.getByLabel('关联单号').inputValue(),source.num);
+        const number='PHONE-'+side;
+        await page.getByLabel('发票号码').fill(number);
+        await page.getByPlaceholder('最多 10 位小数').fill('0.1234567891');
+        await page.getByRole('button',{name:'确认保存'}).click();
+        const saved=await loseReply(page,'invoices',page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}),kind);
+        await page.locator('main .panel b').filter({hasText:saved}).first().waitFor();
+        await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
+        await page.locator('dd').filter({hasText:source.num}).waitFor();
+        const rows=(await api('invoices')).filter(r=>r.invoicenum===number);
+        assert.equal(rows.length,1);
+        assert.deepEqual([rows[0].num,rows[0].billnum,rows[0].amount],[saved,source.num,0.1234567891]);
+        assert.equal(await stock(),before);
+        assert.equal(await cash(),balance);
+        await shot(page,'invoice-mobile-'+side);
+        console.log('Verified mobile invoice after lost reply',kind);
+      } finally {
+        await page.close();
+      }
+    }
+    async function mobileInvoiceSummary() {
+      const page=await mobileLogin();
+      try {
+        const partner='本期补票单位';
+        await api('customers',{name:partner});
+        await api('invoices',{itype:'客户发票',partner,amount:12.34,invoicenum:'FP-034',mdate:'2026-12-01'});
+        await page.locator('.group').getByRole('button',{name:'应收对账',exact:true}).click();
+        const row=page.locator('button.record').filter({hasText:partner});
+        await row.getByText('已开票 ¥12.34',{exact:true}).waitFor();
+        assert.equal(await row.locator('strong').innerText(),'¥0.00');
+        await shot(page,'invoice-mobile-summary');
+        console.log('Verified mobile invoice-only summary with zero balance');
+      } finally {
+        await page.close();
+      }
+    }
+    async function wrongMobileInvoice() {
+      const page=await mobileLogin(), attempts=[];
+      let request;
+      try {
+        await page.locator('.group').getByRole('button',{name:'客户发票',exact:true}).click();
+        await page.getByRole('button',{name:'新建'}).click();
+        await page.locator('.party .choice').click();
+        await page.locator('.choices button').filter({hasText:'试用客户'}).click();
+        await page.getByLabel('发票号码').fill('PHONE-03');
+        await page.getByPlaceholder('最多 10 位小数').fill('1.25');
+        await page.route(/\/api\/invoices(?:$|\/receipt\?)/,async route=>{
+          attempts.push(route.request().method());
+          if (route.request().method()==='POST') {
+            request=route.request().postDataJSON();
+            return route.fulfill({status:502,body:'{}'});
+          }
+          return route.fulfill({json:{...request,num:'KP20261229001',invoicenum:'PHONE-04',replayed:true}});
+        });
+        const save=page.getByRole('button',{name:'确认保存'});
+        await save.click();
+        await page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click();
+        await page.locator('main .warning').filter({hasText:'提交结果未知'}).waitFor();
+        await page.locator('.toast').waitFor({state:'hidden'});
+        assert.ok(await save.isDisabled());
+        assert.ok(!await page.getByLabel('发票号码').isEditable());
+        assert.equal(await page.getByLabel('发票号码').inputValue(),'PHONE-03');
+        await save.evaluate(el=>el.click());
+        assert.deepEqual(attempts,['POST','GET']);
+        await shot(page,'invoice-mobile-mismatch');
+        console.log('Verified mobile invoice locks on mismatched invoice number');
+      } finally {
+        await page.close();
       }
     }
     async function returnDateAndMismatch() {
@@ -951,6 +1101,12 @@ async function main() {
       await mobileBankReply('客户收款','bank/bill','收款单',1);
       await mobileBankReply('供应商预付','fundbill','预付款',-1);
       await mobileBankReply('收入单','income_expense','收入',1);
+      await invoiceDesktop();
+      await invoiceFallback();
+      await invoiceMobile('sale');
+      await invoiceMobile('purchase');
+      await wrongMobileInvoice();
+      await mobileInvoiceSummary();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

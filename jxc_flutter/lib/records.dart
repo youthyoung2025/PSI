@@ -243,6 +243,7 @@ class _RecordsState extends State<Records> {
     final sub = switch (d.type) {
       'summary' =>
         '发生 ${money(r['payable'])} · 已${d.party == 'customer' ? '收' : '付'} ${money(r['paid'])}',
+      'invoice' => join([r['invoicenum'], r['billnum'], r['memo']]),
       'transfer' => join([r['wname_from'], r['wname_to']], ' → '),
       'stock' || 'moves' => join([r['warehouse'], r['spec'], r['btype']]),
       'master' => join([
@@ -282,9 +283,14 @@ class _RecordsState extends State<Records> {
                 children: [
                   Expanded(
                     child: Text(
-                      join([desc, sub], '\n'),
+                      join([
+                        desc,
+                        sub,
+                        if (d.type == 'summary' && amount(r['invoiced']) != 0)
+                          '已开票 ${money(r['invoiced'])}',
+                      ], '\n'),
                       style: small.copyWith(height: 1.6),
-                      maxLines: 3,
+                      maxLines: d.type == 'summary' ? null : 3,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),

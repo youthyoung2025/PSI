@@ -12,6 +12,7 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
+    lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
     verified(){return this.view==='detail' && this.note==='已核实原单 · '+this.head.num},
     saleBatchGroups(){
       const products = new Map()
@@ -348,6 +349,7 @@ const app = createApp({
         else if(d.key==='prod_out' || d.receipt)body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
         const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
+          f.invoicenum, f.billnum,
           this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
           f.items?.length && `${f.items.length} 项`,d.priced?money(this.total):d.funds?money(f.amount):''].filter(Boolean)
         let text=messages[d.key] || messages[d.type]
@@ -375,17 +377,23 @@ const app = createApp({
       this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action}
     },
     async createBill(d,body){
+      const invoice=d.type==='invoice'
+      const validNum=num=>typeof num==='string' && num.trim() &&
+        (!invoice || (d.key==='c_inv'?/^KP\d{11,}$/:/^GP\d{11,}$/).test(num))
       try{
         const result=await this.api(d.path,'POST',body)
-        if(typeof result?.num==='string' && result.num.trim())return result
+        if(validNum(result?.num))return result
         this.uncertain=true
         throw new Error('保存结果待核对，请先查询原单。')
       }catch(e){
         if(!this.uncertain || !this.can(d.key) || !this.can(d.key,'write'))throw e
-        const path=d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
+        const path=invoice?`invoices/receipt?itype=${encodeURIComponent(d.kind)}&`:
+          d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
         const receipt=await this.api(path+'request_id='+body.request_id).catch(()=>null)
-        if(receipt?.request_id!==body.request_id || typeof receipt.num!=='string' || !receipt.num.trim() ||
-           receipt.replayed!==true || (d.funds && (receipt.btype!==d.kind || receipt.amount!==body.amount)))throw e
+        if(receipt?.request_id!==body.request_id || !validNum(receipt.num) || receipt.replayed!==true)throw e
+        if(invoice){
+          if(['itype','partner','amount','mdate','billnum','invoicenum'].some(k=>receipt[k]!==body[k]))throw e
+        }else if(d.funds && (receipt.btype!==d.kind || receipt.amount!==body.amount))throw e
         if(d.type==='return' && (receipt.kind!==d.key ||
            !(d.key==='sale_return'?/^XT\d{11,}$/:/^CT\d{11,}$/).test(receipt.num) ||
            receipt.total!==jxcAmount.moneySumArray(body.items.map(lineTotal))))throw e
@@ -429,7 +437,7 @@ const app = createApp({
           result=await this.api(`${base}/${id}/audit`,'POST',{status:a==='audit'?'已审核':'待审核'})
           message=result.status || (a==='audit'?'已审核':'已恢复待审核')
         }else throw new Error('无效操作')
-        const num=result.billnum || result.num
+        const num=d.type==='invoice'?result.num:result.billnum || result.num
         this.flash(message+(num?' · '+num:''))
         if(a==='save' || a==='convert'){
           if(this.can(dest) && num)this.show(dest,{num},true)

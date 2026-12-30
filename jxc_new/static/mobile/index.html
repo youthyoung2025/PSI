@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2910">
-  <script defer src="/static/amounts.js?v=2910"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2910"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2910"></script>
-  <script defer src="/static/mobile/business.js?v=2910"></script>
-  <script defer src="/static/mobile/app.js?v=2910"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2911">
+  <script defer src="/static/amounts.js?v=2911"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2911"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2911"></script>
+  <script defer src="/static/mobile/business.js?v=2911"></script>
+  <script defer src="/static/mobile/app.js?v=2911"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -136,7 +136,9 @@
                 <small>{{[r.num, dateOf(r), r.plan_num].filter(Boolean).join(' · ')}}</small>
                 <small class="materials">{{[r.warehouse, r.names?.filter(Boolean).join('、')].filter(Boolean).join(' · ')}}</small>
               </div>
-              <div v-else><b>{{text[0]}}</b><small>{{text[1]}}</small></div>
+              <div v-else><b>{{text[0]}}</b><small>{{text[1]}}</small>
+                <small v-if="d.type==='summary' && r.invoiced">已开票 {{money(r.invoiced)}}</small>
+              </div>
               <div class="end"><strong>{{text[2]}}</strong><span v-if="status" class="status" :class="{done:status.startsWith('已')||status==='入库'}">{{status}}</span></div><ico name="ArrowRight"></ico>
             </button>
           </section>
@@ -157,8 +159,8 @@
               <template v-else><label>联系人<input v-model.trim="f.person"></label><label>手机<input v-model.trim="f.mobile" type="tel"></label><label>地址<input v-model.trim="f.address"></label></template>
             </section>
             <section class="panel form doc-fields" v-else>
-              <label>业务日期<input type="date" v-model="f.mdate" required></label>
-              <label v-if="d.party" class="party">{{d.partnerLabel}}<button type="button" class="choice" :aria-label="f.partner || '请选择'+d.partnerLabel" @click="choose('partners')"><span>{{f.partner || '请选择'+d.partnerLabel}}</span><ico name="ArrowRight"></ico></button></label>
+              <label>业务日期<input type="date" v-model="f.mdate" :readonly="lockedInvoice" required></label>
+              <label v-if="d.party" class="party">{{d.partnerLabel}}<button type="button" class="choice" :disabled="lockedInvoice" :aria-label="f.partner || '请选择'+d.partnerLabel" @click="choose('partners')"><span>{{f.partner || '请选择'+d.partnerLabel}}</span><ico name="ArrowRight"></ico></button></label>
               <template v-if="d.lines">
                 <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
                   <option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id">{{w.name}}</option>
@@ -184,9 +186,12 @@
                   <option value="">请选择账户</option><option v-for="x in opts.accounts">{{x.name}}</option></select></label>
                 <label v-if="d.key==='zhuanzhang'">转入账户<select required v-model="f.account_to"><option value="">请选择账户</option><option v-for="x in opts.accounts" :disabled="f.account===x.name">{{x.name}}</option></select></label>
                 <label v-if="d.type==='expense'">收支类别<input v-model.trim="f.category" required></label>
-                <template v-if="d.type==='invoice'"><label>发票号码<input v-model.trim="f.invoicenum" required></label><label>关联单号<input v-model.trim="f.billnum"></label></template>
+                <template v-if="d.type==='invoice'">
+                  <label>发票号码<input v-model.trim="f.invoicenum" :readonly="lockedInvoice" required></label>
+                  <label>关联单号<input v-model.trim="f.billnum" :readonly="lockedInvoice" :placeholder="d.key==='c_inv'?'销售出库单号（选填）':'采购入库单号（选填）'"></label>
+                </template>
                 <label v-else>收付方式<select v-model="f.way"><option>转账</option><option>现金</option><option>微信</option><option>支付宝</option><option>其他</option></select></label>
-                <label>金额（元）<input type="text" inputmode="decimal" required v-model="f.amount" placeholder="最多 10 位小数"></label>
+                <label>金额（元）<input type="text" inputmode="decimal" required v-model="f.amount" :readonly="lockedInvoice" placeholder="最多 10 位小数"></label>
               </template>
             </section>
             <section class="panel doc-items" v-if="d.lines">
@@ -209,7 +214,7 @@
               <details v-if="d.type==='bill'"><summary>运费、杂费和优惠</summary>
                 <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="text" inputmode="decimal"></label></div>
               </details>
-              <label>{{d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" rows="2" placeholder="选填"></textarea></label>
+              <label>{{d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" :readonly="lockedInvoice" rows="2" placeholder="选填"></textarea></label>
             </section>
             <div class="bar">
               <div v-if="d.lines" class="doc-total" aria-live="polite">

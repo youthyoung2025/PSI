@@ -118,18 +118,18 @@ const entryForms = (() => {
     }
   }
 
-  async function postVerified(path, body, canRead, lookup, matches, warning) {
+  async function postVerified(path, body, canRead, lookup, matches, warning, validNumber = () => true) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
     try {
       const result = await api(path,'POST',{...body,request_id:id});
-      if (typeof result?.num==='string' && result.num.trim()) return result;
+      if (typeof result?.num==='string' && result.num.trim() && validNumber(result.num)) return result;
     } catch (e) {
       if (!e.uncertain) throw e;
     }
     // 旧服务器可能忽略请求号，断线后只核对回执，绝不自动重发。
     if (canRead) {
       const r = await api(lookup+id).catch(()=>null);
-      if (r?.request_id===id && r.replayed===true && typeof r.num==='string' && r.num.trim() && matches(r)) return r;
+      if (r?.request_id===id && r.replayed===true && typeof r.num==='string' && r.num.trim() && validNumber(r.num) && matches(r)) return r;
     }
     throw Object.assign(new Error(warning),{uncertain:true});
   }
@@ -138,6 +138,17 @@ const entryForms = (() => {
     const btype = body.btype || body.ietype;
     return postVerified(path,body,canRead,'/api/bank/receipt?btype='+encodeURIComponent(btype)+'&request_id=',
       r=>r.btype===btype && r.amount===body.amount,'资金入账结果未确认，请先核对原单或银行流水，避免重复入账。');
+  }
+
+  function postInvoice(form, canRead) {
+    feedback?.close();
+    const body = {...form,amount:jxcAmount.check(form.amount),billnum:form.billnum.trim(),invoicenum:form.invoicenum.trim()};
+    if (!body.partner || !body.mdate) throw new Error('请选择往来单位和开票日期');
+    if (body.amount<=0) throw new Error('发票金额必须大于零');
+    const number = body.itype==='客户发票' ? /^KP\d{11,}$/ : /^GP\d{11,}$/;
+    return postVerified('/api/invoices',body,canRead,'/api/invoices/receipt?itype='+encodeURIComponent(body.itype)+'&request_id=',
+      r=>['itype','partner','amount','mdate','billnum','invoicenum'].every(k=>r[k]===body[k]),
+      '发票登记结果未确认，请先核对发票记录，避免重复登记。',num=>number.test(num));
   }
 
   // A saved production document is operable only after its own actions have loaded.
@@ -435,7 +446,7 @@ const entryForms = (() => {
   }
 
   function setup(bar, grid) {
-    const simple = grid.querySelector('.frm:has(#b_amount,#ie_amount),.billhead:has(#load_check)');
+    const simple = grid.querySelector('.frm:has(#b_amount,#ie_amount,#iv_amount),.billhead:has(#load_check)');
     if (simple) {
       simple.classList.add('paired-fields');
       for (const label of simple.querySelectorAll(':scope > label')) {
@@ -484,5 +495,5 @@ const entryForms = (() => {
     const logo=document.getElementById(id);
     if (logo) logo.innerHTML=icon('Box');
   }
-  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds};
+  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds, postInvoice};
 })();

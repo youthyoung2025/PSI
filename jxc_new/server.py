@@ -39,6 +39,7 @@ import redisx as RX
 import tasks as _backup_tasks
 import migrations
 import funds
+import invoicing
 import trade_ledger
 import transfer_cost
 from quantities import qadd, qsum
@@ -885,12 +886,16 @@ class TradeRequest(BaseModel):
     # 旧客户端可省略请求号。显式传入空号或无效值不能悄悄退回无保护的开单。
     request_id: str = Field(default_factory=str, pattern=_TRADE_REQUEST_ID)
 
+def _trade_actor(c, user, *, lock=False):
+    actor = _load_account(c, user['username'], lock=lock)
+    if actor['id'] != user['id']:
+        raise HTTPException(403, '制单账号已变更，请重新登录')
+    return actor
+
 def _trade_maker(c, user, day):
     # 与队列月结、生产开单保持相同锁顺序。已结账月份仍可核对旧回执，只有新单才检查能否过账。
     _period_lock(c, day[:7])
-    actor = _load_account(c, user['username'], lock=True)
-    if actor['id'] != user['id']:
-        raise HTTPException(403, '制单账号已变更，请重新登录')
+    actor = _trade_actor(c, user, lock=True)
     actor['registered_partners'] = user.get('registered_partners', False)
     actor['confirm_sale_price'] = user.get('confirm_sale_price', False)
     return actor
@@ -1012,6 +1017,7 @@ def sale_del(num: str, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         head = _editable_bill(c, '销售单', num)
         partners.lock_reversal(c, user, 'customers', head['customer'])
+        invoicing.check_link(c, num, '客户发票', head['customer'], None)
         if _ctx_web_user.get():
             _check_pending_delete(head)
         _restore_order(c, 'sale', num)
@@ -1039,6 +1045,7 @@ def purchase_del(num: str, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         head = _editable_bill(c, '采购单', num)
         partners.lock_reversal(c, user, 'suppliers', head['supplier'])
+        invoicing.check_link(c, num, '供应商发票', head['supplier'], None)
         if _ctx_web_user.get():
             _check_pending_delete(head)
         _restore_order(c, 'purchase', num)
@@ -2699,10 +2706,7 @@ def bank_receipt(btype: str, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
     user = auth(token)
     with closing(db()) as c:
         _begin_snapshot(c)
-        actor = _load_account(c, user['username'])
-        if actor['id'] != user['id']:
-            raise HTTPException(403, '制单账号已变更，请重新登录')
-        return funds.receipt(c, actor, btype, request_id)
+        return funds.receipt(c, _trade_actor(c, user), btype, request_id)
 
 
 @app.get('/api/bank/bills')
@@ -3036,46 +3040,60 @@ def finance_summary(kind: str, token: str = '', d1: str = '', d2: str = ''):
                 for x in trade_ledger.summary(c, kind, d1, d2, include_empty=True)]
 
 # ---------- 发票管理 ----------
-class InvoiceReq(BaseModel):
+class InvoiceReq(TradeRequest):
     mdate: str; itype: str; partner: str; amount: Number
     billnum: str = ''; invoicenum: str = ''; memo: str = ''
-
-INVOICE_PREFIX = {'客户发票': 'KP', '供应商发票': 'GP'}
-
-
-def _invoice_right(user, itype, verb):
-    if itype not in INVOICE_PREFIX:
-        raise HTTPException(400, '未知发票类型')
-    key = 'c_inv' if itype == '客户发票' else 's_inv'
-    if not user['rights'].get(key, {}).get(verb):
-        raise HTTPException(403, '没有该发票的操作权限')
 
 
 @app.get('/api/invoices')
 def invoice_list(itype: str = '', partner: str = '', token: str = ''):
     user = auth(token)
-    for kind in ([itype] if itype else INVOICE_PREFIX):
-        _invoice_right(user, kind, 'read')
-    c = db()
-    sql = 'SELECT * FROM invoices WHERE 1=1'
-    args = []
+    for kind in ([itype] if itype else invoicing.PREFIX):
+        invoicing.require(user, kind, 'read')
+    scope, values = partners.customer_filter(user, 'partner')
+    sql = f"SELECT * FROM invoices WHERE (itype='供应商发票' OR (itype='客户发票' AND {scope}))"
+    args = list(values)
     if itype:
         sql += ' AND itype=?'; args.append(itype)
     if partner:
         sql += ' AND partner=?'; args.append(partner)
-    rows = [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC,num DESC', args)]
+
+
+@app.get('/api/invoices/receipt')
+def invoice_receipt(itype: str, request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        return invoicing.receipt(c, _trade_actor(c, user), itype, request_id)
+
 
 @app.post('/api/invoices')
 def invoice_add(req: InvoiceReq, token: str = ''):
     user = auth(token)
-    _invoice_right(user, req.itype, 'write')
-    num = new_num(INVOICE_PREFIX[req.itype])
+    source = req.billnum.strip()
+    invoicing.require(user, req.itype, 'write', linked=bool(source))
+    funds.positive(req.amount)
+    if len(req.mdate) != 10:
+        raise HTTPException(400, '开票日期格式应为 YYYY-MM-DD')
     with DB_LOCK, closing(db()) as c:
-        partners.entry(c, user, 'customers' if req.itype == '客户发票' else 'suppliers', req.partner, required=True)
-        c.execute('INSERT INTO invoices(num,mdate,itype,partner,amount,billnum,invoicenum,memo,operator) VALUES(?,?,?,?,?,?,?,?,?)',
-                  (num, req.mdate, req.itype, req.partner, req.amount, req.billnum, req.invoicenum, req.memo, user['username']))
+        # 和修改、审批使用同一顺序：先锁原单，再锁开票期间和账号。允许当期补开已结账原单。
+        head = _lock_bill(c, invoicing.SOURCE[req.itype], source) if source else None
+        actor = _trade_maker(c, user, req.mdate)
+        invoicing.require(actor, req.itype, 'write', linked=bool(source))
+        if head and req.itype == '客户发票':
+            partners.check_contact(c, actor, head['customer'])
+        entry = dict(mdate=req.mdate, itype=req.itype, amount=req.amount, partner=req.partner, billnum=source,
+                     invoicenum=req.invoicenum.strip(), memo=req.memo, operator=actor['username'])
+        if req.request_id:
+            saved = invoicing.claim(c, actor, req.request_id, entry)
+            if saved:
+                return saved
+        _open_periods(c, req.mdate)
+        invoicing.validate(c, actor, entry, head)
+        num = _reserve_number(c, invoicing.PREFIX[req.itype])
+        invoicing.record(c, actor, req.request_id, entry, num)
         c.commit()
     return {'num': num}
 
@@ -3083,18 +3101,19 @@ def invoice_add(req: InvoiceReq, token: str = ''):
 def invoice_del(num: str, token: str = ''):
     user = auth(token)
     with DB_LOCK, closing(db()) as c:
-        row = _locked_row(c, 'SELECT itype,partner FROM invoices WHERE num=?', (num,))
+        row = _locked_row(c, 'SELECT * FROM invoices WHERE num=?', (num,))
         if not row:
             raise HTTPException(404, '发票不存在')
-        _invoice_right(user, row['itype'], 'read')
-        _invoice_right(user, row['itype'], 'write')
+        actor = _trade_maker(c, user, row['mdate'] or '')
+        invoicing.require(actor, row['itype'], 'read')
+        invoicing.require(actor, row['itype'], 'write')
         if row['itype'] == '客户发票':
-            partners.check_contact(c, user, row['partner'])
+            partners.check_contact(c, actor, row['partner'])
+        _open_periods(c, row['mdate'])
+        invoicing.invalidate(c, row)
         c.execute('DELETE FROM invoices WHERE num=?', (num,))
         c.commit()
     return {'ok': 1}
-
-# new_num 表映射: 发票/收支
 
 # ---------- 收入/支出管理 ----------
 class IEItem(TradeRequest):
@@ -4286,6 +4305,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = ''):
             cur.execute('UPDATE suppliers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['supplier']))
             products, lines, total = _posting.prepare(c, req, user, sale=False)
             pay = _payable(total, req.freight, req.misc_fee, req.discount)
+            invoicing.check_link(c, num, '供应商发票', req.supplier, pay)
             cur.execute('UPDATE purchase_orders SET mdate=?,supplier=?,wid=?,keyman=?,total=?,paid=?,paytype=?,memo=?,custom_num=?,pay_date=?,invoice_type=?,deal_type=?,contact=?,mobile=?,pay_account=?,freight=?,misc_fee=?,discount=? WHERE num=?',
                         (req.mdate, req.supplier, req.wid, req.keyman, total, req.paid, req.paytype, req.memo,
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
@@ -4326,6 +4346,7 @@ def sale_upd(num: str, req: SaleReq, token: str = ''):
                 'SELECT 1 FROM order_links WHERE bill_num=?', (num,)).fetchone()
             products, lines, total = _posting.prepare(c, req, user, sale=True, auto_price=not agreed)
             pay = _payable(total, req.freight, req.misc_fee, req.discount)
+            invoicing.check_link(c, num, '客户发票', req.customer, pay)
             cur.execute('UPDATE sale_orders SET mdate=?,customer=?,wid=?,keyman=?,total=?,paid=?,paytype=?,memo=?,custom_num=?,pay_date=?,invoice_type=?,deal_type=?,contact=?,mobile=?,pay_account=?,freight=?,misc_fee=?,discount=? WHERE num=?',
                         (req.mdate, req.customer, req.wid, req.keyman, total, req.paid, req.paytype, req.memo,
                          req.custom_num, req.pay_date, req.invoice_type, req.deal_type, req.contact, req.mobile, req.pay_account, req.freight, req.misc_fee, req.discount, num))
@@ -6388,6 +6409,8 @@ INDEXES = [
     ('idx_inv_batches_pid', 'inv_batches(pid, wid, qty_remain)'),
     ('idx_serials_sn', 'serials(sn)'),
     ('idx_vouchers_period', 'vouchers(period)'),
+    ('idx_invoice_source', 'invoices(trim(billnum))'),
+    ('idx_invoice_partner', 'invoices(itype,partner)'),
     ('idx_auth_tokens_exp', 'auth_tokens(expires_at)'),
     ('idx_boms_parent_material', 'boms(pid,mid)'),
     ('idx_pending_sale_state', 'sale_porders(status,num)'),

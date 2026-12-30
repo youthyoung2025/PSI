@@ -87,6 +87,7 @@ class _EditorState extends State<Editor> {
       f['account_to'],
       form.lookup('warehouses', 'wid'),
       f['plan_num'],
+      if (d.type == 'invoice') ...[f['invoicenum'], f['billnum']],
       if (f['wid_to'] != null) '调入 ${form.lookup('warehouses', 'wid_to')}',
       if (d.lines) '${form.items.length} 项',
       if (d.priced) money(form.value),
@@ -420,7 +421,11 @@ class _EditorState extends State<Editor> {
       if (d.funds) ...[
         if (d.type == 'invoice') ...[
           field('invoicenum', '发票号码'),
-          field('billnum', '关联单号', hint: '选填'),
+          field(
+            'billnum',
+            '关联单号',
+            hint: d.key == 'c_inv' ? '销售出库单号（选填）' : '采购入库单号（选填）',
+          ),
         ] else ...[
           option(
             'account',
