@@ -105,8 +105,8 @@ const __VUE_BILL_TPL = `
     <span class="vb-sum">数量 <b>{{ sumQty }}</b>商品金额 <b>¥ {{ money(sumAmt) }}</b></span>
   </div>
 
-  <div class="vb-table">
-    <el-table :data="items" height="100%">
+  <div class="vb-table" @focusin="focusLine">
+    <el-table ref="lineTable" :data="items" height="100%" highlight-current-row>
       <template #empty><div class="entry-empty"><el-icon><Box/></el-icon>暂无商品明细</div></template>
       <el-table-column type="index" label="序号" width="48" align="center"/>
       <el-table-column prop="pcode" label="商品编号" min-width="80" show-overflow-tooltip/>
@@ -122,7 +122,7 @@ const __VUE_BILL_TPL = `
           :title="kind==='sale'?'填写后仅扣指定批号，数量不足时请分行出库':'留空时系统自动生成批号'">
       </template></el-table-column>
       <el-table-column label="备注" min-width="92"><template #default="s"><input v-model="s.row.memo" aria-label="备注" placeholder="选填" :readonly="locked"/></template></el-table-column>
-      <el-table-column v-if="!locked" label="操作" width="56" align="center" fixed="right"><template #default="s"><button class="entry-delete" title="删除明细" :aria-label="'删除第'+(s.$index+1)+'行'" @click="items.splice(s.$index,1)"><el-icon><Delete/></el-icon></button></template></el-table-column>
+      <el-table-column v-if="!locked" label="操作" width="56" align="center" fixed="right"><template #default="s"><button class="entry-delete" title="删除明细" :aria-label="'删除第'+(s.$index+1)+'行'" @click.stop="removeLine(s.$index)"><el-icon><Delete/></el-icon></button></template></el-table-column>
     </el-table>
   </div>
 
@@ -191,6 +191,14 @@ function mountBillVue(kind, bar, grid) {
       dirty() { return !!this.num && this.fields!==this.savedFields; }
     },
     methods: {
+      focusLine(event) {
+        const row = event.target.closest('tr.el-table__row');
+        if (row) this.$refs.lineTable.setCurrentRow(this.items[row.sectionRowIndex]);
+      },
+      removeLine(index) {
+        this.$refs.lineTable.setCurrentRow();
+        this.items.splice(index,1);
+      },
       money(n) { return Number.isFinite(Number(n)) ? jxcUI.money(n) : '请核对金额'; },
       lineAmount(r) { try { return jxcAmount.line(jxcAmount.check(r.qty), jxcAmount.check(r.price), r.discont ?? 100); } catch { return NaN; } },
       // Select V2 在键盘直接输入而展开时会额外请求空串，可能覆盖扫码首个结果。

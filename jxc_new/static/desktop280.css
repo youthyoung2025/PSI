@@ -86,12 +86,9 @@
   #grid .el-table .el-table__body tr.el-table__row--striped:not(.row-low,.current-row,:hover) td.el-table__cell {
     background:var(--row-bg)!important
   }
-  #grid .el-table .el-table__body tr.current-row td.el-table__cell,
-  #grid .vb-table .el-table tbody tr:focus-within td.el-table__cell,
-  #grid #be_items tr:focus-within td {background:var(--active-bg)!important}
+  #grid .el-table .el-table__body tr.current-row td.el-table__cell {background:var(--active-bg)!important}
   #grid .el-table tbody tr.current-row td:first-child .cell {font-weight:700;color:var(--accent-text)}
-  #grid .el-table .el-table__body tr.current-row td.el-table__cell:first-child,
-  #grid .vb-table tr:focus-within td:first-child {box-shadow:inset 3px 0 var(--c-primary)!important}
+  #grid .el-table .el-table__body tr.current-row td.el-table__cell:first-child {box-shadow:inset 3px 0 var(--c-primary)!important}
   #grid .el-table .el-table__footer-wrapper .el-table__footer td.el-table__cell {
     background:var(--active-bg)!important;border-top:1px solid var(--entry-edge)
   }
@@ -107,6 +104,14 @@
   body:is(.theme-dark,.theme-glass-dark) #grid .el-switch__label.is-active {color:var(--accent-text)}
   body.theme-dark {--c-primary:#306acb}
   /* Bill entry: emphasize the active line and keep all decimal digits visible. */
+  #grid :is(#be_items,#bill_items,.vb-table) tbody tr:is([aria-current=true],.current-row)>td {
+    background:color-mix(in srgb,var(--accent-text) 16%,var(--c-white))!important;
+  }
+  #grid :is(#be_items,#bill_items,.vb-table) tbody tr:is([aria-current=true],.current-row)>td:first-child {
+    box-shadow:inset 4px 0 var(--accent-text)!important;color:var(--accent-text)!important;font-weight:700
+  }
+  #grid :is(#be_items,#bill_items) td input:disabled {pointer-events:none}
+  #grid #be_items tr.short .line-stock {color:var(--el-color-danger)!important}
   #grid .vb-head {background:color-mix(in srgb,var(--entry-soft) 55%,var(--c-white))}
   #grid .vb-form .el-form-item__label {font-size:14px;color:var(--entry-label)}
   #grid .vb-form .el-form-item:focus-within .el-form-item__label {color:var(--accent-text);font-weight:600}

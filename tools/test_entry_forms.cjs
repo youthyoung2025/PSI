@@ -222,6 +222,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--line-selection')) {
+      await lineSelection();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--catalog-csv')) {
       await catalogCsv();
       assert.deepEqual(errors,[]);
@@ -2339,6 +2344,79 @@ async function main() {
       await f.locator('#be_quick').press('Enter');
       await f.locator('#be_items [data-line]').first().waitFor();
     }
+    async function lineSelection() {
+      const other = (await api('products',{name:'绝缘胶带',code:'RM-002',pym:'JYJD',sort:'原料',unit:'卷',price_in:8,
+        price_sale:12,init_wid:1,init_qty:80,init_price:8})).id;
+      const selected = async (rows,index)=>{
+        await pc.mouse.move(0,0);
+        const states=await rows.evaluateAll(list=>list.map(row=>({
+          active:row.matches('[aria-current=true],.current-row'),
+          backgrounds:[...row.cells].map(cell=>getComputedStyle(cell).backgroundColor),
+          edge:getComputedStyle(row.cells[0]).boxShadow
+        })));
+        assert.deepEqual(states.map(r=>r.active),states.map((_,i)=>i===index));
+        if (index<0) return;
+        const row=states[index];
+        assert.equal(new Set(row.backgrounds).size,1,'include the fixed action cell');
+        assert.match(row.edge,/inset/);
+        for (const other of states.filter(r=>!r.active)) assert.notEqual(row.backgrounds[0],other.backgrounds[0]);
+        const cell=rows.nth(index).locator('td').first();
+        await cell.hover();
+        assert.equal(await cell.evaluate(td=>getComputedStyle(td).backgroundColor),row.backgrounds[0]);
+      };
+      const issue=await open('prod_out');
+      await add(issue);
+      await issue.locator('#be_quick').fill('RM-002');
+      await issue.locator('#be_quick').press('Enter');
+      const lines=issue.locator('#be_items tr[data-line]');
+      await lines.nth(1).locator('.line-name').click();
+      await issue.locator('#be_memo').click();
+      await selected(lines,1);
+      await shot(pc,'selected-production-line');
+      await lines.first().locator('[data-field=qty]').fill('101');
+      await selected(lines,0);
+      assert.match(await lines.first().locator('.line-stock').innerText(),/不足/);
+      await lines.first().locator('[data-field=memo]').focus();
+      await pc.keyboard.press('Tab');
+      await pc.keyboard.press('Tab');
+      await selected(lines,1);
+      await issue.locator('body').evaluate(b=>b.classList.add('theme-dark'));
+      await selected(lines,1);
+      await shot(pc,'selected-production-dark');
+      await issue.locator('body').evaluate(b=>b.classList.remove('theme-dark'));
+      await add(issue);
+      await lines.nth(2).locator('.line-name').click();
+      await issue.locator('#be_wid').selectOption({label:'备用仓库'});
+      await selected(lines,2);
+      await lines.nth(2).locator('.entry-delete').click();
+      await selected(lines,-1);
+      assert.equal(await issue.locator('#po2_tqty').innerText(),'102');
+      for (const kind of ['purchase','sale']) {
+        const bill=await open(kind);
+        await bill.locator('.vb-table').evaluate((_,ids)=>ids.forEach(id=>window.__BILL_VM.onPick(id)),[pid,other]);
+        const rows=bill.locator('.vb-table tr.el-table__row');
+        await rows.nth(1).locator('.line-name').click();
+        await selected(rows,1);
+        await rows.first().locator('[aria-label=单价]').focus();
+        await bill.locator('#pick-qty').focus();
+        await selected(rows,0);
+        await shot(pc,'selected-'+kind);
+        await rows.first().locator('.entry-delete').click();
+        await selected(rows,-1);
+      }
+      const count=await open('check');
+      await count.locator('#load_check').click();
+      const rows=count.locator('#bill_items tr:has(td)');
+      await rows.first().locator('td').first().click();
+      await selected(rows,0);
+      await rows.nth(1).locator('input').focus();
+      await selected(rows,1);
+      await count.locator('#load_check').click();
+      await rows.nth(1).waitFor();
+      await selected(rows,-1);
+      assert.equal(await stock(),100);
+      console.log('Verified single-row selection, focus, redraw, repeated SKU, deletion, themes and count reload');
+    }
     async function profile(table,kind,label,debt) {
       const name='停用'+label;
       await pc.evaluate(pg=>nav(pg),table);
@@ -4072,6 +4150,12 @@ async function main() {
       const recovered = trade ? await loseReply(pc,key,btn(f,'保存')) : await btn(f,'保存').click();
       await state(f,'待审核','审核');
       if (key==='prod_in') assert.equal(await f.locator('#be_items [data-field="price"]').first().inputValue(),'10');
+      if (['prod_out','prod_in','misc_out','misc_in','purchase','sale','transfer'].includes(key)) {
+        const name=f.locator('tbody td.line-name').first();
+        await name.click();
+        assert.ok(await name.evaluate(td=>td.closest('tr').matches('[aria-current=true],.current-row')));
+        assert.ok(await btn(f,'审核').isEnabled());
+      }
       const number = async ()=>f.locator('.entry-heading').evaluate(()=>document.querySelector('.vb-num')?.textContent || document.querySelector('#grid [id$="_num"]')?.value);
       const num = await number();
       assert.ok(num);
@@ -4096,6 +4180,13 @@ async function main() {
       await shot(pc,key+'-pending');
       await btn(f,'审核').evaluate(b=>{b.click();b.click();});
       await state(f,'已审核','反审');
+      if (key==='prod_out') {
+        const qty=f.locator('#be_items [data-field=qty]').first();
+        assert.ok(await qty.isDisabled());
+        await qty.locator('..').click();
+        assert.ok(await qty.evaluate(input=>input.closest('tr').getAttribute('aria-current')==='true'));
+        assert.ok(await btn(f,'反审').isEnabled());
+      }
       assert.ok(await btn(f,'保存').isDisabled());
       assert.ok(await btn(f,'审核').isDisabled());
       const delta = ({prod_out:-2,prod_in:2,misc_out:-2,misc_in:2})[key] || 0;

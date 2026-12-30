@@ -507,6 +507,20 @@ const entryForms = (() => {
     </div>`;
   }
 
+  // A product can appear more than once. Keep the line object, not its SKU or position.
+  const currentLines = new WeakMap();
+  function bindLineSelection(container, onSelect) {
+    function select(event) {
+      const row = event.target.closest('td')?.closest('tr');
+      if (!row || row.hasAttribute('aria-current')) return;
+      row.parentElement.querySelector('tr[aria-current]')?.removeAttribute('aria-current');
+      row.setAttribute('aria-current','true');
+      onSelect?.(row);
+    }
+    container.addEventListener('click',select);
+    container.addEventListener('focusin',select);
+  }
+
   function lines(prefix, items, render, options = {}) {
     const box = $('be_items');
     $('grid').onentrychange?.();
@@ -562,6 +576,10 @@ const entryForms = (() => {
     }
     const body = box.querySelector('tbody');
     items.forEach((it,i)=>updateLine(body.rows[i],it));
+    const current = items.indexOf(currentLines.get(box));
+    if (current >= 0) body.rows[current].setAttribute('aria-current','true');
+    else currentLines.delete(box);
+    bindLineSelection(body,row=>currentLines.set(box,items[row.dataset.line]));
     totals();
     // Keep the active input in place while recalculating, including during Tab navigation.
     body.oninput = e => {
@@ -585,6 +603,8 @@ const entryForms = (() => {
   }
 
   function setup(bar, grid) {
+    const billItems = grid.querySelector('#bill_items');
+    if (billItems) bindLineSelection(billItems);
     const simple = grid.querySelector('.frm:has(#b_amount,#ie_amount,#iv_amount),.billhead:has(#load_check)');
     if (simple) {
       simple.classList.add('paired-fields');

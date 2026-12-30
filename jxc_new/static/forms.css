@@ -271,7 +271,7 @@ body #dlg {min-width:min(460px,92vw)}
 #grid .paired-fields #load_check {grid-column:-2/-1;justify-self:end}
 #grid #bill_items {overflow:auto}
 #grid #bill_items table {box-shadow:none}
-body:is(.theme-dark,.theme-glass-dark) #grid :is(.vb-table,#be_items) tr:hover td {background:var(--entry-soft)!important}
+body:is(.theme-dark,.theme-glass-dark) #grid :is(.vb-table,#be_items,#bill_items) tr:hover:not([aria-current=true],.current-row) td {background:var(--entry-soft)!important}
 body:is(.theme-dark,.theme-glass-dark) :is(#bar,.entry-quick) .btn:not(.green) {background:var(--entry-soft)!important;color:var(--entry-label)!important;border-color:var(--entry-edge)!important}
 body:is(.theme-dark,.theme-glass-dark) #grid :is(.vb-table,#be_items,.entry-fields,.entry-quick,.vb-head) {color-scheme:dark}
 :is(.vcrud-table,.vinv-table,.vp-table) .el-table table {border:0;border-radius:0;overflow:visible;box-shadow:none}
