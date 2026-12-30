@@ -5,7 +5,7 @@ from io import BytesIO
 
 import openpyxl
 import pytest
-from conftest import count_body
+from conftest import adjustment_headers, count_body
 
 DAY = date.today().isoformat()
 
@@ -112,7 +112,8 @@ def test_direct_cost_price_is_not_recovered_from_truncated_line(app, method):
         return next(x for x in cl.get('/api/stock2').json() if x['pid']==2)['cost']
     assert cost() == 1.0000000001
     assert cl.post('/api/cost_method',json={'method':'moving' if method=='fifo' else 'fifo'}).status_code == 409
-    r = cl.post('/api/stock/adjcost',json=dict(pid=2,wid=1,cost=1.2345678912))
+    change = dict(pid=2, wid=1, cost=1.2345678912)
+    r = cl.post('/api/stock/adjcost', json=change, headers=adjustment_headers(cl, change))
     if method == 'moving':
         assert r.is_success
         assert cost() == 1.2345678912

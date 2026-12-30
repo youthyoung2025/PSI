@@ -5,7 +5,7 @@ from datetime import date
 from threading import Barrier
 
 import pytest
-from conftest import count_body
+from conftest import adjustment_headers, count_body
 from test_production_permissions import account
 
 DAY = date.today().isoformat()
@@ -14,7 +14,8 @@ DAY = date.today().isoformat()
 def post(client, path, **body):
     if path == 'check':
         body = count_body(client, body)
-    response = client.post('/api/' + path, json=body)
+    headers = adjustment_headers(client, body) if path.startswith('stock/adj') else {}
+    response = client.post('/api/' + path, json=body, headers=headers)
     assert response.is_success, response.text
     return response.json()
 
@@ -126,13 +127,16 @@ def test_concurrent_adjustment_cannot_overdraw(app):
     post(client, 'cost_method', method='fifo')
     bill(client, 'purchase', item(0.3))
     start = Barrier(2)
+    body = dict(wid=1, pid=2, mode='add', value=-0.2)
+    headers = adjustment_headers(client, body)
 
     def submit(_):
         start.wait(timeout=15)
-        return client.post('/api/stock/adjust', json=dict(wid=1, pid=2, mode='add', value=-0.2)).status_code
+        return client.post('/api/stock/adjust', json=body, headers=headers).status_code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(submit, range(2))) == [200, 400]
+        assert sorted(pool.map(submit, range(2))) == [200, 409]
+    assert client.post('/api/stock/adjust', json=body, headers=adjustment_headers(client, body)).status_code == 400
     assert balances(app) == (0.1, 0.5, 0.1, 0.1)
 
 
@@ -165,9 +169,11 @@ def test_stock_adjust_checks_period_and_sign(app):
     client, _ = app
     url = '/api/stock/adjust'
     body = dict(wid=1, pid=2, mode='set', value=-1)
-    assert client.post(url, json=body).status_code == 400
+    headers = adjustment_headers(client, body)
+    assert client.post(url, json=body, headers=headers).status_code == 400
     post(client, 'month_close/' + DAY[:7])
-    assert client.post(url, json=dict(body, value=1)).status_code == 409
+    result = client.post(url, json=dict(body, value=1), headers=headers)
+    assert result.status_code == 409 and '已结账' in result.text
 
 
 def count_state(server):
@@ -176,6 +182,114 @@ def count_state(server):
                 for table in ('stock', 'stock_moves', 'cost_layers', 'inv_batches', 'cost_moves', 'batch_moves',
                               'purchase_orders', 'purchase_items', 'misc_stock', 'misc_stock_items',
                               'inventory_reversals', 'production_sequences')}
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_adjustment_set_does_not_overwrite_sales_or_replenishment(app, method):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    bill(client, 'purchase', item(10))
+    body = dict(wid=1, pid=2, mode='set', value=10)
+    headers = adjustment_headers(client, body)
+    bill(client, 'sale', item(3, 8))
+    for qty in (7, 10):
+        if qty == 10:
+            bill(client, 'purchase', item(3))
+        assert balances(app)[:3] == (qty, qty * 5, qty)
+        before = count_state(server)
+        result = client.post('/api/stock/adjust', json=body, headers=headers)
+        assert result.status_code == 409 and result.headers['X-JXC-Conflict'] == 'stock-version'
+        assert count_state(server) == before
+    post(client, 'stock/adjust', **dict(body, value=0))
+    assert balances(app) == (0, 0, 0, 0)
+
+
+def test_adjustment_cost_uses_reviewed_balance_and_keeps_exact_remainder(app):
+    client, server = app
+    body = dict(wid=1, pid=2, cost=5)
+    bill(client, 'purchase', item(10))
+    headers = adjustment_headers(client, body)
+    bill(client, 'purchase', item(10, 9))
+    before = count_state(server)
+    assert client.post('/api/stock/adjcost', json=body, headers=headers).status_code == 409
+    assert count_state(server) == before and balances(app)[:2] == (20, 140)
+    bill(client, 'sale', item(20, 10))
+    bill(client, 'purchase', item(1, 1))
+    bill(client, 'purchase', item(2, 2))
+    row = client.get('/api/stock/adjust?wid=1&pid=2').json()
+    assert (row['qty'], row['cost'], row['amount']) == (3, 1.6666666666, 5)
+    before = count_state(server)
+    post(client, 'stock/adjcost', wid=1, pid=2, cost=row['cost'])
+    assert count_state(server) == before and balances(app)[:2] == (3, 5)
+
+
+@pytest.mark.parametrize('action', ['adjust', 'adjcost', 'adjpos'])
+def test_adjustment_requires_exact_operator_and_target(app, action):
+    client, server = app
+    _, web, _ = account(client, server, 'adjuster')
+    post(client, 'warehouses', name='Second')
+    body = dict(wid=1, pid=2, value=4, cost=7, pos='A')
+    url = '/api/stock/' + action
+    before = count_state(server)
+    headers = adjustment_headers(client, body, web)
+    stamp = headers['X-JXC-Expected']
+    assert len(stamp) == 64 and 'expected' not in client.get('/api/stock2').json()[0]
+    for data, auth in [(body, web), (body, {'X-JXC-Expected': stamp}),
+                       (dict(body, wid=2), headers), (dict(body, pid=1), headers),
+                       (body, [*headers.items(), ('X-JXC-Expected', stamp)])]:
+        assert client.post(url, json=data, headers=auth).status_code == 409
+    for bad in (dict(wid=False), dict(pid=True), dict(wid='1'), dict(pid=2.0), dict(pid=2**63)):
+        assert client.post(url, json={**body, **bad}, headers=headers).status_code == 422
+    assert count_state(server) == before
+    with closing(server.db()) as c:
+        c.execute("UPDATE settings SET value='other-book' WHERE key='_psi_job_epoch'")
+        c.commit()
+    assert client.post(url, json=body, headers=headers).status_code == 409
+    assert count_state(server) == before
+    client.post(url, json=body, headers=adjustment_headers(client, body, web)).raise_for_status()
+    after = count_state(server)
+    assert after != before
+    assert client.post(url, json=body, headers=headers).status_code == 409
+    assert count_state(server) == after
+
+
+@pytest.mark.parametrize('action', ['adjust', 'adjcost', 'adjpos'])
+def test_adjustment_concurrent_first_write(app, action):
+    client, server = app
+    _, web, _ = account(client, server, 'second-adjuster')
+    body = dict(wid=1, pid=2, mode='add', value=2, cost=5, pos='Rack A')
+    headers = [adjustment_headers(client, body, who) for who in (None, web)]
+    start = Barrier(2)
+    def submit(auth):
+        start.wait(timeout=15)
+        return client.post('/api/stock/' + action, json=body, headers=auth).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, headers)) == [200, 409]
+    assert len(count_state(server)['stock_moves']) == int(action == 'adjust')
+    row = client.get('/api/stock/adjust?wid=1&pid=2').json()
+    assert 'last_move' not in row
+    assert (row['qty'], row['cost'], row['pos']) == {
+        'adjust': (2, 0, ''), 'adjcost': (0, 5, ''), 'adjpos': (0, 0, 'Rack A')}[action]
+
+
+def test_adjustment_rejects_changed_position_cost_or_price(app):
+    client, server = app
+    body = dict(wid=1, pid=2, value=2)
+    for action in ('price', 'adjpos', 'adjcost'):
+        headers = adjustment_headers(client, body)
+        if action == 'price':
+            with closing(server.db()) as c:
+                c.execute('UPDATE products SET price_in=3 WHERE id=2')
+                c.commit()
+        elif action == 'adjpos':
+            post(client, 'stock/adjpos', wid=1, pid=2, pos='Bin 2')
+        else:
+            post(client, 'stock/adjcost', wid=1, pid=2, cost=4)
+        before = count_state(server)
+        assert client.post('/api/stock/adjust', json=body, headers=headers).status_code == 409
+        assert count_state(server) == before
+    post(client, 'stock/adjust', **body)
+    assert balances(app)[:3] == (2, 8, 2)
 
 
 @pytest.mark.parametrize('method', ['moving', 'fifo'])

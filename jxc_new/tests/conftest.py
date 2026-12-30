@@ -12,6 +12,13 @@ from fastapi.testclient import TestClient
 TEST_PASSWORD = "Admin-test-Only-2026"
 
 
+def adjustment_headers(client, body, headers=None):
+    params = {key: body[key] for key in ("pid", "wid")}
+    response = client.get("/api/stock/adjust", params=params, headers=headers)
+    response.raise_for_status()
+    return {**(headers or {}), "X-JXC-Expected": response.json()["expected"]}
+
+
 def count_body(client, body, headers=None):
     response = client.get("/api/check/options", params={"wid": body["wid"]}, headers=headers)
     response.raise_for_status()

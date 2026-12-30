@@ -2,7 +2,7 @@
 from contextlib import closing
 from datetime import date
 import pytest
-from conftest import count_body, misc_headers, production_headers, production_review
+from conftest import adjustment_headers, count_body, misc_headers, production_headers, production_review
 
 DAY = date.today().isoformat()
 OK = {"status": "已审核"}
@@ -16,6 +16,8 @@ def send(client, path, **body):
     headers = production_headers(client, url) if path.startswith('production/') and path.endswith('/audit') else {}
     if path.startswith(('misc/', 'miscq/')) and path.endswith('/audit'):
         headers = misc_headers(client, url)
+    if path.startswith('stock/adj'):
+        headers = adjustment_headers(client, body)
     resp = client.post(url, json=body, headers=headers)
     assert resp.is_success, (path, resp.status_code, resp.text[:250])
     return resp.json()
@@ -59,8 +61,9 @@ def move(q=4, pid=2):
 
 def test_disallow_negative_adjustment(app):
     client, server = app
-    r = client.post("/api/stock/adjust", json=dict(pid=1, wid=1, mode="add", value=-11))
-    assert (r.status_code, qty(server)) in [(400, 10), (409, 10), (422, 10)]
+    body = dict(pid=1, wid=1, mode="add", value=-11)
+    r = client.post("/api/stock/adjust", json=body, headers=adjustment_headers(client, body))
+    assert (r.status_code, qty(server)) == (400, 10)
 
 
 def test_combine_outgoing_rows(app):

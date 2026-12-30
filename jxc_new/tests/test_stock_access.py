@@ -6,7 +6,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from conftest import count_body, misc_headers
+from conftest import adjustment_headers, count_body, misc_headers
 from test_production_permissions import account
 
 
@@ -321,14 +321,17 @@ def test_direct_adjustment_requires_current_desktop_stock_menu(clerk, monkeypatc
     url = "/api/stock/" + action
     data = dict(wid=1, pid=1, value=1, cost=2, pos="Rack")
     before = snapshot(server)
+    assert client.get("/api/stock/adjust?pid=1&wid=1", headers=phone).status_code == 403
     assert client.post(url, headers=phone, json=data).status_code == 403
+    reviewed = adjustment_headers(client, data, web)
     _before_write(server, monkeypatch, _revoke("menu:stock"))
     for _ in range(2):
-        result = client.post(url, headers=web, json=data)
+        result = client.post(url, headers=reviewed, json=data)
         assert result.status_code == 403, result.text
         assert snapshot(server) == before
+    assert client.get("/api/stock/adjust?pid=1&wid=1", headers=web).status_code == 403
     deny()
-    client.post(url, headers=web, json=data).raise_for_status()
+    client.post(url, headers=adjustment_headers(client, data, web), json=data).raise_for_status()
     assert snapshot(server) != before
 
 

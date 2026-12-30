@@ -356,7 +356,7 @@ async def _token_mw(request, call_next):
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
                 'bom', 'bom_item', 'import'):
             with_epoch = True
-        if path in ('/api/check/options', '/api/mobile/options/check/products',
+        if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers') or (
                 path == '/api/backup/config' and request.method == 'POST'):
@@ -5743,14 +5743,66 @@ def _adjustment_user(token):
     return user
 
 
-class StockAdjReq(BaseModel):
-    wid: int
-    pid: int
+def _adjustment_view(c, user, pid, wid, method):
+    # 与库存表使用相同的计价口径。尚未建库存行的商品也可核对零余额。
+    amount, join = transfer_cost.valuation_sql(method)
+    row = c.execute(f'''
+        SELECT p.id AS pid,w.id AS wid,p.code,p.name,w.name AS warehouse,
+               COALESCE(s.qty,0) AS qty,COALESCE(s.pos,'') AS pos,p.price_in,
+               {transfer_cost.unit_sql(method, amount)} AS cost,
+               CASE WHEN COALESCE(s.qty,0)=0 THEN 0 ELSE {amount} END AS amount,
+               (SELECT MAX(m.id) FROM stock_moves m WHERE m.pid=p.id AND m.wid=w.id) AS last_move
+        FROM products p CROSS JOIN warehouses w LEFT JOIN stock s ON s.pid=p.id AND s.wid=w.id
+        {join} WHERE p.id=? AND w.id=? AND COALESCE(w.stop,0)=0''', (pid, wid)).fetchone()
+    if not row:
+        raise HTTPException(404, '商品或仓库不可用，请刷新库存')
+    view = dict(row)
+    for key in ('qty', 'cost', 'amount'):
+        view[key] = float(view[key] or 0)
+    fields = ['stock-adjust', user['job_epoch'], user['id'], method, view]
+    view['expected'] = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+    del view['last_move']
+    return view
+
+
+@app.get('/api/stock/adjust')
+def adjustment_view(pid: int = Query(gt=0, le=2**63-1), wid: int = Query(gt=0, le=2**63-1), token: str = ''):
+    user = _adjustment_user(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        _check_job_epoch(c, user['job_epoch'])
+        return _adjustment_view(c, user, pid, wid, cost_method_get(c))
+
+
+def _lock_adjustment(c, user, req, request):
+    actor = _stock_actor(c, user, 'stock', 'read')
+    method = cost_method_get(c)
+    pid, wid = req.pid, req.wid
+    catalog.warehouses(c, wid)
+    # 零库存调增会使用档案进价。锁住商品与库存后再核对，首次建行也按同一顺序。
+    if not c.execute('SELECT id FROM products WHERE id=?' + (' FOR SHARE' if c._is_pg else ''), (pid,)).fetchone():
+        raise HTTPException(404, '商品不存在，请刷新库存')
+    c.execute('INSERT INTO stock(pid,wid,qty,price,cost) VALUES(?,?,0,0,0) ON CONFLICT(pid,wid) DO NOTHING',
+              (pid, wid))
+    _locked_row(c, 'SELECT pid FROM stock WHERE pid=? AND wid=?', (pid, wid))
+    view = _adjustment_view(c, actor, pid, wid, method)
+    if request.headers.getlist('X-JXC-Expected') != [view['expected']]:
+        raise HTTPException(409, '调整依据缺失或已变化，未保存，请刷新库存后重新核对',
+                            headers={'X-JXC-Conflict': 'stock-version'})
+    return actor, method, view
+
+
+class StockTarget(BaseModel):
+    wid: StockId
+    pid: StockId
+
+
+class StockAdjReq(StockTarget):
     value: Number
     mode: str = 'add'   # add=增减, set=设为
 
 @app.post('/api/stock/adjust')
-def stock_adjust(req: StockAdjReq, token: str = ''):
+def stock_adjust(req: StockAdjReq, request: Request, token: str = ''):
     user = _adjustment_user(token)
     if req.mode not in ('add', 'set') or not math.isfinite(req.value):
         raise HTTPException(400, '库存调整方式或数量无效')
@@ -5759,7 +5811,7 @@ def stock_adjust(req: StockAdjReq, token: str = ''):
         now = datetime.now()
         day = now.date().isoformat()
         _open_periods(c, day)
-        user = _stock_actor(c, user, 'stock', 'read')
+        user, _, _ = _lock_adjustment(c, user, req, request)
         num = 'ADJ' + now.strftime('%Y%m%d%H%M%S%f') + secrets.token_hex(4)
         book = _inventory(c, num, req.wid, day, user, [req.pid])
         old = book.before[req.pid]['qty']
@@ -5772,48 +5824,38 @@ def stock_adjust(req: StockAdjReq, token: str = ''):
             c.commit()
     return {'ok': 1, 'qty': newqty}
 
-class StockCostReq(BaseModel):
-    wid: int
-    pid: int
+class StockCostReq(StockTarget):
     cost: Number
 
 @app.post('/api/stock/adjcost')
-def stock_adjcost(req: StockCostReq, token: str = ''):
+def stock_adjcost(req: StockCostReq, request: Request, token: str = ''):
     user = _adjustment_user(token)
     if req.cost < 0:
         raise HTTPException(400, '成本不能为负数')
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, date.today().isoformat())
-        _stock_actor(c, user, 'stock', 'read')
-        catalog.warehouses(c, req.wid)
-        catalog.products(c, [req.pid], active=False)
-        row = _locked_row(c, 'SELECT qty FROM stock WHERE pid=? AND wid=?', (req.pid, req.wid))
-        if row:
-            if cost_method_get(c) == 'fifo' and c.execute(
-                    'SELECT 1 FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 LIMIT 1',
-                    (req.pid, req.wid)).fetchone():
-                raise HTTPException(409, '当前库存按先进先出分层计价，请核对原入库单成本')
-            bill_amount.line(row['qty'], req.cost)  # 验证估值可保存，避免调价后无法查询。
-            c.execute('UPDATE stock SET cost=?,cost_amount=NULL WHERE pid=? AND wid=?', (req.cost, req.pid, req.wid))
-        else:
-            c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(?,?,0,?)', (req.pid, req.wid, req.cost))
+        _, method, row = _lock_adjustment(c, user, req, request)
+        if method == 'fifo' and c.execute(
+                'SELECT 1 FROM cost_layers WHERE pid=? AND wid=? AND qty_remain>0 LIMIT 1',
+                (req.pid, req.wid)).fetchone():
+            raise HTTPException(409, '当前库存按先进先出分层计价，请核对原入库单成本')
+        # 移动平均单价只保留十位小数，未改价时不能用它反算并覆盖精确结存金额。
+        if req.cost == row['cost']:
+            return {'ok': 1}
+        bill_amount.line(row['qty'], req.cost)
+        c.execute('UPDATE stock SET cost=?,cost_amount=NULL WHERE pid=? AND wid=?', (req.cost, req.pid, req.wid))
         c.commit()
     return {'ok': 1}
 
-class StockPosReq(BaseModel):
-    wid: int
-    pid: int
+class StockPosReq(StockTarget):
     pos: str
 
 @app.post('/api/stock/adjpos')
-def stock_adjpos(req: StockPosReq, token: str = ''):
+def stock_adjpos(req: StockPosReq, request: Request, token: str = ''):
     user = _adjustment_user(token)
     with DB_LOCK, closing(db()) as c:
-        _stock_actor(c, user, 'stock', 'read')
-        catalog.warehouses(c, req.wid)
-        catalog.products(c, [req.pid], active=False)
-        c.execute('INSERT INTO stock(pid,wid,qty,pos) VALUES(?,?,0,?) ON CONFLICT(pid,wid) DO UPDATE SET pos=excluded.pos',
-                  (req.pid, req.wid, req.pos))
+        _lock_adjustment(c, user, req, request)
+        c.execute('UPDATE stock SET pos=? WHERE pid=? AND wid=?', (req.pos, req.pid, req.wid))
         c.commit()
     return {'ok': 1}
 

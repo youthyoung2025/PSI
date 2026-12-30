@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--stock-adjust')) {
+      await stockAdjust();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--count-review')) {
       await countReview();
       assert.deepEqual(errors,[]);
@@ -316,6 +321,118 @@ async function main() {
     await bomTreeReview();
     await planReview();
     await settings();
+    async function adjustStock(value) {
+      const {expected}=await api('stock/adjust?pid='+pid+'&wid=1');
+      return api('stock/adjust',{pid,wid:1,value,mode:'add'},'POST',expected);
+    }
+    async function stockAdjust() {
+      await pc.evaluate(()=>nav('stock'));
+      const f=frame(pc,'stock');
+      const row=f.locator('.el-table__body-wrapper .el-table__row').filter({hasText:'RM-001'}).first();
+      const dialog=f.locator('.el-dialog:visible');
+      const field=dialog.locator('input:not([readonly]):not([type=radio])').last();
+      const confirm=dialog.getByRole('button',{name:'确定',exact:true});
+      const posts=[];
+      pc.on('request',r=>{
+        if (r.method()==='POST' && r.url().startsWith(url+'/api/stock/adj')) posts.push(r);
+      });
+      async function select(title) {
+        await f.locator('.el-loading-mask').first().waitFor({state:'hidden'});
+        await row.click();
+        await f.getByRole('button',{name:title,exact:true}).click();
+        await dialog.getByText(title,{exact:true}).first().waitFor();
+      }
+      async function closeBlocked(label) {
+        assert.ok(await dialog.getByRole('button',{name:label}).isDisabled());
+        const refresh=pc.waitForResponse(r=>r.url().startsWith(url+'/api/stock2?'));
+        await dialog.locator('.el-dialog__footer').getByRole('button',{name:'关闭'}).click();
+        await refresh;
+        await dialog.waitFor({state:'hidden'});
+      }
+      const initial=await stock();
+      await select('调整库存');
+      await dialog.getByText('设为',{exact:true}).click();
+      assert.equal(await field.inputValue(),'');
+      await confirm.click();
+      await dialog.getByText('请输入调整值',{exact:true}).waitFor();
+      assert.equal(posts.length,0);
+      await field.fill(String(initial));
+      await dialog.getByText('请输入调整值',{exact:true}).waitFor({state:'hidden'});
+      await adjustStock(-3);
+      await confirm.click();
+      await dialog.getByText(/调整依据缺失或已变化/).waitFor();
+      assert.deepEqual(errors.splice(0),['/api/stock/adjust 409']);
+      assert.equal(await field.inputValue(),String(initial));
+      assert.equal(await stock(),initial-3);
+      await shot(pc,'stock-adjust-conflict');
+      await closeBlocked('需刷新');
+      await select('调整库存');
+      await field.fill('-2');
+      await pc.route(url+'/api/stock/adjust',async route=>{
+        const response=await route.fetch();
+        assert.equal(response.status(),200);
+        await route.abort('connectionreset');
+      },{times:1});
+      await confirm.evaluate(b=>{b.click();b.click();});
+      await dialog.getByText(/调整结果未确认/).waitFor();
+      assert.equal(posts.length,2);
+      assert.equal(await stock(),initial-5);
+      await shot(pc,'stock-adjust-uncertain');
+      await closeBlocked('待核对');
+      for (const [title,value,key] of [['调整成本价','12.345','cost'],['调整库位','R-01','pos']]) {
+        await select(title);
+        await field.fill(value);
+        const refresh=pc.waitForResponse(r=>r.url().startsWith(url+'/api/stock2?'));
+        await confirm.evaluate(b=>{b.click();b.click();});
+        await refresh;
+        await dialog.waitFor({state:'hidden'});
+        const current=await api('stock/adjust?pid='+pid+'&wid=1');
+        assert.equal(String(current[key]),value);
+        assert.equal(current.qty,initial-5);
+      }
+      assert.equal(posts.length,4);
+      const versions=posts.map(r=>r.headers()['x-jxc-expected']);
+      assert.ok(versions.every(v=>/^[0-9a-f]{64}$/.test(v)));
+      assert.equal(new Set(versions).size,4);
+      await row.click();
+      await adjustStock(1);
+      await f.getByRole('button',{name:'调整库存',exact:true}).click();
+      await f.getByText(/库存列表已变化/).waitFor();
+      assert.equal(await dialog.count(),0);
+      assert.equal(posts.length,4);
+      // Keep shared table helpers but leave the source page's original stockPage in place.
+      await pc.route(/\/static\/vue_stock\.js/,async route=>{
+        const response=await route.fetch(), source=await response.text();
+        const end=source.indexOf('const __VUE_STOCK_TPL');
+        assert.ok(end>0);
+        await route.fulfill({response,body:source.slice(0,end)});
+      });
+      await pc.goto(url+'/static/index.src.html');
+      await pc.waitForFunction(()=>window.__JXC_CUR_PG==='products');
+      await pc.evaluate(()=>nav('stock'));
+      const original=pc.locator('#stk_body tr[data-i]').filter({hasText:'RM-001'});
+      await original.click();
+      await pc.locator('#stk_adj').click();
+      await pc.locator('#aj_val').fill('1');
+      await pc.locator('#aj_ok').evaluate(b=>{b.click();b.click();});
+      await pc.locator('#dlg_bg').waitFor({state:'hidden'});
+      assert.equal(await stock(),initial-3);
+      assert.equal(posts.length,5);
+      await original.click();
+      await pc.locator('#stk_adjpos').click();
+      await pc.locator('#ap_val').fill('R-02');
+      await adjustStock(1);
+      await pc.locator('#ap_ok').click();
+      await pc.locator('#ap_ok:disabled').filter({hasText:'需刷新'}).waitFor();
+      assert.equal(errors.shift(),'/api/stock/adjpos 409');
+      assert.match(errors.shift(),/调整依据缺失或已变化/);
+      assert.equal((await api('stock/adjust?pid='+pid+'&wid=1')).pos,'R-01');
+      await pc.locator('#dlg').getByText('取消').click();
+      await pc.locator('#stk_reload').click();
+      await original.waitFor();
+      assert.equal(posts.length,6);
+      console.log('Verified outdated list, blank set, double click, lost reply, reviewed cost, position and fallback stock page');
+    }
     async function countReview() {
       const before=await stock(), phone=await mobileLogin();
       const count=await open('check'), save=count.locator('#save_check');
@@ -335,7 +452,7 @@ async function main() {
         await phone.locator('.choices button').filter({hasText:'RM-001'}).click();
         assert.ok(await warehouse.isDisabled());
         await phone.getByLabel('实盘数量').fill(String(before));
-        await api('stock/adjust',{pid,wid:1,value:-3,mode:'add'});
+        await adjustStock(-3);
         const alert=pc.waitForEvent('dialog');
         await save.click();
         const message=(await alert).message();

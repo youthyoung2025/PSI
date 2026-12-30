@@ -88,9 +88,9 @@ const __VUE_STOCK_TPL = `
   <div class="vp-toolbar list-head">
     <h2>产品库存</h2><span class="list-count">共 {{rows.length}} 条</span>
     <div class="list-tools">
-      <el-button type="primary" :icon="icons.EditPen" :disabled="!cur" @click="openAdj('qty')">调整库存</el-button>
-      <el-button :icon="icons.Money" :disabled="!cur" @click="openAdj('cost')">调整成本价</el-button>
-      <el-button :icon="icons.Location" :disabled="!cur" @click="openAdj('pos')">调整库位</el-button>
+      <el-button type="primary" :icon="icons.EditPen" :disabled="!canAdjust" @click="openAdj('qty')">调整库存</el-button>
+      <el-button :icon="icons.Money" :disabled="!canAdjust" @click="openAdj('cost')">调整成本价</el-button>
+      <el-button :icon="icons.Location" :disabled="!canAdjust" @click="openAdj('pos')">调整库位</el-button>
       <el-button type="warning" plain :icon="icons.Warning" @click="showWarn">库存预警</el-button>
       <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
@@ -139,19 +139,23 @@ const __VUE_STOCK_TPL = `
   </div>
   ${JXC_LIST_FOOT}
 
-  <el-dialog v-model="dlg" :title="adjTitle" width="420px">
-    <el-form label-width="90px">
-      <el-form-item label="商品"><el-input :model-value="cur ? cur.code+' '+cur.name : ''" readonly/></el-form-item>
-      <el-form-item label="仓库"><el-input :model-value="cur ? cur.warehouse : ''" readonly/></el-form-item>
-      <el-form-item v-if="adjKind==='qty'" label="当前库存"><el-input :model-value="cur ? $decimal.num(cur.qty) : ''" readonly/></el-form-item>
+  <el-dialog v-model="dlg" :title="adjTitle" width="420px" :close-on-click-modal="false" :close-on-press-escape="!saving" :show-close="!saving">
+    <el-form v-if="reviewed" label-width="90px" :disabled="saving || !!blocked" @input="adjError=''">
+      <el-form-item label="商品"><el-input :model-value="reviewed.code+' '+reviewed.name" readonly/></el-form-item>
+      <el-form-item label="仓库"><el-input :model-value="reviewed.warehouse" readonly/></el-form-item>
+      <el-form-item v-if="adjKind==='qty'" label="当前库存"><el-input :model-value="$decimal.num(reviewed.qty)" readonly/></el-form-item>
       <el-form-item v-if="adjKind==='qty'" label="调整方式"><el-radio-group v-model="adjMode"><el-radio value="add">增减</el-radio><el-radio value="set">设为</el-radio></el-radio-group></el-form-item>
       <el-form-item v-if="adjKind==='qty'" label="数量"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(adjVal)" @update:model-value="adjVal=$event"/></el-form-item>
-      <el-form-item v-if="adjKind==='cost'" label="当前成本"><el-input :model-value="cur ? $decimal.money(cur.cost) : ''" readonly/></el-form-item>
+      <el-form-item v-if="adjKind==='cost'" label="当前成本"><el-input :model-value="$decimal.money(reviewed.cost)" readonly/></el-form-item>
       <el-form-item v-if="adjKind==='cost'" label="新成本价"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(adjVal)" @update:model-value="adjVal=$event"/></el-form-item>
-      <el-form-item v-if="adjKind==='pos'" label="当前库位"><el-input :model-value="cur ? (cur.pos||'') : ''" readonly/></el-form-item>
+      <el-form-item v-if="adjKind==='pos'" label="当前库位"><el-input :model-value="reviewed.pos" readonly/></el-form-item>
       <el-form-item v-if="adjKind==='pos'" label="新库位"><el-input v-model="adjPos"/></el-form-item>
     </el-form>
-    <template #footer><el-button @click="dlg=false">取消</el-button><el-button type="primary" @click="doAdj">确定</el-button></template>
+    <el-alert v-if="adjError" :title="adjError" type="warning" :closable="false" show-icon/>
+    <template #footer>
+      <el-button :disabled="saving" @click="dlg=false">{{blocked ? '关闭' : '取消'}}</el-button>
+      <el-button type="primary" :disabled="!!blocked" :loading="saving" @click="doAdj">{{blocked || '确定'}}</el-button>
+    </template>
   </el-dialog>
 
   <el-dialog v-model="warnDlg" title="库存预警 (低于下限)" width="640px">
@@ -175,9 +179,11 @@ function mountStockVue(bar, grid) {
     mixins: [jxcPagedList('rows')],
     template: __VUE_STOCK_TPL,
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), allRows: [], cats: [], whs: [], cat: '', wid: 0, kw: '', hide0: true, loading: false, cur: null,
-      canExport:navGuard('export_all',true), dlg: false, adjKind: 'qty', adjMode: 'add', adjVal: 0, adjPos: '', warnDlg: false, warnPage: 1, warnRows: [] }; },
+      canExport:navGuard('export_all',true), dlg:false, adjKind:'qty', adjMode:'add', adjVal:'', adjPos:'',
+      reviewed:null, reviewing:false, saving:false, blocked:'', adjError:'', warnDlg:false, warnPage:1, warnRows:[] }; },
     watch: {
-      cat() { this.pageNo = 1; },
+      cat() { this.cur = null; this.pageNo = 1; },
+      dlg(open) { if (!open && this.blocked) this.load(); },
       wid() { this.pageNo = 1; },
       kw() { this.pageNo = 1; },
       hide0() { this.pageNo = 1; }
@@ -188,6 +194,7 @@ function mountStockVue(bar, grid) {
         const cat = this.cat;
         return cat ? Vue.markRaw(this.allRows.filter(r => r.sort === cat)) : this.allRows;
       },
+      canAdjust() { return !!this.cur && !this.loading && !this.reviewing && !this.dlg && !this.saving; },
       tq() { return jxcUI.preview(() => jxcUI.sumText(this.rows,r=>r.qty)); },
       ta() { return jxcUI.preview(() => jxcUI.sumText(this.rows,r=>r.amount, true)); },
       adjTitle() { return this.adjKind === 'qty' ? '调整库存' : this.adjKind === 'cost' ? '调整成本价' : '调整库位'; }
@@ -197,31 +204,58 @@ function mountStockVue(bar, grid) {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
+        this.cur = null;
         try {
           const path = '/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0);
           const rows = await (mode==='csv' ? jxcCsvRows(path) : api(path));
           if (id !== request) return;
           this.allRows = Vue.markRaw(rows);
           return true;
-        } catch(e) { if (id === request) ElementPlus.ElMessage.error('加载失败: ' + e.message); }
+        } catch(e) {
+          if (id === request) {
+            this.allRows = []; this.warnRows = []; this.warnDlg = false;
+            ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          }
+        }
         finally { if (id === request) this.loading = false; }
       },
-      onKw() { clearTimeout(this._t); this._t = setTimeout(() => this.load(), 300); },
+      onKw() { this.cur = null; clearTimeout(this._t); this._t = setTimeout(() => this.load(), 300); },
       summary({columns}) {
         const totals = {code:'合计',qty:this.tq,amount:this.ta};
         return columns.map(c=>totals[c.property] ?? '');
       },
       shortage(row) { return jxcUI.preview(() => jxcUI.num(jxcAmount.net(row.lowqty, 0, 0, row.qty))); },
-      openAdj(kind) { if (!this.cur) { ElementPlus.ElMessage.warning('请先点击选择一行'); return; } this.adjKind = kind; this.adjMode='add'; this.adjVal = kind==='cost' ? this.cur.cost ?? 0 : (kind==='pos' ? 0 : 0); this.adjPos = this.cur.pos||''; this.dlg = true; },
-      async doAdj() {
-        const r = this.cur;
-        if (this.adjKind !== 'pos' && !String(this.adjVal ?? '').trim()) return ElementPlus.ElMessage.warning('请输入调整值');
+      async openAdj(kind) {
+        if (!this.canAdjust) return;
+        const selected = this.cur, id = request;
+        this.reviewing = true;
         try {
-          if (this.adjKind === 'qty') { await api('/api/stock/adjust','POST',{ wid:r.wid, pid:r.pid, value:jxcAmount.check(this.adjVal), mode:this.adjMode }); }
-          else if (this.adjKind === 'cost') { await api('/api/stock/adjcost','POST',{ wid:r.wid, pid:r.pid, cost:jxcAmount.check(this.adjVal) }); }
-          else { await api('/api/stock/adjpos','POST',{ wid:r.wid, pid:r.pid, pos:this.adjPos }); }
+          const row = await reviewStockAdjustment(selected);
+          if (id !== request || selected !== this.cur) return;
+          this.reviewed = row;
+          this.blocked = this.adjError = '';
+          this.adjKind = kind; this.adjMode = 'add';
+          this.adjVal = kind === 'cost' ? row.cost : '';
+          this.adjPos = row.pos;
+          this.dlg = true;
+        } catch(e) {
+          if (id !== request || selected !== this.cur) return;
+          ElementPlus.ElMessage.error(e.message);
+          await this.load();
+        } finally { this.reviewing = false; }
+      },
+      async doAdj() {
+        if (!this.dlg || this.saving || this.blocked || !this.reviewed) return;
+        this.saving = true;
+        this.adjError = '';
+        try {
+          const value = this.adjKind === 'pos' ? this.adjPos : this.adjVal;
+          await saveStockAdjustment(this.reviewed,this.adjKind,value,this.adjMode);
           this.dlg=false; ElementPlus.ElMessage.success('已保存'); await this.load();
-        } catch(e) { ElementPlus.ElMessage.error('失败: ' + e.message); }
+        } catch(e) {
+          if (e.uncertain || e.stale) this.blocked = e.uncertain ? '待核对' : '需刷新';
+          this.adjError = e.message;
+        } finally { this.saving = false; }
       },
       showWarn() { this.warnPage = 1; this.warnRows = Vue.markRaw(this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty)); this.warnDlg = true; },
       async exportCsv() {

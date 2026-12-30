@@ -6,7 +6,40 @@ let STK_SEL = null;
 let STK_HIDE0 = 1;
 let STK_CAT = '';
 
+async function reviewStockAdjustment(selected) {
+  const row = await api(`/api/stock/adjust?pid=${selected.pid}&wid=${selected.wid}`);
+  if (!/^[a-f0-9]{64}$/.test(row?.expected || '')) throw new Error('未取得调整依据，请核对服务端版本');
+  if (['wid','pid','warehouse','name','code','qty','cost','amount','price_in'].some(k=>selected[k]!==row[k]) ||
+      (selected.pos || '') !== row.pos) {
+    throw Object.assign(new Error('库存列表已变化，请刷新后重新选择'), {stale:true});
+  }
+  return row;
+}
+
+async function saveStockAdjustment(row,kind,value,mode) {
+  const route = {qty:'adjust',cost:'adjcost',pos:'adjpos'}[kind];
+  const body = {pid:row.pid,wid:row.wid};
+  if (kind !== 'pos' && !String(value ?? '').trim()) throw new Error('请输入调整值');
+  if (kind === 'qty') Object.assign(body,{value:jxcAmount.check(value),mode});
+  else if (kind === 'cost') body.cost = jxcAmount.check(value);
+  else body.pos = value;
+  const quantity = kind === 'qty' && (mode === 'set' ? body.value : jxcAmount.moneySum(row.qty,body.value));
+  const unknown = '调整结果未确认，请核对库存和流水，不要重复提交';
+  let saved;
+  try {
+    saved = await api('/api/stock/'+route,'POST',body,row.expected);
+  } catch(e) {
+    if (e.uncertain) e.message = unknown;
+    throw e;
+  }
+  if (saved?.ok !== 1 || (kind === 'qty' && saved.qty !== quantity)) {
+    throw Object.assign(new Error(unknown), {uncertain:true});
+  }
+  return saved;
+}
+
 async function stockPage(bar, grid) {
+  let request = 0, reviewing = false;
   if (!WAREHOUSES.length) await loadWarehouses();
   const cats = await api('/api/categories');
   const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
@@ -17,7 +50,7 @@ async function stockPage(bar, grid) {
     ' <button class="btn" id="stk_adjpos">调整库位</button>' +
     ' <button class="btn" id="stk_warn">预警设置</button>' +
     ' <label style="font-size:13px;margin-left:4px"><input type="checkbox" id="stk_hide0" checked> 隐藏0库存</label>' +
-    ' <button class="btn gray" onclick="nav(\'stock_query\')">刷新</button>' +
+    ' <button class="btn gray" id="stk_reload">刷新</button>' +
     ' <button class="btn gray" id="stk_exp">导出Excel</button>' +
     ' <span style="font-size:12px;color:#888" id="stk_hint"></span>';
 
@@ -34,6 +67,7 @@ async function stockPage(bar, grid) {
     '<div id="stk_body"></div></div></div>';
 
   $('stk_wid').onchange = loadStk;
+  $('stk_reload').onclick = loadStk;
   $('stk_kw').oninput = function(){ clearTimeout(window._stk_t); window._stk_t = setTimeout(loadStk, 350); };
   $('stk_go').onclick = loadStk;
   $('stk_hide0').onchange = function(){ STK_HIDE0 = $('stk_hide0').checked ? 1 : 0; loadStk(); };
@@ -60,9 +94,16 @@ async function stockPage(bar, grid) {
   await loadStk();
 
   async function loadStk() {
+    const id = ++request;
+    STK_SEL = null;
     const wid = parseInt($('stk_wid').value || 0);
     const kw = $('stk_kw').value.trim();
-    STK_ROWS = await api('/api/stock2?wid=' + wid + '&kw=' + encodeURIComponent(kw) + '&hide0=' + STK_HIDE0);
+    const body = $('stk_body');
+    body.innerHTML = '';
+    STK_ROWS = [];
+    const rows = await api('/api/stock2?wid=' + wid + '&kw=' + encodeURIComponent(kw) + '&hide0=' + STK_HIDE0);
+    if (id !== request || !body.isConnected) return;
+    STK_ROWS = rows;
     if (STK_CAT) STK_ROWS = STK_ROWS.filter(function(r){ return r.sort === STK_CAT; });
     const cols = [['warehouse','仓库'],['code','商品编号'],['name','商品名称'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],['sort','类别'],['price_in','预设进价'],['price_maxin','最高进价'],['price_min','最低售价'],['qty','库存数量'],['cost','成本价'],['amount','库存金额'],['lowqty','库存下限'],['maxqty','库存上限'],['last_check','上次盘点时间'],['last_sale','最后销售时间']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
@@ -94,22 +135,27 @@ async function stockPage(bar, grid) {
     });
   }
 
-  function stkAdj(kind) {
+  async function stkAdj(kind) {
+    if (reviewing) return;
     if (!STK_SEL) { alert('请先在表格中点击选择一行'); return; }
-    const r = STK_SEL;
+    const selected = STK_SEL, grid = $('stk_body');
+    reviewing = true;
+    let r;
+    try {
+      r = await reviewStockAdjustment(selected);
+    } catch(e) {
+      if (selected === STK_SEL && grid.isConnected) alert(e.message);
+      return;
+    } finally { reviewing = false; }
+    if (selected !== STK_SEL || !grid.isConnected) return;
     if (kind === 'qty') {
       dlgOpen('<h3>调整库存</h3><div class="frm">' +
         '<label>商品</label><input readonly value="' + esc(r.code + ' ' + r.name) + '">' +
         '<label>仓库</label><input readonly value="' + esc(r.warehouse) + '">' +
         '<label>当前库存</label><input readonly value="' + jxcUI.num(r.qty) + '">' +
         '<label>调整方式</label><select id="aj_mode"><option value="add">增减(输入正负)</option><option value="set">设为指定值</option></select>' +
-        '<label>数量</label><input id="aj_val" type="number" step="any" value="0"></div>' +
+        '<label>数量</label><input id="aj_val" type="number" step="any"></div>' +
         '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="aj_ok">确定</button></div>');
-      $('aj_ok').onclick = function() {
-        api('/api/stock/adjust', 'POST', { wid: r.wid, pid: r.pid, value: pageDecimal('aj_val'), mode: $('aj_mode').value })
-          .then(function(res){ dlgClose(); loadStk(); status('库存已调整, 现库存 ' + jxcUI.num(res.qty)); })
-          .catch(function(e){ alert(e.message); });
-      };
     } else if (kind === 'cost') {
       dlgOpen('<h3>调整成本价</h3><div class="frm">' +
         '<label>商品</label><input readonly value="' + esc(r.code + ' ' + r.name) + '">' +
@@ -117,10 +163,6 @@ async function stockPage(bar, grid) {
         '<label>当前成本价</label><input readonly value="' + jxcUI.num(jxcAmount.check(r.cost)) + '">' +
         '<label>新成本价</label><input id="ac_val" type="number" step="any" value="' + jxcUI.num(jxcAmount.check(r.cost)) + '"></div>' +
         '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="ac_ok">确定</button></div>');
-      $('ac_ok').onclick = function() {
-        api('/api/stock/adjcost', 'POST', { wid: r.wid, pid: r.pid, cost: pageDecimal('ac_val') })
-          .then(function(){ dlgClose(); loadStk(); }).catch(function(e){ alert(e.message); });
-      };
     } else {
       dlgOpen('<h3>调整库位</h3><div class="frm">' +
         '<label>商品</label><input readonly value="' + esc(r.code + ' ' + r.name) + '">' +
@@ -128,11 +170,30 @@ async function stockPage(bar, grid) {
         '<label>当前库位</label><input readonly value="' + esc(r.pos || '') + '">' +
         '<label>新库位</label><input id="ap_val" value="' + esc(r.pos || '') + '"></div>' +
         '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button><button class="btn green" id="ap_ok">确定</button></div>');
-      $('ap_ok').onclick = function() {
-        api('/api/stock/adjpos', 'POST', { wid: r.wid, pid: r.pid, pos: $('ap_val').value })
-          .then(function(){ dlgClose(); loadStk(); }).catch(function(e){ alert(e.message); });
-      };
     }
+    const prefix = {qty:'aj',cost:'ac',pos:'ap'}[kind];
+    const save = $(prefix+'_ok'), field = $(prefix+'_val'), cancel = save.previousElementSibling;
+    const mode = $('aj_mode');
+    save.onclick = async function() {
+      if (save.disabled) return;
+      save.disabled = cancel.disabled = field.disabled = true;
+      if (mode) mode.disabled = true;
+      try {
+        await saveStockAdjustment(r,kind,field.value,mode?.value);
+      } catch(e) {
+        cancel.disabled = false;
+        save.disabled = field.disabled = !!(e.stale || e.uncertain);
+        if (mode) mode.disabled = save.disabled;
+        if (save.disabled) save.textContent = e.uncertain ? '待核对' : '需刷新';
+        alert(e.message);
+        return;
+      }
+      if (save.isConnected) dlgClose();
+      if (grid.isConnected) {
+        status('调整已保存');
+        loadStk().catch(()=>alert('已保存，刷新库存失败，请重新查询'));
+      }
+    };
   }
 }
 
