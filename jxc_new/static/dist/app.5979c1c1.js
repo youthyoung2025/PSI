@@ -6689,7 +6689,7 @@ function mountBillVue(kind, bar, grid) {
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
-        h: { mdate: jxcUI.today(), pay_date: jxcUI.today(), custom_num: '',
+        h: { mdate: jxcUI.today(), pay_date: jxcUI.today(), paytype: '现金', custom_num: '',
              partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: null, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
@@ -6904,7 +6904,7 @@ function mountBillVue(kind, bar, grid) {
           this.uncertain = false; this.attempt=null; this.num = num; this.audit = hd.audit || '待审核';
           this.batchMoves = d.batch_moves || null;
           this.h = Object.assign({}, this.h, {
-            mdate: hd.mdate, pay_date: hd.pay_date || hd.mdate, custom_num: hd.custom_num || '',
+            mdate: hd.mdate, pay_date: hd.pay_date ?? '', paytype: hd.paytype ?? '', custom_num: hd.custom_num || '',
             partner: hd.supplier || hd.customer || '', contact: hd.contact||'', mobile: hd.mobile||'',
             invoice_type: hd.invoice_type || '未开票', wid: hd.wid, keyman: hd.keyman||'',
             pay_account: hd.pay_account||'', deal_type: hd.deal_type||'现结', memo: hd.memo||'',

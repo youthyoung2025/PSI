@@ -334,6 +334,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--trade-terms')) {
+      await tradeTerms();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--trade-edit')) {
       await tradeEdit();
       assert.deepEqual(errors,[]);
@@ -2918,6 +2923,46 @@ async function main() {
       }
       console.log('Verified production review cycles, deletion and competing edits on desktop and mobile');
     }
+    async function tradeTerms() {
+      const actual=[], expected=[];
+      const page=await login('admin',{timezoneId:'Asia/Shanghai'});
+      try {
+        for (const key of ['sale','purchase']) {
+          const sale=key==='sale', f=await open(key,page);
+          const before=await stock();
+          for (const [paytype,pay_date] of [['银行转账',''],['支票','2021-05-20']]) {
+            const body={mdate:'2021-05-12',wid:1,[sale?'customer':'supplier']:sale?'试用客户':'试用供应商',
+              paid:3,pay_account:'备用金账户',paytype,pay_date,items:[{pid,qty:1,price:10}]};
+            const num=(await api(key,body)).num, path=key+'/'+num;
+            await f.locator('.vb-wrap').evaluate((_,num)=>window.__BILL_VM.loadBill(num),num);
+            await state(f,'待审核','保存');
+            const shown=await f.locator('.vb-head .el-form-item').filter({hasText:sale?'收款日期':'付款日期'}).locator('input').inputValue();
+            await f.locator('.vb-head .el-form-item').filter({hasText:'备注'}).locator('input').fill('核对完成');
+            const [response]=await Promise.all([
+              page.waitForResponse(r=>r.url()===url+'/api/'+path && r.request().method()==='PUT'),
+              btn(f,'保存').click()
+            ]);
+            assert.equal(response.status(),200);
+            await state(f,'待审核','保存');
+            const doc=await api(path);
+            const bills=(await api('bank/bills?btype='+encodeURIComponent(sale?'随单收款':'随单付款'))).filter(r=>r.num===num);
+            assert.equal(bills.length,1);
+            assert.equal(doc.head.memo,'核对完成');
+            assert.equal(bills[0].memo,doc.head.memo);
+            assert.equal(bills[0].amount,3);
+            actual.push([key,shown,doc.head.pay_date,doc.head.paytype,bills[0].way]);
+            expected.push([key,pay_date,pay_date,paytype,paytype]);
+            if (!pay_date) await shot(page,'terms-'+key);
+            await api(path,null,'DELETE',doc.changes.delete);
+            assert.equal(await stock(),before);
+          }
+        }
+        assert.deepEqual(actual,expected);
+        console.log('Verified settlement dates, payment methods and matching bank entries on trade edits');
+      } finally {
+        await page.close();
+      }
+    }
     async function tradeEdit() {
       for (const key of ['sale','purchase']) {
         const sale=key==='sale', sign=sale?-1:1, label=sale?'销售出库':'采购入库';
@@ -4299,6 +4344,7 @@ async function main() {
       await closedQueue();
       await approvalConflict();
       await tradeEdit();
+      await tradeTerms();
       await productionVersion();
       await miscVersion();
       await inventoryDates();

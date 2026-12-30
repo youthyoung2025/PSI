@@ -210,6 +210,35 @@ def test_paid_memo_edit_keeps_bank_invoice_and_checked_lines_together(trade, kin
     assert client.post("/api/" + kind, json=body).status_code == 409
 
 
+@pytest.mark.parametrize("kind", ["purchase", "sale"])
+@pytest.mark.parametrize("omitted", ["paytype", "pay_date", "both"])
+def test_settlement_edit_preserves_omitted_method_and_date_but_accepts_explicit_changes(trade, kind, omitted):
+    client, server = trade
+    opening(server)
+    body = order(kind, paid=2, pay_account="现金账户", paytype="银行转账", pay_date="2025-04-05")
+    num = post(client, kind, **body)["num"]
+    url = f"/api/{kind}/{num}"
+    before = snapshot(server)
+    edit = body | {"memo": "checked", "paytype": "支票", "pay_date": "2025-04-09"}
+    for field in ("paytype", "pay_date"):
+        if omitted in (field, "both"):
+            del edit[field]
+
+    def check(data, method, day):
+        edit_bill(client, url, json=data).raise_for_status()
+        head = client.get(url).json()["head"]
+        assert (head["paytype"], head["pay_date"]) == (method, day)
+        assert scalar(server, "SELECT way FROM bank_bills WHERE num=?", num) == method
+        after = snapshot(server)
+        assert len(after["bank_bills"]) == 1
+        for table in ("stock", "stock_moves", "bank_accounts", "customers", "suppliers"):
+            assert before[table] == after[table]
+
+    check(edit, edit.get("paytype", body["paytype"]), edit.get("pay_date", body["pay_date"]))
+    check(edit | {"paytype": "现金", "pay_date": ""}, "现金", "")
+    check(edit | {"paytype": "", "pay_date": "2025-04-06"}, "", "2025-04-06")
+
+
 @pytest.mark.parametrize("method", ["moving", "fifo"])
 @pytest.mark.parametrize("price,discount,net", [(15, 100, 15), (12, 75, 9), (18, 75, 13.5)])
 def test_sale_repricing_preserves_issued_lot_profit_and_month_end_cost(trade, method, price, discount, net):

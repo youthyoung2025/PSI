@@ -5073,6 +5073,13 @@ def purchase_audit(num: str, req: TradeAuditReq, token: str = ''):
 def sale_audit(num: str, req: TradeAuditReq, token: str = ''):
     return _audit_bill(num, '销售单', req, auth(token))
 
+def _retain_settlement(old, req):
+    # 部分客户端没有结算方式或收付日期输入框。只有明确提交字段才替换原值。
+    for field in ('paytype', 'pay_date'):
+        if field not in req.model_fields_set:
+            setattr(req, field, old[field] or '')
+
+
 def _same_trade_posting(old, rows, req, *, sale):
     """按原行次核对库存依据；采购没有传批号时沿用原号，显式清空或换号仍须重记。"""
     party = 'customer' if sale else 'supplier'
@@ -5128,6 +5135,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _B
     if not req.items: raise HTTPException(400, '明细为空')
     with DB_LOCK, closing(db()) as c:
         old, user, old_items = _editable_bill(c, user, '采购单', num, 'edit', expected, req.mdate)
+        _retain_settlement(old, req)
         partners.lock_reversal(c, user, 'suppliers', old['supplier'], req.supplier)
         order_flow.check_edit(c, 'purchase', num, req)
         keep = _same_trade_posting(old, old_items, req, sale=False)
@@ -5165,6 +5173,7 @@ def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPE
     partners.check_document(user, 'sale', read=True)
     with DB_LOCK, closing(db()) as c:
         old, user, old_items = _editable_bill(c, user, '销售单', num, 'edit', expected, req.mdate)
+        _retain_settlement(old, req)
         partners.lock_reversal(c, user, 'customers', old['customer'], req.customer)
         agreed = order_flow.check_edit(c, 'sale', num, req)
         cur = c.cursor()
