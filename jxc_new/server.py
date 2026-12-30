@@ -6335,8 +6335,8 @@ def api_cost_method_set(req: CostMethodReq, token: str = '', request: Request = 
         current = _setting_get(c, 'cost_method', 'moving')
         _check_mode(request, user, 'cost_method', current, req.expected)
         if req.method != current:
-            if c.execute('SELECT 1 FROM inv_batches WHERE qty_remain>0 LIMIT 1').fetchone():
-                raise HTTPException(409, '存在未耗尽的入库批次，直接切换会使库存估值与成本层不符，请先核对和结清批次')
+            from inventory_sync import verify_cost_change
+            verify_cost_change(c, req.method)
             c.execute("INSERT INTO settings(key,value) VALUES('cost_method',?) "
                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (req.method,))
         c.commit()
@@ -6376,13 +6376,62 @@ def _cost_amount(row, qty=None):
     return bill_amount.line(row['qty'] if qty is None else qty, row['cost'])
 
 
+def _fifo_sale_restore_cost(c, pid, wid, stock, lines, layers, unlayered):
+    """原成本层另行回冲。未分层期初按原销售结转额恢复，不沿用后来补货的单价。"""
+    if not stock or (stock['cost_amount'] is not None and (stock['qty'] or stock['cost_amount'])):
+        raise HTTPException(409, '库存与当前计价方法不一致，请先核对成本')
+    cost = stock['cost'] or 0
+    if any(r['cost_amount'] is None for r in layers):
+        if unlayered:
+            raise HTTPException(409, '历史销售单缺少分层金额，无法确认期初成本')
+        return cost
+    value = bill_amount.money_sum(*(_cost_amount(r) for r in lines), *(-r['cost_amount'] for r in layers))
+    if not unlayered:
+        if value and all(r['cost_amount'] is not None for r in lines):
+            raise HTTPException(409, '销售结转金额与成本层不一致，请先核对原单')
+        return cost
+    active = c.execute('SELECT COALESCE(jxc_sum(qty_remain),0) FROM cost_layers '
+                       'WHERE pid=? AND wid=? AND qty_remain>0', (pid, wid)).fetchone()[0]
+    opening = qadd(stock['qty'], -active)
+    if opening >= 0 and value >= 0:
+        if transfer_cost.unlayered_cost(opening, unlayered, cost) == value:
+            return cost
+        if not opening:
+            original = bill_amount.ratio(value, unlayered)
+            if bill_amount.line(unlayered, original) == value:
+                return original
+    raise HTTPException(409, '期初库存的成本已变化，无法按原金额撤销销售，请核对后续业务')
+
+
 def _restore_sale(c, num, wid, items):
     moving = cost_method_get(c) == 'moving'
     by_product = defaultdict(list)
     for item in items:
         by_product[item['pid']].append(item)
+    movements = {}
+    for table, sql in (
+        ('batch_moves', 'SELECT * FROM batch_moves WHERE billnum=?'),
+        ('cost_moves', 'SELECT m.*,l.billnum AS layer_bill FROM cost_moves m '
+                       'LEFT JOIN cost_layers l ON l.id=m.layer_id WHERE m.billnum=?'),
+    ):
+        movements[table] = defaultdict(list)
+        for move in c.execute(sql, (num,)):
+            if move['pid'] not in by_product or not move['qty'] or move['qty'] < 0:
+                raise HTTPException(409, '原批次或成本层与销售明细不符，请核对原单')
+            movements[table][move['pid']].append(move)
     for pid, lines in sorted(by_product.items()):
         stock = _locked_row(c, 'SELECT qty,cost,cost_amount FROM stock WHERE pid=? AND wid=?', (pid, wid))
+        batches = movements['batch_moves'][pid]
+        layers = movements['cost_moves'][pid]
+        sold = qsum(r['qty'] for r in lines)
+        used = qsum(r['qty'] for r in batches)
+        consumed = qsum(r['qty'] for r in layers)
+        # 售罄后可能已切换计价方法。不可向移动平均恢复 FIFO 层，也不能只恢复有批次的实物。
+        # 有来源单的层必须有实物批次。旧期初层可以没有来源单号和批次。
+        sourced = qsum(r['qty'] for r in layers if r['layer_bill'])
+        if (used > sold or consumed > sold or (moving and layers) or (not moving and not sourced <= used <= consumed)
+                or any(r['wid'] != wid or (r['cost_amount'] or 0) < 0 for r in layers)):
+            raise HTTPException(409, '销售原批次、成本层与当前计价方法不匹配，请核对原单和计价方法')
         if moving:
             # 调用方随后逐行恢复数量。先按同一商品归集实际结转额，避免用截断后的单价反算。
             qty = qsum([stock['qty'] if stock else 0, *(line['qty'] for line in lines)])
@@ -6392,8 +6441,9 @@ def _restore_sale(c, num, wid, items):
                 c.execute('UPDATE stock SET cost=?,cost_amount=? WHERE pid=? AND wid=?', (cost, value, pid, wid))
             else:
                 c.execute('INSERT INTO stock(pid,wid,qty,cost,cost_amount) VALUES(?,?,0,?,?)', (pid, wid, cost, value))
-        elif stock and stock['cost_amount'] is not None:
-            c.execute('UPDATE stock SET cost_amount=NULL WHERE pid=? AND wid=?', (pid, wid))
+        else:
+            cost = _fifo_sale_restore_cost(c, pid, wid, stock, lines, layers, qadd(sold, -consumed))
+            c.execute('UPDATE stock SET cost=?,cost_amount=NULL WHERE pid=? AND wid=?', (cost, pid, wid))
     # 旧销售没有记录 FIFO 分摊来源，不能从当前层余额猜原来用了哪一层。
     for item in items:
         if item['batchno'] is None and c.execute(
@@ -6401,8 +6451,9 @@ def _restore_sale(c, num, wid, items):
             raise HTTPException(409, '历史销售单无成本层分摊记录，请先核对成本')
     for table, source, key in (('inv_batches', 'batch_moves', 'batch_id'), ('cost_layers', 'cost_moves', 'layer_id')):
         grouped = defaultdict(list)
-        for move in c.execute(f'SELECT * FROM {source} WHERE billnum=?', (num,)):
-            grouped[move[key], move['pid']].append(move)
+        for pid, parts in movements[source].items():
+            for move in parts:
+                grouped[move[key], pid].append(move)
         for (record, pid), changes in sorted(grouped.items()):
             row = _locked_row(c, f'SELECT * FROM {table} WHERE id=? AND pid=? AND wid=?', (record, pid, wid))
             if row is None:

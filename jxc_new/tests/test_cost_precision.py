@@ -4,7 +4,8 @@ from datetime import date
 
 import pytest
 
-from test_workflows import delete_bill
+from test_trade_edit_integrity import snapshot
+from test_workflows import delete_bill, edit_bill, post
 
 
 def trade(client, kind, *lines, lot=''):
@@ -22,6 +23,160 @@ def values(server, sql, *args):
 
 def stock(server):
     return values(server, 'SELECT qty,cost,cost_amount FROM stock WHERE pid=2 AND wid=1')[0]
+
+
+def balance(client):
+    row = next(r for r in client.get('/api/stock2?wid=1').json() if r['pid'] == 2)
+    return row['qty'], row['amount']
+
+
+def sale_state(server):
+    return snapshot(server), values(server, 'SELECT * FROM cost_layers ORDER BY id')
+
+
+def change_sale(client, num, action):
+    url = '/api/sale/' + num
+    if action == 'delete':
+        return delete_bill(client, url)
+    return edit_bill(client, url, json=dict(mdate=date.today().isoformat(), wid=1, customer='C',
+                                            items=[dict(pid=2, qty=1, price=9)]))
+
+
+@pytest.mark.parametrize('source,target', [('moving', 'fifo'), ('fifo', 'moving')])
+@pytest.mark.parametrize('action', ['delete', 'edit'])
+def test_method_switch_cannot_mix_sale_reversal_layers(app, source, target, action):
+    client, server = app
+    post(client, 'cost_method', method=source)
+    trade(client, 'purchase', (1, 1), (2, 2))
+    sale = trade(client, 'sale', (3, 8))
+    assert balance(client) == (0, 0)
+    post(client, 'cost_method', method=target)
+    before = sale_state(server)
+    blocked = change_sale(client, sale, action)
+    assert blocked.status_code == 409 and '计价方法' in blocked.json()['detail']
+    assert sale_state(server) == before
+    post(client, 'cost_method', method=source)
+    change_sale(client, sale, action).raise_for_status()
+    if action == 'edit':
+        delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert balance(client) == (3, 5)
+    post(client, 'misc/baoyi', wid=1, mdate=date.today().isoformat(), items=[dict(pid=2, qty=1, price=6)])
+    assert balance(client) == (4, 11)
+
+
+def test_method_switch_on_depleted_balance_accepts_new_incoming(app):
+    client, server = app
+    trade(client, 'purchase', (1, 1), (2, 2))
+    sale = trade(client, 'sale', (3, 8))
+    assert stock(server)[2] == 0
+    post(client, 'cost_method', method='fifo')
+    num = post(client, 'misc/baoyi', wid=1, mdate=date.today().isoformat(), items=[dict(pid=2, qty=1, price=6)])['num']
+    assert balance(client) == (1, 6)
+    client.delete('/api/misc/baoyi/' + num).raise_for_status()
+    assert balance(client) == (0, 0) and stock(server)[2] == 0
+    post(client, 'cost_method', method='moving')
+    delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert balance(client) == (3, 5)
+
+
+@pytest.mark.parametrize('damage', ['batch', 'layer', 'amount'])
+def test_fifo_sale_refuses_incomplete_reversal_and_preserves_receipt(app, damage):
+    client, server = app
+    post(client, 'cost_method', method='fifo')
+    trade(client, 'purchase', (1, 1), (2, 2))
+    data = dict(mdate=date.today().isoformat(), wid=1, customer='C', request_id='sale-evidence',
+                items=[dict(pid=2, qty=3, price=8)])
+    sale = post(client, 'sale', **data)['num']
+    with closing(server.db()) as c:
+        if damage == 'amount':
+            c.execute('UPDATE cost_moves SET cost_amount=99 WHERE billnum=?', (sale,))
+        elif damage == 'layer':
+            c.execute('DELETE FROM cost_moves WHERE billnum=?', (sale,))
+        else:
+            c.execute('DELETE FROM batch_moves WHERE billnum=?', (sale,))
+        c.commit()
+    before = sale_state(server)
+    assert delete_bill(client, '/api/sale/' + sale).status_code == 409
+    assert balance(client) == (0, 0) and sale_state(server) == before
+    assert post(client, 'sale', **data)['num'] == sale
+
+
+@pytest.mark.parametrize('source,target', [('moving', 'fifo'), ('fifo', 'moving')])
+def test_method_switch_rejects_opening_with_value_but_no_batch(app, source, target):
+    client, server = app
+    post(client, 'cost_method', method=source)
+    with closing(server.db()) as c:
+        if source == 'fifo':
+            c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(2,1,3,2)')
+            c.execute('INSERT INTO cost_layers(pid,wid,qty_remain,unit_cost,cost_amount) VALUES(2,1,1,1,1),(2,1,2,2,4)')
+        else:
+            c.execute('INSERT INTO stock(pid,wid,qty,cost,cost_amount) VALUES(2,1,3,1.6666666666,5)')
+        c.commit()
+    assert balance(client) == (3, 5)
+    before = sale_state(server)
+    assert client.post('/api/cost_method', json={'method': target}).status_code == 409
+    assert client.get('/api/cost_method').json()['method'] == source
+    assert balance(client) == (3, 5) and sale_state(server) == before
+    post(client, 'cost_method', method=source)
+
+
+@pytest.mark.parametrize('damage', ['quantity', 'value', 'linked', 'offset'])
+def test_incompatible_opening_layers_cannot_enable_fifo(app, damage):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute('UPDATE stock SET cost=2 WHERE pid=1')
+        c.execute('INSERT INTO cost_layers(pid,wid,qty_remain,unit_cost,cost_amount,billnum) VALUES(1,1,?,2,?,?)',
+                  (9 if damage == 'quantity' else 10, 21 if damage in ('value', 'offset') else 20,
+                   'OLD' if damage == 'linked' else ''))
+        if damage == 'offset':
+            c.execute("INSERT INTO warehouses(name) VALUES('Second')")
+            c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(1,2,10,2)')
+            c.execute('INSERT INTO cost_layers(pid,wid,qty_remain,unit_cost,cost_amount) VALUES(1,2,10,2,19)')
+        c.commit()
+    before = sale_state(server)
+    assert client.post('/api/cost_method', json={'method': 'fifo'}).status_code == 409
+    assert client.get('/api/cost_method').json()['method'] == 'moving'
+    assert sale_state(server) == before
+
+
+@pytest.mark.parametrize('layered', [0, 2])
+@pytest.mark.parametrize('action', ['edit', 'delete'])
+def test_fifo_sale_restores_opening_cost_after_replenishment(app, layered, action):
+    client, server = app
+    post(client, 'cost_method', method='fifo')
+    with closing(server.db()) as c:
+        c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(2,1,10,5)')
+        c.commit()
+    if layered:
+        trade(client, 'purchase', (layered, 3))
+    sale = trade(client, 'sale', (10 + layered, 10))
+    assert balance(client) == (0, 0)
+    trade(client, 'purchase', (1, 90))
+    assert balance(client) == (1, 90)
+    change_sale(client, sale, action).raise_for_status()
+    if action == 'edit':
+        delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert balance(client) == (11 + layered, 140 + 3 * layered)
+    assert stock(server)[1:] == (5, None)
+    trade(client, 'sale', (11 + layered, 10))
+    assert balance(client) == (0, 0)
+    assert values(server, 'SELECT cost_amount FROM sale_items') == [(140 + 3 * layered,)]
+
+
+def test_fifo_sale_cannot_reprice_remaining_opening(app):
+    client, server = app
+    post(client, 'cost_method', method='fifo')
+    with closing(server.db()) as c:
+        c.execute('INSERT INTO stock(pid,wid,qty,cost) VALUES(2,1,10,5)')
+        c.commit()
+    sale = trade(client, 'sale', (4, 10))
+    post(client, 'stock/adjcost', wid=1, pid=2, cost=7)
+    before = sale_state(server)
+    assert delete_bill(client, '/api/sale/' + sale).status_code == 409
+    assert sale_state(server) == before and balance(client) == (6, 42)
+    post(client, 'stock/adjcost', wid=1, pid=2, cost=5)
+    delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert balance(client) == (10, 50)
 
 
 @pytest.mark.parametrize('method', ['fifo', 'moving'])

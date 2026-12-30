@@ -19,6 +19,31 @@ def _conflict():
     raise HTTPException(409, "库存、批次或成本记录不符，请先核对原单及后续业务")
 
 
+def verify_cost_change(c, target):
+    """调用方持有计价方法的独占锁。无实物批号的期初也可能含有独立成本。"""
+    if c.execute('SELECT 1 FROM inv_batches WHERE qty_remain>0 LIMIT 1').fetchone():
+        raise HTTPException(409, '存在未耗尽的入库批次，直接切换会使库存估值与成本层不符，请先核对和结清批次')
+    if c.execute("""
+        SELECT 1 FROM cost_layers WHERE qty_remain IS NULL OR qty_remain<0 OR cost_amount<0
+        OR (qty_remain=0 AND cost_amount>0)
+        OR (qty_remain>0 AND (?='moving' OR COALESCE(billnum,'')<>'' OR unit_cost IS NULL OR unit_cost<0))
+        LIMIT 1""", (target,)).fetchone():
+        raise HTTPException(409, '存在未结清或异常的成本层，请先核对库存成本')
+    if target != 'fifo':
+        return
+    if c.execute('SELECT 1 FROM stock WHERE cost_amount IS NOT NULL AND (qty<>0 OR cost_amount<>0) LIMIT 1').fetchone():
+        raise HTTPException(409, '存在未结清的移动平均成本，请先核对库存金额')
+    # 兼容旧账预录的 FIFO 期初层，不能让不同商品或仓库的差额相互抵销。
+    if c.execute("""
+        SELECT 1 FROM (
+            SELECT pid,wid,jxc_sum(qty_remain) AS qty,
+                   jxc_sum(COALESCE(cost_amount,jxc_mul(qty_remain,unit_cost))) AS amount
+            FROM cost_layers WHERE qty_remain>0 GROUP BY pid,wid
+        ) l LEFT JOIN stock s ON s.pid=l.pid AND s.wid=l.wid
+        WHERE s.qty IS NULL OR s.qty<>l.qty OR jxc_mul(s.qty,COALESCE(s.cost,0))<>l.amount LIMIT 1""").fetchone():
+        raise HTTPException(409, '期初成本层与库存数量或金额不一致，请核对后再切换')
+
+
 def _stock(c, pid, wid):
     row = c.execute("SELECT qty,price,cost,cost_amount FROM stock WHERE pid=? AND wid=?" +
                     (" FOR UPDATE" if c._is_pg else ""), (pid, wid)).fetchone()
@@ -30,7 +55,8 @@ def _stock(c, pid, wid):
 def verify_balance(c, pid, wid, row, method):
     """无批次期初库存允许按原成本处理，但已登记的批次/成本层不得超过实存。"""
     value = row["cost_amount"]
-    if value is not None and (method != "moving" or (not row["qty"] and value)
+    # 移动平均售罄后保留金额 0。切到 FIFO 时该空行仍可正常入库，无须改写旧回冲快照。
+    if value is not None and ((method != "moving" and row["qty"]) or (not row["qty"] and value)
                               or (row["qty"] and ratio(value, row["qty"]) != row["cost"]
                                   and line(row["qty"], row["cost"]) != value)):
         _conflict()
