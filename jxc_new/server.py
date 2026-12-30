@@ -530,14 +530,14 @@ def _next_production_num(c, prefix):
     return num
 
 def stock_add(c, pid, wid, qty, price, direction, *, tracked=False):
-    """持有行锁到业务事务提交。首次入库时其他事务可能同时建行。"""
+    """持有行锁到业务事务提交。price=None 保留原库存价，零价仍可写入。"""
     if not math.isfinite(qty) or qty < 0 or direction not in (-1, 1):
         raise HTTPException(400, '库存增减数量或方向无效')
     sql = 'SELECT qty FROM stock WHERE pid=? AND wid=?'
     row = _locked_row(c, sql, (pid, wid))
     if row is None and direction > 0:
         created = c.execute('INSERT INTO stock(pid,wid,qty,price) VALUES(?,?,?,?) ON CONFLICT(pid,wid) DO NOTHING',
-                            (pid, wid, qty, price))
+                            (pid, wid, qty, 0 if price is None else price))
         if created.rowcount:
             return
         row = _locked_row(c, sql, (pid, wid))
@@ -545,7 +545,7 @@ def stock_add(c, pid, wid, qty, price, direction, *, tracked=False):
         raise HTTPException(400, '库存不足 (商品ID %s)' % pid)
     # 购销行独立维护成本总额。未提供估值的旧业务按新数量和原单价重算。
     invalidate = '' if tracked else ',cost_amount=NULL'
-    c.execute('UPDATE stock SET qty=?,price=?' + invalidate + ' WHERE pid=? AND wid=?',
+    c.execute('UPDATE stock SET qty=?,price=COALESCE(?,price)' + invalidate + ' WHERE pid=? AND wid=?',
               (qadd(row['qty'], qty * direction), price, pid, wid))
 
 
@@ -1226,7 +1226,7 @@ def sale_del(num: str, token: str = '', expected: str = _BILL_EXPECTED):
         _restore_sale(c, num, head['wid'], items)
         cur = c.cursor()
         for it in items:
-            stock_add(c, it['pid'], head['wid'], it['qty'], it['price'], +1, tracked=True)  # 回冲
+            stock_add(c, it['pid'], head['wid'], it['qty'], None, +1, tracked=True)
         cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
         cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(_payable(head['total'], head['freight'], head['misc_fee'], head['discount']), -head['paid']), head['customer']))
         funds.settle_trade(c, user, num, sale=True, old=head)
@@ -5123,7 +5123,7 @@ def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPE
         try:
             _restore_sale(c, num, old['wid'], old_items)
             for it in old_items:
-                stock_add(c, it['pid'], old['wid'], it['qty'], it['price'], +1, tracked=True)
+                stock_add(c, it['pid'], old['wid'], it['qty'], None, +1, tracked=True)
             cur.execute('DELETE FROM stock_moves WHERE billnum=?', (num,))
             old_pay = _payable(old['total'], old['freight'], old['misc_fee'], old['discount'])
             cur.execute('UPDATE customers SET money=jxc_sub(money,?) WHERE name=?', (bill_amount.money_sum(old_pay, -old['paid']), old['customer']))
@@ -5140,7 +5140,7 @@ def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPE
             for it, amount in zip(req.items, lines, strict=True):
                 product = products[it.pid]
                 _sale_line(c, num, req, it, amount, product['code'], product['name'])
-                stock_add(c, it.pid, req.wid, it.qty, it.price, -1, tracked=True)
+                stock_add(c, it.pid, req.wid, it.qty, None, -1, tracked=True)
                 cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
                             (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username'], req.mdate))
             funds.settle_trade(c, user, num, sale=True, req=req, old=old)

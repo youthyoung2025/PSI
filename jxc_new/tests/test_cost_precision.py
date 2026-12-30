@@ -42,6 +42,32 @@ def change_sale(client, num, action):
                                             items=[dict(pid=2, qty=1, price=9)]))
 
 
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_sale_price_stays_on_document_and_movement_not_stock(app, method):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    trade(client, 'purchase', (4, 2))
+    sale = trade(client, 'sale', (1, 8), (1, 11))
+
+    def price():
+        return values(server, 'SELECT price FROM stock WHERE pid=2 AND wid=1')[0][0]
+
+    assert price() == 2
+    assert values(server, 'SELECT price FROM stock_moves WHERE billnum=? ORDER BY id', sale) == [(8,), (11,)]
+    assert values(server, 'SELECT total FROM sale_orders WHERE num=?', sale) == [(19,)]
+    trade(client, 'purchase', (2, 7))
+    assert price() == 7
+    change_sale(client, sale, 'edit').raise_for_status()
+    assert price() == 7
+    assert values(server, 'SELECT price FROM stock_moves WHERE billnum=?', sale) == [(9,)]
+    assert values(server, 'SELECT price FROM sale_items WHERE num=?', sale) == [(9,)]
+    delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert price() == 7
+    assert balance(client) == (6, 22)
+    trade(client, 'purchase', (1, 0))
+    assert price() == 0 and balance(client) == (7, 22)
+
+
 @pytest.mark.parametrize('source,target', [('moving', 'fifo'), ('fifo', 'moving')])
 @pytest.mark.parametrize('action', ['delete', 'edit'])
 def test_method_switch_cannot_mix_sale_reversal_layers(app, source, target, action):

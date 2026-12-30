@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 from conftest import adjustment_headers, count_body
 from test_production_permissions import account
+from test_workflows import delete_bill
 
 DAY = date.today().isoformat()
 
@@ -101,6 +102,24 @@ def test_fifo_count_gain_loss_restores_exact_layers(app):
     assert client.delete('/api/miscq/' + gain).is_success
     assert client.delete('/api/miscq/' + loss).is_success
     assert balances(app) == (3, 21, 3, 3)
+
+
+@pytest.mark.parametrize('method', ['fifo', 'moving'])
+def test_count_reversal_after_sale_is_removed(app, method):
+    client, _ = app
+    post(client, 'cost_method', method=method)
+    bill(client, 'purchase', item(5))
+    opening = balances(app)
+    count = bill(client, 'check', item(6))
+    counted = balances(app)
+    sale = bill(client, 'sale', item(2, 11))
+    route = '/api/miscq/' + count
+    assert client.delete(route).status_code == 409
+    assert balances(app)[:2] == (4, 20)
+    delete_bill(client, '/api/sale/' + sale).raise_for_status()
+    assert balances(app) == counted
+    client.delete(route).raise_for_status()
+    assert balances(app) == opening
 
 
 def test_refuse_damaged_balance_or_spent_return(app):

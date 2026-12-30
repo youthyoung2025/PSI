@@ -241,7 +241,8 @@ class PostingService:
         for it, itotal in zip(req.items, lines, strict=True):
             product = products[it.pid]
             self.sale_line(c, num, req, it, itotal, product['code'], product['name'])
-            self.stock_add(c, it.pid, req.wid, it.qty, it.price, -1, tracked=True)
+            # 成交价只记销售明细和流水，不能改写生产入库、盘点和调拨的回冲依据。
+            self.stock_add(c, it.pid, req.wid, it.qty, None, -1, tracked=True)
             cur.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
                         (num, '销售出库', it.pid, req.wid, it.qty, it.price, -1, user['username'], req.mdate))
         cur.execute('UPDATE customers SET money=jxc_add(money,?) WHERE name=?', (bill_amount.money_sum(bill_amount.net(total, req.freight, req.misc_fee, req.discount), -req.paid), req.customer))

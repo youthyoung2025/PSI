@@ -11,6 +11,7 @@ from test_production_permissions import account
 from test_production_reversal import post, receipt, audit, stocks, moves
 from test_mobile_web import mobile
 from test_stock_access import _before_write
+from test_workflows import delete_bill
 
 
 def plan_for(client, qty=1, rate=2):
@@ -234,6 +235,56 @@ def test_plan_stock_cycle(app):
     assert stocks(server) == {1: 0, 2: 0}
     audit(client, issue, '待审核')
     assert stocks(server) == {1: 10, 2: 0}
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_mrp_tracks_order_conversion_without_posting_or_rewriting_plan(app, method):
+    client, server = app
+    day = date.today().isoformat()
+    post(client, 'cost_method', method=method)
+    with closing(server.db()) as c:
+        c.execute('UPDATE products SET price_in=2 WHERE id=2')
+        c.commit()
+    post(client, 'customers', name='C')
+    plan = plan_for(client, qty=3, rate=3)
+    order = post(client, 'porder/sale', mdate=day, wid=1, partner='C', items=[dict(pid=2, qty=3, price=5)])
+    saved = post(client, 'mrp/run')
+    row, = saved['rows']
+    assert (row['need'], row['active_stock'], row['short']) == (9, 10, 0)
+    issue = convert(client, plan)
+    assert stocks(server) == {1: 10}
+    audit(client, issue)
+    assert stocks(server) == {1: 1}
+    doc = receipt(client, (2, 3), plan=plan)
+    audit(client, doc)
+    assert stocks(server) == {1: 1, 2: 3}
+    assert moves(server, issue) == [(1, 1, 9, -1)] and moves(server, doc) == [(2, 1, 3, 1)]
+
+    # Order MRP is gross demand, not remaining quantities on a linked production plan.
+    before = client.get('/api/mrp?review=1').json()
+    row, = before['rows']
+    assert (row['need'], row['active_stock'], row['short']) == (9, 1, 8)
+    material, = client.get('/api/matplan/' + plan).json()['items']
+    assert (material['stock_qty'], material['net'], material['variance']) == (10, 9, 0)
+    bill = post(client, 'porder/sale/tobill', mdate=day, num=order['num'], request_id='mrp-ship')
+    assert stocks(server) == {1: 1, 2: 0}
+    blocked = production_review(client, doc, '待审核')
+    assert blocked.status_code == 400 and '库存不足' in blocked.text
+    assert client.get('/api/mrp').json() == []
+    web = {'X-JXC-Client': 'desktop-web', 'X-JXC-Expected': before['expected']}
+    assert client.post('/api/mrp/run', headers=web, json={}).status_code == 409
+    assert client.get('/api/mrp/runs/' + saved['num']).json()['result'] == saved['rows']
+
+    delete_bill(client, '/api/sale/' + bill['billnum']).raise_for_status()
+    assert stocks(server) == {1: 1, 2: 3}
+    assert client.get('/api/cost/valuation').json()['total'] == 6
+    assert client.get('/api/mrp').json() == before['rows']
+    result = production_review(client, doc, '待审核')
+    assert result.is_success, result.text
+    audit(client, issue, '待审核')
+    assert stocks(server) == {1: 10, 2: 0}
+    assert not moves(server, doc) and not moves(server, issue)
+    assert client.get('/api/mrp').json() == saved['rows']
 
 
 def test_multiple_materials_and_returns(app):

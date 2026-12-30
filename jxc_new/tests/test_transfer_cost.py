@@ -5,6 +5,7 @@ from datetime import date
 from threading import Barrier
 
 import pytest
+from test_workflows import delete_bill, edit_bill
 
 DAY = date.today().isoformat()
 
@@ -83,6 +84,34 @@ def test_new_warehouse_sale_blocks_reversal(books, method):
     buy(client, 2, 1, 12, "D")
     assert client.delete("/api/miscq/" + num).status_code == 409
     assert values(client) == {"总仓库": 72, "Second": 48}
+
+
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+@pytest.mark.parametrize("undo", ["delete", "change_warehouse"])
+def test_undone_sale_no_longer_blocks_transfer_reversal(books, method, undo):
+    client, _ = books
+    post(client, "cost_method", method=method)
+    buy(client, 1, 10, 12, "A")
+    tid = post(client, "transfer", **move(4))["num"]
+    route = "/api/miscq/" + tid
+    sale = post(client, "sale", mdate=DAY, customer="C", wid=2, items=[dict(pid=2, qty=2, price=15)])
+    assert client.delete(route).status_code == 409
+    assert values(client) == {"总仓库": 72, "Second": 24}
+    url = "/api/sale/" + sale["num"]
+    if undo == "change_warehouse":
+        # Move the sale to an unrelated warehouse without consuming either side of the transfer.
+        post(client, "warehouses", name="Third")
+        buy(client, 3, 2, 7, "B")
+        edit_bill(client, url, json=dict(mdate=DAY, customer="C", wid=3,
+                                         items=[dict(pid=2, qty=1, price=18)])).raise_for_status()
+    else:
+        delete_bill(client, url).raise_for_status()
+    assert values(client)["Second"] == 48
+    result = client.delete(route)
+    assert result.is_success, result.text
+    assert values(client)["总仓库"] == 120 and values(client).get("Second", 0) == 0
+    if undo == "change_warehouse":
+        assert values(client)["Third"] == 7
 
 
 def test_fifo_unlayered_opening_and_incomplete_history(books):
