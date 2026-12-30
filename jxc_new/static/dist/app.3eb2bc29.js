@@ -6574,7 +6574,7 @@ const __VUE_BILL_TPL = `
       <div class="entry-commit">
         <el-button v-if="canQuery" icon="CircleCheck" :disabled="loading || dirty || !num || locked || review?.action!=='audit'" @click="setAudit('audit')">审核</el-button>
         <el-button v-if="canQuery" icon="RefreshLeft" :disabled="loading || dirty || !num || periodClosed || review?.action!==undo" @click="setAudit(undo)">{{ undo==='recall' ? '撤回审批' : '反审' }}</el-button>
-        <el-button type="primary" icon="Check" :disabled="loading || locked" @click="save">保存</el-button>
+        <el-button type="primary" icon="Check" :disabled="loading || locked || !!warehouseNotice" @click="save">保存</el-button>
       </div>
     </div>
   </div>
@@ -6585,6 +6585,9 @@ const __VUE_BILL_TPL = `
     <el-button link type="primary" icon="Refresh" :disabled="loading" @click="loadBill(num)">重新读取</el-button>
   </el-alert>
   <el-alert v-else-if="reviewNotice" type="warning" show-icon role="alert" :title="reviewNotice" @close="reviewNotice=''"/>
+  <el-alert v-if="!loading && warehouseNotice" type="warning" show-icon :closable="false" role="alert" :title="warehouseNotice">
+    <el-button link type="primary" icon="Refresh" @click="refreshWarehouses()">重新读取仓库</el-button>
+  </el-alert>
   <div class="vb-head">
     <el-form :model="h" :disabled="locked" label-width="78px" class="vb-form">
       <el-form-item :label="cfg.partnerLabel">
@@ -6593,7 +6596,12 @@ const __VUE_BILL_TPL = `
           @visible-change="open => !open && searchPartner('')" @change="onPartner"/>
       </el-form-item>
       <el-form-item label="业务日期" required><el-date-picker v-model="h.mdate" type="date" :clearable="false" value-format="YYYY-MM-DD"/></el-form-item>
-      <el-form-item label="仓库" required><el-select v-model="h.wid" placeholder="选择仓库"><el-option v-for="w in whs" :key="w.id" :label="w.name" :value="w.id"/></el-select></el-form-item>
+      <el-form-item label="仓库" required>
+        <el-select v-model="h.wid" placeholder="选择仓库" :disabled="!activeWarehouses.length">
+          <el-option v-if="h.wid && !validWarehouse" :value="h.wid" :label="unavailableWarehouse" disabled/>
+          <el-option v-for="w in activeWarehouses" :key="w.id" :label="w.name" :value="w.id"/>
+        </el-select>
+      </el-form-item>
       <el-form-item label="经手人"><el-input v-model="h.keyman"/></el-form-item>
       <el-form-item label="联系人"><el-input v-model="h.contact"/></el-form-item>
       <el-form-item label="手机"><el-input v-model="h.mobile" type="tel"/></el-form-item>
@@ -6669,12 +6677,12 @@ function mountBillVue(kind, bar, grid) {
     components: { SaleBatchList },
     data() {
       return {
-        cfg, kind, loading: true, uncertain: false, periodClosed: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: [], accounts: [],
+        cfg, kind, loading: true, uncertain: false, periodClosed: false, attempt: null, initialHead: {}, num: '', audit: '待保存', partnerOpts: [], whs: null, accounts: [],
         canQuery:navGuard(cfg.queryPage,true), canPrint:!!ME?.is_admin || ME?.perms?.templates!==false, savedFields:'',
         canPay:navGuard(kind==='sale'?'shoukuan':'fukuan',true),
         prodOpts: [], hasProducts: false, pickPid: null, pickQty: 1, bills: [], idx: -1,
         h: { mdate: jxcUI.today(), pay_date: jxcUI.today(), custom_num: '',
-             partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: 1, keyman: (window.ME&&ME.realname)||'',
+             partner: '', contact: '', mobile: '', invoice_type: '未开票', wid: null, keyman: (window.ME&&ME.realname)||'',
              pay_account: '', deal_type: '现结', memo: '', paid: 0, freight: 0, misc_fee: 0, discount: 0,
              operator: (window.ME&&ME.realname)||'' },
         items: [], batchMoves: null, review:null, editExpected:'', reviewNotice:'', stale:false
@@ -6683,6 +6691,23 @@ function mountBillVue(kind, bar, grid) {
     computed: {
       direction() { return this.kind==='sale' ? '收' : '付'; },
       payment() { return this.direction+'款'; },
+      activeWarehouses() { return (this.whs || []).filter(w=>!w.stop); },
+      defaultWarehouse() {
+        const preferred = window.jxcDefaultWid;
+        return this.activeWarehouses.find(w=>!preferred || String(w.id)===preferred)?.id ?? null;
+      },
+      validWarehouse() { return this.activeWarehouses.some(w=>w.id===this.h.wid); },
+      unavailableWarehouse() {
+        const row = this.whs?.find(w=>w.id===this.h.wid);
+        return row ? row.name+'（已停用）' : '仓库 '+this.h.wid+'（待核对）';
+      },
+      warehouseNotice() {
+        if (!this.whs) return '仓库列表读取失败，暂不能保存';
+        if (!this.activeWarehouses.length) return '没有在用仓库，暂不能保存';
+        if (this.validWarehouse) return '';
+        if (this.h.wid || this.num) return '原仓库不可用，当前单据未换仓';
+        return this.defaultWarehouse ? '请选择在用仓库' : '默认仓库不可用，请选择在用仓库';
+      },
       locked() { return !!this.num && (this.stale || this.periodClosed || !this.canQuery || !this.editExpected || this.audit!=='待审核'); },
       undo() { return this.audit==='审批中' ? 'recall' : 'reverse'; },
       sumQty() { return jxcUI.preview(() => jxcUI.sumText(this.items, r => jxcAmount.check(r.qty))); },
@@ -6730,11 +6755,25 @@ function mountBillVue(kind, bar, grid) {
         this.review=null; this.editExpected=''; this.stale=true; this.batchMoves=null;
         this.reviewNotice=message + (this.dirty?'。本页已保留草稿。':'');
       },
-      reset() {
+      async readWarehouses(useDefault) {
+        const rows = await api('/api/warehouses').catch(()=>null);
+        this.whs = Array.isArray(rows) && rows.every(w=>Number.isSafeInteger(w?.id) && w.id>0 &&
+          typeof w.name==='string' && w.name.trim() && [0,1,null].includes(w.stop)) ? rows : null;
+        // 只有新开和重置时才选默认仓。重试读取不能替换原单或草稿的仓库。
+        if (useDefault) this.h.wid = this.defaultWarehouse;
+      },
+      async refreshWarehouses(useDefault=false) {
+        if (this.loading) return;
+        this.loading = true;
+        try { await this.readWarehouses(useDefault); }
+        finally { this.loading = false; }
+      },
+      async reset() {
         if (this.loading || !this.discardDraft()) return;
         if (this.uncertain && !window.confirm('保存结果尚未确认。已核对原单，仍要重置吗？')) return;
         this.review=null; this.editExpected=''; this.stale=false; this.reviewNotice='';
         this.periodClosed=false; this.uncertain=false; this.attempt=null; this.num=''; this.audit='待保存'; this.items=[]; this.batchMoves=null; this.pickQty=1; this.pickPid=null; this.h={...this.initialHead};
+        await this.refreshWarehouses(true);
       },
       async createBill(body) {
         const payload = JSON.stringify(body);
@@ -6755,7 +6794,7 @@ function mountBillVue(kind, bar, grid) {
         }
       },
       async save() {
-        if (this.loading || this.locked) return;
+        if (this.loading || this.locked || !this.validWarehouse) return;
         if (!partners.has(this.h.partner)) { ElementPlus.ElMessage.warning('请选择在用' + cfg.partnerLabel); return; }
         if (this.uncertain && !window.confirm('请先查原单。已确认上次没有入账，要再次保存吗？')) return;
         const badFee = this.$el.querySelector('.vb-foot input:invalid');
@@ -6796,6 +6835,7 @@ function mountBillVue(kind, bar, grid) {
             ElementPlus.ElMessage.warning(e.message);
           } else {
             ElementPlus.ElMessage.error('未能保存，' + e.message);
+            if (e.message==='仓库不存在或已停用') await this.readWarehouses(false);
           }
         } finally {
           this.loading = false;
@@ -6877,11 +6917,12 @@ function mountBillVue(kind, bar, grid) {
     },
     async mounted() {
       try {
-        const [rows, contacts, whs, accounts] = await Promise.all([
+        this.initialHead = {...this.h};
+        const [rows, contacts, accounts] = await Promise.all([
           api('/api/products?for_bill=1').catch(()=>[]),
           api('/api/' + cfg.partnerSrc + '?for_bill=1').catch(()=>[]),
-          api('/api/warehouses').catch(()=>[]),
           this.canPay ? api('/api/bank/accounts').catch(()=>[]) : [],
+          this.readWarehouses(true),
           this.loadBills().catch(e=>ElementPlus.ElMessage.error(e.message))
         ]);
         productOptions = Vue.markRaw(rows.map(p => {
@@ -6898,10 +6939,7 @@ function mountBillVue(kind, bar, grid) {
         this.hasProducts = productOptions.length > 0;
         this.prodOpts = productOptions;
         this.partnerOpts = partnerOptions;
-        this.whs = whs;
         this.accounts = accounts;
-        if (whs[0]) this.h.wid = whs[0].id;
-        this.initialHead = {...this.h};
       } finally { this.loading=false; }
     }
   });

@@ -237,6 +237,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--trade-warehouse')) {
+      await tradeWarehouse();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--product-opening')) {
       await productOpening();
       assert.deepEqual(errors,[]);
@@ -602,6 +607,134 @@ async function main() {
         assert.deepEqual(await api('products?for_bill=1&kw='+code),[]);
         console.log('Verified both product editors preserve hidden prices, stock limits and stopped status');
       } finally { await page.close(); }
+    }
+    async function tradeWarehouse() {
+      const route=url+'/api/warehouses', writes=[];
+      const listen=page=>page.on('request',r=>{
+        if (r.method()!=='GET' && /^\/api\/(sale|purchase)(\/[^/]+)?$/.test(new URL(r.url()).pathname)) {
+          writes.push([r.method(),r.postDataJSON().wid]);
+        }
+      });
+      const select=f=>f.locator('.vb-form .el-form-item').filter({hasText:'仓库'}).locator('.el-select');
+      const wid=f=>f.locator('.vb-wrap').evaluate(()=>window.__BILL_VM.h.wid);
+      const readStock=async()=> (await api('stock2?wid=1')).map(r=>[r.qty,r.amount]);
+      const turn=(id,stop)=>api('warehouses/'+id,{name:id===1?'主仓':'备用仓库',stop},'PUT');
+      const fill=f=>f.locator('.vb-wrap').evaluate((_,pid)=>{
+        const v=window.__BILL_VM;
+        v.h.partner=v.kind==='sale'?'试用客户':'试用供应商';
+        v.onPick(pid);
+      },pid);
+      const blocked=async(f,notice)=>{
+        await f.locator('.el-alert').filter({hasText:notice}).waitFor();
+        assert.ok(await btn(f,'保存').isDisabled());
+        const count=writes.length;
+        await f.locator('.vb-wrap').evaluate(()=>window.__BILL_VM.save());
+        assert.equal(writes.length,count);
+      };
+      const retry=async f=>{
+        await f.getByRole('button',{name:'重新读取仓库'}).click();
+        await f.locator('.el-loading-mask').first().waitFor({state:'hidden'});
+      };
+      const choose=async(f,name)=>{
+        await select(f).click();
+        await f.locator('.el-select-dropdown__item:visible').filter({hasText:name}).click();
+      };
+      const docs={};
+      listen(pc);
+      for (const key of ['sale','purchase']) {
+        const before=await readStock();
+        await pc.route(route,r=>r.abort('connectionreset'),{times:1});
+        const f=await open(key);
+        await fill(f);
+        await blocked(f,'仓库列表读取失败');
+        assert.equal(await wid(f),null);
+        assert.deepEqual(await readStock(),before);
+        assert.deepEqual(await api(key+'?for_bill=1'),[]);
+        if (key==='sale') await shot(pc,'trade-warehouse-offline');
+        await pc.route(route,r=>r.fulfill({json:[{id:1,name:'无状态'}]}),{times:1});
+        await retry(f);
+        await blocked(f,'仓库列表读取失败');
+        await retry(f);
+        await blocked(f,'请选择在用仓库');
+        await choose(f,'总仓库');
+        await btn(f,'保存').click();
+        await state(f,'待审核','审核');
+        docs[key]=await f.locator('.vb-num').innerText();
+        assert.equal((await api(key+'/'+docs[key])).head.wid,1);
+        assert.deepEqual(await readStock(),key==='sale'?[[99,990]]:[[100,1000]]);
+      }
+      assert.deepEqual(writes,[['POST',1],['POST',1]]);
+      await api('userprefs',{kv:{ui_default_wid:'2'}});
+      const preferred=await login('admin');
+      listen(preferred);
+      const purchase=await open('purchase',preferred);
+      assert.equal(await wid(purchase),2);
+      await fill(purchase);
+      await turn(2,1);
+      await btn(purchase,'保存').click();
+      await blocked(purchase,'原仓库不可用');
+      assert.equal(errors.pop(),'/api/purchase 400');
+      assert.equal(await wid(purchase),2);
+      assert.equal((await api('purchase?for_bill=1')).length,1);
+      assert.deepEqual(await readStock(),[[100,1000]]);
+      await btn(purchase,'重置').click();
+      await blocked(purchase,'默认仓库不可用');
+      assert.equal(await wid(purchase),null);
+      await shot(preferred,'trade-warehouse-default');
+      await turn(1,1);
+      const none=await open('sale',preferred);
+      await fill(none);
+      await blocked(none,'没有在用仓库');
+      assert.equal(await wid(none),null);
+      await preferred.close();
+
+      await turn(2,0);
+      await api('userprefs',{kv:{ui_default_wid:''}});
+      const page=await login('admin');
+      listen(page);
+      for (const key of ['purchase','sale']) {
+        const f=await open(key,page);
+        assert.equal(await wid(f),2);
+        await select(f).filter({hasText:'备用仓库'}).waitFor();
+        await f.locator('.vb-wrap').evaluate((_,num)=>window.__BILL_VM.loadBill(num),docs[key]);
+        assert.equal(await wid(f),1);
+        await blocked(f,'原仓库不可用');
+        await select(f).filter({hasText:'主仓（已停用）'}).waitFor();
+        await btn(f,'审核').click();
+        await state(f,'已审核','反审');
+        assert.ok(await btn(f,'打印').isEnabled());
+        await btn(f,'反审').click();
+        await state(f,'待审核','审核');
+        assert.equal((await api(key+'/'+docs[key])).head.wid,1);
+        await select(f).click();
+        await f.locator('.el-select-dropdown__item.is-disabled:visible').filter({hasText:'主仓'}).waitFor();
+        if (key==='sale') await shot(page,'trade-warehouse-original');
+        await f.locator('.el-select-dropdown__item:visible').filter({hasText:'备用仓库'}).click();
+        await state(f,'未保存修改','保存');
+        assert.equal(await wid(f),2);
+        assert.ok(await btn(f,'审核').isDisabled());
+        discardDraft=true;
+        await btn(f,'重置').click();
+        await state(f,'待保存','保存');
+        assert.equal(await wid(f),2);
+      }
+      assert.deepEqual(writes,[['POST',1],['POST',1],['POST',2]]);
+      assert.deepEqual(await readStock(),[[100,1000]]);
+      await page.evaluate(()=>nav('stock_query'));
+      const history=frame(page,'stock_query');
+      await history.locator('#sh_date').fill('2099-12-31');
+      await history.locator('#sh_wid').selectOption('1');
+      await history.locator('tr').filter({hasText:'RM-001'}).filter({hasText:'100'}).waitFor();
+      const phone=await mobileLogin();
+      await phone.locator('.group').getByRole('button',{name:'销售出库',exact:true}).click();
+      await phone.getByRole('button',{name:'新建'}).click();
+      const wh=phone.locator('.doc-fields select').first();
+      await wh.locator('option[value="2"]').waitFor({state:'attached'});
+      assert.equal(await wh.inputValue(),'2');
+      assert.equal(await wh.locator('option[value="1"]').count(),0);
+      await phone.close();
+      await page.close();
+      console.log('Verified trade warehouse failure, draft retry, personal defaults, stopped originals, stock history and mobile choices');
     }
     async function warehouseReview() {
       const page=await login('maker'), f=frame(page,'warehouses');
