@@ -20,7 +20,7 @@ const __VUE_Q_TPL = `
     <el-input v-model="keyword" clearable :prefix-icon="icons.Search" @keyup.enter="load"
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
     <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners"
-      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="saleQuery && $event && refreshPartners()" @change="load"/>
+      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="customerQuery && $event && refreshPartners()" @change="load"/>
     <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号':flow?audit:'待审核'}} · 不限日期</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
@@ -133,7 +133,7 @@ function mountQueryVue(key, bar, grid) {
     components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
-      canExport:navGuard('export_all',true), saleQuery:key.startsWith('q_xs_'),
+      canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
       dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
@@ -268,7 +268,7 @@ function mountQueryVue(key, bar, grid) {
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        if (this.saleQuery && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
+        if (this.customerQuery && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
         const rows = this.orderedRows;
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
@@ -346,6 +346,15 @@ function mountQueryVue(key, bar, grid) {
         this.curNum = row.num;
         this.batchMoves = null;
         if (!apiBase || !row.num) {
+          // 收款和发票没有独立详情接口，重新核对原单，不能沿用改权前的行。
+          if (this.customerQuery) {
+            this.dlg = false;
+            this.curHead = null;
+            if (!await this.load() || id !== detailRequest) return;
+            const current = this.rows.find(r=>r.num===row.num);
+            if (!current) return ElementPlus.ElMessage.warning('单据已不存在或不在当前查询范围内');
+            row = current;
+          }
           this.curHead = row;
           this.curItems = [];
           this.curLogs = [];
@@ -379,7 +388,7 @@ function mountQueryVue(key, bar, grid) {
         });
         orderResize.observe(this.$refs.listTable.$el.parentElement);
       }
-      await Promise.all([this.load(), this.saleQuery ? null : this.refreshPartners()]);
+      await Promise.all([this.load(), this.customerQuery ? null : this.refreshPartners()]);
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

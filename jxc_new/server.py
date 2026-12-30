@@ -2747,13 +2747,30 @@ def bank_bills(btype: str = '', token: str = ''):
         funds.require(user, btype)
     else:
         funds.require_menu(user, 'bank_flow')
-    c = db()
-    if btype:
-        rows = [dict(r) for r in c.execute('SELECT * FROM bank_bills WHERE btype=? ORDER BY makedate DESC', (btype,))]
-    else:
-        rows = [dict(r) for r in c.execute('SELECT * FROM bank_bills ORDER BY makedate DESC')]
-    c.close()
-    return rows
+        if btype in PREPAID_PREFIX:
+            funds.require(user, btype)
+    with closing(db()) as c:
+        if btype:
+            scope, args = funds.document_filter(user, btype)
+            sql = f'SELECT * FROM bank_bills WHERE btype=? AND {scope} ORDER BY makedate DESC,num DESC'
+            return [dict(r) for r in c.execute(sql, (btype, *args))]
+        # 旧版全表还包含未入账户的原单，不能删行后冒充完整银行流水。
+        _begin_snapshot(c)
+        if partners.restricted(c, user):
+            raise HTTPException(403, '已限定可接洽客户，请分单据类型查询或使用银行流水账')
+        return [dict(r) for r in c.execute('SELECT * FROM bank_bills ORDER BY makedate DESC,num DESC')]
+
+
+def _fund_action_actor(c, user, row, kind):
+    # 原单、期间、操作员依次加锁。等待期间可能已撤权、停用或换成同名账号。
+    actor = _trade_maker(c, user, row['mdate'] or '')
+    funds.require(actor, kind)
+    funds.require(actor, kind, 'write')
+    if kind in ('收款单', '预收款'):
+        partners.check_contact(c, actor, row['partner'])
+    _open_periods(c, row['mdate'])
+    return actor
+
 
 @app.delete('/api/bank/bill/{num}')
 def bank_bill_del(num: str, token: str = ''):
@@ -2764,14 +2781,12 @@ def bank_bill_del(num: str, token: str = ''):
             c.close(); raise HTTPException(404, '不存在')
         if row['btype'] not in BANK_PREFIX:
             raise HTTPException(409, '请从原业务单据删除此流水')
-        funds.require(user, row['btype'])
-        funds.require(user, row['btype'], 'write')
-        _open_periods(c, row['mdate'])
+        actor = _fund_action_actor(c, user, row, row['btype'])
         _check_pending_delete(row)
         funds.verify_recorded(c, num, deleting=True)
         if row['btype'] in ('收款单', '付款单'):
             table = 'customers' if row['btype'] == '收款单' else 'suppliers'
-            partners.lock_reversal(c, user, table, row['partner'])
+            partners.lock_reversal(c, actor, table, row['partner'])
             c.execute('UPDATE ' + table + ' SET money=jxc_add(money,?) WHERE name=?', (row['amount'], row['partner']))
         if row['account'] or row['btype'] not in ('收款单', '付款单'):
             funds.post(c, row['btype'], row['amount'], row['account'], row['account_to'], reverse=True)
@@ -3168,12 +3183,7 @@ def _locked_fund(c, user, num, *, prepaid, mobile_key=None):
     row = _locked_row(c, f'SELECT * FROM {table} WHERE num=?', (num,))
     if not row or row[field] not in types or (mobile_key and funds.FUNDS[row[field]] != mobile_key):
         raise HTTPException(404, '单据不存在或类型不匹配')
-    funds.require(user, row[field])
-    funds.require(user, row[field], 'write')
-    if prepaid and row[field] == '预收款':
-        partners.check_contact(c, user, row['partner'])
-    _open_periods(c, row['mdate'])
-    return row
+    return row, _fund_action_actor(c, user, row, row[field])
 
 
 @app.get('/api/income_expense')
@@ -3198,7 +3208,7 @@ def ie_del(num: str, token: str = ''):
 
 def _delete_income_expense(user, num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
-        row = _locked_fund(c, user, num, prepaid=False, mobile_key=mobile_key)
+        row, _ = _locked_fund(c, user, num, prepaid=False, mobile_key=mobile_key)
         _check_pending_delete(row)
         kind = '银行' + row['ietype']
         mirror = _locked_row(c, 'SELECT * FROM bank_bills WHERE num=?', (num,))
@@ -5428,13 +5438,13 @@ def _audit_fund(user, num, status, *, prepaid, mobile_key=None):
         raise HTTPException(400, '无效的审核状态')
     table = 'bank_bills' if prepaid else 'income_expense'
     with DB_LOCK, closing(db()) as c:
-        row = _locked_fund(c, user, num, prepaid=prepaid, mobile_key=mobile_key)
+        row, actor = _locked_fund(c, user, num, prepaid=prepaid, mobile_key=mobile_key)
         funds.verify_recorded(c, num)
         old = row['audit'] or '待审核'
         if old not in ('待审核', '已审核'):
             raise HTTPException(409, '原单审核状态异常，请先核对')
         if status != old:
-            auditor = (user['realname'] or user['username']) if status == '已审核' else ''
+            auditor = (actor['realname'] or actor['username']) if status == '已审核' else ''
             c.execute(f'UPDATE {table} SET audit=?,auditor=? WHERE num=?', (status, auditor, num))
             if not prepaid and row['account']:
                 changed = c.execute('UPDATE bank_bills SET audit=?,auditor=? WHERE num=? AND btype=? '
@@ -5475,17 +5485,17 @@ def _ensure_bankbillcols():
 def fundbill_list(btype: str, token: str = '', partner: str = '', d1: str = '', d2: str = '', audit: str = ''):
     if btype not in PREPAID_PREFIX:
         raise HTTPException(400, '未知预收付类型')
-    funds.require(auth(token), btype)
-    c = db()
-    conds, args = ['btype=?'], [btype]
+    user = auth(token)
+    funds.require(user, btype)
+    scope, values = funds.document_filter(user, btype)
+    conds, args = ['btype=?', scope], [btype, *values]
     if partner: conds.append('partner=?'); args.append(partner)
     if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
     if d2: conds.append('substr(mdate,1,10)<=?'); args.append(d2)
     if audit: conds.append("COALESCE(audit,'待审核')=?"); args.append(audit)
-    rows = [dict(r) for r in c.execute('SELECT * FROM bank_bills WHERE ' + ' AND '.join(conds) + ' ORDER BY mdate DESC, num DESC', args)]
-    # 余额: 该伙伴累计预付-已冲(简化: 累计金额)
-    c.close()
-    return rows
+    sql = 'SELECT * FROM bank_bills WHERE ' + ' AND '.join(conds) + ' ORDER BY mdate DESC, num DESC'
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(sql, args)]
 
 class FundBillReq(TradeRequest):
     btype: str
@@ -5508,7 +5518,7 @@ def fundbill_del(num: str, token: str = ''):
 
 def _delete_fundbill(user, num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
-        row = _locked_fund(c, user, num, prepaid=True, mobile_key=mobile_key)
+        row, _ = _locked_fund(c, user, num, prepaid=True, mobile_key=mobile_key)
         _check_pending_delete(row)
         funds.verify_recorded(c, num, deleting=True)
         if row['account']:
@@ -6865,6 +6875,10 @@ def web_open_documents(include_created: bool = False):
                 sql += " AND num NOT LIKE 'CT%'"
             if key in ('sale', 'sale_order', 'quote'):
                 scope, values = partners.customer_filter(user, 'customer')
+                sql += ' AND ' + scope
+                args.extend(values)
+            if table == 'bank_bills':
+                scope, values = funds.document_filter(user, subtype[1])
                 sql += ' AND ' + scope
                 args.extend(values)
             n = c.execute(sql, args).fetchone()[0]

@@ -39,6 +39,13 @@ def require(user, kind, verb='read'):
         raise HTTPException(403, '没有该资金单据操作权限')
 
 
+def document_filter(user, kind):
+    # 单据按往来类型判断，不能把同名供应商、收支类别或银行账户当成客户。
+    if kind in ('收款单', '预收款', '随单收款'):
+        return partners.customer_filter(user, 'partner')
+    return '1=1', ()
+
+
 def positive(amount):
     if amount <= 0:
         raise HTTPException(400, '金额必须大于零')

@@ -1,6 +1,7 @@
 """A bank request is one transaction, even when the response never reaches the operator."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import sys
 from threading import Barrier, Event
 
+import openpyxl
 import pytest
 from fastapi import HTTPException
 
@@ -140,6 +142,154 @@ def test_bank_receipts_fail_closed_on_changed_permissions_or_partner(trade):
             assert lookup(client, body, headers).status_code == 403
             assert client.post(BILL, headers=headers, json=body).status_code == 403
     assert scalar(server, "SELECT COUNT(*) FROM bank_bills") == 1
+
+
+@pytest.fixture
+def collection_scope(trade):
+    client, server = trade
+    uid, web, phone = account(client, server, "cashier")
+    post(client, "customers", name="D")
+    post(client, "suppliers", name="C")
+    for name in ("C", "D"):
+        for path, kind in (("bank/bill", "收款单"), ("fundbill", "预收款")):
+            body = bank_body(kind, path.rsplit("/", 1)[-1] + name, partner=name)
+            client.post("/api/" + path, json=body, headers=web).raise_for_status()
+        post(client, "sale", **order("sale", customer=name, paid=2, pay_account=CASH))
+    post(client, "custauth", username="cashier", customers=["D"])
+    return client, server, uid, web, phone
+
+
+@pytest.mark.parametrize("path,kind", [
+    ("bank/bills", "收款单"), ("fundbill", "预收款"), ("bank/bills", "预收款"), ("bank/bills", "随单收款"),
+])
+def test_collection_list_uses_current_contacts_even_for_own_bills(collection_scope, path, kind):
+    client, server, _, web, phone = collection_scope
+    url = "/api/" + path
+
+    def names(headers, **extra):
+        r = client.get(url, headers=headers, params=dict(btype=kind, **extra))
+        r.raise_for_status()
+        return sorted(row["partner"] for row in r.json())
+
+    assert names(None) == ["C", "D"]
+    clients = (web, phone) if path == "fundbill" or kind == "收款单" else (web,)
+    for headers in clients:
+        assert names(headers) == ["D"]
+    assert names(web, csv_export=1) == ["D"]
+    if path == "fundbill":
+        assert names(web, partner="C", audit="待审核", d1=DAY, d2=DAY) == []
+    for allowed in (["C"], []):
+        post(client, "custauth", username="cashier", customers=allowed)
+        for headers in clients:
+            assert names(headers) == (allowed or ["C", "D"])
+    assert ledger(server) == (64, 0, -7, 0, 6)
+
+
+def test_prepaid_queue_matches_reviewable_customers_and_keeps_same_named_supplier(collection_scope):
+    client, server, _, web, phone = collection_scope
+    post(client, "fundbill", **bank_body("预付款", "supplier", partner="C"))
+    post(client, "bank/bill", **bank_body("付款单", "pay", partner="C"))
+
+    def queue():
+        rows = client.get("/api/mobile/queue?include_created=1", headers=phone).json()
+        return {r["key"]: r["count"] for r in rows if r["key"].endswith("_prepaid")}
+
+    assert queue() == {"s_prepaid": 1, "c_prepaid": 1}
+    for headers in (web, phone):
+        for path in ("bank/bills?btype=付款单", "fundbill?btype=预付款"):
+            assert [r["partner"] for r in client.get("/api/" + path, headers=headers).json()] == ["C"]
+    refs = {r["partner"]: r["num"] for r in client.get("/api/fundbill?btype=预收款").json()}
+    for headers, base in ((phone, "/api/mobile/document/c_prepaid/"), (web, "/api/fundbill/")):
+        url = base + refs["C"]
+        assert client.post(url + "/audit", headers=headers, json=dict(status="已审核")).status_code == 403
+        assert client.delete(url, headers=headers).status_code == 403
+    audit = "/api/mobile/document/c_prepaid/" + refs["D"] + "/audit"
+    client.post(audit, headers=phone, json=dict(status="已审核")).raise_for_status()
+    assert queue() == {"s_prepaid": 1}
+    post(client, "custauth", username="cashier", customers=["C"])
+    assert queue() == {"s_prepaid": 1, "c_prepaid": 1}
+    assert ledger(server) == (34, 0, -7, 0, 8)
+
+
+def test_prepaid_download_matches_visible_bills(collection_scope):
+    client, _, _, web, _ = collection_scope
+    url = "/api/export/fundbill"
+    params = dict(btype="预收款", d1=DAY, d2=DAY, audit="待审核")
+    file = client.get(url, headers=web, params=params)
+    file.raise_for_status()
+    with closing(openpyxl.load_workbook(BytesIO(file.content), read_only=True)) as book:
+        header, row = book.active.values
+        assert row[header.index("客户")] == "D" and row[header.index("金额")] == 15
+    assert client.get(url, headers=web, params=params | dict(partner="C")).status_code == 400
+
+
+@pytest.mark.parametrize("path", ["bank/bills", "export/bank_bills"])
+def test_restricted_cashier_cannot_use_mixed_raw_dump_as_statement(collection_scope, path):
+    client, server, uid, web, _ = collection_scope
+    url = "/api/" + path
+    client.get(url).raise_for_status()
+    assert client.get(url, headers=web).status_code == 403
+    rows = client.get("/api/bankflow", headers=web).json()
+    assert len(rows) == 6 and rows[-1]["balance"] == balance(server) == 64
+    post(client, "custauth", username="cashier", customers=[])
+    client.get(url, headers=web).raise_for_status()
+    client.put(f"/api/users/{uid}/perms", json=dict(perms={"menu:bank_flow": False})).raise_for_status()
+    for endpoint in (url, "/api/bankflow", "/api/export/bankflow"):
+        assert client.get(endpoint, headers=web).status_code == 403
+    assert len(client.get("/api/bank/bills?btype=收款单", headers=web).json()) == 2
+
+
+@pytest.mark.parametrize("kind,key", [("预收款", "c_prepaid"), ("预付款", "s_prepaid")])
+def test_legacy_prepaid_query_requires_prepaid_menu(collection_scope, kind, key):
+    client, _, uid, web, _ = collection_scope
+    client.put(f"/api/users/{uid}/perms", json=dict(perms={"menu:" + key: False})).raise_for_status()
+    for path in ("bank/bills", "fundbill", "export/fundbill"):
+        assert client.get("/api/" + path, headers=web, params=dict(btype=kind)).status_code == 403
+
+
+@pytest.mark.parametrize("action", ["collection_delete", "prepaid_audit", "prepaid_reverse", "prepaid_delete",
+                                    "income_audit", "income_delete"])
+@pytest.mark.parametrize("replace", [False, True])
+def test_fund_action_rechecks_account_after_request_authentication(trade, action, replace):
+    client, server = trade
+    uid, _, _ = account(client, server, "cashier")
+    kind, verb = action.split("_")
+    if kind == "collection":
+        num = post(client, "bank/bill", **bank_body())["num"]
+    elif kind == "income":
+        num = post(client, "income_expense", mdate=DAY, ietype="收入", amount=15, account=CASH, request_id="one")["num"]
+    else:
+        num = post(client, "fundbill", **bank_body("预收款", partner="C"))["num"]
+    if verb == "reverse":
+        post(client, f"fundbill/{num}/audit", status="已审核")
+    before = ledger(server)
+    # The middleware authenticated this request before the administrator changed the account.
+    actor = server._web_account("cashier")
+    if replace:
+        client.delete(f"/api/users/{uid}").raise_for_status()
+        assert account(client, server, "cashier")[0] != uid
+    else:
+        menu = {"collection": "shoukuan", "prepaid": "c_prepaid", "income": "income"}[kind]
+        client.put(f"/api/users/{uid}/perms", json=dict(perms={"menu:" + menu: False})).raise_for_status()
+    context = server._ctx_user.set(actor)
+    try:
+        with pytest.raises(HTTPException) as denied:
+            if kind == "collection":
+                server.bank_bill_del(num)
+            elif verb == "delete":
+                (server.fundbill_del if kind == "prepaid" else server.ie_del)(num)
+            else:
+                status = "待审核" if verb == "reverse" else "已审核"
+                (server.fundbill_audit if kind == "prepaid" else server.ie_audit)(num, server.AuditReq(status=status))
+        assert denied.value.status_code == 403
+    finally:
+        server._ctx_user.reset(context)
+    assert ledger(server) == before
+    assert scalar(server, "SELECT billnum FROM trade_requests WHERE kind='bank'") == num
+    expected = "已审核" if verb == "reverse" else "待审核"
+    assert scalar(server, "SELECT audit FROM bank_bills WHERE num=?", num) == expected
+    if kind == "income":
+        assert scalar(server, "SELECT audit FROM income_expense WHERE num=?", num) == expected
 
 
 def test_distinct_cashiers_and_independent_identical_transactions(trade):

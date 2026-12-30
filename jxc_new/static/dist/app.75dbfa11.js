@@ -5056,11 +5056,8 @@ async function fundBillPage(kind, bar, grid) {
   const label = isPre ? '供应商' : '客户';
   const today = jxcUI.today();
   const monthStart = today.slice(0,8) + '01';
-  const partners = await api('/api/' + (isPre ? 'suppliers' : 'customers') + '?for_query=1');
-  const activeOpts = partners.filter(p=>!p.stop).map(p=>`<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
-  const accounts = await api('/api/bank/accounts');
-  const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
-  const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
+  const partnerPath = '/api/' + (isPre ? 'suppliers' : 'customers') + '?for_query=1';
+  const options = rows => rows.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
 
   bar.innerHTML = '<b style="color:#2b528c">' + label + btype + '查询</b>' +
     ' <button class="btn green" data-act="add">新增</button>' +
@@ -5069,19 +5066,30 @@ async function fundBillPage(kind, bar, grid) {
     ' <button class="btn gray" data-act="close">关闭</button>';
 
   grid.innerHTML = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">' +
-    '<label>' + label + '名称</label><select id="fb_partner" style="width:150px"><option value="">全部</option>' + partOpts + '</select>' +
+    '<label>' + label + '名称</label><select id="fb_partner" style="width:150px"><option value="">全部</option></select>' +
     '<select id="fb_days"><option value="month">本月</option><option value="30">最近30天</option><option value="all">全部</option><option value="">自定义</option></select>' +
     '<label>日期</label><input id="fb_d1" type="date" value="' + monthStart + '" style="width:118px"> 至 <input id="fb_d2" type="date" value="' + today + '" style="width:118px">' +
     '<label>审核</label><select id="fb_audit"><option value="">全部</option><option>待审核</option><option>已审核</option></select>' +
     '<button class="btn" id="fb_go">查询(Q)</button></div><div id="fb_body"></div>';
 
-  let SEL = null;
+  let SEL = null, revision = 0;
+  const body = $('fb_body'), partner = $('fb_partner');
   const controls = entryForms.listActions(bar,'/api/fundbill/');
   grid.refreshQuery = load;
   $('fb_go').onclick = load;
   $('fb_partner').onchange = $('fb_audit').onchange = load;
   financeDates('fb', load);
-  bar.querySelector('[data-act="add"]').onclick = function() {
+  bar.querySelector('[data-act="add"]').onclick = async function() {
+    this.disabled = true;
+    let partners, accounts;
+    try {
+      [partners,accounts] = await Promise.all([api(partnerPath),api('/api/bank/accounts')]);
+    } catch (e) {
+      return ElementPlus.ElMessage.error(e.message);
+    } finally { this.disabled = false; }
+    if (!this.isConnected) return;
+    const activeOpts = options(partners.filter(p=>!p.stop));
+    const acctOpts = options(accounts.filter(a=>!a.stop));
     dlgOpen('<h3>新增' + btype + '</h3><div class="frm">' +
       '<label>' + label + '</label><select id="fb_n_partner">' + activeOpts + '</select>' +
       '<label>' + (isPre ? '付款' : '收款') + '日期</label><input id="fb_n_date" type="date" value="' + today + '">' +
@@ -5111,18 +5119,39 @@ async function fundBillPage(kind, bar, grid) {
   bar.querySelector('[data-act="del"]').onclick = function() {
     if (!SEL) { alert('请先选择一行'); return; }
     if (!confirm('删除 ' + SEL.num + ' ? 账户余额将回冲')) return;
-    api('/api/fundbill/' + SEL.num, 'DELETE').then(function(){ SEL=null; load(); }).catch(function(e){ alert(e.message); });
+    api('/api/fundbill/' + encodeURIComponent(SEL.num), 'DELETE').then(function(){ SEL=null; load(); }).catch(function(e){ alert(e.message); });
   };
   const filters = () => ({btype,partner:$('fb_partner').value,d1:$('fb_d1').value,d2:$('fb_d2').value,
     audit:$('fb_audit').value});
-  financeExport(bar, 'fundbill', filters, label+btype+'查询');
+  financeExport(bar, 'fundbill', () => {
+    if (partner.selectedIndex < 0) throw new Error('请先重新查询');
+    return filters();
+  }, label+btype+'查询');
 
   await load();
 
   async function load() {
-    const qs = new URLSearchParams(filters()).toString();
-    const rows = await api('/api/fundbill?' + qs);
-    if (!$('fb_body') || qs!==new URLSearchParams(filters()).toString()) return;
+    const id = ++revision, filter = filters(), qs = new URLSearchParams(filter).toString();
+    controls.select(null);
+    body.replaceChildren();
+    let rows, partners;
+    try {
+      [rows,partners] = await Promise.all([api('/api/fundbill?' + qs),api(partnerPath)]);
+    } catch (e) {
+      if (id !== revision || !body.isConnected) return;
+      SEL = null;
+      partner.replaceChildren();
+      status('查询失败');
+      return ElementPlus.ElMessage.error(e.message);
+    }
+    if (id !== revision || !body.isConnected || qs!==new URLSearchParams(filters()).toString()) return;
+    partner.innerHTML = '<option value="">全部</option>' + options(partners);
+    partner.value = filter.partner;
+    if (filter.partner && !partner.value) {
+      SEL = null;
+      status(label + '已变更，请重新查询');
+      return ElementPlus.ElMessage.warning(label + '已变更，请重新查询');
+    }
     SEL = rows.find(r=>r.num===SEL?.num) || null;
     controls.select(SEL);
     let total = 0;
@@ -5136,9 +5165,9 @@ async function fundBillPage(kind, bar, grid) {
         '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + '</td></tr>';
     });
     h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr>';
-    $('fb_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
-    $('fb_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
-      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); $('fb_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
+    body.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
+    body.querySelectorAll('tr[data-i]').forEach(function(tr) {
+      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); body.querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
       tr.ondblclick = controls.toggle;
     });
     status(label + btype + '查询: ' + rows.length + ' 张 | 金额合计 ' + jxcUI.money(total));
@@ -6650,7 +6679,7 @@ const __VUE_Q_TPL = `
     <el-input v-model="keyword" clearable :prefix-icon="icons.Search" @keyup.enter="load"
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
     <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners"
-      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="saleQuery && $event && refreshPartners()" @change="load"/>
+      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="customerQuery && $event && refreshPartners()" @change="load"/>
     <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号':flow?audit:'待审核'}} · 不限日期</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
@@ -6763,7 +6792,7 @@ function mountQueryVue(key, bar, grid) {
     components: { SaleBatchList },
     data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
-      canExport:navGuard('export_all',true), saleQuery:key.startsWith('q_xs_'),
+      canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
       canManageMisc: (key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true)),
       dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [] }; },
@@ -6898,7 +6927,7 @@ function mountQueryVue(key, bar, grid) {
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        if (this.saleQuery && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
+        if (this.customerQuery && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
         const rows = this.orderedRows;
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
@@ -6976,6 +7005,15 @@ function mountQueryVue(key, bar, grid) {
         this.curNum = row.num;
         this.batchMoves = null;
         if (!apiBase || !row.num) {
+          // 收款和发票没有独立详情接口，重新核对原单，不能沿用改权前的行。
+          if (this.customerQuery) {
+            this.dlg = false;
+            this.curHead = null;
+            if (!await this.load() || id !== detailRequest) return;
+            const current = this.rows.find(r=>r.num===row.num);
+            if (!current) return ElementPlus.ElMessage.warning('单据已不存在或不在当前查询范围内');
+            row = current;
+          }
           this.curHead = row;
           this.curItems = [];
           this.curLogs = [];
@@ -7009,7 +7047,7 @@ function mountQueryVue(key, bar, grid) {
         });
         orderResize.observe(this.$refs.listTable.$el.parentElement);
       }
-      await Promise.all([this.load(), this.saleQuery ? null : this.refreshPartners()]);
+      await Promise.all([this.load(), this.customerQuery ? null : this.refreshPartners()]);
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

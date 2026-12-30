@@ -389,7 +389,11 @@ async function main() {
         const data={wid:1,mdate:today,items:[{pid,qty:1,price:12}]};
         const sale=await api('sale',{...data,customer});
         const ret=await api('sale_return',{...data,partner:customer});
-        docs.push({sale:sale.num,ret:ret.num});
+        const cash={partner:customer,mdate:today,amount:5,account:'现金账户'};
+        const receipt=await api('bank/bill',{...cash,btype:'收款单'});
+        const prepaid=await api('fundbill',{...cash,btype:'预收款'});
+        const invoice=await api('invoices',{partner:customer,mdate:today,amount:5,itype:'客户发票'});
+        docs.push({sale:sale.num,ret:ret.num,receipt:receipt.num,prepaid:prepaid.num,invoice:invoice.num});
       }
       await grant(0);
       const page=await login(username);
@@ -401,9 +405,9 @@ async function main() {
         await btn(bill,'单据查询').click();
         const list=frame(page,'q_xs_out');
         const record=(f,num)=>f.locator('.el-table__row').filter({hasText:num}).first();
-        async function checkPartners(i) {
-          await list.locator('.filter-party').click();
-          const menu=list.locator('.el-popper:visible');
+        async function checkPartners(i,f=list) {
+          await f.locator('.filter-party').click();
+          const menu=f.locator('.el-popper:visible');
           await menu.getByText(customers[i],{exact:true}).waitFor();
           assert.equal(await menu.getByText(customers[1-i],{exact:true}).count(),0);
           await page.keyboard.press('Escape');
@@ -475,8 +479,96 @@ async function main() {
         await page.evaluate(()=>nav('r2_sale_out'));
         await printAfterChange(frame(page,'r2_sale_out'),'sale',0);
         await shot(page,'contact-sale-report');
+        for (const [route,key] of [['q_c_rec','receipt'],['q_c_inv','invoice']]) {
+          await page.evaluate(pg=>nav(pg),route);
+          const f=frame(page,route);
+          const view=i=>record(f,docs[i][key]).getByRole('button',{name:'查看'});
+          await view(0).waitFor();
+          await checkPartners(0,f);
+          await grant(1);
+          await view(0).click();
+          await view(1).waitFor();
+          assert.equal(await f.getByRole('dialog').count(),0);
+          await checkPartners(1,f);
+          await view(1).click();
+          const dialog=f.getByRole('dialog');
+          await dialog.getByText(customers[1],{exact:true}).waitFor();
+          assert.ok(!(await dialog.innerText()).includes(customers[0]));
+          await dialog.getByRole('button',{name:'关闭',exact:true}).last().click();
+          await printAfterChange(f,key,0);
+          await shot(page,'contact-'+key);
+        }
+        await phone.getByRole('button',{name:'返回'}).click();
+        await phone.getByRole('button',{name:'我的待办'}).click();
+        const pending=phone.locator('button.record').filter({hasText:'客户预收'});
+        await pending.waitFor();
+        assert.match(await pending.innerText(),/待审核 · 1$/m);
+        await pending.click();
+        await cards.filter({hasText:docs[0].prepaid}).waitFor();
+        assert.equal(await cards.count(),1);
+        const pre=await open('c_prepaid',page);
+        const row=i=>pre.locator('#fb_body tr[data-i]').filter({hasText:docs[i].prepaid});
+        await row(0).click();
+        assert.ok(await btn(pre,'审核').isEnabled());
+        // A previous query returns last, with exactly the same filters but a different contact.
+        let release, captured, timer;
+        const pause=new Promise(resolve=>release=resolve);
+        const saved=new Promise((resolve,reject)=>{
+          captured=resolve;
+          timer=setTimeout(()=>reject(new Error('Prepayment query was not captured')),10000);
+        });
+        const endpoint='**/api/fundbill?*';
+        await page.route(endpoint,async route=>{
+          const response=await route.fetch();
+          captured();
+          await pause;
+          await route.fulfill({response});
+        },{times:1});
+        try {
+          await pre.locator('#fb_go').click();
+          await saved;
+          assert.ok(await btn(pre,'审核').isDisabled());
+          await grant(1);
+          await pre.locator('#fb_go').click();
+          await row(1).waitFor();
+          const finished=page.waitForResponse(endpoint);
+          release();
+          await (await finished).finished();
+        } finally {
+          clearTimeout(timer);
+          release();
+        }
+        await shot(page,'contact-prepaid');
+        assert.equal(await row(0).count(),0);
+        assert.equal(await row(1).count(),1);
+        assert.ok(await btn(pre,'审核').isDisabled() && await btn(pre,'删除').isDisabled());
+        assert.deepEqual(await pre.locator('#fb_partner option').allTextContents(),['全部',customers[1]]);
+        await cards.filter({hasText:docs[0].prepaid}).click();
+        await phone.getByRole('alert').filter({hasText:'单据已不存在'}).waitFor();
+        assert.equal(await phone.getByRole('button',{name:'确认审核'}).count(),0);
+        await phone.getByRole('button',{name:'返回'}).click();
+        await cards.filter({hasText:docs[1].prepaid}).waitFor();
+        assert.equal(await cards.count(),1);
+        await shot(phone,'contact-prepaid-mobile');
+        await pre.locator('#fb_partner').selectOption(customers[1]);
+        await row(1).click();
+        await grant(0);
+        await pre.locator('#fb_go').click();
+        await pre.getByText('客户已变更，请重新查询',{exact:true}).first().waitFor();
+        assert.equal(await pre.locator('#fb_body tr[data-i]').count(),0);
+        assert.ok(await btn(pre,'审核').isDisabled() && await btn(pre,'删除').isDisabled());
+        const exports=[];
+        page.on('request',r=>{ if (r.url().includes('/api/export/fundbill')) exports.push(r.url()); });
+        await btn(pre,'导出').click();
+        await pre.getByText('请先重新查询',{exact:true}).first().waitFor();
+        assert.deepEqual(exports,[]);
+        await pre.locator('#fb_go').click();
+        await row(0).waitFor();
+        await btn(pre,'新增').click();
+        await pre.locator('#fb_n_partner').waitFor();
+        assert.deepEqual(await pre.locator('#fb_n_partner option').allTextContents(),[customers[0]]);
         assert.equal(await stock(),before);
-        console.log('Verified current contacts on desktop and mobile, live revocation, queue, CSV and print');
+        console.log('Verified sales, collections, invoices and prepayments, live revocation, queue, late response, CSV and print');
       } catch (e) {
         await shot(page,'contact-check-failure');
         await shot(phone,'contact-mobile-failure');
