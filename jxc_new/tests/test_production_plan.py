@@ -3,10 +3,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
 from threading import Barrier
+import pytest
 from conftest import production_headers, production_review
 
+from test_production_permissions import account
 from test_production_reversal import post, receipt, audit, stocks, moves
 from test_mobile_web import mobile
+from test_stock_access import _before_write
 
 
 def plan_for(client, qty=1, rate=2):
@@ -154,3 +157,126 @@ def test_parallel_undo_issue_and_receive(app):
     race(client, (f'production/{doc}/audit', dict(status='已审核')),
          (f'production/{issue}/audit', dict(status='待审核')))
     assert stocks(server) in ({1: 8, 2: 1}, {1: 10})
+
+
+@pytest.mark.parametrize('change', [
+    {'mdate': ''}, {'mdate': '2026-02-30'}, {'mdate': '2026-12'}, {'mdate': '2026-12-01 extra'},
+    {'wid': True}, {'pid': '2'}, {'wid': 0}, {'pid': 2**63},
+])
+def test_plan_rejects_invalid_date_and_identifiers_before_numbering(app, change):
+    client, server = app
+    post(client, 'bom', pid=2, mid=1, qty=2)
+    body = dict(mdate='2028-02-29', wid=1, pid=2, qty=0.5)
+    assert client.post('/api/matplan', json={**body, **change}).status_code in (400, 422)
+    assert client.get('/api/matplan').json() == []
+    with closing(server.db()) as c:
+        assert not c.execute("SELECT 1 FROM production_sequences WHERE series LIKE 'JH%'").fetchone()
+    plan = post(client, 'matplan', **body)
+    assert client.get('/api/matplan/' + plan['num']).json()['items'][0]['qty'] == 1
+
+
+def test_plan_stock_and_linked_return_permissions_do_not_change_totals(app):
+    client, server = app
+    uid, web, _ = account(client, server, 'reader', {'menu:stock': False, 'menu:q_sc_ret': False})
+    plan = plan_for(client)
+    url = '/api/matplan/' + plan
+    issue = convert(client, plan)
+    audit(client, issue)
+    ret = post(client, 'misc/scrt', wid=1, plan_num=plan, mdate=date.today().isoformat(),
+               items=[dict(pid=1, qty=0.75)])['num']
+    assert client.get('/api/misc/scrt/' + ret, headers=web).status_code == 403
+    limited = client.get(url, headers=web).json()
+    item, = limited['items']
+    assert item['stock_qty'] is None
+    assert (item['issued'], item['returned'], item['net']) == (2, 0.75, 1.25)
+    assert limited['documents'] == []
+    full = client.get(url).json()
+    assert full['items'] == [dict(item, stock_qty=10)]
+    assert {r['num'] for r in full['documents']} == {issue, ret}
+    client.put(f'/api/users/{uid}/perms', json={'perms': {}}).raise_for_status()
+    current = client.get(url, headers=web).json()
+    assert current['items'] == full['items']
+    assert [d['num'] for d in current['documents']] == [ret]
+    assert stocks(server) == {1: 8.75}
+
+
+def test_plan_delete_is_for_creator_or_admin_only(app):
+    client, server = app
+    uid, owner, _ = account(client, server, 'planner')
+    _, other, _ = account(client, server, 'other')
+    post(client, 'bom', pid=2, mid=1, qty=2)
+    data = dict(mdate=date.today().isoformat(), pid=2, wid=1, qty=2)
+    num = client.post('/api/matplan', json=data, headers=owner).json()['num']
+    url = '/api/matplan/' + num
+    review = '/api/matplan?review=1'
+    assert 'expected' not in client.get('/api/matplan', headers=owner).json()[0]
+    assert 'expected' not in client.get(review, headers=other).json()[0]
+    assert client.delete(url, headers=other).status_code == 403
+    assert client.delete(f'/api/users/{uid}').status_code == 409
+    assert client.put(f'/api/users/{uid}', json=dict(username='changed')).status_code == 409
+    web = {**owner, 'X-JXC-Client': 'desktop-web'}
+    old = client.get(review, headers=web).json()[0]['expected']
+    assert client.delete(url, headers=web).status_code == 409
+    assert client.delete(url, headers={'X-JXC-Expected': old}).status_code == 409
+    with closing(server.db()) as c:
+        c.execute("UPDATE material_plans SET memo='changed' WHERE num=?", (num,))
+        c.commit()
+    assert client.delete(url, headers={**web, 'X-JXC-Expected': old}).status_code == 409
+    new = client.get(review, headers=web).json()[0]['expected']
+    assert client.delete(url, headers={**web, 'X-JXC-Expected': new}).is_success
+    assert not client.get(review).json()
+    num = client.post('/api/matplan', json=data, headers=owner).json()['num']
+    with closing(server.db()) as c:
+        c.execute("UPDATE material_plans SET operator='former' WHERE num=?", (num,))
+        c.commit()
+    assert client.post('/api/users', json=dict(username='former', password='test-pass-123')).status_code == 409
+    assert client.delete('/api/matplan/' + num).is_success
+    assert stocks(server) == {1: 10}
+
+
+@pytest.mark.parametrize('case,code', [('restore', 409), ('logout', 401), ('revoke', 403)])
+def test_plan_delete_rechecks_creator_session(app, monkeypatch, case, code):
+    client, server = app
+    uid, owner, _ = account(client, server, 'planner')
+    post(client, 'bom', pid=2, mid=1, qty=1)
+    body = dict(mdate=date.today().isoformat(), pid=2, wid=1, qty=2)
+    num = client.post('/api/matplan', json=body, headers=owner).json()['num']
+    url = '/api/matplan/' + num
+    before = client.get(url).json()
+    stamp = client.get('/api/matplan?review=1', headers=owner).json()[0]['expected']
+    def change(c):
+        if case == 'restore':
+            c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        elif case == 'logout':
+            c.execute("DELETE FROM auth_tokens WHERE username='planner'")
+        else:
+            c.execute('UPDATE users SET perms=? WHERE id=?', ('{"menu:matplan":false}', uid))
+    _before_write(server, monkeypatch, change)
+    assert client.delete(url, headers={**owner, 'X-JXC-Expected': stamp}).status_code == code
+    assert client.get(url).json() == before
+
+
+def test_parallel_plan_delete_and_conversion_have_one_winner(app):
+    client, server = app
+    plan = plan_for(client)
+    _, colleague, _ = account(client, server, 'colleague')
+    url = '/api/matplan/' + plan
+    review = '/api/matplan?review=1'
+    stamp = client.get(review).json()[0]['expected']
+    ready = Barrier(2)
+    def send(action):
+        ready.wait(timeout=10)
+        if action == 'delete':
+            return client.delete(url, headers={'X-JXC-Expected': stamp})
+        body = dict(num=plan, mdate=date.today().isoformat(), dept='3', receiver='A')
+        return client.post('/api/matplan/toling', headers=colleague, json=body)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deleted, converted = pool.map(send, ['delete', 'convert'])
+    assert sorted([deleted.status_code, converted.status_code]) == [200, 409]
+    if converted.is_success:
+        assert 'expected' not in client.get(review).json()[0]
+        assert client.get(url).json()['documents'][0]['num'] == converted.json()['num']
+    else:
+        assert client.get(url).status_code == 404
+        assert not client.get('/api/productions?ptype=生产领料').json()
+    assert stocks(server) == {1: 10}

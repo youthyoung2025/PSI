@@ -356,7 +356,7 @@ async def _token_mw(request, call_next):
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
                 'bom', 'bom_item', 'import'):
             with_epoch = True
-        if path in ('/api/users', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
+        if path in ('/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
@@ -1344,6 +1344,8 @@ def _protect_linked_username(c, name, other=None):
         raise HTTPException(409, '用户名关联生产单据，不能删除、改名或复用；离岗请停用原账号，新人请使用其他用户名')
     if c.execute('SELECT 1 FROM mrp_runs WHERE operator IN (?,?) LIMIT 1', names).fetchone():
         raise HTTPException(409, '用户名关联物料需求运算记录，不能删除、改名或复用；离岗请停用原账号')
+    if c.execute('SELECT 1 FROM material_plans WHERE operator IN (?,?) LIMIT 1', names).fetchone():
+        raise HTTPException(409, '用户名关联材料领用计划，不能删除、改名或复用；离岗请停用原账号')
     if c.execute("SELECT 1 FROM sale_orders WHERE operator IN (?,?) AND num NOT LIKE 'CT%' "
                  "UNION ALL SELECT 1 FROM purchase_orders WHERE operator IN (?,?) AND num NOT LIKE 'XT%' "
                  "AND num NOT LIKE 'PD%' LIMIT 1", names + names).fetchone():
@@ -2410,13 +2412,13 @@ def _mrp_stamp(user, *fields):
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
-def _check_mrp_review(request, expected):
+def _check_planning_review(request, expected, subject='运算结果'):
     if request is None:
         return
     provided = request.headers.getlist('X-JXC-Expected')
     packaged = request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
     if (provided or packaged) and provided != [expected]:
-        raise HTTPException(409, '运算结果、操作员或账套已变化，请重新查询并核对')
+        raise HTTPException(409, f'{subject}、操作员或账套已变化，请重新查询并核对')
 
 
 @app.get('/api/mrp')
@@ -2452,7 +2454,7 @@ def mrp_save(req: MrpSaveReq, token: str = '', request: Request = None):
     with DB_LOCK, closing(db()) as c:
         actor = _settings_actor(c, user)
         out = _mrp_rows(c, actor, req.pid, req.qty, saving=True)
-        _check_mrp_review(request, _mrp_stamp(user, 'save', req.pid, float(req.qty), out))
+        _check_planning_review(request, _mrp_stamp(user, 'save', req.pid, float(req.qty), out))
         num = _reserve_number(c, 'MR')
         cur = c.cursor()
         cur.execute('INSERT INTO mrp_runs(num,mdate,pid,plan_qty,note,result,operator) VALUES(?,?,?,?,?,?,?)',
@@ -2515,7 +2517,7 @@ def mrp_runs_del(num: str, token: str = '', request: Request = None):
             raise HTTPException(404, '运算记录不存在或无权查看')
         if not _mrp_may_delete(actor, row):
             raise HTTPException(403, '仅保存人或管理员可以删除运算记录')
-        _check_mrp_review(request, _mrp_stamp(user, 'delete', dict(row)))
+        _check_planning_review(request, _mrp_stamp(user, 'delete', dict(row)))
         c.execute('DELETE FROM mrp_runs WHERE num=?', (num,))
         c.commit()
     return {'ok': 1}
@@ -3192,12 +3194,17 @@ def custprice_get(customer: str, pid: int, token: str = ''):
 
 # ---------- 材料领用计划 ----------
 class MatPlanReq(BaseModel):
-    mdate: str; wid: int; pid: int; qty: Number; memo: str = ''
+    mdate: str
+    wid: int = Field(strict=True, gt=0, le=2**63-1)
+    pid: int = Field(strict=True, gt=0, le=2**63-1)
+    qty: Number
+    memo: str = ''
 
 @app.post('/api/matplan')
 def matplan_add(req: MatPlanReq, token: str = ''):
     user = auth(token)
     _require_stock_document(user, 'matplan', 'create')
+    order_flow.validate_date(req.mdate)
     if not math.isfinite(req.qty) or req.qty <= 0:
         raise HTTPException(400, '生产数量必须大于零')
     with DB_LOCK:
@@ -3241,42 +3248,71 @@ def matplan_options(token: str = ''):
         return plans.choices(c)
 
 
+def _may_delete_plan(user, plan):
+    # Both callers already checked plan query permission.
+    return user['is_admin'] or (plan['operator'] == user['username'] and
+                                all(user['perms'].get(k) is not False for k in ('products', 'menu:matplan')))
+
+
+def _plan_delete_stamp(user, plan):
+    fields = ('num', 'mdate', 'wid', 'pid', 'plan_qty', 'status', 'memo', 'operator', 'makedate')
+    stamp = ['delete-plan', user['job_epoch'], user['id'], *(plan[k] for k in fields)]
+    return hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
+
+
 @app.get('/api/matplan')
-def matplan_list(token: str = ''):
-    _require_stock_document(auth(token), 'matplan')
-    c = db()
-    rows = [dict(r) for r in c.execute('SELECT m.*,p.name AS pname,w.name AS warehouse FROM material_plans m '
-                                      'LEFT JOIN products p ON p.id=m.pid LEFT JOIN warehouses w ON w.id=m.wid '
-                                      'ORDER BY m.makedate DESC,m.num DESC')]
-    c.close()
+def matplan_list(token: str = '', review: bool = False):
+    user = auth(token)
+    _require_stock_document(user, 'matplan')
+    links = (',EXISTS(SELECT 1 FROM productions WHERE plan_num=m.num) OR '
+             'EXISTS(SELECT 1 FROM misc_stock WHERE plan_num=m.num) AS linked' if review else '')
+    with closing(db()) as c:
+        rows = [dict(r) for r in c.execute(f'SELECT m.*,p.name AS pname,w.name AS warehouse{links} FROM material_plans m '
+                                           'LEFT JOIN products p ON p.id=m.pid LEFT JOIN warehouses w ON w.id=m.wid '
+                                           'ORDER BY m.makedate DESC,m.num DESC')]
+    if review:
+        for row in rows:
+            if not row.pop('linked') and row['status'] == '待领料' and _may_delete_plan(user, row):
+                row['expected'] = _plan_delete_stamp(user, row)
     return rows
 
 @app.get('/api/matplan/{num}')
 def matplan_detail(num: str, token: str = ''):
     user = auth(token)
     _require_stock_document(user, 'matplan')
-    c = db()
-    head = c.execute('SELECT * FROM material_plans WHERE num=?', (num,)).fetchone()
-    if not head:
-        c.close(); raise HTTPException(404, '不存在')
-    data = plans.summary(c, head)
-    scope, args = access.condition(user)
-    permitted = {r[0] for r in c.execute('SELECT pr.num FROM productions pr WHERE pr.plan_num=? AND ' + scope,
-                                        [num, *args])}
-    data['documents'] = [d for d in data['documents'] if d['kind'] not in access.KEYS or d['num'] in permitted]
-    c.close()
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        head = c.execute('SELECT * FROM material_plans WHERE num=?', (num,)).fetchone()
+        if not head:
+            raise HTTPException(404, '不存在')
+        data = plans.summary(c, head)
+        scope, args = access.condition(user)
+        permitted = {r[0] for r in c.execute('SELECT pr.num FROM productions pr WHERE pr.plan_num=? AND ' + scope,
+                                            [num, *args])}
+    if not user['rights'].get('stock', {}).get('read'):
+        for item in data['items']:
+            item['stock_qty'] = None
+    returns = user['rights'].get('scrt', {}).get('read')
+    data['documents'] = [d for d in data['documents'] if
+                         (d['kind'] in access.KEYS and d['num'] in permitted) or
+                         (d['kind'] == '生产退料' and returns)]
     return {'head': dict(head), **data}
 
 @app.delete('/api/matplan/{num}')
-def matplan_del(num: str, token: str = ''):
+def matplan_del(num: str, token: str = '', request: Request = None):
     user = auth(token)
     _require_stock_document(user, 'matplan', 'change')
     with DB_LOCK, closing(db()) as c:
         # 与计划转领料、生产退料保持相同锁顺序：账号在计划之前。
-        _stock_actor(c, user, 'matplan', 'change')
+        actor = _stock_actor(c, user, 'matplan', 'change')
         plan = plans.lock(c, num)
+        if not plan or plan['num'] != num:
+            raise HTTPException(404, '材料领用计划不存在')
+        if not _may_delete_plan(actor, plan):
+            raise HTTPException(403, '仅制单人或管理员可以删除材料领用计划')
         if plan['status'] != '待领料' or plans.linked(c, num):
             raise HTTPException(409, '已有业务单据的计划不能删除')
+        _check_planning_review(request, _plan_delete_stamp(actor, plan), '材料领用计划')
         c.execute('DELETE FROM material_plan_items WHERE num=?', (num,))
         c.execute('DELETE FROM material_plans WHERE num=?', (num,))
         c.commit()

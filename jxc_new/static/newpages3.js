@@ -149,7 +149,7 @@ async function matplanPage(bar, grid) {
   const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
-  const products = await apiGet('/api/products');
+  const products = await apiGet('/api/products?for_bill=1');
   const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = `<div style="padding:16px;max-width:1200px">
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;align-items:end">
@@ -159,56 +159,112 @@ async function matplanPage(bar, grid) {
       <label>领料仓库<select style="display:block;width:100%;margin-top:6px" id="b_wid">${whOpts}</select></label>
       <label>备注<input style="display:block;width:100%;margin-top:6px" id="mp_memo"></label></div>
     <h3 style="margin:18px 0 12px">领料计划列表</h3><div id="mpl_list" style="overflow:auto"></div></div>`;
-  $('mp_save').onclick = function() {
-    if (!$('b_date').value || !(Number($('mp_qty').value) > 0)) return alert('请核对计划日期和生产数量');
-    this.disabled = true;
-    api('/api/matplan', 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value),
-      pid: parseInt($('mp_pid').value), qty: pageDecimal('mp_qty', 1), memo: $('mp_memo').value })
-    .then(function(r) { entryForms.success('已生成 ' + r.num + '，材料 ' + r.materials + ' 种'); loadMplList(); })
-    .catch(function(e) { alert(e.message); }).finally(()=>{this.disabled=false;});
+  $('mp_save').onclick = async function() {
+    if (this.disabled) return;
+    try {
+      const body={mdate:$('b_date').value, wid:Number($('b_wid').value), pid:Number($('mp_pid').value),
+        qty:pageDecimal('mp_qty'), memo:$('mp_memo').value};
+      if (!body.mdate || !body.wid || !body.pid || body.qty<=0) throw new Error('请核对日期、仓库、成品和生产数量');
+      this.disabled=true;
+      const result=await api('/api/matplan','POST',body);
+      if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
+      entryForms.success('已生成 ' + result.num + '，材料 ' + result.materials + ' 种');
+      entryForms.documentChanged('/api/matplan/',result.num,'create');
+      await loadMplList();
+    } catch (e) {
+      if (this.isConnected) ElementPlus.ElMessage.error(e.uncertain
+        ? '计划生成结果未确认，请先核对计划列表' : e.message);
+      if (e.uncertain) {
+        entryForms.documentChanged('/api/matplan/','','refresh');
+        await loadMplList();
+      }
+    } finally { this.disabled=false; }
   };
+  grid.onDocumentChange=path=>{ if (path==='/api/matplan/') loadMplList(); };
   loadMplList();
 }
+function planDeleteButton(row) {
+  return row.expected ? `<button class="btn red" data-del="${esc(row.num)}">${entryForms.icon('Delete')} 删除</button>` : '';
+}
+function bindPlanDeletes(el, rows, reload) {
+  const plans=new Map(rows.filter(r=>r.expected).map(r=>[r.num,r]));
+  el.querySelectorAll('button[data-del]').forEach(button=>{
+    const row=plans.get(button.dataset.del);
+    if (!row) { button.remove(); return; }
+    button.onclick=async ()=>{
+      if (button.disabled) return;
+      const message=`删除计划 ${row.num}？${row.pname || row.pid} × ${jxcUI.num(row.plan_qty)}，${row.warehouse}。不影响库存和账款。`;
+      try {
+        await ElementPlus.ElMessageBox.confirm(message,'删除计划',{type:'warning',confirmButtonText:'确认删除',cancelButtonText:'取消'});
+      } catch { return; }
+      if (!button.isConnected || button.disabled) return;
+      button.disabled=true;
+      try {
+        await api('/api/matplan/'+encodeURIComponent(row.num),'DELETE',null,row.expected);
+        entryForms.success('已删除 '+row.num);
+      } catch (e) {
+        ElementPlus.ElMessage.error(e.uncertain?'删除结果未确认，请核对计划 '+row.num:e.message);
+      }
+      entryForms.documentChanged('/api/matplan/',row.num,'refresh');
+      if (el.isConnected) await reload();
+    };
+  });
+}
 async function loadMplList() {
-  if (!navGuard('q_plan',true)) {
-    $('mpl_list')?.previousElementSibling?.remove();
-    $('mpl_list')?.remove();
-    return;
-  }
-  const rows = await api('/api/matplan');
-  const issue = (await apiGet('/api/production_permissions')).prod_out;
   const el = $('mpl_list');
   if (!el) return;
+  if (!navGuard('q_plan',true)) {
+    el.previousElementSibling?.remove();
+    el.remove();
+    return;
+  }
+  const current=el.planRequest={};
+  el.textContent='正在查询…';
+  let rows, permissions;
+  try {
+    [rows,permissions]=await Promise.all([api('/api/matplan?review=1'),apiGet('/api/production_permissions')]);
+  } catch(e) {
+    if (el.isConnected && current===el.planRequest) el.textContent=e.message;
+    return;
+  }
+  if (!el.isConnected || current!==el.planRequest) return;
+  const issue=permissions.prod_out;
   let h = '<table><tr><th>操作</th><th>计划号</th><th>日期</th><th>成品</th><th>领料仓库</th><th>计划数量</th><th>状态</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td>' +
       '<button class="btn" data-view="' + esc(r.num) + '">明细</button> ' +
       (r.status === '待领料' ? (issue.create ? '<button class="btn green" data-to="' + esc(r.num) + '">转领料</button> ' : '') +
-        '<button class="btn red" data-del="' + esc(r.num) + '">删除</button>' : '') + '</td>' +
+        planDeleteButton(r) : '') + '</td>' +
       '<td>' + esc(r.num) + '</td><td>' + esc(r.mdate) + '</td><td>' + esc(r.pname || String(r.pid)) + '</td><td>' + esc(r.warehouse) + '</td>' +
       '<td style="text-align:right">' + jxcUI.num(r.plan_qty) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.operator) + '</td></tr>';
   });
   el.innerHTML = h + '</table>';
   el.querySelectorAll('button[data-view]').forEach(function(b) {
-    b.onclick = () => showMaterialPlan(b.dataset.view, loadMplList);
+    b.onclick = () => showMaterialPlan(b, loadMplList);
   });
   bindPlanActions(el);
+  bindPlanDeletes(el,rows,loadMplList);
 }
-async function showMaterialPlan(num, reload) {
+async function showMaterialPlan(button, reload) {
+      const num=button.dataset.view, grid=$('grid'), current=grid.planDetail={};
+      const active=()=>button.isConnected && grid.planDetail===current;
       const url = '/api/matplan/' + encodeURIComponent(num);
       try {
         const d = await api(url);
+        if (!active()) return;
         const fmt = jxcUI.num;
+        const stock=d.items.some(it=>it.stock_qty!=null);
+        const snapshot=it=>!stock?[]:it.stock_qty==null?[null,null]:[it.stock_qty,Math.max(0,jxcAmount.moneySum(it.qty,-it.stock_qty))];
         const lines = d.items.map(it => `<tr><td>${esc(it.pname)} ${esc(it.unit || '')}</td>
-          ${[it.qty,it.stock_qty,Math.max(0,jxcAmount.moneySum(it.qty,-it.stock_qty)),it.issued,it.returned,it.net,it.expected,it.variance].map(n=>`<td style="text-align:right">${fmt(n)}</td>`).join('')}
+          ${[it.qty,...snapshot(it),it.issued,it.returned,it.net,it.expected,it.variance].map(n=>`<td style="text-align:right">${n==null?'-':fmt(n)}</td>`).join('')}
           <td style="text-align:right">${jxcUI.money(it.amount)}</td></tr>`).join('');
         const docs = d.documents.map(doc=>`<tr><td>${esc(doc.kind)}</td><td>${esc(doc.num)}</td><td>${esc(doc.audit)}</td></tr>`).join('');
         dlgOpen(`<div style="max-width:85vw;overflow:auto">
           <h3>领料计划 ${esc(d.head.num)}</h3>
           <p style="margin:12px 0">${esc(d.head.status)} · 成品入库 ${fmt(d.received)} / ${fmt(d.head.plan_qty)} · 净领料估算金额 ¥${jxcUI.money(jxcAmount.sumText(d.items.map(it => it.amount)))}</p>
-          <table style="white-space:nowrap"><tr><th>材料</th><th>计划用量</th><th>建单库存</th><th>建单缺口</th><th>已领</th><th>已退</th><th>净领</th><th>理论用量</th><th>差异</th><th>估算金额</th></tr>${lines}</table>
+          <table style="white-space:nowrap"><tr><th>材料</th><th>计划用量</th>${stock?'<th>建单库存</th><th>建单缺口</th>':''}<th>已领</th><th>已退</th><th>净领</th><th>理论用量</th><th>差异</th><th>估算金额</th></tr>${lines}</table>
           <p style="margin:12px 0 16px;color:#526275">理论用量按已入库数量折算。差异为净领减理论用量，金额按领料均价估算。</p>
-          ${docs ? `<table><tr><th>关联业务</th><th>单号</th><th>状态</th></tr>${docs}</table>` : '<p>暂无关联单据</p>'}
+          ${docs ? `<table><tr><th>关联业务</th><th>单号</th><th>状态</th></tr>${docs}</table>` : '<p>暂无可见的关联单据</p>'}
           <div class="dlgbtns">${ME?.is_admin ? '<input id="mp_issue" placeholder="已审核的生产领料单号"><button class="btn" id="mp_link">关联已有领料</button>' : ''}
           <button class="btn gray" onclick="dlgClose()">关闭</button></div></div>`);
         if ($('mp_link')) $('mp_link').onclick = async function() {
@@ -218,10 +274,11 @@ async function showMaterialPlan(num, reload) {
           try {
             await api(url + '/link','POST',{issue_num:issue});
             dlgClose();
+            entryForms.documentChanged('/api/matplan/',num,'link');
             await reload();
           } catch(e) { alert(e.message); }
         };
-      } catch(e) { alert(e.message); }
+      } catch(e) { if (active()) ElementPlus.ElMessage.error(e.message); }
 }
 async function submitIssue(path, body, button) {
   const payload = JSON.stringify(body);
@@ -242,8 +299,11 @@ function bindPlanActions(el) {
   el.querySelectorAll('button[data-to]').forEach(function(b) {
     b.onclick = async function() {
       try {
+        const grid=$('grid'), current=grid.planDetail={};
         const rule = (await apiGet('/api/production_permissions')).prod_out;
+        if (!rule.create) return loadMplList();
         const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
+        if (!b.isConnected || current!==grid.planDetail) return;
         dlgOpen(`<h3>转生产领料 · ${esc(b.dataset.to)}</h3><div class="frm">
           <label>领料日期</label><input type="date" id="mp_day" value="${esc($('b_date').value)}">
           <label>领料部门</label><select id="mp_dept"><option value="">请选择部门</option>${depts.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
@@ -258,18 +318,13 @@ function bindPlanActions(el) {
             const r = await submitIssue('/api/matplan/toling', {num:b.dataset.to, mdate, dept, receiver}, this);
             if (!r) return;
             dlgClose();
+            entryForms.documentChanged('/api/matplan/',b.dataset.to,'convert');
             alert('领料单 ' + r.num + ' 待审核，审核后扣减原料库存');
             await loadMplList();
           } catch(e) { alert(e.message); }
           finally { this.disabled = false; }
         };
       } catch(e) { alert(e.message); }
-    };
-  });
-  el.querySelectorAll('button[data-del]').forEach(function(b) {
-    b.onclick = function() {
-      if (!confirm('删除计划 ' + b.dataset.del + ' ?')) return;
-      api('/api/matplan/' + b.dataset.del, 'DELETE').then(function(){ loadMplList(); }).catch(function(e){ alert(e.message); });
     };
   });
 }

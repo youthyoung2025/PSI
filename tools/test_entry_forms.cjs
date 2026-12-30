@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--plan-review')) {
+      await planReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--bom-tree')) {
       await bomTreeReview();
       assert.deepEqual(errors,[]);
@@ -299,7 +304,120 @@ async function main() {
     await bomReview();
     await mrpReview();
     await bomTreeReview();
+    await planReview();
     await settings();
+    async function planReview() {
+      const before=await stock(), username='plan-reviewer';
+      const product=(await api('products',{name:'线束',code:'FG-008',pym:'XS',sort:'成品',unit:'套'})).id;
+      await api('bom',{pid:product,mid:pid,qty:3});
+      await api('users',{username,password});
+      const operator=async ()=>(await api('users')).find(u=>u.username===username);
+      const reader=await operator();
+      const setPerms=async perms=>api(`users/${reader.id}/perms`,{perms},'PUT',(await operator()).expected);
+      const limitedRights={'menu:stock':false,'menu:q_sc_ret':false,'menu:r2_matplan':false};
+      await setPerms(limitedRights);
+      const page=await login('admin'), f=frame(page,'matplan'), q=frame(page,'q_plan');
+      const endpoint=url+'/api/matplan', writes=[], go=f.locator('#mp_save');
+      page.on('request',r=>{
+        if (r.url().startsWith(endpoint) && r.method()!=='GET') writes.push(r);
+      });
+      const del=(frame,num)=>frame.locator(`[data-del="${num}"]`);
+      const view=(frame,num)=>frame.locator(`[data-view="${num}"]`);
+      const box=frame=>frame.locator('.el-message-box');
+      const confirm=frame=>box(frame).getByRole('button',{name:'确认删除'});
+      let release;
+      const pause=new Promise(resolve=>release=resolve);
+      try {
+        await page.evaluate(()=>nav('q_plan'));
+        await q.getByText('无单据',{exact:true}).waitFor();
+        await page.evaluate(()=>nav('matplan'));
+        await f.locator('#mp_pid').selectOption(String(product));
+        await f.locator('#b_wid').selectOption('1');
+        await f.locator('#mp_qty').fill('0');
+        await go.click();
+        assert.ok(await go.isEnabled());
+        assert.equal(writes.length,0);
+        await f.locator('#mp_qty').fill('2.5');
+        await page.route(endpoint,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await go.evaluate(b=>{b.click(); b.click();});
+        await f.locator('.el-message').filter({hasText:'计划生成结果未确认'}).waitFor();
+        await f.locator('#mpl_list [data-del]').waitFor();
+        assert.equal(writes.length,1);
+        const plans=await api('matplan');
+        assert.equal(plans.length,1);
+        const {num}=plans[0];
+        assert.equal(plans[0].plan_qty,2.5);
+        await del(q,num).waitFor({state:'attached'});
+        await view(f,num).click();
+        await f.locator('#dlg').getByText('建单库存',{exact:true}).waitFor();
+        await f.locator('#dlg').getByText('7.5',{exact:true}).waitFor();
+        await f.locator('#dlg').getByRole('button',{name:'关闭'}).click();
+        await del(f,num).click();
+        await box(f).getByText(/线束.*2.5.*不影响库存和账款/).waitFor();
+        await box(f).getByRole('button',{name:'取消'}).click();
+        assert.equal(writes.length,1);
+        const limited=await login(username);
+        try {
+          await limited.evaluate(()=>nav('matplan'));
+          const entry=frame(limited,'matplan'), history=frame(limited,'q_plan');
+          await view(entry,num).waitFor();
+          assert.equal(await del(entry,num).count(),0);
+          await entry.locator('#mp_query').click();
+          await view(history,num).click();
+          assert.equal(await del(history,num).count(),0);
+          assert.equal(await history.locator('#bq_export').count(),0);
+          await history.locator('#dlg').getByText('7.5',{exact:true}).waitFor();
+          assert.doesNotMatch(await history.locator('#dlg').innerText(),/建单库存|建单缺口/);
+          await shot(limited,'plan-limited');
+          await history.locator('#dlg').getByRole('button',{name:'关闭'}).click();
+          await limited.evaluate(()=>nav('matplan'));
+          await entry.locator('#mp_pid').selectOption(String(product));
+          await entry.locator('#mp_save').click();
+          await entry.locator('#mpl_list [data-del]').waitFor();
+          const own=(await api('matplan')).find(r=>r.operator===username);
+          await del(entry,own.num).click();
+          await setPerms({...limitedRights,'menu:matplan':false});
+          await confirm(entry).click();
+          await del(entry,own.num).waitFor({state:'detached'});
+          await view(entry,own.num).waitFor();
+          assert.equal(errors.pop(),'/api/matplan/'+own.num+' 403');
+          await api('matplan/'+own.num,null,'DELETE');
+        } finally { await limited.close(); }
+        await page.evaluate(()=>nav('q_plan'));
+        const search=q.locator('#bq_kw');
+        const delayed=endpoint+'?review=1&kw=old';
+        await page.route(delayed,async route=>{
+          const response=await route.fetch();
+          await pause;
+          await route.fulfill({response});
+        },{times:1});
+        await Promise.all([page.waitForRequest(delayed),search.fill('old')]);
+        await search.fill(num);
+        await del(q,num).waitFor();
+        const late=page.waitForResponse(delayed);
+        release();
+        await (await late).finished();
+        await q.locator('#grid').evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        await del(q,num).click();
+        await box(q).getByText(/线束.*2.5.*不影响库存和账款/).waitFor();
+        await shot(page,'plan-confirm');
+        await confirm(q).click();
+        await q.getByText('无单据',{exact:true}).waitFor();
+        await view(f,num).waitFor({state:'detached'});
+        assert.equal(writes.length,2);
+        assert.equal(writes[1].method(),'DELETE');
+        assert.equal(writes[1].headers()['x-jxc-expected']?.length,64);
+        assert.deepEqual(await api('matplan'),[]);
+        assert.equal(await stock(),before);
+        await api('users/'+reader.id,null,'DELETE',(await operator()).expected);
+        await api('bom/'+(await api('bom/'+product))[0].id,null,'DELETE');
+        await api('products/'+product,null,'DELETE');
+        console.log('Verified plan roles, hidden stock, lost reply, late search, cross-tab refresh and reviewed deletion');
+      } finally { release(); await page.close(); }
+    }
     async function bomTreeReview() {
       const before=await stock(), ids=[];
       for (const [code,name] of [['FG-005','装配件'],['CP-006','左组件'],['CP-007','右组件']]) {

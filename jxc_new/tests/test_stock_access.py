@@ -295,8 +295,11 @@ def test_inventory_approval_uses_current_name_and_keeps_owner(clerk, monkeypatch
 def test_material_plan_delete_checks_current_query_and_entry(clerk, monkeypatch):
     client, server, web, _, deny = clerk
     client.post("/api/bom", json=dict(pid=2, mid=1, qty=1)).raise_for_status()
-    num = client.post("/api/matplan", json=dict(mdate=DAY, pid=2, wid=1, qty=2)).json()["num"]
+    num = client.post("/api/matplan", headers=web, json=dict(mdate=DAY, pid=2, wid=1, qty=2)).json()["num"]
     url = "/api/matplan/" + num
+    row, = client.get("/api/matplan?review=1", headers=web).json()
+    assert row["operator"] == "stock-clerk"
+    web = {**web, "X-JXC-Client": "desktop-web", "X-JXC-Expected": row["expected"]}
     before = snapshot(server)
     for perm in ("menu:q_plan", "menu:matplan"):
         _before_write(server, monkeypatch, _revoke(perm))
@@ -304,6 +307,9 @@ def test_material_plan_delete_checks_current_query_and_entry(clerk, monkeypatch)
         assert snapshot(server) == before
         deny()
     client.delete(url, headers=web).raise_for_status()
+    after = snapshot(server)
+    assert not after["material_plans"] and not after["material_plan_items"]
+    assert after == dict(before, material_plans=[], material_plan_items=[])
 
 
 @pytest.mark.parametrize("action", ["adjust", "adjcost", "adjpos"])
