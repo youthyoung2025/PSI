@@ -216,6 +216,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--inventory-dates')) {
+      await inventoryDates();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--trade-edit')) {
       await tradeEdit();
       assert.deepEqual(errors,[]);
@@ -243,10 +248,10 @@ async function main() {
     }
     await settings();
     const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
-    async function download(f,table,filters) {
+    async function download(f,table,filters,page=pc) {
       const [doc,res] = await Promise.all([
-        pc.waitForEvent('download',{timeout:15000}),
-        pc.waitForResponse(r=>new URL(r.url()).pathname==='/api/export/'+table,{timeout:15000}),
+        page.waitForEvent('download',{timeout:15000}),
+        page.waitForResponse(r=>new URL(r.url()).pathname==='/api/export/'+table,{timeout:15000}),
         f.locator('[data-act="exp"]').click()
       ]);
       const target = new URL(res.url());
@@ -258,6 +263,149 @@ async function main() {
       const bytes = fs.readFileSync(await doc.path());
       assert.equal(bytes.subarray(0,2).toString(),'PK');
       assert.ok(bytes.equals(await res.body()));
+    }
+    async function inventoryDates() {
+      const day = '2026-12-01', initial = await stock();
+      const {num} = await api('transfer',{mdate:day,wid_from:1,wid_to:2,items:[{pid,qty:1}]});
+      const page = await login('admin',{timezoneId:'Asia/Shanghai'});
+      const visit = async (p,key)=>{
+        await p.evaluate(k=>nav(k),key);
+        return frame(p,key);
+      };
+      async function range(f,prefix,preset,first,last) {
+        assert.equal(await f.locator('#'+prefix+'_days').inputValue(),preset);
+        assert.equal(await f.locator('#'+prefix+'_d1').inputValue(),first);
+        assert.equal(await f.locator('#'+prefix+'_d2').inputValue(),last);
+      }
+      // Move just the open query's calendar, leaving timers and other tabs untouched.
+      const changeDay = (f,iso)=>f.locator('body').evaluate((_,value)=>{
+        const time = Date.parse(value);
+        window.Date = class extends Date {
+          constructor(...args) { super(...(args.length ? args : [time])); }
+          static now() { return time; }
+        };
+      },iso);
+      try {
+        await page.clock.setFixedTime(new Date('2026-11-30T16:15:00Z'));
+        const fields = {prod_out:'be_mdate',prod_in:'be_mdate',misc_in:'be_mdate',misc_out:'be_mdate',
+          baoyi:'be_mdate',baosun:'be_mdate',scrt:'be_mdate',wailiao:'be_mdate',wairu:'be_mdate',watui:'be_mdate',
+          transfer:'tr_date',check:'b_date',matplan:'b_date',stock_query:'sh_date',r_sales:'r_d2',r_profit:'r_d2',
+          r_rank:'r_d2',r_inventory:'r_d2',r2_baoyi:'mq_d2',r2_baosun:'mq_d2',r2_pandian:'mq_d2',r2_diaobo:'mq_d2',moves:'mv_d2'};
+        for (const [key,id] of Object.entries(fields)) {
+          const f = await visit(page,key);
+          assert.equal(await f.locator('#'+id).inputValue(),day,key);
+          if (id==='r_d2') assert.equal(await f.locator('#r_d1').inputValue(),day,key);
+          if (id!=='mv_d2' && id!=='mq_d2') continue;
+          const prefix=id.slice(0,2), days=f.locator('#'+prefix+'_days');
+          await range(f,prefix,'30','2026-11-02',day);
+          await days.selectOption('7');
+          await range(f,prefix,'7','2026-11-25',day);
+          await days.selectOption('0');
+          await range(f,prefix,'0',day,day);
+          await days.selectOption('all');
+          await range(f,prefix,'all','','');
+          await days.selectOption('month');
+          await range(f,prefix,'month',day,day);
+          await f.locator('#'+prefix+'_d1').fill('2026-11-29');
+          await range(f,prefix,'','2026-11-29',day);
+          await days.selectOption('30');
+          await range(f,prefix,'30','2026-11-02',day);
+        }
+
+        const mv=frame(page,'moves'), keyword=mv.locator('#mv_kw'), rows=mv.locator('#mv_body tr[data-i]');
+        const exp=mv.locator('[data-act="exp"]');
+        await mv.locator('#mv_wid').selectOption('2');
+        await keyword.fill(num);
+        assert.ok(await exp.isDisabled());
+        await keyword.press('Enter');
+        await rows.filter({hasText:num}).waitFor();
+        assert.equal(await rows.count(),1);
+        await download(mv,'moves',{kw:num,wid:'2',d1:'2026-11-02',d2:day},page);
+        await shot(page,'inventory-moves');
+        // Hold the old result until a more recent query has returned.
+        let release;
+        const gate=new Promise(resolve=>release=resolve);
+        const route='**/api/moves?*';
+        await page.route(route,async r=>{
+          const response=await r.fetch();
+          await gate;
+          await r.fulfill({response});
+        },{times:1});
+        try {
+          await Promise.all([page.waitForRequest(route),mv.locator('#mv_go').click()]);
+          assert.ok(await exp.isDisabled() && await mv.locator('#mv_log').isDisabled());
+          await keyword.fill('NO-SUCH-MOVEMENT');
+          await keyword.press('Enter');
+          await mv.getByText('无记录',{exact:true}).waitFor();
+          const finished=page.waitForResponse(route);
+          release();
+          await (await finished).finished();
+          await mv.locator('#mv_log').click();
+          assert.match(await mv.locator('#dlg').innerText(),/共 0 条记录/);
+          await mv.locator('#dlg button').last().click();
+          assert.ok(await exp.isDisabled());
+          assert.equal(await rows.count(),0);
+        } finally { release(); }
+        await page.route(route,r=>r.fulfill({status:403,json:{detail:'无流水查询权限'}}),{times:1});
+        await keyword.fill(num);
+        await keyword.press('Enter');
+        await mv.locator('#mv_body').filter({hasText:'无流水查询权限'}).waitFor();
+        assert.equal(errors.pop(),'/api/moves 403');
+        assert.ok(await exp.isDisabled() && await mv.locator('#mv_log').isDisabled());
+        await page.route(route,async r=>{
+          const response=await r.fetch();
+          await r.fulfill({json:{...await response.json(),has_more:true}});
+        },{times:1});
+        await mv.locator('#mv_go').click();
+        await mv.locator('#mv_body [role="status"]').filter({hasText:'本页小计'}).waitFor();
+        await mv.locator('#mv_go').click();
+        await rows.filter({hasText:num}).waitFor();
+        assert.equal(await mv.locator('#mv_body [role="status"]').count(),0);
+        await changeDay(mv,'2026-12-31T16:15:00Z');
+        await mv.locator('#mv_days').selectOption('month');
+        await range(mv,'mv','month','2027-01-01','2027-01-01');
+        const list=await visit(page,'r2_diaobo');
+        const row=list.locator('#mq_master tr[data-i]').filter({hasText:num});
+        const actions=list.locator('#mq_del:enabled,#list_audit:enabled,#list_unaudit:enabled');
+        const detail='**/api/miscq/'+num;
+        await page.route(detail,r=>r.fulfill({status:403,json:{detail:'读取明细失败'}}),{times:1});
+        await row.click();
+        await list.locator('#mq_detail').filter({hasText:'读取明细失败'}).waitFor();
+        assert.equal(errors.pop(),'/api/miscq/'+num+' 403');
+        assert.equal(await actions.count(),0);
+        await row.click();
+        await list.locator('#mq_del:enabled').waitFor();
+        await list.locator('#list_audit:enabled').waitFor();
+        await shot(page,'inventory-transfer');
+        await page.route('**/api/miscq?*',r=>r.fulfill({status:403,json:{detail:'读取列表失败'}}),{times:1});
+        await list.locator('#mq_go').click();
+        await list.locator('#mq_master').filter({hasText:'读取列表失败'}).waitFor();
+        assert.equal(errors.pop(),'/api/miscq 403');
+        assert.equal(await actions.count(),0);
+        assert.equal(await list.locator('#mq_detail').innerText(),'');
+        assert.ok(await list.locator('[data-act="exp"]').isDisabled());
+        await changeDay(list,'2026-12-31T16:15:00Z');
+        await list.locator('#mq_days').selectOption('month');
+        await range(list,'mq','month','2027-01-01','2027-01-01');
+        assert.equal(await stock(),initial-1);
+      } catch (e) {
+        await shot(page,'inventory-date-failure');
+        throw e;
+      } finally { await page.close(); }
+      const west=await login('admin',{timezoneId:'America/Los_Angeles'});
+      try {
+        await west.clock.setFixedTime(new Date('2024-03-01T07:15:00Z'));
+        const issue=await visit(west,'prod_out');
+        assert.equal(await issue.locator('#be_mdate').inputValue(),'2024-02-29');
+        const f=await visit(west,'moves');
+        await range(f,'mv','30','2024-01-31','2024-02-29');
+        await changeDay(f,'2024-03-11T07:15:00Z');
+        await f.locator('#mv_days').selectOption('7');
+        await range(f,'mv','7','2024-03-05','2024-03-11');
+      } finally { await west.close(); }
+      await api('miscq/'+num,null,'DELETE');
+      assert.equal(await stock(),initial);
+      console.log('Verified local dates on 23 pages, leap day, DST, filtered Excel, stale and failed inventory reads');
     }
     async function add(f) {
       await f.locator('.entry-fields').waitFor();
@@ -1951,6 +2099,7 @@ async function main() {
       await closedQueue();
       await approvalConflict();
       await tradeEdit();
+      await inventoryDates();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

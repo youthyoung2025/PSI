@@ -18,7 +18,7 @@ window.editMisc = function(btype, num){ window.__MISC_EDIT__ = { btype: btype, n
 async function miscPage(btype, bar, grid) {
   const info = BE_MISC_CFG[btype] || MISC_TYPES[btype];
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const MISC_STATE = { btype: btype, items: [], num: '', editMode: false };
   const planField = btype === 'scrt' ? await materialPlanField('ms_plan') : '';

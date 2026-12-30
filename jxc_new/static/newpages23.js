@@ -3,12 +3,16 @@
 
 let FF_SEL = null;
 
-function financeExport(bar, table, filters, filename) {
+function financeExport(bar, table, filters, filename, ready = () => true) {
   const button = bar.matches('button') ? bar : bar.querySelector('[data-act="exp"]');
   button.hidden = !navGuard('export_all',true) || (table==='bankflow' && !navGuard('bank_flow',true));
+  let downloading = false;
+  const sync = () => { button.disabled = downloading || !ready(); };
+  sync();
   button.onclick = async () => {
-    if (button.disabled) return;
-    button.disabled = true;
+    if (button.disabled || !ready()) return;
+    downloading = true;
+    sync();
     try {
       const params = new URLSearchParams(filters());
       const res = await fetch('/api/export/' + table + '?' + params, {headers:{Authorization:'Bearer '+TOKEN}});
@@ -24,8 +28,9 @@ function financeExport(bar, table, filters, filename) {
       link.click();
       setTimeout(()=>URL.revokeObjectURL(url),30000);
     } catch (e) { ElementPlus.ElMessage.error(e.message); }
-    finally { button.disabled = false; }
+    finally { downloading = false; sync(); }
   };
+  return sync;
 }
 
 function financeDates(prefix, load) {

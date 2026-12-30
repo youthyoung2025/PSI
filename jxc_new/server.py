@@ -1147,10 +1147,11 @@ def excel_response(rows, filename, headers=None, *, inventory=False):
 @app.get('/api/export/{table}')
 def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = '', d2: str = '',
            customer: str = '', partner: str = '', account: str = '', btype: str = '',
-           category: str = '', audit: str = '', wfrom: int = 0, wto: int = 0):
+           category: str = '', audit: str = '', wfrom: int = 0, wto: int = 0,
+           pcode: str = '', billnum: str = '', pname: str = '', direction: int = 0):
     user = auth(token)
     _check_export(user, '')
-    if table in ('products', 'customers', 'suppliers', 'sale', 'purchase', 'stock', 'moves'):
+    if table in ('products', 'customers', 'suppliers', 'sale', 'purchase', 'stock'):
         if not user['rights'].get(table, {}).get('read'):
             raise HTTPException(403, '没有该资料或单据的查询权限')
     if table == 'products':
@@ -1171,13 +1172,13 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
             row.pop('period_closed', None)
         fn = '销售出库.xlsx' if table == 'sale' else '采购入库.xlsx'
     elif table == 'moves':
-        c = db()
-        condition, args = access.movement_condition(auth(token))
-        rows = [dict(r) for r in c.execute(
-            'SELECT sm.mdate,sm.billnum,sm.btype,p.code,p.name,w.name AS warehouse,sm.qty,sm.price,sm.direction,sm.operator '
-            'FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id '
-            'WHERE ' + condition + ' ORDER BY sm.id DESC', args)]
-        c.close(); fn = '库存流水.xlsx'
+        condition, args = _movement_filter(user, d1, d2, kw, pcode, billnum, pname, wid, direction, btype)
+        with closing(db()) as c:
+            rows = [dict(r) for r in c.execute(
+                'SELECT sm.mdate,sm.billnum,sm.btype,p.code,p.name,w.name AS warehouse,sm.qty,sm.price,sm.direction,sm.operator '
+                'FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id '
+                'WHERE ' + condition + _MOVEMENT_ORDER, args)]
+        fn = '库存流水.xlsx'
     elif table == 'sales_summary':
         rows = report_sales(token, d1, d2); fn = '销售日报表.xlsx'
     elif table == 'product_rank':
@@ -4702,11 +4703,22 @@ def sale_return_del(num: str, token: str = ''):
 
 
 # ==================== 出入库明细专用查询 ====================
-@app.get('/api/moves')
-def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode: str = '',
-                billnum: str = '', pname: str = '', wid: int = 0, direction: int = 0, btype: str = ''):
-    scope, args = access.movement_condition(auth(token))
-    c = db()
+_MOVEMENT_ORDER = ' ORDER BY sm.mdate DESC, sm.id DESC'
+_MOVEMENT_LIMIT = 1000
+
+
+def _movement_filter(user, d1, d2, kw, pcode, billnum, pname, wid, direction, btype):
+    if not user['rights'].get('moves', {}).get('read'):
+        raise HTTPException(403, '没有出入库明细查询权限')
+    try:
+        for value in (d1, d2):
+            if value and date.fromisoformat(value).isoformat() != value:
+                raise ValueError
+    except ValueError:
+        raise HTTPException(400, '请核对出入库明细日期') from None
+    if d1 and d2 and d1 > d2:
+        raise HTTPException(400, '开始日期不能晚于结束日期')
+    scope, args = access.movement_condition(user)
     conds = [scope]
     if d1: conds.append("substr(sm.mdate,1,10)>=?"); args.append(d1)
     if d2: conds.append("substr(sm.mdate,1,10)<=?"); args.append(d2)
@@ -4719,13 +4731,20 @@ def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode
     if kw:
         conds.append('(p.code LIKE ? OR p.name LIKE ? OR p.pym LIKE ? OR sm.billnum LIKE ? OR p.barcode LIKE ?)')
         args += ['%' + kw + '%'] * 5
-    w = ' AND '.join(conds)
-    rows = [dict(r) for r in c.execute(
+    return ' AND '.join(conds), args
+
+
+@app.get('/api/moves')
+def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode: str = '',
+                billnum: str = '', pname: str = '', wid: int = 0, direction: int = 0, btype: str = '',
+                preview: bool = False):
+    condition, args = _movement_filter(auth(token), d1, d2, kw, pcode, billnum, pname, wid, direction, btype)
+    sql = (
         'SELECT sm.mdate, sm.billnum, sm.btype, '
         'COALESCE(po.custom_num, so.custom_num, "") AS custom_num, '
         'w.name AS warehouse, '
         'COALESCE(po.supplier, so.customer, ms.partner, ms.reason, "") AS partner, '
-        'COALESCE(po.auditor, so.auditor, "") AS auditor, '
+        'COALESCE(po.auditor, so.auditor, ms.auditor, "") AS auditor, '
         'p.code, p.barcode, p.name, p.unit, p.spec, p.color, p.brand, '
         'sm.qty, sm.price, jxc_mul(sm.qty,sm.price) AS amount, '
         'COALESCE(po.memo, so.memo, ms.reason, "") AS memo1, p.memo AS memo2, '
@@ -4734,8 +4753,11 @@ def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode
         'LEFT JOIN purchase_orders po ON po.num=sm.billnum '
         'LEFT JOIN sale_orders so ON so.num=sm.billnum '
         'LEFT JOIN misc_stock ms ON ms.num=sm.billnum '
-        'WHERE ' + w + ' ORDER BY sm.mdate DESC LIMIT 1000', args)]
-    c.close()
+        'WHERE ' + condition + _MOVEMENT_ORDER + ' LIMIT ?')
+    with closing(db()) as c:
+        rows = [dict(r) for r in c.execute(sql, [*args, _MOVEMENT_LIMIT + int(preview)])]
+    if preview:
+        return {'rows': rows[:_MOVEMENT_LIMIT], 'has_more': len(rows) > _MOVEMENT_LIMIT}
     return rows
 
 

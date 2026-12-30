@@ -10,7 +10,7 @@ let MISC_ITEMS = [];
 async function _legacy_miscPage_unused(btype, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const info = MISC_TYPES[btype];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '开单</b> <button class="btn gray" onclick="nav(\'' + btype + '\')">重置</button>';
   grid.innerHTML = '<div class="billhead"><label>单号</label><input id="b_num" readonly placeholder="保存时生成">' +

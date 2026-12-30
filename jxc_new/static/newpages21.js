@@ -139,7 +139,7 @@ async function stockPage(bar, grid) {
 
 async function stockHistoryPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">历史库存</b>' +
     ' <label style="font-size:13px">日期</label><input id="sh_date" type="date" value="' + today + '" style="width:130px">' +

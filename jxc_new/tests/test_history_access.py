@@ -9,7 +9,7 @@ import openpyxl
 import pytest
 from fastapi import HTTPException
 
-from test_production_permissions import account
+from test_production_permissions import account, body
 
 
 @pytest.fixture
@@ -172,6 +172,104 @@ def test_inventory_query_export_filters_and_authorization(viewer):
     for key in ("reports", "stock", "menu:r2_diaobo", "export"):
         deny(key)
         assert client.get(url, params=params, headers=web).status_code == 403
+
+
+def movement_numbers(client, web, params):
+    result = client.get("/api/export/moves", params=params, headers=web)
+    result.raise_for_status()
+    with closing(openpyxl.load_workbook(BytesIO(result.content), read_only=True)) as wb:
+        header, *rows = wb.active.values
+        assert header == ("mdate", "billnum", "btype", "code", "name", "warehouse",
+                          "qty", "price", "direction", "operator")
+        return [row[1] for row in rows]
+
+
+@pytest.mark.parametrize("params,expected", [
+    ({}, ["A3", "B2", "A1"]),
+    (dict(d1="2026-12-01"), ["A3", "B2"]),
+    (dict(d2="2026-11-30"), ["A1"]),
+    (dict(wid=1), ["A3", "A1"]),
+    (dict(direction=-1), ["B2"]),
+    (dict(pcode="B"), ["A3"]),
+    (dict(pname="ater"), ["B2", "A1"]),
+    (dict(billnum="A"), ["A3", "A1"]),
+    (dict(btype="采购入库"), ["A1"]),
+    (dict(kw="B2"), ["B2"]),
+    (dict(kw="sku-1"), ["B2", "A1"]),
+    (dict(d1="2026-12-01", d2="2026-12-01", wid=1, kw="A"), ["A3"]),
+])
+def test_movements_match_filtered_workbook(viewer, params, expected):
+    client, server, web, _ = viewer
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO warehouses(name) VALUES ('Second')")
+        c.execute("UPDATE products SET barcode='sku-1' WHERE id=1")
+        c.executemany("INSERT INTO stock_moves(billnum,mdate,wid,pid,direction,btype,qty,price) "
+                      "VALUES(?,?,?,?,?,?,1,9)", [
+                          ("A1", "2026-11-30 23:59:59", 1, 1, 1, "采购入库"),
+                          ("B2", "2026-12-01", 2, 1, -1, "销售出库"),
+                          ("A3", "2026-12-01", 1, 2, 1, "其他入库"),
+                      ])
+        c.commit()
+    rows = client.get("/api/moves", headers=web, params=params).json()
+    assert [r["billnum"] for r in rows] == expected
+    assert movement_numbers(client, web, params) == expected
+    assert client.get("/api/moves", headers=web, params=dict(params, preview=1)).json() == {
+        "rows": rows, "has_more": False}
+
+
+def test_movements_live_menu_export_and_production_scope(app):
+    client, server = app
+    uid, web, phone = account(client, server, "watcher")
+    doc = client.post("/api/production/out_batch", json=body("A")).json()["num"]
+    client.post(f"/api/production/{doc}/audit", json=dict(status="已审核")).raise_for_status()
+    other = client.post("/api/misc/misc_in", json=dict(wid=1, mdate="2026-11-30", reason="return",
+                                                       items=[dict(pid=2, qty=1, price=8)])).json()["num"]
+    assert client.get("/api/moves", params={"billnum": other}).json() == []
+    client.post(f"/api/misc/misc_in/{other}/audit", json=dict(status="已审核")).raise_for_status()
+    assert client.get("/api/moves", params={"billnum": other}).json()[0]["auditor"]
+    for key in ("menu:moves", "stock", "export", "menu:export_all", ""):
+        perms = {"production": {"prod_out": {"scope": "self"}}}
+        if key:
+            perms[key] = False
+        client.put(f"/api/users/{uid}/perms", json=dict(perms=perms)).raise_for_status()
+        for headers in (web, phone):
+            data = client.get("/api/moves", headers=headers)
+            if key in ("menu:moves", "stock"):
+                assert data.status_code == 403
+            else:
+                assert [r["billnum"] for r in data.json()] == [other]
+        if key:
+            assert client.get("/api/export/moves", headers=web).status_code == 403
+        else:
+            assert movement_numbers(client, web, {}) == [other]
+            assert not client.get("/api/moves", headers=web, params={"kw": doc}).json()
+            assert client.get("/api/export/moves", headers=web, params={"kw": doc}).status_code == 400
+    assert set(movement_numbers(client, {}, {})) == {doc, other}
+
+
+def test_movements_preview_does_not_truncate_excel(viewer):
+    client, server, web, _ = viewer
+    with closing(server.db()) as c:
+        c.executemany("INSERT INTO stock_moves(billnum,mdate,wid,pid,qty,direction) VALUES(?,?,1,1,1,1)",
+                      [(f"X{i}", "2026-11-30" if i == 0 else "2026-12-01") for i in range(1001)])
+        c.commit()
+    for day, more in [("2026-11-30", True), ("2026-12-01", False)]:
+        params = dict(d1=day)
+        expected = [f"X{i}" for i in range(1000, 0, -1)]
+        rows = client.get("/api/moves", headers=web, params=params).json()
+        assert [r["billnum"] for r in rows] == expected
+        assert client.get("/api/moves", headers=web, params=dict(params, preview=1)).json() == {
+            "rows": rows, "has_more": more}
+        assert movement_numbers(client, web, params) == expected + (["X0"] if more else [])
+
+
+@pytest.mark.parametrize("params", [dict(d1="2026-02-29"), dict(d2="20261201"),
+                                    dict(d1="2026-12-01", d2="2026-11-30")])
+def test_movements_reject_invalid_periods(viewer, params):
+    client, _, web, _ = viewer
+    for path in ("/api/moves", "/api/export/moves"):
+        response = client.get(path, headers=web, params=params)
+        assert response.status_code == 400 and "日期" in response.json()["detail"]
 
 
 def test_legacy_flags_agree_for_login_web_mobile_and_worker(app):

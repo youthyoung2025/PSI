@@ -86,8 +86,8 @@ function returnSummary({num,mdate,supplier,wid,keyman,total,operator,memo,period
 
 async function q2Page(key, bar, grid) {
   const cfg = Q2_CFG[key];
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
+  const monthStart = today.slice(0, 8) + '01';
 
   // 筛选区(易特式)
   let partnerOpts = '';

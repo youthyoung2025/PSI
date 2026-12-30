@@ -16,15 +16,11 @@ const MISCQ_CFG = {
     masterFilter: 'wid' }
 };
 
-let MQ_CUR = null;
-
 async function miscqPage(bname, bar, grid) {
   const cfg = MISCQ_CFG[bname];
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
   const whOpts = '<option value="0">全部</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
-  MQ_CUR = null;
+  let current = null, applied = null, deleting = false;
 
   bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
     ' <button class="btn green" data-act="add">新增</button>' +
@@ -33,7 +29,7 @@ async function miscqPage(bname, bar, grid) {
     ' <button class="btn gray" data-act="close">关闭</button>';
   // 事件绑定(避免内联引号转义问题)
   bar.querySelector('[data-act="add"]').onclick = function(){ nav(cfg.addPage); };
-  financeExport(bar,'miscq',()=>({btype:bname, ...filters()}),cfg.title);
+  const syncExport = financeExport(bar,'miscq',()=>({btype:bname,...applied}),cfg.title,()=>!!applied);
 
   let filterHtml = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">';
   if (cfg.masterFilter === 'transfer') {
@@ -41,8 +37,8 @@ async function miscqPage(bname, bar, grid) {
   } else {
     filterHtml += '<label>仓库</label><select id="mq_w">' + whOpts + '</select>';
   }
-  filterHtml += '<select id="mq_days"><option value="30">最近30天</option><option value="all">全部</option><option value="month">本月</option></select>' +
-    '<label>日期</label><input id="mq_d1" type="date" value="' + monthStart + '" style="width:118px"> 至 <input id="mq_d2" type="date" value="' + today + '" style="width:118px">' +
+  filterHtml += '<select id="mq_days" aria-label="日期范围"></select>' +
+    '<label>日期</label><input id="mq_d1" type="date" style="width:134px"> 至 <input id="mq_d2" type="date" style="width:134px">' +
     '<label>审核</label><select id="mq_audit"><option value="">全部</option><option>待审核</option><option>已审核</option></select>' +
     '<button class="btn" id="mq_go">查询(Q)</button></div>';
 
@@ -50,21 +46,27 @@ async function miscqPage(bname, bar, grid) {
     '<div style="border-top:2px solid #3a6ea5;margin-top:8px;padding-top:6px"><b style="color:#2b528c" id="mq_dethead">明细 (点击上方单据行)</b><div id="mq_detail"></div></div>';
 
   $('mq_go').onclick = loadMQ;
-  ['mq_d1','mq_d2','mq_audit'].forEach(function(id2){ $(id2).onchange = loadMQ; });
+  $('mq_audit').onchange = loadMQ;
+  jxcUI.inventoryDates('mq',loadMQ);
   if ($('mq_wf')) { $('mq_wf').onchange = loadMQ; $('mq_wt').onchange = loadMQ; }
   if ($('mq_w')) $('mq_w').onchange = loadMQ;
-  $('mq_days').onchange = function(){ const v=$('mq_days').value; const d=new Date(); const iso=function(x){return x.toISOString().slice(0,10);};
-    if (v==='all'){ $('mq_d1').value=''; $('mq_d2').value=''; } else if (v==='month'){ $('mq_d1').value=monthStart; $('mq_d2').value=iso(d); } else { $('mq_d1').value=iso(new Date(d.getTime()-30*86400000)); $('mq_d2').value=iso(d); } loadMQ(); };
-  $('mq_del').onclick = function() {
-    if (!MQ_CUR) { alert('请先点击选择一张单据'); return; }
-    if (MQ_CUR.period_closed) return;
-    if (!confirm('确定删除单据 ' + MQ_CUR.num + ' ? 库存将自动回冲')) return;
-    const num = MQ_CUR.num;
+  $('mq_del').onclick = async function() {
+    if (this.disabled || deleting || !current || current.period_closed) return;
+    const num = current.num;
+    if (!confirm('确定删除单据 ' + num + ' ? 库存将自动回冲')) return;
     const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
-    api(path + num, 'DELETE').then(function(){
+    deleting = true;
+    controls.select(null);
+    try {
+      await api(path + encodeURIComponent(num), 'DELETE');
       entryForms.documentChanged(path,num,'delete');
-      MQ_CUR=null; loadMQ(); $('mq_detail').innerHTML=''; status('已删除');
-    }).catch(function(e){ alert(e.message); });
+      current = null;
+      if (this.isConnected) entryForms.success('已删除 ' + num);
+    } catch (e) { alert(e.message); }
+    finally {
+      deleting = false;
+      if (this.isConnected) await loadMQ();
+    }
   };
 
   grid.refreshQuery = loadMQ;
@@ -83,25 +85,35 @@ async function miscqPage(bname, bar, grid) {
     return {...fields, wid:$('mq_w').value};
   }
   async function loadMQ() {
-    const id = ++revision, body = $('mq_master');
+    const id = ++revision, body = $('mq_master'), previous = current?.num, query = filters();
     ++detailRevision;
+    current = applied = null;
+    syncExport();
     controls.select(null);
     body.replaceChildren();
+    status(cfg.title + ': 正在查询');
     $('mq_dethead').textContent='明细';
     $('mq_detail').replaceChildren();
     let rows;
-    try { rows = await api('/api/miscq?' + new URLSearchParams({bname,...filters()})); }
+    try {
+      if (query.d1 && query.d2 && query.d1 > query.d2) throw new Error('开始日期不能晚于结束日期');
+      rows = await api('/api/miscq?' + new URLSearchParams({bname,...query}));
+    }
     catch (e) {
-      if (id === revision && body.isConnected) ElementPlus.ElMessage.error(e.message);
+      if (id === revision && body.isConnected) {
+        body.textContent = e.message;
+        status(cfg.title + ': 查询失败');
+      }
       return;
     }
     if (id !== revision || !body.isConnected) return;
-    MQ_CUR = rows.find(r=>r.num===MQ_CUR?.num) || null;
-    controls.select(MQ_CUR);
+    current = rows.find(r=>r.num===previous) || null;
+    applied = rows.length ? query : null;
+    syncExport();
     let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
-      const sel = (MQ_CUR && MQ_CUR.num === r.num) ? ' style="background:#dceafa"' : '';
+      const sel = current === r ? ' style="background:#dceafa"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'total') v = jxcUI.money(v);
@@ -110,38 +122,43 @@ async function miscqPage(bname, bar, grid) {
         return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="' + (cfg.cols.length - 2) + '" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td></td><td></td><td></td></tr>';
+    const totalIndex = cfg.cols.findIndex(col=>col[0]==='total');
+    if (totalIndex > 0) h += `<tr style="background:#f4f6f9;font-weight:bold"><td colspan="${totalIndex}" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">${jxcUI.money(tot)}</td><td colspan="${cfg.cols.length-totalIndex-1}"></td></tr>`;
     $('mq_master').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
     $('mq_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
-        MQ_CUR = rows[parseInt(tr.dataset.i)];
-        controls.select(MQ_CUR);
+        if (deleting) return;
+        current = rows[parseInt(tr.dataset.i)];
         $('mq_master').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; });
         tr.style.background = '#dceafa';
-        loadDetail(MQ_CUR.num);
+        loadDetail(current.num);
       };
     });
     status(cfg.title + ': ' + rows.length + ' 张单据');
-    if (MQ_CUR) await loadDetail(MQ_CUR.num);
+    if (current) await loadDetail(current.num);
   }
 
   async function loadDetail(num) {
     const id = ++detailRevision, body = $('mq_detail');
+    controls.select(null);
     $('mq_dethead').textContent='明细: ' + num;
     body.replaceChildren();
     let d;
-    try { d = await api('/api/miscq/' + encodeURIComponent(num)); }
+    try {
+      d = await api('/api/miscq/' + encodeURIComponent(num));
+      if (d.head?.num !== num || d.head.btype !== bname) throw new Error('单据已变更，请重新查询');
+    }
     catch (e) {
       if (id === detailRevision && body.isConnected) {
-        controls.select(null);
-        ElementPlus.ElMessage.error(e.message);
+        current = null;
+        $('mq_master').querySelectorAll('tr[data-i]').forEach(tr=>{tr.style.background='';});
+        body.textContent = e.message;
       }
       return;
     }
-    if (id !== detailRevision || MQ_CUR?.num!==num || !body.isConnected) return;
+    if (id !== detailRevision || current?.num!==num || !body.isConnected) return;
     const head = d.head, items = d.items || [];
-    Object.assign(MQ_CUR,{audit:head.audit,period_closed:head.period_closed});
-    controls.select(MQ_CUR);
+    Object.assign(current,{audit:head.audit,period_closed:head.period_closed});
     $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)' + (head.period_closed?' · 已结账':'');
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
     const ta = jxcAmount.sumText(items.map(it => it.total));
@@ -152,5 +169,6 @@ async function miscqPage(bname, bar, grid) {
     });
     h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     $('mq_detail').innerHTML = h;
+    if (!deleting) controls.select(current);
   }
 }

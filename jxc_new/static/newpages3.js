@@ -146,7 +146,7 @@ async function materialPlanField(id, receipt) {
 
 async function matplanPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   entryForms.toolbar(bar,grid,{prefix:'mp',title:'材料领用计划',query:'q_plan',saveLabel:'生成领料计划'});
   const products = await apiGet('/api/products');

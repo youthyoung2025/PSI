@@ -114,7 +114,7 @@ const IE_CFG = {
 };
 async function _legacy_iePage(kind, bar, grid) {
   const info = IE_CFG[kind];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const accounts = await api('/api/bank/accounts');
   const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '</b> <button class="btn" onclick="nav(\'' + kind + '\')">刷新</button>';

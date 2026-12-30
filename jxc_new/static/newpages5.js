@@ -35,7 +35,7 @@ function reportSourceAllowed(page, perms) {
 async function rep2Page(kind, bar, grid) {
   const info = REP2_LIST[kind];
   const apiKind = info[0];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const monthStart = today.slice(0, 8) + '01';
   bar.innerHTML = '<b style="color:#2b528c">' + info[1] + '</b>' +
     ' <button class="btn" id="r2_p">打印</button>' +

@@ -36,6 +36,23 @@ const jxcUI = (() => {
     day.setDate(day.getDate()+offset);
     return new Date(day.getTime()-day.getTimezoneOffset()*60000).toISOString().slice(0,10);
   }
+  function inventoryDates(prefix, load) {
+    const preset = $(prefix+'_days'), start = $(prefix+'_d1'), end = $(prefix+'_d2');
+    for (const [value, label] of [['30','最近30天'],['7','最近7天'],['0','今天'],
+      ['month','本月'],['all','全部'],['','自定义']]) {
+      preset.add(new Option(label, value));
+    }
+    function apply() {
+      const key = preset.value;
+      if (!key) return;
+      end.value = key === 'all' ? '' : today();
+      start.value = key === 'month' ? end.value.slice(0,8)+'01' :
+        key === '30' || key === '7' ? today(1-Number(key)) : end.value;
+    }
+    apply();
+    preset.onchange = () => { apply(); return load(); };
+    start.onchange = end.onchange = () => { preset.value = ''; return load(); };
+  }
   function notify(event) {
     const err = event.reason || event.error;
     if (err?.name !== 'AmountError') return;
@@ -44,7 +61,7 @@ const jxcUI = (() => {
   }
   window.addEventListener('error',notify);
   window.addEventListener('unhandledrejection',notify);
-  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields, today});
+  return Object.freeze({num, money, preview, sum, sumText, cell, column, atLeast, checkedFields, today, inventoryDates});
 })();
 
 /* Shared line editor for the non-Vue document pages. */

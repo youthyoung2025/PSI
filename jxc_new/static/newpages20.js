@@ -6,8 +6,8 @@ async function _legacy_financeFlowPage_unused(kind, bar, grid) {
   const src = kind === 'supplier' ? 'suppliers' : 'customers';
   const rows0 = await api('/api/' + src);
   const opts = rows0.map(function(s){ return '<option value="' + esc(s.name) + '">' + esc(s.name) + '</option>'; }).join('');
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
+  const monthStart = today.slice(0, 8) + '01';
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '</b>' +
     ' <select id="fw_partner"><option value="">全部' + info[1] + '</option>' + opts + '</select>' +
     ' <label style="font-size:13px">从</label><input id="fw_d1" type="date" value="' + monthStart + '" style="width:120px">' +
@@ -37,8 +37,8 @@ async function _legacy_financeFlowPage_unused(kind, bar, grid) {
 
 async function _legacy_financeSummaryPage_unused(kind, title, bar, grid) {
   const info = kind === 'supplier' ? ['供应商', '应付'] : ['客户', '应收'];
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
+  const monthStart = today.slice(0, 8) + '01';
   bar.innerHTML = '<b style="color:#2b528c">' + title + '</b>' +
     ' <label style="font-size:13px">期间发生额从</label><input id="fs_d1" type="date" value="' + monthStart + '" style="width:120px">' +
     ' 至<input id="fs_d2" type="date" value="' + today + '" style="width:120px">' +

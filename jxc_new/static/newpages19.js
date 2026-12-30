@@ -4,44 +4,36 @@
 
 async function movesPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = new Date().toISOString().slice(0, 8) + '01';
   const whOpts = '<option value="0">全部仓库</option>' + WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
 
   bar.innerHTML = '<b style="color:#2b528c">出入库明细</b>' +
     ' <button class="btn" id="mv_log">查询日志</button>' +
     ' <button class="btn" onclick="nav(\'stock_query\')">历史库存</button>' +
-    ' <button class="btn gray" onclick="doExport(\'moves\',\'出入库明细.xlsx\')">导出</button>' +
+    ' <button class="btn gray" data-act="exp">导出</button>' +
     ' <button class="btn gray" onclick="nav(\'stock\')">关闭</button>';
 
   grid.innerHTML =
     '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">' +
     '<label>单号/编号/名称</label><input id="mv_kw" placeholder="单号、产品编号或产品名称" style="width:240px">' +
     '<label>仓库</label><select id="mv_wid">' + whOpts + '</select>' +
-    '<select id="mv_days"><option value="30">最近30天</option><option value="7">最近7天</option><option value="0">今天</option><option value="month">本月</option><option value="all">全部</option></select>' +
-    '<label>日期</label><input id="mv_d1" type="date" value="' + monthStart + '" style="width:118px">' +
-    ' 至 <input id="mv_d2" type="date" value="' + today + '" style="width:118px">' +
-    '<button class="btn" id="mv_go">查询(Q)</button>' +
-    '<label><input type="checkbox" id="mv_filter"> 筛选</label></div>' +
+    '<select id="mv_days" aria-label="日期范围"></select>' +
+    '<label>日期</label><input id="mv_d1" type="date" style="width:134px">' +
+    ' 至 <input id="mv_d2" type="date" style="width:134px">' +
+    '<button class="btn" id="mv_go">查询</button></div>' +
     '<div id="mv_body"></div>';
 
+  const body = $('mv_body'), log = $('mv_log');
+  let revision = 0, applied = null, visible = [], truncated = false;
+  const syncExport = financeExport(bar,'moves',()=>applied,'出入库明细',()=>!!applied);
+  jxcUI.inventoryDates('mv',loadMV);
+  grid.refreshQuery = loadMV;
   $('mv_go').onclick = loadMV;
-  $('mv_days').onchange = function() {
-    const v = $('mv_days').value;
-    const d = new Date();
-    const iso = function(x){ return x.toISOString().slice(0,10); };
-    if (v === 'all') { $('mv_d1').value = ''; $('mv_d2').value = ''; }
-    else if (v === 'month') { $('mv_d1').value = monthStart; $('mv_d2').value = iso(d); }
-    else if (v === '0') { $('mv_d1').value = iso(d); $('mv_d2').value = iso(d); }
-    else { const f = new Date(d.getTime() - parseInt(v)*86400000); $('mv_d1').value = iso(f); $('mv_d2').value = iso(d); }
-    loadMV();
-  };
-  ['mv_kw','mv_wid','mv_d1','mv_d2'].forEach(function(id2){ $(id2).onchange = loadMV; });
-  $('mv_log').onclick = function() {
-    const rows = window._MV_ROWS || [];
-    const byType = {};
-    rows.forEach(function(r){ byType[r.btype] = (byType[r.btype]||0) + 1; });
-    let h = '<h3>查询日志</h3><div style="padding:6px">当前查询共 <b>' + rows.length + '</b> 条记录</div><table><tr><th>单据类型</th><th>笔数</th></tr>';
+  $('mv_wid').onchange = $('mv_kw').onchange = loadMV;
+  $('mv_kw').oninput = () => clearResults('筛选条件已变更');
+  log.onclick = function() {
+    const byType = Object.create(null);
+    visible.forEach(function(r){ byType[r.btype] = (byType[r.btype]||0) + 1; });
+    let h = '<h3>查询日志</h3><div style="padding:6px">' + (truncated?'仅统计前 ':'当前查询共 ') + '<b>' + visible.length + '</b> 条记录</div><table><tr><th>单据类型</th><th>笔数</th></tr>';
     Object.keys(byType).forEach(function(k2){ h += '<tr><td>' + esc(k2) + '</td><td style="text-align:right">' + byType[k2] + '</td></tr>'; });
     h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
     dlgOpen(h);
@@ -49,14 +41,33 @@ async function movesPage(bar, grid) {
 
   await loadMV();
 
+  function clearResults(message) {
+    ++revision;
+    visible = [];
+    applied = null;
+    log.disabled = true;
+    syncExport();
+    body.textContent = message;
+    status('出入库明细: ' + message);
+  }
+
   async function loadMV() {
-    const qs = '?d1=' + ($('mv_d1').value||'') + '&d2=' + ($('mv_d2').value||'') +
-      '&kw=' + encodeURIComponent($('mv_kw').value.trim()) +
-      '&wid=' + $('mv_wid').value;
-    const rows = await api('/api/moves' + qs);
-    window._MV_ROWS = rows;
+    clearResults('正在查询');
+    const id = revision;
+    const filters = {d1:$('mv_d1').value, d2:$('mv_d2').value, kw:$('mv_kw').value.trim(), wid:$('mv_wid').value};
+    let result;
+    try {
+      result = await api('/api/moves?' + new URLSearchParams({...filters,preview:1}));
+      if (!Array.isArray(result?.rows)) throw new Error('请核对服务器版本并刷新页面');
+    } catch (e) {
+      if (id === revision && body.isConnected) clearResults(e.message);
+      return;
+    }
+    if (id !== revision || !body.isConnected) return;
+    const rows = result.rows;
+    truncated = result.has_more;
     const cols = [['btype','类型'],['billnum','单据编号'],['custom_num','自定义单号'],['warehouse','仓库'],
-      ['partner','客户/供应商'],['mdate','单据日期'],['auditor','单据审核时间'],['code','产品编号'],
+      ['partner','客户/供应商'],['mdate','单据日期'],['auditor','审核人'],['code','产品编号'],
       ['barcode','条码'],['name','产品名称'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],
       ['qty','数量'],['price','单价'],['amount','金额'],['memo1','备注1'],['memo2','备注2']];
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
@@ -82,11 +93,17 @@ async function movesPage(bar, grid) {
       h += '</tr>';
     });
     // 合计行(易特式: 数量/金额)
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="14" style="text-align:right">合计:</td>' +
+    const label = truncated ? '本页小计' : '合计';
+    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="14" style="text-align:right">' + label + ':</td>' +
       '<td style="text-align:right">' + jxcUI.num(tq) + '</td><td></td>' +
       '<td style="text-align:right;color:#c0392b">' + jxcUI.money(ta) + '</td><td></td><td></td></tr>';
-    $('mv_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
-    status('出入库明细: ' + rows.length + ' 条 | 数量净额 ' + jxcUI.num(tq) + ' | 金额合计 ' + jxcUI.money(ta));
+    const note = truncated ? '<p role="status">仅显示前 ' + rows.length + ' 条，数量和金额为本页小计。请缩小查询范围。</p>' : '';
+    body.innerHTML = note + h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
+    visible = rows;
+    applied = rows.length ? filters : null;
+    log.disabled = false;
+    syncExport();
+    status('出入库明细: ' + (truncated?'前 ':'') + rows.length + ' 条 | 数量净额 ' + jxcUI.num(tq) + ' | 金额' + label + ' ' + jxcUI.money(ta));
   }
 }
 
@@ -94,7 +111,7 @@ async function movesPage(bar, grid) {
 let TRS = null;
 async function transferPage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   TRS = { items: [] };
   window.TR_ITEMS = TRS.items;

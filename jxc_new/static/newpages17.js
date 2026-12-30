@@ -124,7 +124,7 @@ async function prodInPage(bar, grid) {
   const rule = (await apiGet('/api/production_permissions')).prod_in;
   if (!window.__PROD_IN_EDIT__ && !rule.create) return status('没有生产入库新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const PIN = { items: [], num: '', editMode: false };
   window.PIN_ITEMS = PIN.items;
@@ -301,7 +301,7 @@ async function prodOutPage(bar, grid) {
   const rule = (await apiGet('/api/production_permissions')).prod_out;
   if (!window.__PROD_OUT_EDIT__ && !rule.create) return status('没有生产领料新建权限');
   if (!WAREHOUSES.length) await loadWarehouses();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = jxcUI.today();
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const POUT = { items: [], num: '', editMode: false };
   window.POUT_ITEMS = POUT.items;

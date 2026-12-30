@@ -47,8 +47,8 @@ services:
       context: .
       dockerfile: jxc_new/Dockerfile
       args:
-        VERSION: ${APP_VERSION:-2.9.19}
-    image: jxc-new:${APP_VERSION:-2.9.19}
+        VERSION: ${APP_VERSION:-2.9.20}
+    image: jxc-new:${APP_VERSION:-2.9.20}
     container_name: jxc-app
     restart: unless-stopped
     depends_on:
@@ -83,7 +83,7 @@ services:
     networks: [jxcnet]
 
   worker:
-    image: jxc-new:${APP_VERSION:-2.9.19}
+    image: jxc-new:${APP_VERSION:-2.9.20}
     container_name: jxc-worker
     restart: unless-stopped
     depends_on:
@@ -100,7 +100,7 @@ services:
     networks: [jxcnet]
 
   scheduler:
-    image: jxc-new:${APP_VERSION:-2.9.19}
+    image: jxc-new:${APP_VERSION:-2.9.20}
     container_name: jxc-scheduler
     restart: unless-stopped
     depends_on:
