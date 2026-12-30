@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--tier-prices')) {
+      await tierPrices();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--serial-scope')) {
       await serialRegistry();
       assert.deepEqual(errors,[]);
@@ -275,7 +280,115 @@ async function main() {
     await permissionVersion();
     await businessModes();
     await serialRegistry();
+    await tierPrices();
     await settings();
+    async function tierPrices() {
+      const limited=await login('maker'), hits=[];
+      limited.on('request',r=>{ if (r.url().includes('/api/price_tiers')) hits.push(r.url()); });
+      try {
+        await limited.evaluate(()=>nav('bizcenter'));
+        const f=frame(limited,'bizcenter');
+        await f.locator('#pane-pending .el-alert').filter({hasText:'当前待审批'}).waitFor();
+        assert.equal(await f.getByRole('tab',{name:'阶梯价'}).count(),0);
+        assert.deepEqual(hits,[]);
+      } finally { await limited.close(); }
+      const second=(await api('products',{name:'安装板',code:'PT-002',pym:'AZB',sort:'原料',unit:'块',price_sale:23})).id;
+      const original={pid,min_qty:2.5,price:9.1234567891};
+      await api('price_tiers',original);
+      await api('price_tiers',{pid:second,min_qty:2,price:20});
+      const page=await login('admin'), center=frame(page,'bizcenter'), pane=center.locator('#pane-tier');
+      const table=pane.locator('.el-table__row');
+      const entry=name=>pane.getByRole('textbox',{name,exact:true});
+      const qty=entry('起始数量'), price=entry('阶梯单价');
+      const save=pane.getByRole('button',{name:'保存阶梯'}), del=pane.getByRole('button',{name:'删除',exact:true});
+      const dialog=center.locator('.el-message-box');
+      const choose=name=>dialog.getByRole('button',{name,exact:true}).click();
+      const refresh=()=>center.locator('.vp-toolbar').getByRole('button',{name:'刷新'}).click();
+      const endpoint=url+'/api/price_tiers', review=id=>endpoint+'?pid='+id+'&review=1';
+      const writes=[];
+      page.on('request',r=>{
+        if (r.url().startsWith(endpoint) && r.method()!=='GET') writes.push(r);
+      });
+      let release;
+      const pause=new Promise(resolve=>release=resolve);
+      try {
+        await page.evaluate(()=>nav('bizcenter'));
+        await center.getByRole('tab',{name:'阶梯价'}).click();
+        await page.route(review(second),async r=>{
+          const response=await r.fetch();
+          await pause;
+          await r.fulfill({response});
+        },{times:1});
+        await pane.getByText('选择产品',{exact:true}).click();
+        await Promise.all([page.waitForRequest(review(second)),center.getByText('PT-002 安装板',{exact:true}).click()]);
+        assert.ok(await save.isDisabled());
+        await pane.getByText('PT-002 安装板',{exact:true}).click();
+        await center.getByText('RM-001 绝缘套管',{exact:true}).click();
+        await table.getByText('9.1234567891',{exact:true}).waitFor();
+        const late=page.waitForResponse(review(second));
+        release();
+        await (await late).finished();
+        await pane.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        assert.equal(await table.filter({hasText:'RM-001'}).count(),1);
+        assert.ok(await save.isDisabled());
+        await qty.fill('2.5');
+        await price.fill('0');
+        await save.click();
+        await dialog.getByText(/RM-001 .*9\.1234567891 .*0\.00/).waitFor();
+        await choose('取消');
+        assert.equal(writes.length,0);
+        await price.fill('8.125');
+        await api('price_tiers',{...original,price:10});
+        await save.click();
+        await choose('确认保存');
+        await pane.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/price_tiers 409');
+        assert.equal(await price.inputValue(),'8.125');
+        assert.ok(await save.isDisabled());
+        assert.equal(await table.count(),0);
+        await shot(page,'tier-conflict');
+        await refresh();
+        await table.getByText('10.00',{exact:true}).waitFor();
+        assert.equal(await qty.inputValue(),'2.5');
+        assert.equal(await price.inputValue(),'8.125');
+        await page.route(endpoint,async route=>{
+          const res=await route.fetch();
+          assert.equal(res.status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await save.click();
+        await dialog.getByText(/原价 10\.00 .*8\.125/).waitFor();
+        await choose('确认保存');
+        await pane.locator('.el-alert').filter({hasText:'保存结果未确认'}).waitFor();
+        assert.ok(await save.isDisabled());
+        await save.evaluate(b=>b.click());
+        await refresh();
+        await table.getByText('8.125',{exact:true}).waitFor();
+        assert.equal(writes.length,2);
+        assert.deepEqual(writes[1].postDataJSON(),{...original,price:8.125});
+        assert.equal((await api('price_lookup?pid='+pid+'&qty=2.5')).price,8.125);
+        await shot(page,'tier-confirmed');
+        await del.click();
+        await choose('取消');
+        assert.equal(writes.length,2);
+        await del.click();
+        await choose('确认删除');
+        await pane.getByText('暂无阶梯价',{exact:true}).waitFor();
+        assert.equal((await api('price_lookup?pid='+pid+'&qty=2.5')).price,12);
+        assert.equal(writes.length,3);
+        assert.ok(writes.every(r=>r.headers()['x-jxc-expected']?.length===64));
+        assert.equal(new Set(writes.map(r=>r.headers()['x-jxc-expected'])).size,3);
+        const [remaining]=await api('price_tiers');
+        assert.equal(remaining.pid,second);
+        assert.equal(remaining.price,20);
+        await api('price_tiers/'+remaining.id,null,'DELETE');
+        await api('products/'+second,null,'DELETE');
+        console.log('Verified price permissions, out-of-order products, draft, cancelled overwrite, lost reply and deletion');
+      } finally {
+        release();
+        await page.close();
+      }
+    }
     async function serialRegistry() {
       const before=await stock();
       const main='Z-MAIN', entries=['A-SECOND','B-SECOND'];

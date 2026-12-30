@@ -353,10 +353,10 @@ async def _token_mw(request, call_next):
                 'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
-                'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit'):
+                'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers'):
             with_epoch = True
         if path in ('/api/users', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
-                    '/api/serials', '/api/serials/in', '/api/serials/out') or (
+                    '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
@@ -6387,49 +6387,100 @@ def _ensure_price_tiers():
         cc.commit(); cc.close()
 
 
-@app.get('/api/price_tiers')
-def price_tier_list(pid: int = 0, token: str = ''):
-    auth(token)
-    c = db()
-    if pid:
-        rows = [dict(r) for r in c.execute('SELECT t.*, p.code, p.name FROM price_tiers t JOIN products p ON t.pid=p.id WHERE t.pid=? ORDER BY t.min_qty', (pid,))]
-    else:
-        rows = [dict(r) for r in c.execute('SELECT t.*, p.code, p.name FROM price_tiers t JOIN products p ON t.pid=p.id ORDER BY p.code, t.min_qty')]
-    c.close()
-    return rows
+def _tier_access(user):
+    _require_biz(user, 'products')
+    if not user['rights'].get('products', {}).get('write'):
+        raise HTTPException(403, '没有产品资料维护权限')
+    partners.check_document(user, 'sale')
 
-class TierReq(BaseModel):
-    pid: int
+
+def _tier_rows(c, pid):
+    sql = 'SELECT t.*, p.code, p.name FROM price_tiers t JOIN products p ON t.pid=p.id '
+    if pid:
+        return [dict(r) for r in c.execute(sql + 'WHERE t.pid=? ORDER BY t.min_qty,t.id', (pid,))]
+    return [dict(r) for r in c.execute(sql + 'ORDER BY p.code,t.min_qty,t.id')]
+
+
+def _tier_review(c, user, pid):
+    product = c.execute('SELECT code,name,price_sale FROM products WHERE id=? AND COALESCE(stop,0)=0', (pid,)).fetchone()
+    if not product:
+        raise HTTPException(409, '请重新选择在用产品')
+    rows = _tier_rows(c, pid)
+    fields = ['tier', user['job_epoch'], user['id'], pid, product['code'], product['name'], product['price_sale'],
+              [(r['id'], r['min_qty'], r['price']) for r in rows]]
+    return {'pid': pid, **dict(product), 'rows': rows, 'expected': hashlib.sha256(json.dumps(fields).encode()).hexdigest()}
+
+
+def _lock_tiers(c, user, pid, request):
+    # 同一产品共用一把锁，首次建档和删除最后一档也必须串行核对。
+    catalog.products(c, [pid], exclusive=True)
+    if request is not None:
+        expected = request.headers.getlist('X-JXC-Expected')
+        packaged = request.headers.get('X-JXC-Client') in ('desktop-web', 'mobile-web')
+        if (packaged or expected) and expected != [_tier_review(c, user, pid)['expected']]:
+            raise HTTPException(409, '产品、价格、操作员或账套已变化，请刷新后核对阶梯价')
+
+
+@app.get('/api/price_tiers')
+def price_tier_list(pid: int = 0, token: str = '', review: bool = False):
+    user = auth(token)
+    _tier_access(user)
+    with closing(db()) as c:
+        if review:
+            _begin_snapshot(c)
+            return _tier_review(c, user, pid)
+        return _tier_rows(c, pid)
+
+
+class TierReq(BaseModel, extra='forbid'):
+    pid: int = Field(gt=0, strict=True)
     min_qty: Number
     price: Number
 
+
 @app.post('/api/price_tiers')
-def price_tier_add(req: TierReq, token: str = ''):
-    auth(token)
+def price_tier_add(req: TierReq, token: str = '', request: Request = None):
+    user = auth(token)
+    _tier_access(user)
     if req.min_qty <= 0 or req.price < 0:
         raise HTTPException(400, '阶梯起始数量必须大于零，单价不能为负数')
     with DB_LOCK, closing(db()) as c:
-        catalog.products(c, [req.pid], exclusive=True)
+        _tier_access(_settings_actor(c, user))
+        _lock_tiers(c, user, req.pid, request)
         c.execute('DELETE FROM price_tiers WHERE pid=? AND min_qty=?', (req.pid, req.min_qty))
         c.execute('INSERT INTO price_tiers(pid,min_qty,price) VALUES(?,?,?)', (req.pid, req.min_qty, req.price))
         c.commit()
     return {'ok': 1}
 
+
 @app.delete('/api/price_tiers/{tid}')
-def price_tier_del(tid: int, token: str = ''):
-    auth(token)
-    with DB_LOCK:
-        c = db(); c.execute('DELETE FROM price_tiers WHERE id=?', (tid,)); c.commit(); c.close()
+def price_tier_del(tid: int, token: str = '', request: Request = None):
+    user = auth(token)
+    _tier_access(user)
+    with DB_LOCK, closing(db()) as c:
+        _tier_access(_settings_actor(c, user))
+        tier = c.execute('SELECT pid FROM price_tiers WHERE id=?', (tid,)).fetchone()
+        if not tier:
+            raise HTTPException(409, '该档价格已变更或删除，请刷新后核对')
+        _lock_tiers(c, user, tier['pid'], request)
+        if c.execute('DELETE FROM price_tiers WHERE id=? AND pid=?', (tid, tier['pid'])).rowcount != 1:
+            raise HTTPException(409, '该档价格已变更或删除，请刷新后核对')
+        c.commit()
     return {'ok': 1}
+
 
 @app.get('/api/price_lookup')
 def price_lookup(pid: int, qty: Number = 1, token: str = ''):
-    auth(token)
-    c = db()
-    r = c.execute('SELECT price FROM price_tiers WHERE pid=? AND min_qty<=? ORDER BY min_qty DESC,id LIMIT 1', (pid, qty)).fetchone()
-    p = c.execute('SELECT price_sale FROM products WHERE id=?', (pid,)).fetchone()
-    c.close()
-    return {'price': (r['price'] if r else (p['price_sale'] if p else 0)), 'source': 'tier' if r else 'default'}
+    partners.check_document(auth(token), 'sale')
+    if qty <= 0:
+        raise HTTPException(400, '销售数量必须大于零')
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        product = c.execute('SELECT price_sale FROM products WHERE id=? AND COALESCE(stop,0)=0', (pid,)).fetchone()
+        if not product:
+            raise HTTPException(400, '商品不存在或已停用')
+        r = c.execute('SELECT price FROM price_tiers WHERE pid=? AND min_qty<=? ORDER BY min_qty DESC,id LIMIT 1', (pid, qty)).fetchone()
+        return {'price': r['price'] if r else (product['price_sale'] or 0), 'source': 'tier' if r else 'default'}
 
 
 

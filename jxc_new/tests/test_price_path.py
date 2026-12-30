@@ -1,10 +1,141 @@
 """Lookup and posting share inclusive thresholds and the oldest tie-breaker for old imports."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
+from threading import Barrier
 
 import pytest
 
+from test_production_permissions import account
+from test_stock_access import _before_write
 from test_workflows import change_headers, edit_bill, line, order, post, scalar, trade
+
+
+TIERS = '/api/price_tiers'
+TIER = dict(pid=1, min_qty=2, price=12)
+WEB = {'X-JXC-Client': 'desktop-web'}
+
+
+def _review(client, headers=None, pid=1):
+    result = client.get(TIERS, params=dict(pid=pid, review=1), headers=headers)
+    result.raise_for_status()
+    data = result.json()
+    assert data['pid'] == pid and len(data['expected']) == 64 and 'job_epoch' not in data
+    return data
+
+
+def _headers(review, headers=None):
+    return {**(headers or {}), **WEB, 'X-JXC-Expected': review['expected']}
+
+
+@pytest.mark.parametrize('denied', ['menu:bizcenter', 'products', 'menu:products', 'sale', 'menu:sale', 'customers'])
+def test_tier_management_is_distinct_from_sale_entry(trade, denied):
+    client, server = trade
+    _, user, _ = account(client, server, 'clerk', {denied: False})
+    post(client, 'price_tiers', **TIER)
+    before = _review(client)
+    for suffix in ('', '?pid=1', '?pid=1&review=1'):
+        assert client.get(TIERS + suffix, headers=user).status_code == 403
+    assert client.post(TIERS, json=dict(TIER, price=1), headers=user).status_code == 403
+    assert client.delete(TIERS + '/' + str(before['rows'][0]['id']), headers=user).status_code == 403
+    assert _review(client) == before
+    lookup = client.get('/api/price_lookup?pid=1&qty=3', headers=user)
+    can_sell = denied in ('menu:bizcenter', 'menu:products')
+    if can_sell:
+        assert lookup.json() == dict(price=12, source='tier')
+    else:
+        assert lookup.status_code == 403
+    # An ordinary sale using automatic pricing must still charge the original amount.
+    result = client.post('/api/sale', json=order('sale', line(3, 0)), headers=user if can_sell else {})
+    assert result.json()['total'] == 36
+    assert scalar(server, 'SELECT money FROM customers') == 36
+    assert scalar(server, 'SELECT qty FROM stock') == 7
+
+
+@pytest.mark.parametrize('action', ['save', 'delete'])
+@pytest.mark.parametrize('change,code', [('logout', 401), ('restore', 409), ('revoke', 403), ('stop', 400)])
+def test_tier_write_checks_current_account_and_product(app, monkeypatch, action, change, code):
+    client, server = app
+    uid, user, _ = account(client, server, 'clerk', {'stock': False, 'menu:stock': False})
+    post(client, 'price_tiers', **TIER)
+    before = _review(client, user)
+
+    def invalidate(c):
+        if change == 'logout':
+            c.execute("DELETE FROM auth_tokens WHERE username='clerk'")
+        elif change == 'restore':
+            c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        elif change == 'stop':
+            c.execute('UPDATE products SET stop=1 WHERE id=1')
+        else:
+            c.execute('UPDATE users SET perms=? WHERE id=?', ('{"menu:products":false}', uid))
+
+    _before_write(server, monkeypatch, invalidate)
+    headers = _headers(before, user)
+    if action == 'delete':
+        result = client.delete(TIERS + '/' + str(before['rows'][0]['id']), headers=headers)
+    else:
+        result = client.post(TIERS, json=dict(TIER, price=1), headers=headers)
+    assert result.status_code == code
+    assert client.get(TIERS).json() == before['rows']
+
+
+def test_tier_review_binds_actor_book_product_and_default_price(app):
+    client, server = app
+    _, user, _ = account(client, server, 'clerk')
+    old = _review(client)
+    assert client.get(TIERS + '?review=1').status_code == 409
+    for invalid in (WEB, {'X-JXC-Expected': ''}, {'X-JXC-Expected': 'bad'}, _headers(old, user),
+                    _headers(_review(client, pid=2)), [('X-JXC-Expected', old['expected'])] * 2):
+        assert client.post(TIERS, json=TIER, headers=invalid).status_code == 409
+    for body in (dict(TIER, pid=True), dict(TIER, expected=old['expected']), dict(TIER, price='')):
+        assert client.post(TIERS, json=body).status_code == 422
+    for sql, args in [('UPDATE products SET price_sale=17 WHERE id=1', ()),
+                      ("UPDATE settings SET value='other' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))]:
+        with closing(server.db()) as c:
+            c.execute(sql, args)
+            c.commit()
+        assert client.post(TIERS, json=TIER, headers=_headers(old)).status_code == 409
+        old = _review(client)
+        assert old['rows'] == []
+    body = dict(TIER, min_qty=0.5, price=0)
+    client.post(TIERS, json=body, headers=_headers(old)).raise_for_status()
+    assert client.get('/api/price_lookup?pid=1&qty=0.5').json() == dict(price=0, source='tier')
+    assert client.get('/api/price_lookup?pid=1&qty=0.4999999999').json() == dict(price=17, source='default')
+    for query in ('pid=999', 'pid=1&qty=0', 'pid=1&qty=-1'):
+        assert client.get('/api/price_lookup?' + query).status_code == 400
+    fresh = _review(client)
+    target = TIERS + '/' + str(fresh['rows'][0]['id'])
+    assert client.delete(target, headers=WEB).status_code == 409
+    assert client.delete(target, headers=_headers(old)).status_code == 409
+    assert client.delete(target, headers=_headers(fresh, user)).status_code == 409
+    assert _review(client) == fresh
+    client.delete(target, headers=_headers(fresh)).raise_for_status()
+    assert client.delete(target, headers=_headers(fresh)).status_code == 409
+    assert client.get(TIERS).json() == []
+
+
+@pytest.mark.parametrize('race', ['create', 'replace', 'delete'])
+def test_competing_tier_edits_commit_only_once(app, race):
+    client, server = app
+    _, user, _ = account(client, server, 'clerk', {'stock': False, 'menu:stock': False})
+    if race != 'create':
+        post(client, 'price_tiers', **TIER)
+    readers = [_review(client, h) for h in ({}, user)]
+    start = Barrier(2)
+
+    def submit(i):
+        headers = _headers(readers[i], user if i else {})
+        start.wait(timeout=20)
+        if race == 'delete' and i:
+            return client.delete(TIERS + '/' + str(readers[i]['rows'][0]['id']), headers=headers).status_code
+        return client.post(TIERS, json=dict(TIER, price=8+i), headers=headers).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(submit, [0, 1]))
+    assert sorted(results) == [200, 409]
+    winner = results.index(200)
+    assert [r['price'] for r in _review(client)['rows']] == ([] if race == 'delete' and winner else [8+winner])
 
 
 def test_tier_lookup_is_same_as_posting(app):

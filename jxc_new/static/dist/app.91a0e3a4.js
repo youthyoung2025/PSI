@@ -7305,7 +7305,7 @@ const __VUE_BIZ_TPL = `
 <div class="vp-wrap">
   <div class="vp-toolbar"><b style="color:#2f6fb3;font-size:15px">业务增强中心</b>
     <el-tag type="info" style="margin-left:8px">审批流 · 成本核算 · 信用管控</el-tag>
-    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving || modes.cost.saving || modes.credit.saving || !!snSaving" @click="refreshTab">刷新</el-button>
+    <el-button style="margin-left:auto" :icon="Refresh" :disabled="flowSaving || !!glSaving || modes.cost.saving || modes.credit.saving || !!snSaving || !!tierSaving" @click="refreshTab">刷新</el-button>
   </div>
   <el-tabs v-model="tab" @tab-change="tabChanged" style="padding:0 12px;flex:1;overflow:auto">
     <!-- 审批待办 -->
@@ -7402,24 +7402,27 @@ const __VUE_BIZ_TPL = `
       </biz-list>
     </el-tab-pane>
     <!-- 阶梯价 -->
-    <el-tab-pane lazy label="阶梯价" name="tier">
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+    <el-tab-pane v-if="canTier" lazy label="阶梯价" name="tier">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
         <span>产品</span>
-        <el-select-v2 v-model="tierPid" filterable clearable placeholder="选择产品" style="width:260px" @change="loadTiers" :options="prods"/>
-        <span>起始数量</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(tierQty)" @update:model-value="tierQty=$event" style="width:100px"/>
-        <span>单价</span><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(tierPrice)" @update:model-value="tierPrice=$event" style="width:110px"/>
-        <el-button type="primary" @click="addTier">保存阶梯</el-button>
-        <span class="vb-tip">开单单价留空时按数量自动取最优档</span>
+        <el-select-v2 :model-value="tierPid" filterable clearable placeholder="选择产品" style="width:260px" :disabled="!!tierSaving"
+                      @update:model-value="selectTier" :options="tierOptions"/>
+        <span>起始数量</span><el-input v-model="tierQty" aria-label="起始数量" inputmode="decimal" class="decimal-field" :disabled="!tierReady" style="width:128px"/>
+        <span>单价</span><el-input v-model="tierPrice" aria-label="阶梯单价" inputmode="decimal" class="decimal-field" :disabled="!tierReady" style="width:140px"/>
+        <el-button type="primary" :loading="tierSaving==='save'" :disabled="!tierReady || !tierQty.trim() || !tierPrice.trim()" @click="changeTier()">保存阶梯</el-button>
+        <span v-if="tierReview" class="vb-tip">预设售价 {{ $decimal.money(tierReview.price_sale) }}</span>
       </div>
-      <el-table :data="tiers" border size="small" style="width:720px">
-        <el-table-column prop="code" label="产品编码" width="110"/>
+      <el-alert v-if="tierNotice" type="warning" :title="tierNotice" :closable="false" show-icon style="margin-bottom:8px"/>
+      <biz-list :rows="tierReview?.rows || []" max-height="410"
+                :empty-text="tierLoading ? '正在查询' : tierNotice ? '待核对' : tierPid ? '暂无阶梯价' : '未选择产品'">
+        <el-table-column prop="code" label="产品编码" width="135"/>
         <el-table-column prop="name" label="产品名称" min-width="150"/>
-        <el-table-column prop="min_qty" label="起始数量" width="100" align="right" :formatter="$decimal.column"/>
-        <el-table-column prop="price" label="单价" width="100" align="right"><template #default="s">{{ $decimal.money(s.row.price) }}</template></el-table-column>
+        <el-table-column prop="min_qty" label="起始数量" width="160" align="right" :formatter="$decimal.column"/>
+        <el-table-column prop="price" label="单价" width="160" align="right"><template #default="s">{{ $decimal.money(s.row.price) }}</template></el-table-column>
         <el-table-column label="操作" width="90" align="center">
-          <template #default="s"><el-button type="danger" link @click="delTier(s.row)">删除</el-button></template>
+          <template #default="s"><el-button type="danger" link :disabled="!tierReady" :loading="tierSaving===s.row.id" @click="changeTier(s.row)">删除</el-button></template>
         </el-table-column>
-      </el-table>
+      </biz-list>
     </el-tab-pane>
     <!-- 批次台账 -->
     <el-tab-pane v-if="canCost" lazy label="批次台账" name="batch">
@@ -7533,7 +7536,7 @@ const __VUE_BIZ_TPL = `
 function mountBizCenter(bar, grid) {
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-biz-app" style="height:100%"></div>';
-  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0, serialRequest = 0;
+  let flowRequest = 0, glRequest = 0, pendingRequest = 0, batchRequest = 0, serialRequest = 0, tierRequest = 0;
   const modeState = () => ({ value:'', expected:'', notice:'', saving:false, request:0 });
   const app = Vue.createApp({
     template: __VUE_BIZ_TPL,
@@ -7541,6 +7544,8 @@ function mountBizCenter(bar, grid) {
       canManageFlow() { return !!ME?.is_admin; },
       canCost() { return !!ME?.is_admin || (ME?.perms?.stock !== false && ME?.perms?.['menu:stock'] !== false && ME?.perms?.['menu:bizcenter'] !== false); },
       canSerial() { return this.canCost && (!!ME?.is_admin || ME?.perms?.products !== false); },
+      canTier() { return ['bizcenter','products','sale'].every(key=>navGuard(key,true)); },
+      tierReady() { return !!this.tierReview?.expected && this.tierReview.pid===this.tierPid && !this.tierLoading && !this.tierSaving; },
       snReady() { return !!this.snExpected && !this.snSaving && !this.snLoading && !!this.snList.trim(); },
       canCredit() { return !!ME?.is_admin || ME?.perms?.customers !== false; },
       canLedger() { return !!ME?.is_admin || ME?.perms?.bank !== false; },
@@ -7563,7 +7568,8 @@ function mountBizCenter(bar, grid) {
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
       pendingLoading:true, pendingError:'', approving:false,
       modes: {cost:modeState(), credit:modeState()}, valuation: { rows: [] }, layers: [], credit: [], batchError:'',
-      prods: [], tierPid: null, tierQty: 1, tierPrice: 0, tiers: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
+      prods: [], batches: [], batchOnlyRemain: false, bomPid: null, bomQty: 1, bomTree: null,
+      tierOptions:[], tierPid:null, tierQty:'1', tierPrice:'', tierReview:null, tierNotice:'', tierLoading:false, tierSaving:'',
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
       snPid: null, snWid:null, snWarehouses:[], snList:'', serials:[],
       snExpected:'', snNotice:'', snLoading:false, snSaving:'' }; },
@@ -7572,10 +7578,12 @@ function mountBizCenter(bar, grid) {
         if (name==='gl') this.loadGl();
         if (name==='pending') this.loadPending();
         if (name==='serial' && !this.snList.trim()) this.loadSerials(true);
+        if (name==='tier' && !tierRequest) this.loadTiers(true);
       },
       refreshTab() {
         if (this.tab==='gl') return this.loadGl();
         if (this.tab==='serial') return this.loadSerials(true);
+        if (this.tab==='tier') return this.loadTiers(true);
         return this.loadAll();
       },
       async loadPending() {
@@ -7684,16 +7692,81 @@ function mountBizCenter(bar, grid) {
           await this.loadMode(kind, notice);
         }
       },
-      async loadTiers() {
-        this.tiers = this.tierPid ? await api('/api/price_tiers?pid=' + this.tierPid).catch(()=>[]) : [];
+      selectTier(pid) {
+        if (this.tierSaving || pid===this.tierPid) return;
+        if ((this.tierPrice.trim() || this.tierQty!=='1') && !confirm('放弃当前产品未保存的阶梯价？')) return;
+        this.tierPid = pid;
+        this.tierQty = '1';
+        this.tierPrice = '';
+        this.loadTiers();
       },
-      async addTier() {
-        if (!this.tierPid) { ElementPlus.ElMessage.warning('请选择产品'); return; }
-        try { await api('/api/price_tiers','POST',{ pid:this.tierPid, min_qty:jxcUI.atLeast(this.tierQty,1), price:jxcUI.atLeast(this.tierPrice,0) });
-          ElementPlus.ElMessage.success('阶梯价已保存'); this.loadTiers(); }
-        catch(e) { ElementPlus.ElMessage.error(e.message); }
+      async loadTiers(refresh=false) {
+        if (!this.canTier || this.tierSaving) return;
+        const id = ++tierRequest, pid = this.tierPid;
+        this.tierReview = null;
+        this.tierLoading = true;
+        this.tierNotice = '';
+        try {
+          if (refresh) {
+            const products = await api('/api/products?for_bill=1');
+            if (id!==tierRequest) return;
+            this.tierOptions = Vue.markRaw(products.map(p=>({value:p.id,label:p.code+' '+p.name})));
+          }
+          if (!pid) return;
+          const review = await api('/api/price_tiers?pid='+pid+'&review=1');
+          if (id!==tierRequest || pid!==this.tierPid) return;
+          if (review?.pid!==pid || !review.expected || !Array.isArray(review.rows) ||
+              review.rows.some(row=>row.pid!==pid) ||
+              !this.tierOptions.some(p=>p.value===pid && p.label===review.code+' '+review.name)) {
+            throw new Error('产品或价目不一致，请刷新后核对');
+          }
+          this.tierReview = review;
+        } catch(e) {
+          if (id===tierRequest) this.tierNotice = '阶梯价未确认：' + e.message;
+        } finally {
+          if (id===tierRequest) this.tierLoading = false;
+        }
       },
-      async delTier(row) { await api('/api/price_tiers/' + row.id, 'DELETE'); this.loadTiers(); },
+      async changeTier(row) {
+        if (!this.tierReady) return;
+        const review = this.tierReview;
+        if (row && !review.rows.includes(row)) return;
+        if (!row && (!this.tierQty.trim() || !this.tierPrice.trim())) return;
+        const action = row ? '删除' : '保存';
+        let submitted = false;
+        this.tierSaving = row ? row.id : 'save';
+        try {
+          const qty = row ? row.min_qty : jxcUI.atLeast(this.tierQty,0.0000000001);
+          const price = row ? row.price : jxcUI.atLeast(this.tierPrice,0);
+          const matches = review.rows.filter(r=>r.min_qty===qty);
+          if (row || matches.length || price===0) {
+            const item = review.code+' '+review.name+'，起始数量 '+jxcUI.num(qty);
+            const old = matches.map(r=>jxcUI.money(r.price)).join('、');
+            const note = row ? '，删除单价 '+jxcUI.money(price)+' 元的记录' :
+              (old ? '，原价 '+old+' 元，整档改为 ' : '，新增单价 ')+jxcUI.money(price)+' 元';
+            await ElementPlus.ElMessageBox.confirm(item+note+'？', '确认'+action+'阶梯价', {
+              type:'warning', confirmButtonText:'确认'+action, cancelButtonText:'取消'
+            });
+          }
+          if (review!==this.tierReview || review.pid!==this.tierPid) return;
+          submitted = true;
+          const result = row ? await api('/api/price_tiers/'+row.id,'DELETE',null,review.expected) :
+            await api('/api/price_tiers','POST',{pid:review.pid,min_qty:qty,price},review.expected);
+          if (result?.ok!==1) throw new Error('未收到有效回执');
+          if (!row) { this.tierQty = '1'; this.tierPrice = ''; }
+          ElementPlus.ElMessage.success('阶梯价已'+action);
+        } catch(e) {
+          if (submitted) {
+            this.tierReview = null;
+            this.tierNotice = e.uncertain || e.message==='未收到有效回执' ?
+              action+'结果未确认，请刷新并核对阶梯价。' : e.message;
+          } else if (e instanceof Error) ElementPlus.ElMessage.error(e.message);
+          return;
+        } finally {
+          this.tierSaving = '';
+        }
+        await this.loadTiers();
+      },
       async loadBatches() {
         const id = ++batchRequest;
         this.batches = [];
