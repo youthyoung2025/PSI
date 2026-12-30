@@ -20,6 +20,7 @@ class _EditorState extends State<Editor> {
   Api get api => widget.api;
   Doc get d => widget.doc;
   late Draft form;
+  Data? currentLine;
   Data get f => form.fields;
   String error = '';
   String? savedNum;
@@ -38,6 +39,7 @@ class _EditorState extends State<Editor> {
   Future<void> load() async {
     setState(() {
       loading = true;
+      currentLine = null;
       error = '';
     });
     try {
@@ -70,6 +72,10 @@ class _EditorState extends State<Editor> {
       dirty = true;
       fn();
     });
+  }
+
+  void selectLine(Data x) {
+    if (currentLine != x) setState(() => currentLine = x);
   }
 
   Future<void> save() async {
@@ -240,6 +246,7 @@ class _EditorState extends State<Editor> {
       f[key] = value;
       if (key == 'wid') {
         form.items.clear();
+        currentLine = null;
         f.remove('wid_to');
       }
       if (key == 'dept') f.remove('receiver');
@@ -261,6 +268,7 @@ class _EditorState extends State<Editor> {
     return TextFormField(
       key: ValueKey((source, key, key == 'receiver' ? f['dept'] : null)),
       initialValue: s(source[key]),
+      onTap: item == null ? null : () => selectLine(item),
       enabled: enabled,
       readOnly: readOnly,
       style: TextStyle(color: readOnly ? muted : ink, fontSize: 15),
@@ -329,15 +337,14 @@ class _EditorState extends State<Editor> {
       Expanded(child: b),
     ],
   );
-  Widget group(List<Widget> children) => Material(
-    color: Colors.white,
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 17,
-        children: children,
-      ),
+  Widget group(List<Widget> children) =>
+      Material(color: Colors.white, child: fields(children));
+  Widget fields(List<Widget> children) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 18, 16, 16),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 17,
+      children: children,
     ),
   );
   Widget header() => group([
@@ -462,68 +469,87 @@ class _EditorState extends State<Editor> {
       ],
     ],
   ]);
-  Widget item(Data x) => KeyedSubtree(
+  Widget item(Data x) => rowSurface(
     key: ObjectKey(x),
-    child: group([
-      Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(s(x['name']), style: bold),
-                Text(
-                  join([
-                    x['code'],
-                    x['spec'],
-                    if (x['available'] != null)
-                      '库存 ${qty(x['available'])}${s(x['unit'])}',
-                  ]),
-                  style: small,
-                ),
-              ],
-            ),
-          ),
-          IconButton(
-            tooltip: '删除明细',
-            onPressed: () => change(() => form.items.remove(x)),
-            icon: const Icon(Icons.delete_outline, color: muted),
-          ),
-        ],
+    selected: currentLine == x,
+    child: Focus(
+      canRequestFocus: false,
+      onFocusChange: (focused) {
+        if (focused) selectLine(x);
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          FocusScope.of(context).unfocus();
+          selectLine(x);
+        },
+        child: itemFields(x),
       ),
-      if (d.priced)
-        pair(
-          field('qty', '数量', item: x, number: true, suffix: s(x['unit'])),
-          field(
-            'price',
-            '单价',
-            item: x,
-            number: true,
-            readOnly: d.key == 'prod_out',
-          ),
-        )
-      else
-        field(
-          'qty',
-          d.key == 'check' ? '实盘数量' : '数量',
-          number: true,
-          item: x,
-          suffix: s(x['unit']),
-        ),
-      if (d.key == 'sale') field('discont', '折扣 %', item: x, number: true),
-      if (d.type == 'bill') field('batchno', '批号', item: x, hint: '选填'),
-      if (!{'order', 'production', 'check'}.contains(d.type))
-        field('memo', '行备注', item: x, hint: '选填'),
-      if (d.priced)
-        Align(
-          alignment: Alignment.centerRight,
-          child: Text(
-            '小计  ${money(subtotal(x))}',
-            style: bold.copyWith(color: teal),
-          ),
-        ),
-    ]),
+    ),
   );
+
+  Widget itemFields(Data x) => fields([
+    Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(s(x['name']), style: bold),
+              Text(
+                join([
+                  x['code'],
+                  x['spec'],
+                  if (x['available'] != null)
+                    '库存 ${qty(x['available'])}${s(x['unit'])}',
+                ]),
+                style: small,
+              ),
+            ],
+          ),
+        ),
+        IconButton(
+          tooltip: '删除明细',
+          onPressed: () => change(() {
+            if (currentLine == x) currentLine = null;
+            form.items.remove(x);
+          }),
+          icon: const Icon(Icons.delete_outline, color: muted),
+        ),
+      ],
+    ),
+    if (d.priced)
+      pair(
+        field('qty', '数量', item: x, number: true, suffix: s(x['unit'])),
+        field(
+          'price',
+          '单价',
+          item: x,
+          number: true,
+          readOnly: d.key == 'prod_out',
+        ),
+      )
+    else
+      field(
+        'qty',
+        d.key == 'check' ? '实盘数量' : '数量',
+        number: true,
+        item: x,
+        suffix: s(x['unit']),
+      ),
+    if (d.key == 'sale') field('discont', '折扣 %', item: x, number: true),
+    if (d.type == 'bill') field('batchno', '批号', item: x, hint: '选填'),
+    if (!{'order', 'production', 'check'}.contains(d.type))
+      field('memo', '行备注', item: x, hint: '选填'),
+    if (d.priced)
+      Align(
+        alignment: Alignment.centerRight,
+        child: Text(
+          '小计  ${money(subtotal(x))}',
+          style: bold.copyWith(color: teal),
+        ),
+      ),
+  ]);
   Widget content() => AbsorbPointer(
     absorbing: busy || uncertain || stale,
     child: SingleChildScrollView(

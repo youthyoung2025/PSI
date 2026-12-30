@@ -19,7 +19,7 @@
   </div>
   <el-alert v-if="notice" :title="notice" type="warning" show-icon :closable="false"/>
   <div class="vcfg-table" v-loading="loading">
-    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" :empty-text="notice ? '待核对' : pid ? '该成品暂无BOM' : '未选择成品'">
+    <el-table ref="listTable" :data="pageRows" highlight-current-row border stripe size="small" height="100%" :empty-text="notice ? '待核对' : pid ? '该成品暂无BOM' : '未选择成品'">
       <el-table-column prop="mcode" label="材料编码" width="140"/>
       <el-table-column prop="mname" label="材料名称" min-width="220"/>
       <el-table-column prop="unit" label="单位" width="90"/>
@@ -57,7 +57,7 @@
   </div>
   <el-alert v-if="editor.notice" :title="editor.notice" type="warning" :closable="false" show-icon/>
   <div class="vcfg-table" v-loading="editor.loading">
-    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" :empty-text="editor.notice?'待核对':'暂无记录'">
+    <el-table ref="listTable" :data="pageRows" highlight-current-row border stripe size="small" height="100%" :empty-text="editor.notice?'待核对':'暂无记录'">
       <el-table-column prop="customer" label="客户" min-width="180"/>
       <el-table-column prop="code" label="商品编码" width="140"/>
       <el-table-column prop="name" label="商品名称" min-width="220"/>

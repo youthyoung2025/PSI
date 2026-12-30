@@ -146,11 +146,11 @@ async function classicProductsPage(bar, grid) {
     });
     PROD_SELECTED = rows.find(row=>row.id===PROD_SELECTED?.id) || null;
     const cols = prodCols().filter(function(c2){ return c2.show; }).sort(function(a, b){ return a.order - b.order; });
-    let h = '<table><tr><th style="width:50px">操作</th>' + cols.map(function(c2) {
+    let h = '<table data-managed-selection><tr><th style="width:50px">操作</th>' + cols.map(function(c2) {
       return '<th' + (c2.align === 'right' ? ' style="text-align:right"' : '') + '>' + esc(c2.label) + '</th>';
     }).join('') + '</tr>';
     rows.forEach(function(r, ri) {
-      const sel = (PROD_SELECTED && PROD_SELECTED.id === r.id) ? ' style="background:#dceafa"' : '';
+      const sel = (PROD_SELECTED && PROD_SELECTED.id === r.id) ? ' aria-current="true"' : '';
       let ops = '';
       if (PROD_SORT_MODE) {
         ops = '<button class="btn" style="padding:1px 5px;font-size:11px" data-up="' + ri + '" ' + (ri === 0 ? 'disabled' : '') + '>↑</button>' +
@@ -171,6 +171,7 @@ async function classicProductsPage(bar, grid) {
       tr.onclick = function(ev) {
         if (ev.target.tagName === 'BUTTON') return;
         PROD_SELECTED = rows.find(function(x){ return x.id === parseInt(tr.dataset.pid); });
+        entryForms.selectRow(tr);
         loadProd();
       };
       tr.ondblclick = function(ev) {

@@ -592,6 +592,28 @@ Widget label(String text, [Color color = teal]) => Container(
 );
 Widget status(String text) =>
     label(text, text.startsWith('待') || text == '审批中' ? orange : teal);
+Widget rowSurface({
+  Key? key,
+  required bool selected,
+  required Widget child,
+  VoidCallback? onTap,
+}) => Semantics(
+  key: key,
+  selected: selected,
+  child: Material(
+    color: selected ? const Color(0xffe6f5ee) : Colors.white,
+    child: DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        border: selected
+            ? const Border(left: BorderSide(color: teal, width: 4))
+            : null,
+      ),
+      child: onTap == null ? child : InkWell(onTap: onTap, child: child),
+    ),
+  ),
+);
+
 Widget section(String title, [Widget? trailing]) => Padding(
   padding: const EdgeInsets.fromLTRB(18, 19, 18, 11),
   child: Row(

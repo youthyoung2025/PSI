@@ -5,6 +5,8 @@
 // 同一商品可能分多行开单。批次流水属于整张已保存的单据，不能回填到明细行。
 const SaleBatchList = {
   props: { moves: Array },
+  data() { return { currentPid: null }; },
+  watch: { moves() { this.currentPid = null; } },
   computed: {
     groups() {
       const products = new Map();
@@ -20,7 +22,8 @@ const SaleBatchList = {
       <strong>实际出库批次</strong> <small>按已保存单据显示 · 只读</small>
       <div v-if="!moves">暂时无法读取批次记录</div>
       <div v-else-if="!groups.length">该单没有批次流水</div>
-      <div v-for="p in groups" :key="p.pid" class="sale-batch-product">
+      <div v-for="p in groups" :key="p.pid" class="sale-batch-product" tabindex="0"
+           :aria-current="currentPid===p.pid?'true':null" @focus="currentPid=p.pid" @click="currentPid=p.pid">
         <span>{{p.pname || '商品 '+p.pid}} <small>{{p.pcode}}</small></span>
         <div>
           <div v-for="m in p.batches" :key="m.batchno" class="sale-batch-qty">

@@ -33,13 +33,13 @@ const __VUE_BIZ_TPL = `
         <el-button type="success" :disabled="!flowOriginal" :loading="flowSaving" @click="saveFlow">保存流程</el-button>
         <span class="vb-tip">(0 级=不启用审批，直接审核)</span>
       </div>
-      <el-table :data="flowLevels" border size="small" style="width:640px">
+      <el-table ref="flowTable" :data="flowLevels" highlight-current-row border size="small" style="width:640px">
         <el-table-column prop="level" label="级别" width="80" align="center"/>
         <el-table-column label="审批人账号" >
-          <template #default="s"><el-input v-model="s.row.approver" size="small" :disabled="flowSaving" placeholder="留空=任意管理员"/></template>
+          <template #default="s"><el-input v-model="s.row.approver" @focus="$refs.flowTable.setCurrentRow(s.row)" size="small" :disabled="flowSaving" placeholder="留空=任意管理员"/></template>
         </el-table-column>
         <el-table-column label="操作" width="90" align="center">
-          <template #default="s"><el-button type="danger" link :disabled="flowSaving" @click="flowLevels.splice(s.$index,1);reindex()">删除</el-button></template>
+          <template #default="s"><el-button type="danger" link :disabled="flowSaving" @click.stop="$refs.flowTable.setCurrentRow();flowLevels.splice(s.$index,1);reindex()">删除</el-button></template>
         </el-table-column>
       </el-table>
     </el-tab-pane>
@@ -280,7 +280,7 @@ function mountBizCenter(bar, grid) {
         inheritAttrs: false,
         props: { rows: { type: Array, default: () => [] } },
         mixins: [jxcPagedList('rows')],
-        template: `<el-table ref="listTable" :data="pageRows" v-bind="$attrs" border size="small"><slot/></el-table>
+        template: `<el-table ref="listTable" :data="pageRows" highlight-current-row v-bind="$attrs" border size="small"><slot/></el-table>
           ${JXC_LIST_FOOT}`
       }
     },

@@ -1,6 +1,12 @@
 /* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* Modified in PSI 2.7.2-local (2026-12-16). See CHANGELOG.md. */
 const {createApp,h} = Vue
+// Multiple lines can share the same product. Never put UI keys into a saved document.
+const lineKeys = new WeakMap()
+function lineKey(row){
+  if(!lineKeys.has(row))lineKeys.set(row,Symbol())
+  return lineKeys.get(row)
+}
 const requestId = () => Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
 const app = createApp({
   data:()=>({
@@ -9,7 +15,7 @@ const app = createApp({
     username:'',password:'',showPassword:false,token:sessionStorage.getItem('jxc.mobile') || '',
     user:null, route:{view:'home'}, trail:[], rows:[], queue:[], detail:null, opts:{}, f:{}, filters:{},
     loading:false, busy:false, error:'', note:'', modal:null, limit:40, products:[], searching:false,
-    tick:0, searchId:0, taskFilter:'', uncertain:false, reviewNotice:''
+    tick:0, searchId:0, taskFilter:'', uncertain:false, reviewNotice:'', currentLines:{}
   }),
   computed:{
     view(){return this.route.view},
@@ -142,13 +148,35 @@ const app = createApp({
     }
   },
   methods:{
+    lineKey,
+    lineProps(row,group='items'){
+      const key=lineKey(row)
+      const select=()=>{this.currentLines[group]=key}
+      return {'aria-current':this.currentLines[group]===key?'true':null,
+        tabindex:this.view==='form'?null:0,onClick:select,onFocusin:select}
+    },
+    removeLine(i){
+      if(this.currentLines.items===lineKey(this.f.items[i]))delete this.currentLines.items
+      this.f.items.splice(i,1)
+    },
+    recordKey(row){
+      if(this.view==='tasks')return row.key+':'+row.num
+      if(this.d.type==='stock')return row.pid+':'+row.wid
+      if(this.d.type==='summary')return row.partner
+      // A movement number can cover multiple products or batches.
+      return row.num ?? row.id
+    },
+    openRecord(key,row){
+      this.route.current=this.recordKey(row)
+      this.show(key,row)
+    },
     can(k,verb='read'){return !!this.rights[k]?.[verb]},
     flash(text){clearTimeout(this.timer);this.note=text;this.timer=setTimeout(()=>this.note='',3000)},
     clear(){
       sessionStorage.removeItem('jxc.mobile')
       this.token=''; this.user=null; this.password=''; this.tick++; this.modal=null
       this.trail=[]; this.route={view:'home'}; this.detail=null; this.rows=[]; this.queue=[]; this.opts={}; this.f={}; this.products=[]
-      this.error='';this.note='';this.loading=false;this.taskFilter='';this.uncertain=false
+      this.error='';this.note='';this.loading=false;this.taskFilter='';this.uncertain=false;this.currentLines={}
     },
     async api(path,method='GET',body,expected){
       const headers={'X-JXC-Client':'mobile-web'}
@@ -233,6 +261,7 @@ const app = createApp({
       if(!this.token) return
       this.reviewNotice=typeof notice==='string'?notice:''
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
+      this.currentLines={}
       this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={};this.f={};this.modal=null;this.uncertain=false
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
       window.scrollTo(0,0)

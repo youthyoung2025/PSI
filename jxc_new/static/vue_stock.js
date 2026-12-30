@@ -12,6 +12,14 @@ const JXC_LIST_FOOT = `
       :pager-count="5" :total="orderedRows.length" :page-size="pageSize" v-model:current-page="pageNo"/>
   </div>`;
 
+// Element Plus compares a row with its current-row ref by identity. Keep raw
+// snapshots raw at both levels, without changing existing reactive editors.
+function jxcTableRows(rows) {
+  if (Vue.isProxy(rows)) return rows;
+  for (const row of rows) if (!Vue.isProxy(row)) Vue.markRaw(row);
+  return Vue.markRaw(rows);
+}
+
 function jxcPagedList(source) {
   return {
     data() { return { pageNo: 1, pageSize: 50, sortKey: '', sortDirection: 0 }; },
@@ -28,7 +36,7 @@ function jxcPagedList(source) {
       },
       pageStart() { return (this.pageNo - 1) * this.pageSize; },
       pageRows() {
-        return this.pageSize ? Vue.markRaw(this.orderedRows.slice(this.pageStart, this.pageStart + this.pageSize)) : this.orderedRows;
+        return jxcTableRows(this.pageSize ? this.orderedRows.slice(this.pageStart, this.pageStart + this.pageSize) : this.orderedRows);
       }
     },
     watch: {
@@ -111,7 +119,7 @@ const __VUE_STOCK_TPL = `
     </div>
     <div class="vp-table" v-loading="loading">
       <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" highlight-current-row show-summary :summary-method="summary"
-                @current-change="r=>cur=r" :row-class-name="({row})=> (row.lowqty>0 && row.qty<row.lowqty ? 'row-low ' : '') + (cur && cur.pid===row.pid && cur.wid===row.wid ? 'current-row' : '')">
+                @current-change="r=>cur=r" :row-class-name="({row})=> row.lowqty>0 && row.qty<row.lowqty ? 'row-low' : ''">
         <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的库存</div></template>
         <el-table-column type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
         <el-table-column prop="code" label="商品编号" width="114" fixed="left" sortable="custom"/>
@@ -159,7 +167,7 @@ const __VUE_STOCK_TPL = `
   </el-dialog>
 
   <el-dialog v-model="warnDlg" title="库存预警 (低于下限)" width="640px">
-    <el-table :data="warnRows.slice((warnPage-1)*50,warnPage*50)" size="small" border max-height="420">
+    <el-table :data="warnRows.slice((warnPage-1)*50,warnPage*50)" highlight-current-row size="small" border max-height="420">
       <el-table-column prop="warehouse" label="仓库" width="100"/>
       <el-table-column prop="code" label="编号" width="110"/>
       <el-table-column prop="name" label="名称" min-width="140"/>
@@ -182,7 +190,7 @@ function mountStockVue(bar, grid) {
       canExport:navGuard('export_all',true), dlg:false, adjKind:'qty', adjMode:'add', adjVal:'', adjPos:'',
       reviewed:null, reviewing:false, saving:false, blocked:'', adjError:'', warnDlg:false, warnPage:1, warnRows:[] }; },
     watch: {
-      cat() { this.cur = null; this.pageNo = 1; },
+      cat() { this.$refs.listTable.setCurrentRow(); this.pageNo = 1; },
       dlg(open) { if (!open && this.blocked) this.load(); },
       wid() { this.pageNo = 1; },
       kw() { this.pageNo = 1; },
@@ -204,7 +212,7 @@ function mountStockVue(bar, grid) {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
-        this.cur = null;
+        this.$refs.listTable.setCurrentRow();
         try {
           const path = '/api/stock2?wid=' + this.wid + '&kw=' + encodeURIComponent(this.kw) + '&hide0=' + (this.hide0?1:0);
           const rows = await (mode==='csv' ? jxcCsvRows(path) : api(path));
@@ -219,7 +227,7 @@ function mountStockVue(bar, grid) {
         }
         finally { if (id === request) this.loading = false; }
       },
-      onKw() { this.cur = null; clearTimeout(this._t); this._t = setTimeout(() => this.load(), 300); },
+      onKw() { this.$refs.listTable.setCurrentRow(); clearTimeout(this._t); this._t = setTimeout(() => this.load(), 300); },
       summary({columns}) {
         const totals = {code:'合计',qty:this.tq,amount:this.ta};
         return columns.map(c=>totals[c.property] ?? '');
@@ -257,7 +265,7 @@ function mountStockVue(bar, grid) {
           this.adjError = e.message;
         } finally { this.saving = false; }
       },
-      showWarn() { this.warnPage = 1; this.warnRows = Vue.markRaw(this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty)); this.warnDlg = true; },
+      showWarn() { this.warnPage = 1; this.warnRows = jxcTableRows(this.rows.filter(r => r.lowqty > 0 && r.qty < r.lowqty)); this.warnDlg = true; },
       async exportCsv() {
         if (!this.canExport || this.loading || !await this.load('csv')) return;
         const cols=['warehouse','code','name','unit','spec','color','brand','sort','price_in','qty','cost','amount','lowqty','maxqty'];

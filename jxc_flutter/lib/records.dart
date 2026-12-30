@@ -28,6 +28,7 @@ class _RecordsState extends State<Records> {
       keyword = widget.keyword;
   String from = '', to = '', error = '';
   Rows all = [];
+  Object? currentRecord;
   bool loading = true;
   int seq = 0;
   Timer? debounce;
@@ -79,7 +80,14 @@ class _RecordsState extends State<Records> {
     if (mounted) load();
   }
 
+  Object? recordKey(Data r) => switch (d.type) {
+    'stock' => (r['pid'] ?? r['id'] ?? r['code'], r['wid'] ?? r['warehouse']),
+    'summary' => r['partner'],
+    _ => r['num'] ?? r['id'],
+  };
+
   void show(Data r) {
+    setState(() => currentRecord = recordKey(r));
     if (d.type != 'summary') {
       open(Detail(api, d, r));
       return;
@@ -263,57 +271,55 @@ class _RecordsState extends State<Records> {
             ? money(total(r))
             : '',
     };
-    return Material(
-      color: Colors.white,
-      child: InkWell(
-        onTap: () => show(r),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(child: Text(name, style: bold)),
-                  if (r['period_closed'] == true)
-                    const Padding(
-                      padding: EdgeInsets.only(right: 8),
-                      child: Text('已结账', style: small),
+    return rowSurface(
+      selected: currentRecord != null && currentRecord == recordKey(r),
+      onTap: () => show(r),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(child: Text(name, style: bold)),
+                if (r['period_closed'] == true)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 8),
+                    child: Text('已结账', style: small),
+                  ),
+                if (tag.isNotEmpty) status(tag),
+              ],
+            ),
+            const SizedBox(height: 5),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    join([
+                      desc,
+                      sub,
+                      if (d.type == 'summary' && amount(r['invoiced']) != 0)
+                        '已开票 ${money(r['invoiced'])}',
+                    ], '\n'),
+                    style: small.copyWith(height: 1.6),
+                    maxLines: d.type == 'summary' ? null : 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (value.isNotEmpty)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: MediaQuery.sizeOf(context).width * .38,
                     ),
-                  if (tag.isNotEmpty) status(tag),
-                ],
-              ),
-              const SizedBox(height: 5),
-              Row(
-                children: [
-                  Expanded(
                     child: Text(
-                      join([
-                        desc,
-                        sub,
-                        if (d.type == 'summary' && amount(r['invoiced']) != 0)
-                          '已开票 ${money(r['invoiced'])}',
-                      ], '\n'),
-                      style: small.copyWith(height: 1.6),
-                      maxLines: d.type == 'summary' ? null : 3,
-                      overflow: TextOverflow.ellipsis,
+                      value,
+                      style: bold.copyWith(color: teal),
+                      textAlign: TextAlign.right,
                     ),
                   ),
-                  if (value.isNotEmpty)
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: MediaQuery.sizeOf(context).width * .38,
-                      ),
-                      child: Text(
-                        value,
-                        style: bold.copyWith(color: teal),
-                        textAlign: TextAlign.right,
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -456,6 +462,7 @@ class _DetailState extends State<Detail> {
   Api get api => widget.api;
   Doc get d => widget.doc;
   Data data = {};
+  final currentLines = <String, Data>{};
   Data get head => data['head'] ?? <String, dynamic>{};
   Rows get items => rows(data['items']);
   String get state => d.state(head);
@@ -470,6 +477,7 @@ class _DetailState extends State<Detail> {
   Future<void> load() async {
     setState(() {
       loading = true;
+      currentLines.clear();
       error = '';
     });
     try {
@@ -784,6 +792,12 @@ class _DetailState extends State<Detail> {
     );
   }
 
+  Widget detailLine(String section, Data row, Widget child) => rowSurface(
+    selected: currentLines[section] == row,
+    onTap: () => setState(() => currentLines[section] = row),
+    child: child,
+  );
+
   List<Widget> content() => [
     summary(),
     if (d.type == 'bill' &&
@@ -803,9 +817,10 @@ class _DetailState extends State<Detail> {
       ),
       if (items.isEmpty) empty('无明细'),
       for (final x in items)
-        Material(
-          color: Colors.white,
-          child: Column(
+        detailLine(
+          'items',
+          x,
+          Column(
             children: [
               ListTile(
                 title: Text(
@@ -838,34 +853,40 @@ class _DetailState extends State<Detail> {
     ],
     if (rows(data['steps']).isNotEmpty) section('审批进度'),
     for (final x in rows(data['steps']))
-      ListTile(
-        tileColor: Colors.white,
-        title: Text('第 ${x['level']} 级 · ${first([x['approver'], '管理员'])}'),
-        trailing: status(s(x['status'])),
+      detailLine(
+        'steps',
+        x,
+        ListTile(
+          title: Text('第 ${x['level']} 级 · ${first([x['approver'], '管理员'])}'),
+          trailing: status(s(x['status'])),
+        ),
       ),
     if (rows(data['logs']).isNotEmpty) section('流转记录'),
     for (final x in rows(data['logs']).reversed)
-      ListTile(
-        tileColor: Colors.white,
-        title: Text(
-          join([
-            const {
-                  'approve': '审批通过',
-                  'audit': '确认审核',
-                  'recall': '撤回审批',
-                  'reverse': '反审核',
-                }[x['action']] ??
-                x['action'],
-            x['to_status'],
-          ]),
-        ),
-        subtitle: Text(
-          join([
-            first([x['realname'], x['username']]),
-            first([x['created_at'], x['ts']]),
-            x['memo'],
-            x['remark'],
-          ]),
+      detailLine(
+        'logs',
+        x,
+        ListTile(
+          title: Text(
+            join([
+              const {
+                    'approve': '审批通过',
+                    'audit': '确认审核',
+                    'recall': '撤回审批',
+                    'reverse': '反审核',
+                  }[x['action']] ??
+                  x['action'],
+              x['to_status'],
+            ]),
+          ),
+          subtitle: Text(
+            join([
+              first([x['realname'], x['username']]),
+              first([x['created_at'], x['ts']]),
+              x['memo'],
+              x['remark'],
+            ]),
+          ),
         ),
       ),
     const SizedBox(height: 20),
@@ -972,8 +993,17 @@ class Statement extends StatefulWidget {
 }
 
 class _StatementState extends State<Statement> {
-  Future<Data> load() =>
-      widget.api.statement(widget.doc, widget.name, widget.from, widget.to);
+  Data? currentLine;
+  Future<Data> load() {
+    currentLine = null;
+    return widget.api.statement(
+      widget.doc,
+      widget.name,
+      widget.from,
+      widget.to,
+    );
+  }
+
   late Future<Data> future = load();
   @override
   Widget build(BuildContext context) {
@@ -1032,11 +1062,14 @@ class _StatementState extends State<Statement> {
                 );
               }
               final r = entries[i - 1];
-              return ListTile(
-                tileColor: Colors.white,
-                title: Text(first([r['pname'], r['btype']])),
-                subtitle: Text(join([r['mdate'], r['btype'], r['num']])),
-                trailing: Text(money(r['total']), style: bold),
+              return rowSurface(
+                selected: currentLine == r,
+                onTap: () => setState(() => currentLine = r),
+                child: ListTile(
+                  title: Text(first([r['pname'], r['btype']])),
+                  subtitle: Text(join([r['mdate'], r['btype'], r['num']])),
+                  trailing: Text(money(r['total']), style: bold),
+                ),
               );
             },
           );

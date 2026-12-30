@@ -95,12 +95,8 @@ async function bomQueryPage(bar, grid) {
     $('bq_main').querySelectorAll('tr[data-pid]').forEach(function(tr,i) {
       tr.onclick = function() {
         if (selected?.tr===tr) return;
-        if (selected) {
-          selected.tr.cells[0].textContent='';
-          selected.tr.style.background='';
-        }
+        if (selected) selected.tr.cells[0].textContent='';
         tr.cells[0].textContent='▶';
-        tr.style.background='#dceafa';
         selected={...rows[i],tr};
         plan.disabled=true;
         loadBQDetail(selected);

@@ -94,9 +94,9 @@ async function movesPage(bar, grid) {
     });
     // 合计行(易特式: 数量/金额)
     const label = truncated ? '本页小计' : '合计';
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="14" style="text-align:right">' + label + ':</td>' +
+    h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td colspan="14" style="text-align:right">' + label + ':</td>' +
       '<td style="text-align:right">' + jxcUI.num(tq) + '</td><td></td>' +
-      '<td style="text-align:right;color:#c0392b">' + jxcUI.money(ta) + '</td><td></td><td></td></tr>';
+      '<td style="text-align:right;color:#c0392b">' + jxcUI.money(ta) + '</td><td></td><td></td></tr></tfoot>';
     const note = truncated ? '<p role="status">仅显示前 ' + rows.length + ' 条，数量和金额为本页小计。请缩小查询范围。</p>' : '';
     body.innerHTML = note + h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     visible = rows;

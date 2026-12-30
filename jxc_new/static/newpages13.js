@@ -134,7 +134,7 @@ async function q2Page(key, bar, grid) {
     });
     // 合计行(易特式底部)
     if (cfg.totals) {
-      h += '<tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right" colspan="' + cfg.cols.length + '">合计:</td></tr>';
+      h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right" colspan="' + cfg.cols.length + '">合计:</td></tr>';
       cfg.totals.forEach(function(t2) {
         const sum = jxcAmount.sumText(rows.map(r => t2[0] === 'total' && r.freight !== undefined
           ? jxcAmount.net(r.total,r.freight,r.misc_fee,r.discount) : r[t2[0]]));
@@ -146,6 +146,7 @@ async function q2Page(key, bar, grid) {
         });
         h += '<tr style="background:#f4f6f9">' + rowCells.join('') + '</tr>';
       });
+      h += '</tfoot>';
     }
     grid.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
     status(cfg.title + ': ' + rows.length + ' 张单据');

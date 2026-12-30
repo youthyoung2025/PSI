@@ -38,7 +38,7 @@ const __VUE_Q_TPL = `
     </div>
   </div>
   <div class="vp-table" :class="{'issue-table':cfgKey==='q_prod_out'}" v-loading="loading">
-    <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
+    <el-table ref="listTable" :data="pageRows" highlight-current-row @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的单据</div></template>
       <el-table-column v-if="cfgKey!=='q_prod_out' && !flow" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
       <el-table-column v-for="c in displayCols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
@@ -85,7 +85,7 @@ const __VUE_Q_TPL = `
   <el-descriptions v-if="curHead" :column="detailColumns" border size="small">
     <el-descriptions-item v-for="k in headKeys()" :key="k" :label="headLabel(k)">{{ headValue(k, curHead[k]) }}</el-descriptions-item>
   </el-descriptions>
-  <el-table v-if="curItems.length" :data="curItems" size="small" border style="margin-top:10px" max-height="320">
+  <el-table v-if="curItems.length" :data="curItems" highlight-current-row size="small" border style="margin-top:10px" max-height="320">
     <el-table-column prop="pcode" label="编码" width="110"/>
     <el-table-column prop="pname" label="名称" min-width="140"/>
     <el-table-column v-if="production || misc" prop="unit" label="单位" width="78"/>
@@ -97,7 +97,7 @@ const __VUE_Q_TPL = `
   <sale-batch-list v-if="cfgKey==='q_xs_out'" :moves="batchMoves"/>
   <div v-if="curLogs.length" style="margin-top:14px">
     <div style="font-weight:bold;margin-bottom:6px">审核记录</div>
-    <el-table :data="curLogs" size="small" border max-height="220">
+    <el-table :data="curLogs" highlight-current-row size="small" border max-height="220">
       <el-table-column label="时间" width="170"><template #default="s">{{ s.row.created_at || s.row.ts }}</template></el-table-column>
       <el-table-column label="操作人" width="120"><template #default="s">{{ s.row.realname || s.row.username }}</template></el-table-column>
       <el-table-column prop="action" label="操作" width="130"/>

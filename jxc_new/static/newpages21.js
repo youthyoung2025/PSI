@@ -111,8 +111,7 @@ async function stockPage(bar, grid) {
     const ta = jxcAmount.sumText(STK_ROWS.map(r => r.amount));
     STK_ROWS.forEach(function(r, i) {
       const low = r.lowqty > 0 && r.qty < r.lowqty;
-      const sel = (STK_SEL && STK_SEL.pid === r.pid && STK_SEL.wid === r.wid) ? ' style="background:#dceafa"' : '';
-      h += '<tr data-i="' + i + '"' + sel + '>';
+      h += '<tr data-i="' + i + '">';
       cols.forEach(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'amount') v = jxcUI.money(v);
@@ -128,8 +127,6 @@ async function stockPage(bar, grid) {
     $('stk_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
         STK_SEL = STK_ROWS[parseInt(tr.dataset.i)];
-        $('stk_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background = ''; });
-        tr.style.background = '#dceafa';
       };
       tr.ondblclick = function() { stkAdj('qty'); };
     });

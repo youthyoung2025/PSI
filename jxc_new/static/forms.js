@@ -507,20 +507,26 @@ const entryForms = (() => {
     </div>`;
   }
 
-  // A product can appear more than once. Keep the line object, not its SKU or position.
-  const currentLines = new WeakMap();
-  function bindLineSelection(container, onSelect) {
-    function select(event) {
-      const row = event.target.closest('td')?.closest('tr');
-      if (!row || row.hasAttribute('aria-current')) return;
-      row.parentElement.querySelector('tr[aria-current]')?.removeAttribute('aria-current');
-      row.setAttribute('aria-current','true');
-      onSelect?.(row);
-    }
-    container.addEventListener('click',select);
-    container.addEventListener('focusin',select);
+  function selectRow(row) {
+    if (row.hasAttribute('aria-current')) return;
+    row.closest('table').querySelector(':scope > tbody > tr[aria-current]')?.removeAttribute('aria-current');
+    row.setAttribute('aria-current','true');
   }
 
+  // Only native business tables. Components and guarded master lists own their selection.
+  function selectCell(event) {
+    const row = event.target.closest('tbody > tr > td')?.parentElement;
+    if (!row?.isConnected || row.closest('.el-table,.el-descriptions,.el-picker-panel,#tpl_canvas,[data-managed-selection]')) return;
+    selectRow(row);
+  }
+  for (const id of ['grid','dlg']) {
+    const container = document.getElementById(id);
+    container?.addEventListener('click',selectCell);
+    container?.addEventListener('focusin',selectCell);
+  }
+
+  // A product can appear more than once. Keep the line object, not its SKU or position.
+  const currentLines = new WeakMap();
   function lines(prefix, items, render, options = {}) {
     const box = $('be_items');
     $('grid').onentrychange?.();
@@ -579,7 +585,12 @@ const entryForms = (() => {
     const current = items.indexOf(currentLines.get(box));
     if (current >= 0) body.rows[current].setAttribute('aria-current','true');
     else currentLines.delete(box);
-    bindLineSelection(body,row=>currentLines.set(box,items[row.dataset.line]));
+    const remember = event => {
+      const row = event.target.closest('tr[data-line]');
+      if (row) currentLines.set(box,items[row.dataset.line]);
+    };
+    body.addEventListener('click',remember);
+    body.addEventListener('focusin',remember);
     totals();
     // Keep the active input in place while recalculating, including during Tab navigation.
     body.oninput = e => {
@@ -603,8 +614,6 @@ const entryForms = (() => {
   }
 
   function setup(bar, grid) {
-    const billItems = grid.querySelector('#bill_items');
-    if (billItems) bindLineSelection(billItems);
     const simple = grid.querySelector('.frm:has(#b_amount,#ie_amount,#iv_amount),.billhead:has(#load_check)');
     if (simple) {
       simple.classList.add('paired-fields');
@@ -654,5 +663,5 @@ const entryForms = (() => {
     const logo=document.getElementById(id);
     if (logo) logo.innerHTML=icon('Box');
   }
-  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds, postInvoice, orderFlow, convertOrder};
+  return {detail, lines, setup, selectRow, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds, postInvoice, orderFlow, convertOrder};
 })();

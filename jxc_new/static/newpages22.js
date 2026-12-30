@@ -110,10 +110,10 @@ async function miscqPage(bname, bar, grid) {
     current = rows.find(r=>r.num===previous) || null;
     applied = rows.length ? query : null;
     syncExport();
-    let h = '<table><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
+    let h = '<table data-managed-selection><tr>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.total));
     rows.forEach(function(r, i) {
-      const sel = current === r ? ' style="background:#dceafa"' : '';
+      const sel = current === r ? ' aria-current="true"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cfg.cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'total') v = jxcUI.money(v);
@@ -123,14 +123,13 @@ async function miscqPage(bname, bar, grid) {
       }).join('') + '</tr>';
     });
     const totalIndex = cfg.cols.findIndex(col=>col[0]==='total');
-    if (totalIndex > 0) h += `<tr style="background:#f4f6f9;font-weight:bold"><td colspan="${totalIndex}" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">${jxcUI.money(tot)}</td><td colspan="${cfg.cols.length-totalIndex-1}"></td></tr>`;
+    if (totalIndex > 0) h += `<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td colspan="${totalIndex}" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">${jxcUI.money(tot)}</td><td colspan="${cfg.cols.length-totalIndex-1}"></td></tr></tfoot>`;
     $('mq_master').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
     $('mq_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
         if (deleting) return;
         current = rows[parseInt(tr.dataset.i)];
-        $('mq_master').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; });
-        tr.style.background = '#dceafa';
+        entryForms.selectRow(tr);
         loadDetail(current.num);
       };
     });
@@ -151,7 +150,7 @@ async function miscqPage(bname, bar, grid) {
     catch (e) {
       if (id === detailRevision && body.isConnected) {
         current = null;
-        $('mq_master').querySelectorAll('tr[data-i]').forEach(tr=>{tr.style.background='';});
+        $('mq_master').querySelector('tr[aria-current]')?.removeAttribute('aria-current');
         body.textContent = e.message;
       }
       return;

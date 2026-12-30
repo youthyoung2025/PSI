@@ -273,7 +273,6 @@ body:is(.theme-dark,.theme-glass-dark) .list-tools .el-button--warning.is-plain 
 #grid .el-table :is(.el-table__row--striped) td.el-table__cell {background:var(--row-bg)!important}
 #grid .el-table tr.row-low td.el-table__cell {background:color-mix(in srgb,#e14c2c 6%,var(--c-white))!important}
 #grid .el-table tbody tr:hover td.el-table__cell {background:var(--hover-bg)!important}
-#grid .el-table tbody tr.current-row td.el-table__cell {background:var(--active-bg)!important}
 #grid .el-table .el-table__footer-wrapper td.el-table__cell {
   background:var(--table-head)!important;color:var(--entry-ink)!important;font-weight:600
 }
@@ -398,4 +397,5 @@ body:is(.theme-dark,.theme-glass-dark) .vp-table .state-label.progress {color:#b
 }
 @media print {
   #topbar,#tab-strip,#menu,#menubar,#toolbar,.list-tools,.list-filters {display:none!important}
+  :is(#grid,.el-dialog) .el-table tbody tr.current-row td.el-table__cell {background:transparent!important}
 }

@@ -2345,7 +2345,7 @@ async function main() {
       await f.locator('#be_items [data-line]').first().waitFor();
     }
     async function lineSelection() {
-      const other = (await api('products',{name:'绝缘胶带',code:'RM-002',pym:'JYJD',sort:'原料',unit:'卷',price_in:8,
+      const other = (await api('products',{name:'绝缘胶带',code:'RM-002',pym:'JYJD',sort:'原料',unit:'卷',price_in:8,lowqty:90,
         price_sale:12,init_wid:1,init_qty:80,init_price:8})).id;
       const selected = async (rows,index)=>{
         await pc.mouse.move(0,0);
@@ -2358,11 +2358,12 @@ async function main() {
         if (index<0) return;
         const row=states[index];
         assert.equal(new Set(row.backgrounds).size,1,'include the fixed action cell');
-        assert.match(row.edge,/inset/);
+        assert.match(row.edge,/4px.*inset|inset.*4px/);
         for (const other of states.filter(r=>!r.active)) assert.notEqual(row.backgrounds[0],other.backgrounds[0]);
         const cell=rows.nth(index).locator('td').first();
         await cell.hover();
         assert.equal(await cell.evaluate(td=>getComputedStyle(td).backgroundColor),row.backgrounds[0]);
+        return row.backgrounds[0];
       };
       const issue=await open('prod_out');
       await add(issue);
@@ -2371,7 +2372,7 @@ async function main() {
       const lines=issue.locator('#be_items tr[data-line]');
       await lines.nth(1).locator('.line-name').click();
       await issue.locator('#be_memo').click();
-      await selected(lines,1);
+      const tint=await selected(lines,1);
       await shot(pc,'selected-production-line');
       await lines.first().locator('[data-field=qty]').fill('101');
       await selected(lines,0);
@@ -2416,6 +2417,190 @@ async function main() {
       await selected(rows,-1);
       assert.equal(await stock(),100);
       console.log('Verified single-row selection, focus, redraw, repeated SKU, deletion, themes and count reload');
+      await tableSelection(other,selected,tint);
+    }
+    async function tableSelection(other,selected,tint) {
+      const visit=async key=>{
+        await pc.evaluate(pg=>nav(pg),key);
+        return frame(pc,key);
+      };
+      const pick=async (list,i=0)=>{
+        await list.nth(i).locator('td').first().click();
+        assert.equal(await selected(list,i),tint);
+      };
+      const mdate=await pc.evaluate(()=>jxcUI.today());
+      const items=[{pid,qty:1,price:12},{pid:other,qty:2,price:8}];
+      const sale=async lines=>(await api('sale',{mdate,customer:'试用客户',wid:1,items:lines})).num;
+      const first=await sale(items.slice(0,1));
+      const second=await sale(items);
+      await api('approval_flow/'+encodeURIComponent('销售单'),{levels:[{level:1,approver:'admin'}]});
+      await api(`sale/${second}/audit`,(await api(`sale/${second}`)).review);
+      const before=await stock();
+      const products=await visit('products');
+      await pick(products.locator('.vp-table tr.el-table__row'));
+      assert.ok(await products.getByRole('button',{name:'修改',exact:true}).isEnabled());
+      const query=await visit('q_xs_out'), rows=query.locator('.vp-table tr.el-table__row');
+      await pick(rows);
+      await pick(rows,1);
+      const order=rows.filter({hasText:second});
+      await order.locator('.ref-no').dblclick();
+      const dialog=query.getByRole('dialog'), lines=dialog.locator('.el-table').first().locator('tr.el-table__row');
+      await pick(lines,1);
+      const batches=dialog.locator('.sale-batch-product');
+      await batches.first().click();
+      await batches.nth(1).focus();
+      assert.equal(await batches.nth(1).getAttribute('aria-current'),'true');
+      assert.equal(await batches.nth(1).evaluate(el=>getComputedStyle(el).backgroundColor),tint);
+      await pick(dialog.locator('.el-table').nth(1).locator('tr.el-table__row'));
+      await dialog.locator('.el-descriptions td').first().click();
+      assert.equal(await dialog.locator('.el-descriptions tr[aria-current]').count(),0);
+      assert.equal(await dialog.locator('tr.current-row').count(),2);
+      assert.equal(await query.locator('.vp-table tr.current-row').innerText(),await order.innerText());
+      await shot(pc,'selected-query-dialog');
+      await dialog.getByRole('button',{name:'关闭',exact:true}).last().click();
+      await dialog.waitFor({state:'hidden'});
+      await shot(pc,'selected-query');
+      const center=await visit('bizcenter');
+      await pick(center.locator('#pane-pending tr.el-table__row'));
+      await center.getByRole('tab',{name:'审批流程配置'}).click();
+      const pane=center.locator('#pane-flow'), levels=pane.locator('tr.el-table__row');
+      await levels.first().waitFor();
+      await pane.getByRole('button',{name:'添加审批级'}).click();
+      await levels.nth(1).locator('input').focus();
+      assert.equal(await selected(levels,1),tint);
+      await levels.nth(1).getByRole('button',{name:'删除'}).click();
+      await selected(levels,-1);
+      assert.ok((await api('approvals/pending')).some(s=>s.billnum===second));
+      const report=await visit('r2_shoufacun'), reportRows=report.locator('tr.el-table__row');
+      await pick(reportRows,1);
+      await report.locator('.el-table__footer-wrapper td').first().click();
+      assert.equal(await report.locator('.el-table__footer-wrapper tr[aria-current]').count(),0);
+      assert.equal(await selected(reportRows,1),tint);
+      await shot(pc,'selected-report');
+      const popup=pc.waitForEvent('popup');
+      await report.getByRole('button',{name:'打印',exact:true}).click();
+      const printed=await popup;
+      await printed.locator('tbody td').first().waitFor();
+      assert.equal(await printed.locator('tr.current-row,tr[aria-current]').count(),0);
+      await printed.close();
+      await pc.route('**/api/report2/shoufacun?*',route=>route.fulfill({json:{
+        cols:['编码','数量'],rows:Array.from({length:52},(_,i)=>({code:`T-${101+i}`,qty:i+1}))
+      }}),{times:1});
+      await Promise.all([pc.waitForResponse(r=>r.url().includes('/api/report2/shoufacun?')),
+        report.getByRole('button',{name:'查询(Q)'}).click()]);
+      await report.locator('tr.current-row').waitFor({state:'detached'});
+      await reportRows.filter({hasText:'T-101'}).waitFor();
+      await pick(reportRows,3);
+      await report.locator('th').filter({hasText:'编码'}).click();
+      await report.locator('th').filter({hasText:'编码'}).click();
+      assert.match(await report.locator('tr.current-row').innerText(),/T-104/);
+      await report.locator('.el-pagination .btn-next').click();
+      await reportRows.filter({hasText:'T-101'}).waitFor();
+      await selected(reportRows,-1);
+      await pick(reportRows);
+      const stockList=await visit('stock'), low=stockList.locator('.vp-table tr.row-low');
+      const warning=low.locator('.below-limit');
+      const color=await warning.evaluate(el=>getComputedStyle(el).color);
+      await pick(low);
+      assert.equal(await warning.evaluate(el=>getComputedStyle(el).color),color);
+      assert.ok(await stockList.getByRole('button',{name:'调整库存',exact:true}).isEnabled());
+      await stockList.locator('body').evaluate(b=>b.classList.add('theme-dark'));
+      await selected(low,0);
+      await stockList.getByRole('button',{name:'库存预警'}).click();
+      const warn=stockList.getByRole('dialog').locator('tr.el-table__row');
+      await warn.first().locator('td').first().click();
+      await selected(warn,0);
+      assert.equal(await stockList.locator('tr.current-row').count(),2);
+      await shot(pc,'selected-stock-dark');
+      console.log('Verified product, query, independent detail, batches and log, review, flow input, print, sort, page and low stock');
+      const moves=await visit('moves'), movesRows=moves.locator('#mv_body tr[data-i]');
+      await pick(movesRows);
+      await moves.locator('#mv_body tfoot td').first().click();
+      await moves.locator('#mv_body th').first().click();
+      assert.equal(await moves.locator('#mv_body tr[aria-current]').count(),1);
+      await selected(movesRows,0);
+      await moves.locator('#mv_log').click();
+      await pick(moves.locator('#dlg tr:has(td)'));
+      assert.equal(await moves.locator('#mv_body tr[aria-current]').count(),1);
+      await shot(pc,'selected-native-popup');
+      assert.equal(await stock(),before);
+      const transfer=(await api('transfer',{mdate,wid_from:1,wid_to:2,items})).num;
+      const posted=await stock();
+      assert.equal(posted,before-1);
+      const transfers=await visit('r2_diaobo'), master=transfers.locator('#mq_master tr[data-i]');
+      await pick(master);
+      await pick(transfers.locator('#mq_detail tr:has(td)'),1);
+      assert.ok(await btn(transfers,'审核').isEnabled());
+      assert.ok((await master.innerText()).includes(transfer));
+      assert.equal(await transfers.locator('tr[aria-current]').count(),2);
+      const finance=await visit('c_flow'), bills=finance.locator('#ff_master tr[data-i]');
+      const details=finance.locator('#ff_detail tr:has(td)');
+      const delayed=url+'/api/finance/bill/'+first;
+      let release;
+      const pause=new Promise(resolve=>release=resolve);
+      await pc.route(delayed,async route=>{await pause;await route.continue();},{times:1});
+      try {
+        await Promise.all([pc.waitForRequest(delayed),bills.filter({hasText:first}).locator('td').first().click()]);
+        await bills.filter({hasText:second}).locator('td').first().click();
+        await pick(details,1);
+        const late=pc.waitForResponse(delayed);
+        release();
+        await (await late).finished();
+        await details.first().evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        assert.equal(await details.count(),2);
+        assert.ok((await finance.locator('#ff_dethead').innerText()).includes(second));
+        await finance.locator('#ff_master tfoot td').first().click();
+        assert.ok((await finance.locator('#ff_master tr[aria-current]').innerText()).includes(second));
+        await selected(details,1);
+        await shot(pc,'selected-finance');
+        await finance.locator('#ff_d1').fill('2099-01-01');
+        await finance.locator('#ff_d2').fill('2099-01-02');
+        await finance.locator('#ff_go').click();
+        await finance.locator('#ff_master').getByText('无单据').waitFor();
+        assert.equal(await finance.locator('tr[aria-current],#ff_detail tr').count(),0);
+      } finally { release(); }
+      console.log('Verified legacy popup, totals, master/detail isolation, out-of-order financial reads and empty filters');
+      await mobileSelection(second);
+      assert.equal(await stock(),posted);
+    }
+    async function mobileSelection(num) {
+      const page=await mobileLogin();
+      try {
+        await page.locator('.group').getByRole('button',{name:'销售出库',exact:true}).click();
+        const card=page.locator('.rows .record').filter({hasText:num});
+        await card.tap();
+        const details=page.locator('article.item').filter({hasText:'RM-'});
+        await details.nth(1).tap();
+        await page.locator('section.panel').filter({hasText:'流转记录'}).locator('article').first().tap();
+        assert.equal(await details.nth(1).getAttribute('aria-current'),'true');
+        assert.equal(await page.locator('article[aria-current]').count(),2);
+        await page.getByRole('button',{name:'返回',exact:true}).click();
+        assert.equal(await card.getAttribute('aria-current'),'true');
+        assert.equal(await page.locator('.record[aria-current]').count(),1);
+        await page.getByRole('button',{name:'新建'}).click();
+        await page.locator('.doc-fields select').first().selectOption('1');
+        for(const code of ['RM-001','RM-001','RM-002']){
+          await page.getByRole('button',{name:'添加商品'}).click();
+          await page.locator('.choices button').filter({hasText:code}).tap();
+        }
+        const lines=page.locator('.doc-items .item');
+        await lines.first().locator('.item-name').tap();
+        assert.equal(await lines.first().getAttribute('aria-current'),'true');
+        await lines.nth(1).locator('input').first().fill('4');
+        assert.equal(await lines.nth(1).getAttribute('aria-current'),'true');
+        assert.equal(await page.locator('.doc-items [aria-current]').count(),1);
+        await lines.first().getByLabel('删除明细').tap();
+        assert.equal(await lines.first().getAttribute('aria-current'),'true');
+        assert.equal(await lines.first().locator('input').first().inputValue(),'4');
+        await page.setViewportSize({width:320,height:740});
+        await lines.first().scrollIntoViewIfNeeded();
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        await shot(page,'selected-mobile');
+        await lines.first().getByLabel('删除明细').tap();
+        assert.equal(await lines.count(),1);
+        assert.equal(await page.locator('.doc-items [aria-current]').count(),0);
+        console.log('Verified mobile document return, independent log, repeated products, focus, deletion and 320px layout');
+      } finally { await page.close(); }
     }
     async function profile(table,kind,label,debt) {
       const name='停用'+label;

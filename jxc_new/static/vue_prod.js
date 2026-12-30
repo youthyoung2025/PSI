@@ -175,7 +175,7 @@ function mountProductsVue(bar, grid) {
           this.current = null;
           this.total = data.total;
           this.page = data.page;
-          this.rows = Vue.markRaw(data.rows);
+          this.rows = jxcTableRows(data.rows);
         } catch (e) {
           if (id !== request) return;
           this.current = null;

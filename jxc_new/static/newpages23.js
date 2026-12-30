@@ -1,8 +1,6 @@
 /* Modified in PSI 2.7.4-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 财务往来账务 易特化(单据流水主从, 覆盖financeFlowPage) ================= */
 
-let FF_SEL = null;
-
 function financeExport(bar, table, filters, filename, ready = () => true) {
   const button = bar.matches('button') ? bar : bar.querySelector('[data-act="exp"]');
   button.hidden = !navGuard('export_all',true) || (table==='bankflow' && !navGuard('bank_flow',true));
@@ -51,7 +49,7 @@ async function financeFlowPage(kind, bar, grid) {
   const partners = await api('/api/' + src + '?for_query=1');
   const today = jxcUI.today();
   const opts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
-  FF_SEL = null;
+  let selected = null, revision = 0, detailRevision = 0;
 
   bar.innerHTML = '<b style="color:#2b528c">' + label + '往来账务</b>' +
     ' <button class="btn gray" data-act="exp">导出</button>' +
@@ -77,9 +75,25 @@ async function financeFlowPage(kind, bar, grid) {
   await loadFF();
 
   async function loadFF() {
+    const id = ++revision, master = $('ff_master');
+    ++detailRevision;
+    master.replaceChildren();
+    $('ff_detail').replaceChildren();
+    $('ff_dethead').textContent = '明细 (点击上方单据行)';
     const qs = '?kind=' + kind + '&partner=' + encodeURIComponent($('ff_partner').value || '') +
       '&d1=' + ($('ff_d1').value || '') + '&d2=' + ($('ff_d2').value || '');
-    const rows = await api('/api/finance/bills' + qs);
+    let rows;
+    try { rows = await api('/api/finance/bills' + qs); }
+    catch (e) {
+      if (id === revision && master.isConnected) {
+        selected = null;
+        master.textContent = e.message;
+        status(label + '往来账务: 查询失败');
+      }
+      return;
+    }
+    if (id !== revision || !master.isConnected) return;
+    selected = rows.find(r=>r.num===selected?.num) || null;
     const cols = [['num','单据编号'],['custom_num','自定义单号'],['partner',label],['btype','类型'],['warehouse','仓库'],
       ['mdate','日期'],['bank','银行'],['total',isSup?'应付金额':'应收金额'],['paid',isSup?'实付':'实收'],['discount','优惠'],['owe','欠款变动'],
       ['keyman','经手人'],['auditor','审核人'],['operator','制单人'],['memo','备注']];
@@ -89,7 +103,7 @@ async function financeFlowPage(kind, bar, grid) {
     const tD = jxcAmount.sumText(rows.map(r => r.discount));
     const tO = jxcAmount.sumText(rows.map(r => r.owe));
     rows.forEach(function(r, i) {
-      const sel = (FF_SEL && FF_SEL.num === r.num) ? ' style="background:#dceafa"' : '';
+      const sel = selected === r ? ' aria-current="true"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cols.map(function(c2) {
         let v = r[c2[0]];
         if (['total','paid','discount','owe'].indexOf(c2[0]) >= 0) v = jxcUI.money(v);
@@ -97,24 +111,32 @@ async function financeFlowPage(kind, bar, grid) {
         return '<td' + (right ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="7" style="text-align:right">合计:</td>' +
+    h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td colspan="7" style="text-align:right">合计:</td>' +
       '<td style="text-align:right">' + jxcUI.money(tT) + '</td><td style="text-align:right">' + jxcUI.money(tP) + '</td>' +
       '<td style="text-align:right">' + jxcUI.money(tD) + '</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tO) + '</td>' +
-      '<td colspan="4"></td></tr>';
-    $('ff_master').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
-    $('ff_master').querySelectorAll('tr[data-i]').forEach(function(tr) {
+      '<td colspan="4"></td></tr></tfoot>';
+    master.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无单据</div>');
+    master.querySelectorAll('tr[data-i]').forEach(function(tr) {
       tr.onclick = function() {
-        FF_SEL = rows[parseInt(tr.dataset.i)];
-        $('ff_master').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background = ''; });
-        tr.style.background = '#dceafa';
-        loadDetail(FF_SEL.num);
+        selected = rows[parseInt(tr.dataset.i)];
+        loadDetail(selected.num);
       };
     });
     status(label + '往来账务 ' + rows.length + ' 张单据 | ' + (isSup?'应付 ':'应收 ') + jxcUI.money(tT) + ' | 欠款变动 ' + jxcUI.money(tO));
+    if (selected) await loadDetail(selected.num);
   }
 
   async function loadDetail(num) {
-    const d = await api('/api/finance/bill/' + num);
+    const id = ++detailRevision, detail = $('ff_detail');
+    $('ff_dethead').textContent = '明细: ' + num;
+    detail.replaceChildren();
+    let d;
+    try { d = await api('/api/finance/bill/' + encodeURIComponent(num)); }
+    catch (e) {
+      if (id === detailRevision && detail.isConnected) detail.textContent = e.message;
+      return;
+    }
+    if (id !== detailRevision || !detail.isConnected) return;
     const items = d.items || [];
     $('ff_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>数量</th><th>单价</th><th>金额</th><th>备注</th></tr>';
@@ -125,7 +147,7 @@ async function financeFlowPage(kind, bar, grid) {
         '<td style="text-align:right">' + jxcUI.money(it.total) + '</td><td>' + esc(it.memo||'') + '</td></tr>';
     });
     h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
-    $('ff_detail').innerHTML = h;
+    detail.innerHTML = h;
   }
 }
 
@@ -173,8 +195,8 @@ async function financeSummaryPage(kind, title, bar, grid) {
       });
       h += '</tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right">合计:</td>' +
-      s.map(function(x){ return '<td style="text-align:right">' + jxcUI.money(x) + '</td>'; }).join('') + '</tr>';
+    h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td style="text-align:right">合计:</td>' +
+      s.map(function(x){ return '<td style="text-align:right">' + jxcUI.money(x) + '</td>'; }).join('') + '</tr></tfoot>';
     $('fs_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无数据</div>');
     status(title + ' ' + rows.length + ' 个' + label + ' | ' + (isSup?'应付':'应收') + '合计 ' + jxcUI.money(s[0]) + ' | 期末欠款 ' + jxcUI.money(s[3]));
   }
@@ -328,7 +350,7 @@ async function iePage(ietype, bar, grid) {
     let h = '<table><tr>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     const tot = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r, i) {
-      const sel = (SEL && SEL.num === r.num) ? ' style="background:#dceafa"' : '';
+      const sel = SEL === r ? ' aria-current="true"' : '';
       h += '<tr data-i="' + i + '"' + sel + '>' + cols.map(function(c2) {
         let v = r[c2[0]];
         if (c2[0] === 'amount') v = jxcUI.money(v);
@@ -336,10 +358,10 @@ async function iePage(ietype, bar, grid) {
         return '<td' + (c2[0]==='amount' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
       }).join('') + '</tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="4" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td colspan="5"></td></tr>';
+    h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td colspan="4" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(tot) + '</td><td colspan="5"></td></tr></tfoot>';
     $('ie_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     $('ie_body').querySelectorAll('tr[data-i]').forEach(function(tr) {
-      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); $('ie_body').querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
+      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); };
       tr.ondblclick = controls.toggle;
     });
     status(label + '管理: ' + rows.length + ' 条 | 金额合计 ' + jxcUI.money(tot));
@@ -376,8 +398,8 @@ async function bankFlowPage(bar, grid) {
         '<td style="text-align:right;color:#c0392b">' + (r.outflow ? jxcUI.money(r.outflow) : '') + '</td>' +
         '<td style="text-align:right">' + jxcUI.money(r.balance) + '</td><td>' + esc(r.operator) + '</td></tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="6" style="text-align:right">合计:</td>' +
-      '<td style="text-align:right">' + jxcUI.money(ti) + '</td><td style="text-align:right">' + jxcUI.money(to) + '</td><td colspan="2"></td></tr>';
+    h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td colspan="6" style="text-align:right">合计:</td>' +
+      '<td style="text-align:right">' + jxcUI.money(ti) + '</td><td style="text-align:right">' + jxcUI.money(to) + '</td><td colspan="2"></td></tr></tfoot>';
     $('bf_body').innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     status('银行流水账: ' + rows.length + ' 笔 | 收入 ' + jxcUI.money(ti) + ' | 支出 ' + jxcUI.money(to));
   }
@@ -494,16 +516,16 @@ async function fundBillPage(kind, bar, grid) {
     let h = '<table><tr><th>单据编号</th><th>' + label + '</th><th>' + (isPre?'付款':'收款') + '日期</th><th>金额</th><th>列表累计</th><th>' + (isPre?'付款':'收款') + '账户</th><th>制单人</th><th>经手人</th><th>审核人</th><th>备注</th><th>状态</th></tr>';
     rows.forEach(function(r, i) {
       total = jxcAmount.moneySum(total, r.amount);
-      const sel = (SEL && SEL.num === r.num) ? ' style="background:#dceafa"' : '';
+      const sel = SEL === r ? ' aria-current="true"' : '';
       h += '<tr data-i="' + i + '"' + sel + '><td>' + esc(r.num) + '</td><td>' + esc(r.partner) + '</td><td>' + esc(r.mdate) + '</td>' +
         '<td style="text-align:right">' + jxcUI.money(r.amount) + '</td><td style="text-align:right">' + jxcUI.money(total) + '</td>' +
         '<td>' + esc(r.account||'') + '</td><td>' + esc(r.operator||'') + '</td><td>' + esc(r.keyman||'') + '</td><td>' + esc(r.auditor||'') + '</td>' +
         '<td>' + esc(r.memo||'') + '</td><td style="color:' + ((r.audit||'待审核')==='已审核'?'#27863f':'#e67e22') + '">' + esc(r.audit||'待审核') + (r.period_closed?' · 已结账':'') + '</td></tr>';
     });
-    h += '<tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr>';
+    h += '<tfoot><tr style="background:#f4f6f9;font-weight:bold"><td colspan="3" style="text-align:right">合计:</td><td style="text-align:right;color:#c0392b">' + jxcUI.money(total) + '</td><td colspan="7"></td></tr></tfoot>';
     body.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:12px;color:#888">无记录</div>');
     body.querySelectorAll('tr[data-i]').forEach(function(tr) {
-      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); body.querySelectorAll('tr[data-i]').forEach(function(x){ x.style.background=''; }); tr.style.background='#dceafa'; };
+      tr.onclick = function() { SEL = rows[parseInt(tr.dataset.i)]; controls.select(SEL); };
       tr.ondblclick = controls.toggle;
     });
     status(label + btype + '查询: ' + rows.length + ' 张 | 金额合计 ' + jxcUI.money(total));

@@ -27,7 +27,7 @@
   </el-form>
   <el-alert v-if="problem" :title="problem" :type="uncertain?'warning':'error'" :closable="!uncertain" show-icon @close="problem=''"/>
   <div v-if="canQuery" class="vinv-table" v-loading="loading">
-    <el-table :data="rows" border stripe size="small" height="100%" empty-text="暂无发票记录">
+    <el-table :data="rows" highlight-current-row border stripe size="small" height="100%" empty-text="暂无发票记录">
       <el-table-column prop="num" label="单号" width="150"/>
       <el-table-column prop="mdate" label="日期" width="120"/>
       <el-table-column prop="partner" :label="partnerLabel" min-width="180"/>

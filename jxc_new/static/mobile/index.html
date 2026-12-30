@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2963">
-  <script defer src="/static/amounts.js?v=2963"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2963"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2963"></script>
-  <script defer src="/static/mobile/business.js?v=2963"></script>
-  <script defer src="/static/mobile/app.js?v=2963"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2964">
+  <script defer src="/static/amounts.js?v=2964"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2964"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2964"></script>
+  <script defer src="/static/mobile/business.js?v=2964"></script>
+  <script defer src="/static/mobile/app.js?v=2964"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -70,7 +70,7 @@
         <template v-else-if="view==='tasks'">
           <div class="seg"><button v-for="(name,k) in {'':'全部',purchase:'采购',sale:'销售'}" :class="{active:taskFilter===k}" @click="taskFilter=k">{{name}}</button></div>
           <section class="rows">
-            <button class="record" v-for="t in tasks" :key="t.key+t.num" @click="show(t.key,t)">
+            <button class="record" v-for="t in tasks" :key="t.key+t.num" :aria-current="route.current===recordKey(t)?'true':null" @click="openRecord(t.key,t)">
               <div><b>{{docs[t.key].label}} {{t.level?'· 第 '+t.level+' 级':''}}</b><small>{{t.num}}</small></div>
               <span class="status">{{t.status}}</span><ico name="ArrowRight"></ico>
             </button>
@@ -130,7 +130,8 @@
           <div class="count">共 {{results.length}} 条 <span v-if="d.key==='moves' && rows.length===1000"> · 最近 1000 条流水，请缩小日期范围</span>
             <span v-if="d.type==='summary'"> · 余额合计 {{money(sumRows(results,'owed'))}}</span></div>
           <section class="rows">
-            <button class="record" v-for="({r,text,status},i) in visibleRows" :key="i" @click="show(d.key,r)">
+            <button class="record" v-for="({r,text,status},i) in visibleRows" :key="i"
+              :aria-current="route.current!=null && route.current===recordKey(r)?'true':null" @click="openRecord(d.key,r)">
               <div v-if="d.key==='prod_out'">
                 <b>{{[r.dept,r.receiver].filter(Boolean).join(' · ') || d.label}}</b>
                 <small>{{[r.num, dateOf(r), r.plan_num].filter(Boolean).join(' · ')}}</small>
@@ -200,10 +201,10 @@
             <section class="panel doc-items" v-if="d.lines">
               <h2>商品明细 <small>{{f.items.length}} 项</small></h2>
               <small v-if="d.key==='sale'">填写批号后仅扣该批库存，多个批号请分行填写。</small>
-              <article v-for="(x,i) in f.items" :key="i" class="item">
+              <article v-for="(x,i) in f.items" :key="lineKey(x)" class="item" v-bind="lineProps(x)">
                 <div class="line"><span class="item-no">{{i+1}}</span><div class="item-name"><b>{{x.pname}}</b><small>{{x.pcode}} {{x.spec}} {{x.unit}} <span v-if="x.available!=null"> · 库存 {{qty(x.available)}}</span></small></div>
                   <strong v-if="d.priced" class="item-amount">{{money(lineTotal(x))}}</strong>
-                  <button class="tool danger" type="button" aria-label="删除明细" @click="f.items.splice(i,1)"><ico name="Delete"></ico></button>
+                  <button class="tool danger" type="button" aria-label="删除明细" @focusin.stop @click.stop="removeLine(i)"><ico name="Delete"></ico></button>
                 </div>
                 <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="text" inputmode="decimal" v-model="x.qty" required></label>
                   <label v-if="d.priced">单价<input type="text" inputmode="decimal" v-model="x.price" :readonly="d.key==='prod_out'" required></label>
@@ -247,7 +248,7 @@
           </section>
           <section class="panel" v-if="d.lines">
             <h2>{{d.key==='check'?'盘点差异':'商品明细'}} <small>{{detail.items.length}} 项</small></h2>
-            <article class="item" v-for="x in detail.items"><div class="line"><b>{{x.pname}}</b><strong>{{qty(x.qty)}} {{x.unit}}</strong></div>
+            <article class="item" v-for="x in detail.items" v-bind="lineProps(x)"><div class="line"><b>{{x.pname}}</b><strong>{{qty(x.qty)}} {{x.unit}}</strong></div>
               <small>{{x.pcode}} {{x.spec}} {{x.batchno?(d.key==='sale'?' · 指定批号 ':' · 批号 ')+x.batchno:''}}</small>
               <div class="line" v-if="d.priced"><span>单价 {{qty(x.price)}} {{x.discont!=null && x.discont!==100?' · 折扣 '+qty(x.discont)+'%':''}}</span><b>{{money(x.total??lineTotal(x))}}</b></div>
               <p v-if="x.memo">{{x.memo}}</p>
@@ -256,7 +257,7 @@
           </section>
           <section class="panel" v-if="d.key==='sale'" aria-label="实际出库批次">
             <h2>实际出库批次 <small>按已保存单据显示 · 只读</small></h2>
-            <article class="item" v-for="p in saleBatchGroups" :key="p.pid">
+            <article class="item" v-for="p in saleBatchGroups" :key="p.pid" v-bind="lineProps(p,'batches')">
               <b>{{p.pname || '商品 '+p.pid}}</b> <small>{{p.pcode}}</small>
               <div class="line" v-for="m in p.batches" :key="m.batchno">
                 <span>批号 {{m.batchno || '未记录'}}</span><strong>{{qty(m.qty)}} {{p.unit}}</strong>
@@ -267,11 +268,11 @@
           </section>
           <section class="panel" v-if="detail.steps?.length">
             <h2>审批进度</h2>
-            <article class="item line" v-for="s in detail.steps"><b>第 {{s.level}} 级 · {{s.approver || '管理员'}}</b><span>{{s.status}}</span></article>
+            <article class="item line" v-for="s in detail.steps" v-bind="lineProps(s,'steps')"><b>第 {{s.level}} 级 · {{s.approver || '管理员'}}</b><span>{{s.status}}</span></article>
           </section>
           <section class="panel" v-if="detail.logs?.length">
             <h2>流转记录</h2>
-            <article class="item" v-for="log in detail.logs.slice().reverse()">
+            <article class="item" v-for="log in detail.logs.slice().reverse()" v-bind="lineProps(log,'logs')">
               <b>{{actionLabels[log.action] || log.action}} {{log.to_status?' · '+log.to_status:''}}</b>
               <small>{{log.realname || log.username}} · {{log.created_at || log.ts}}</small><p v-if="log.memo || log.remark">{{log.memo || log.remark}}</p>
             </article>
@@ -288,7 +289,7 @@
               <dt>本期{{d.key==='c_sum'?'已收':'已付'}}</dt><dd>{{money(detail.summary.paid)}}</dd></dl>
             <button v-if="can(settleKey,'write')" class="primary full" @click="form(settleKey,{partner:detail.partner})">{{docs[settleKey].label}}</button>
           </section>
-          <section class="panel"><h2>对账明细</h2><article class="item" v-for="x in detail.rows.slice(0,limit)">
+          <section class="panel"><h2>对账明细</h2><article class="item" v-for="x in detail.rows.slice(0,limit)" v-bind="lineProps(x)">
             <div class="line"><b>{{x.pname}}</b><strong>{{money(x.total)}}</strong></div>
             <small>{{x.mdate}} · {{x.btype}} · {{x.num}}</small><small v-if="x.qty">{{qty(x.qty)}} {{x.unit}} × {{qty(x.price)}}</small></article>
             <button class="full" v-if="limit<detail.rows.length" @click="limit+=40">加载更多</button>

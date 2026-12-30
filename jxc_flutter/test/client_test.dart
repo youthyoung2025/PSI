@@ -426,7 +426,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.12'), findsOneWidget);
+    expect(find.text('0.3.13'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -1529,6 +1529,7 @@ void main() {
     ]) {
       await tap(t, title);
     }
+    await tap(t, '铝合金型材');
     await screenshot(t, 'issue');
     await tap(t, '预览确认');
     expect(
@@ -1548,6 +1549,85 @@ void main() {
     await tap(t, '我的');
     await tap(t, '退出示例');
     expect(find.text('登录'), findsOneWidget);
+  });
+  bool selected(WidgetTester t, Finder child) => t
+      .widgetList<Semantics>(
+        find.ancestor(of: child, matching: find.byType(Semantics)),
+      )
+      .any((node) => node.properties.selected == true);
+
+  testWidgets('同一商品分两行：点击、聚焦、删除只影响当前明细', (t) async {
+    size(t, 390, 844);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Editor(DemoApi(), docs['sale']!, seed: const {'wid': 1}),
+      ),
+    );
+    await t.pumpAndSettle();
+    const product = '铝合金型材';
+    for (var i = 0; i < 2; i++) {
+      await tap(t, '添加商品');
+      await t.tap(
+        find.descendant(of: find.byType(Picker), matching: find.text(product)),
+      );
+      await t.pumpAndSettle();
+    }
+    final lines = find.text(product);
+    expect(lines, findsNWidgets(2));
+    await tap(t, product);
+    expect(selected(t, lines.first), isTrue);
+    expect(selected(t, lines.last), isFalse);
+    final qty = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.labelText == '数量',
+    );
+    await t.ensureVisible(qty.last);
+    await t.enterText(qty.last, '4');
+    await t.pumpAndSettle();
+    expect(selected(t, lines.first), isFalse);
+    expect(selected(t, lines.last), isTrue);
+    await tap(t, product);
+    expect(selected(t, lines.first), isTrue);
+    expect(t.testTextInput.isVisible, isFalse);
+    await t.ensureVisible(qty.last);
+    await t.pumpAndSettle();
+    await t.tap(qty.last);
+    await t.pumpAndSettle();
+    expect(selected(t, lines.last), isTrue);
+    final remove = find.byTooltip('删除明细');
+    await t.ensureVisible(remove.first);
+    await t.pumpAndSettle();
+    await t.tap(remove.first);
+    await t.pumpAndSettle();
+    expect(lines, findsOneWidget);
+    expect(selected(t, lines), isTrue);
+    expect(t.widget<TextField>(qty).controller!.text, '4');
+    await t.ensureVisible(remove);
+    await t.pumpAndSettle();
+    await t.tap(remove);
+    await t.pumpAndSettle();
+    expect(lines, findsNothing);
+  });
+  testWidgets('单据详情与审批进度分别高亮，刷新清除，返回原单仍选中', (t) async {
+    size(t, 390, 844);
+    final api = DemoApi(), doc = docs['sale']!;
+    await t.pumpWidget(MaterialApp(home: Records(api, doc)));
+    await t.pumpAndSettle();
+    await tap(t, '新远制造');
+    await tap(t, '装配支架');
+    final step = find.text('第 1 级 · 林晓');
+    await t.ensureVisible(step);
+    await t.pumpAndSettle();
+    await t.tap(step);
+    await t.pumpAndSettle();
+    expect(selected(t, step), isTrue);
+    expect(selected(t, find.text('装配支架')), isTrue);
+    await t.tap(find.byTooltip('刷新'));
+    await t.pumpAndSettle();
+    expect(selected(t, step), isFalse);
+    expect(selected(t, find.text('装配支架')), isFalse);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(selected(t, find.text('新远制造')), isTrue);
   });
   testWidgets('窄屏下所有列表、表单和单据详情可渲染', (t) async {
     size(t, 320, 640);

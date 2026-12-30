@@ -172,6 +172,14 @@ body:has(.overlay){overflow:hidden}
 .doc-items h2{display:flex;align-items:center;gap:8px;font-size:16px}
 .doc-items h2 small{margin:0;font-size:13px}
 .doc-items .item{padding:14px 0 18px}
+@media screen{
+  .panel .item[aria-current=true]{margin-inline:-12px;padding-inline:12px}
+  .panel .item[aria-current=true]:last-child{padding-bottom:12px;margin-bottom:-12px}
+  .item[aria-current=true],.record[aria-current=true],.record:active{
+    background:var(--mint);box-shadow:inset 4px 0 var(--accent)
+  }
+  .doc-items .item[aria-current=true] .item-no{color:white;background:var(--accent)}
+}
 .doc-items .line{gap:8px}
 .doc-items .item-no{flex:none;min-width:24px;padding:0 5px;text-align:center;line-height:24px;font-size:13px;color:var(--accent);background:var(--mint);border-radius:5px}
 .item-name{flex:1}

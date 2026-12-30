@@ -80,6 +80,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Set<String> hidden = {};
   bool menusReady = false;
   Rows queue = [];
+  (String, String)? currentTask;
   List<Doc> get visible =>
       api.available.where((d) => !hidden.contains(d.key)).toList();
   bool get personal =>
@@ -535,12 +536,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   ];
   Widget taskRow(Data r, String tag, VoidCallback go) {
     final d = docs[r['key']]!;
-    return Material(
-      color: Colors.white,
+    final key = (d.key, s(r['num']));
+    return rowSurface(
+      selected: key.$2.isNotEmpty && currentTask == key,
       child: Column(
         children: [
           ListTile(
-            onTap: go,
+            onTap: () {
+              if (key.$2.isNotEmpty) setState(() => currentTask = key);
+              go();
+            },
             leading: symbol(d),
             title: Text(d.label, style: bold),
             subtitle: Text(first([r['num'], r['status']]), style: small),

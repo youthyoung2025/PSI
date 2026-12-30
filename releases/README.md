@@ -1,5 +1,15 @@
 # Android 安装包
 
+## PSI 2.9.64 测试版
+
+- [下载 JXC-Flutter-0.3.13-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.64/JXC-Flutter-0.3.13-android.apk) · [下载校验文件](https://github.com/youthyoung2025/PSI/releases/download/v2.9.64/JXC-Flutter-0.3.13-android.apk.sha256)
+- App 版本：`0.3.13+22`，最低 Android 7.0（API 24），支持 arm64-v8a、armeabi-v7a 和 x86_64
+- 包名：`com.jsh.jxc_mobile`，大小 53,766,815 字节
+- APK SHA-256：`08a6ece043533164f4f57af16638a3f1a7231f4e7a13296eb57202cb6bb3bc3f`
+- 签名证书 SHA-256：`8091ce836eb8d3260c42792b5a8b68db491d74b3edb2735f5c89a7d666a5e4a9`
+
+新增单据返回定位及明细、审批记录、对账单高亮。与 0.3.12 使用相同的调试证书，仅限内部测试，未做 Android 真机验收。先处理未提交的单据，再覆盖安装并在「我的」核对服务器和版本。没有自动安装功能。0.3.12 仍可连接 PSI 2.9.64，不必为继续使用原功能强制升级。
+
 ## PSI 2.9.62 测试版
 
 - [下载 JXC-Flutter-0.3.12-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.62/JXC-Flutter-0.3.12-android.apk) · [下载校验文件](https://github.com/youthyoung2025/PSI/releases/download/v2.9.62/JXC-Flutter-0.3.12-android.apk.sha256)

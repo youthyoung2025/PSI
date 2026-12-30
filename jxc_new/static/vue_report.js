@@ -19,7 +19,7 @@ const __VUE_REP_TPL = `
     <el-button type="primary" :icon="icons.Search" aria-label="查询(Q)" :loading="loading" @click="load">查询</el-button>
   </div>
   <div class="vp-table" v-loading="loading">
-    <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" show-summary :summary-method="summary">
+    <el-table ref="listTable" :data="pageRows" highlight-current-row @sort-change="sortList" stripe size="small" height="100%" show-summary :summary-method="summary">
       <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>所选日期内暂无数据</div></template>
       <el-table-column v-for="(c,i) in cols" :key="c" :prop="c" :label="c" :min-width="colWidth(c)" :align="isNum(c)?'right':'left'" sortable="custom" :formatter="$decimal.column"/>
     </el-table>
