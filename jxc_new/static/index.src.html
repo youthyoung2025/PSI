@@ -70,11 +70,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2935">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2935">
-<link rel="stylesheet" href="/static/forms.css?v=2935">
-<link rel="stylesheet" href="/static/workspace.css?v=2935">
-<link rel="stylesheet" href="/static/desktop280.css?v=2935">
+<link rel="stylesheet" href="/static/theme.css?v=2936">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2936">
+<link rel="stylesheet" href="/static/forms.css?v=2936">
+<link rel="stylesheet" href="/static/workspace.css?v=2936">
+<link rel="stylesheet" href="/static/desktop280.css?v=2936">
 </head>
 <body>
 
@@ -417,30 +417,30 @@ tr:hover td { background: #eef4fb; }
 
 <div id="dlg_bg"><div id="dlg"></div></div>
 
-<script src="/static/designer.js?v=2935"></script>
-<script src="/static/newpages.js?v=2935"></script>
-<script src="/static/newpages2.js?v=2935"></script>
-<script src="/static/newpages3.js?v=2935"></script>
-<script src="/static/newpages4.js?v=2935"></script>
-<script src="/static/newpages5.js?v=2935"></script>
-<script src="/static/newpages6.js?v=2935"></script>
-<script src="/static/newpages7.js?v=2935"></script>
-<script src="/static/newpages8.js?v=2935"></script>
-<script src="/static/newpages9.js?v=2935"></script>
-<script src="/static/newpages10.js?v=2935"></script>
-<script src="/static/newpages11.js?v=2935"></script>
-<script src="/static/newpages12.js?v=2935"></script>
-<script src="/static/newpages15.js?v=2935"></script>
-<script src="/static/newpages14.js?v=2935"></script>
-<script src="/static/newpages16.js?v=2935"></script>
-<script src="/static/newpages17.js?v=2935"></script>
-<script src="/static/newpages18.js?v=2935"></script>
-<script src="/static/newpages19.js?v=2935"></script>
-<script src="/static/newpages20.js?v=2935"></script>
-<script src="/static/newpages21.js?v=2935"></script>
-<script src="/static/newpages22.js?v=2935"></script>
-<script src="/static/newpages23.js?v=2935"></script>
-<script src="/static/newpages13.js?v=2935"></script>
+<script src="/static/designer.js?v=2936"></script>
+<script src="/static/newpages.js?v=2936"></script>
+<script src="/static/newpages2.js?v=2936"></script>
+<script src="/static/newpages3.js?v=2936"></script>
+<script src="/static/newpages4.js?v=2936"></script>
+<script src="/static/newpages5.js?v=2936"></script>
+<script src="/static/newpages6.js?v=2936"></script>
+<script src="/static/newpages7.js?v=2936"></script>
+<script src="/static/newpages8.js?v=2936"></script>
+<script src="/static/newpages9.js?v=2936"></script>
+<script src="/static/newpages10.js?v=2936"></script>
+<script src="/static/newpages11.js?v=2936"></script>
+<script src="/static/newpages12.js?v=2936"></script>
+<script src="/static/newpages15.js?v=2936"></script>
+<script src="/static/newpages14.js?v=2936"></script>
+<script src="/static/newpages16.js?v=2936"></script>
+<script src="/static/newpages17.js?v=2936"></script>
+<script src="/static/newpages18.js?v=2936"></script>
+<script src="/static/newpages19.js?v=2936"></script>
+<script src="/static/newpages20.js?v=2936"></script>
+<script src="/static/newpages21.js?v=2936"></script>
+<script src="/static/newpages22.js?v=2936"></script>
+<script src="/static/newpages23.js?v=2936"></script>
+<script src="/static/newpages13.js?v=2936"></script>
 <script>
 /* ================= 工具 ================= */
 var TOKEN = localStorage.getItem('jxc_token') || '';
@@ -567,6 +567,7 @@ function applyPerms() {
   });
 }
 function navGuard(pg, silent) {
+  if (pg === 'stock_query' && !navGuard('stock', silent)) return false;
   if (pg === 'q_mobile_req' || pg === 'mobile_roles') return false;
   if (['users','backup','custauth','migrate','sysinit'].includes(pg) && !ME?.is_admin) return false;
   if (pg === 'prod_out' && window.__PROD_OUT_EDIT__ || pg === 'prod_in' && window.__PROD_IN_EDIT__) return true;
@@ -1211,7 +1212,7 @@ async function checkPage(bar, grid) {
     '<label>单据编号</label><input id="ck_num" readonly placeholder="保存时生成">' +
     '<label>仓库</label><select id="b_wid">' + whOpts + '</select>' +
     '<label>备注</label><input id="b_memo" style="width:200px">' +
-    '<button class="btn" id="load_check">载入该仓库库存</button></div>' +
+    '<button class="btn" id="load_check">' + (navGuard('stock',true) ? '载入该仓库库存' : '载入盘点商品') + '</button></div>' +
     '<div id="bill_items"></div>';
   $('b_wid').onchange = loadCheck;
   $('load_check').onclick = loadCheck;
@@ -1220,6 +1221,7 @@ async function checkPage(bar, grid) {
     const items = [];
     for (const inp of inputs) {
       if (!inp.reportValidity()) return;
+      if (!inp.required && inp.value === '') continue;
       items.push({pid:Number(inp.dataset.pid), qty:jxcUI.atLeast(inp.value,0)});
     }
     if (!items.length) { alert('无盘点数据'); return; }
@@ -1231,12 +1233,14 @@ async function checkPage(bar, grid) {
       entryForms.success('盘点单已提交 ' + r.num);
     });
   };
-  document.getElementById('bill_items').innerHTML = '<div style="padding:20px;color:#888">选好仓库后点【载入该仓库库存】</div>';
+  $('bill_items').textContent = navGuard('stock',true) ? '待载入仓库库存' : '待载入盘点商品';
 }
 async function loadCheck() {
   const wid = parseInt($('b_wid').value);
   const request = ++checkRequest;
   const box = $('bill_items');
+  box.oninput = null;
+  if (!navGuard('stock',true)) return loadBlindCount(box,request);
   box.textContent = '正在载入库存…';
   let rows;
   try { rows = await api('/api/stock?wid=' + wid); }
@@ -1524,29 +1528,29 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=2935"></script>
-<script src="/static/vendor/vue.global.prod.js?v=2935"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=2935"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=2935"></script>
-<script src="/static/printx.js?v=2935"></script>
-<script src="/static/reporttpl.js?v=2935"></script>
-<script src="/static/forms.js?v=2935"></script>
-<script src="/static/vue_prod.js?v=2935"></script>
-<script src="/static/vue_bill.js?v=2935"></script>
-<script src="/static/vue_stock.js?v=2935"></script>
-<script src="/static/vue_report.js?v=2935"></script>
-<script src="/static/vue_query.js?v=2935"></script>
-<script src="/static/vue_biz.js?v=2935"></script>
-<script src="/static/vue_menu.js?v=2935"></script>
-<script src="/static/vue_warehouse.js?v=2935"></script>
-<script src="/static/vue_crud.js?v=2935"></script>
-<script src="/static/vue_bom_pages.js?v=2935"></script>
-<script src="/static/vue_settings.js?v=2935"></script>
-<script src="/static/vue_users.js?v=2935"></script>
-<script src="/static/vue_invoice.js?v=2935"></script>
-<script src="/static/vue_page_shell.js?v=2935"></script>
-<script src="/static/workspace.js?v=2935"></script>
-<script src="/static/desktop280.js?v=2935"></script>
+<script src="/static/amounts.js?v=2936"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2936"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2936"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2936"></script>
+<script src="/static/printx.js?v=2936"></script>
+<script src="/static/reporttpl.js?v=2936"></script>
+<script src="/static/forms.js?v=2936"></script>
+<script src="/static/vue_prod.js?v=2936"></script>
+<script src="/static/vue_bill.js?v=2936"></script>
+<script src="/static/vue_stock.js?v=2936"></script>
+<script src="/static/vue_report.js?v=2936"></script>
+<script src="/static/vue_query.js?v=2936"></script>
+<script src="/static/vue_biz.js?v=2936"></script>
+<script src="/static/vue_menu.js?v=2936"></script>
+<script src="/static/vue_warehouse.js?v=2936"></script>
+<script src="/static/vue_crud.js?v=2936"></script>
+<script src="/static/vue_bom_pages.js?v=2936"></script>
+<script src="/static/vue_settings.js?v=2936"></script>
+<script src="/static/vue_users.js?v=2936"></script>
+<script src="/static/vue_invoice.js?v=2936"></script>
+<script src="/static/vue_page_shell.js?v=2936"></script>
+<script src="/static/workspace.js?v=2936"></script>
+<script src="/static/desktop280.js?v=2936"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

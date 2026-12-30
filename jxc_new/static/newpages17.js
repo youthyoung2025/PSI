@@ -3,6 +3,13 @@
 
 let PO_STATE = null;
 
+function billStockChoice(p, hints, unit = false) {
+  return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td>' +
+    '<td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td>' +
+    (unit ? '<td>' + esc(p.unit || '') + '</td>' : '') + '<td>' + esc(p.spec || '') + '</td>' +
+    '<td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td></tr>';
+}
+
 async function porderPage(kind, a, b, c) {
   let bar, grid;
   if (c !== undefined) { bar = b; grid = c; } else { bar = a; grid = b; }
@@ -34,23 +41,9 @@ async function porderPage(kind, a, b, c) {
     '</div>' +
     entryForms.detail('po');
 
-  const products = await apiGet('/api/products');
-
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + jxcUI.num(stock) + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const products = await apiGet('/api/products?for_bill=1');
+  if (!tools.active()) return;
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -63,7 +56,7 @@ async function porderPage(kind, a, b, c) {
     if (hits.length === 1) { poAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
-        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
+        hits.map(p => billStockChoice(p, hints)).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
@@ -136,7 +129,7 @@ async function prodInPage(bar, grid) {
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const PIN = { items: [], num: '', editMode: false };
   window.PIN_ITEMS = PIN.items;
-  const products = await apiGet('/api/products');
+  const products = await apiGet('/api/products?for_bill=1');
   const piDepts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
   const piStaff = await apiGet('/api/staff');
   const planField = await materialPlanField('pi_plan', true);
@@ -148,7 +141,8 @@ async function prodInPage(bar, grid) {
       $('be_memo').value = head.memo || '';
       PIN.items = items;
       piRender();
-    }});
+    },
+    onStockChange: () => hints.reload()});
 
   grid.innerHTML =
     '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
@@ -166,21 +160,7 @@ async function prodInPage(bar, grid) {
     '</div>' +
     entryForms.detail('pi');
 
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + jxcUI.num(stock) + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
@@ -192,8 +172,8 @@ async function prodInPage(bar, grid) {
     });
     if (hits.length === 1) piAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus();
     if (hits.length > 1) {
-      dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>BOM</th></tr>' +
-        hits.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + (p.has_bom ? '有' : '无') + '</td></tr>'; }).join('') +
+      dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
+        hits.map(p => billStockChoice(p, hints)).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
@@ -208,7 +188,7 @@ async function prodInPage(bar, grid) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>单位</th><th>规格</th><th>库存</th></tr>' +
-      products.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.unit || '') + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
+      products.map(p => billStockChoice(p, hints, true)).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
@@ -243,6 +223,7 @@ async function prodInPage(bar, grid) {
       $('pi_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
       if (h.wid) $('be_wid').value = h.wid;
+      hints.refresh();
       if (h.dept) { const dd = piDepts.find(function(d){ return d.name === h.dept || String(d.id) === String(h.dept); }); if (dd) $('pi_dept').value = dd.name; }
       piFillStaff();
       restoreProductionName($('be_keyman'),h.keyman);
@@ -318,8 +299,7 @@ async function prodOutPage(bar, grid) {
   const whOpts = WAREHOUSES.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
   const POUT = { items: [], num: '', editMode: false };
   window.POUT_ITEMS = POUT.items;
-  const products = await apiGet('/api/products');
-  const st = await apiGet('/api/stock');
+  const [products, st] = await Promise.all([apiGet('/api/products?for_bill=1'), billStockRows()]);
   const depts = (await apiGet('/api/departments')).filter(d=>rule.scope!=='department' || rule.departments.includes(String(d.id)));
   const staffRows = await apiGet('/api/staff');
   const planField = await materialPlanField('po2_plan');
@@ -333,10 +313,8 @@ async function prodOutPage(bar, grid) {
       po2Render();
     },
     async onStockChange() {
-      const rows = await apiGet('/api/stock');
+      await hints.reload();
       if (!tools.active()) return;
-      st.splice(0,st.length,...rows);
-      refreshProdDl();
       po2Render();
     }});
 
@@ -357,34 +335,17 @@ async function prodOutPage(bar, grid) {
     '</div>' +
     entryForms.detail('po2');
 
-  var oldDl = document.getElementById('be_prod_dl'); if (oldDl) oldDl.remove();
-  var prodDl = document.createElement('datalist'); prodDl.id = 'be_prod_dl';
-  function refreshProdDl() {
-    var dwid = parseInt($('be_wid').value || 0);
-    prodDl.innerHTML = products.map(function(p){
-      var v = p.pym || p.code;
-      var sr = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === dwid; });
-      var stock = sr ? sr.qty : 0;
-      return '<option value="' + esc(v) + '">' + esc(p.code) + ' ' + esc(p.name) + ' ' + esc(p.pym || '') + ' 库存:' + jxcUI.num(stock) + '</option>';
-    }).join('');
-  }
-  document.body.appendChild(prodDl);
-  $('be_quick').setAttribute('list', 'be_prod_dl');
-  refreshProdDl();
-  $('be_wid').addEventListener('change', refreshProdDl);
+  const hints = bindBillProductHints(products, 'be_wid', st);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim().toLowerCase();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const wid = parseInt($('be_wid').value);
     const hits = products.filter(function(p) {
       return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
              (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
     });
     const add = function(p) {
-      const srow = (window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){ return x.pid === p.id && x.wid === wid; });
-      p._stock = srow ? srow.qty : 0;
       const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: p.price_in || 0, memo: '' };
       POUT.items.push(data);
       po2Render();
@@ -393,7 +354,7 @@ async function prodOutPage(bar, grid) {
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
-        hits.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
+        hits.map(p => billStockChoice(p, hints)).join('') +
         '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
       $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
         b.onclick = function() {
@@ -407,7 +368,7 @@ async function prodOutPage(bar, grid) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>单位</th><th>规格</th><th>库存</th></tr>' +
-      products.map(function(p) { var sr=(window.__JXC_STOCK_CACHE || (typeof st !== 'undefined' ? st : [])).find(function(x){return x.pid===p.id && x.wid===parseInt($('be_wid').value);}); return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.unit || '') + '</td><td>' + esc(p.spec || '') + '</td><td style="text-align:right">' + jxcUI.num(sr?.qty) + '</td></tr>'; }).join('') +
+      products.map(p => billStockChoice(p, hints, true)).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
@@ -427,8 +388,7 @@ async function prodOutPage(bar, grid) {
   window.po2Render = po2Render;
   function po2Render() {
     window.POUT_ITEMS = POUT.items;
-    const wid = parseInt($('be_wid').value);
-    entryForms.lines('po2', POUT.items, po2Render, {memo:true, fixedPrice:true, stock:new Map((window.__JXC_STOCK_CACHE || st).filter(x=>x.wid===Number($('be_wid').value)).map(x=>[x.pid,x.qty])), outgoing:true});
+    entryForms.lines('po2', POUT.items, po2Render, {memo:true, fixedPrice:true, stock:hints.stock(), outgoing:true});
   }
   $('be_wid').onchange = po2Render;
 
@@ -456,6 +416,7 @@ async function prodOutPage(bar, grid) {
       $('po2_plan').value = h.plan_num || '';
       if (h.mdate) $('be_mdate').value = h.mdate;
       if (h.wid) $('be_wid').value = h.wid;
+      hints.refresh();
       const dept = depts.find(d => d.name === h.dept) || depts.find(d => String(d.id) === String(h.dept));
       if (dept) $('po2_dept').value = dept.id;
       fillReceivers();

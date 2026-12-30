@@ -34,9 +34,8 @@ async function miscPage(btype, bar, grid) {
       msRender();
     },
     async onStockChange() {
-      const rows = await apiGet('/api/stock');
+      await hints.reload();
       if (!tools.active()) return;
-      hints.index(rows);
       msRender();
     }});
 
@@ -55,8 +54,8 @@ async function miscPage(btype, bar, grid) {
     '</div>' +
     entryForms.detail('ms');
 
-  const products = await apiGet('/api/products');
-  const st = await apiGet('/api/stock');
+  const [products, st] = await Promise.all([apiGet('/api/products?for_bill=1'), billStockRows()]);
+  if (!tools.active()) return;
   const hints = bindBillProductHints(products, 'be_wid', st);
 
   $('be_quick').addEventListener('keydown', function(e) {

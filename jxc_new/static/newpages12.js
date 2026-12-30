@@ -2,8 +2,27 @@
 /* Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md. */
 /* ================= 开单页 易特化 (采购入库单/销售出库单) ================= */
 
-// 每个表单仅索引一次库存，切换仓库直接取对应的商品余额。
-function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = null) {
+async function billStockRows() {
+  if (!ME || !navGuard('stock', true)) return null;
+  return apiGet('/api/stock?for_bill=1').catch(() => null);
+}
+
+async function loadBlindCount(box, request) {
+  box.textContent = '正在载入盘点商品…';
+  try {
+    const rows = await apiGet('/api/products?for_bill=1');
+    if (request !== checkRequest || !box.isConnected) return;
+    box.innerHTML = '<table><tr><th>编码</th><th>名称</th><th>规格</th><th>单位</th><th>实盘数量</th></tr>' +
+      rows.map(p => '<tr><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') +
+        '</td><td>' + esc(p.unit || '') + '</td><td><input type="number" step="any" min="0" data-pid="' +
+        Number(p.id) + '" placeholder="未盘点" aria-label="实盘数量" style="width:156px"></td></tr>').join('') + '</table>';
+  } catch (e) {
+    if (request === checkRequest && box.isConnected) box.textContent = e.message;
+  }
+}
+
+// null 是无权查看或读取失败，只有成功返回的空列表才意味着零库存。
+function bindBillProductHints(products, warehouseId = 'be_wid', initialRows) {
   const input = $('be_quick');
   const warehouse = $(warehouseId);
   const byId = new Map(products.map(p => [p.id, p]));
@@ -14,40 +33,41 @@ function bindBillProductHints(products, warehouseId = 'be_wid', initialRows = nu
   document.getElementById(list.id)?.remove();
   input.insertAdjacentElement('afterend', list);
   input.setAttribute('list', list.id);
-  input.dataset.stockHints = '1';
   let loaded = false;
+  let request = 0;
 
-  function stock() { return byWarehouse.get(Number(warehouse.value)) || empty; }
-  function quantity(pid) { return loaded ? jxcUI.num(stock().get(pid)) : '—'; }
+  function stock() { return loaded ? byWarehouse.get(Number(warehouse.value)) || empty : null; }
+  function quantity(pid) { return loaded ? jxcUI.num(stock().get(pid) ?? 0) : '—'; }
   function refresh() {
     if (!input.isConnected) return;
     const quantities = stock();
     list.innerHTML = products.map(p => {
-      const hint = loaded ? ' 库存 ' + jxcUI.num(quantities.get(p.id)) : '';
+      const hint = loaded ? ' 库存 ' + jxcUI.num(quantities.get(p.id) ?? 0) : '';
       return '<option value="' + esc(p.pym || p.code) + '">' + esc(p.code) + ' ' +
         esc(p.name) + ' ' + esc(p.pym || '') + hint + '</option>';
     }).join('');
   }
   function index(rows) {
-    if (!input.isConnected || !Array.isArray(rows)) return;
+    if (!input.isConnected) return;
     byWarehouse.clear();
-    for (const row of rows) {
+    loaded = Array.isArray(rows);
+    for (const row of loaded ? rows : []) {
       if (!byWarehouse.has(row.wid)) byWarehouse.set(row.wid, new Map());
       byWarehouse.get(row.wid).set(row.pid, row.qty);
     }
-    loaded = true;
     refresh();
+  }
+  async function reload() {
+    const id = ++request;
+    const token = TOKEN;
+    index(null);
+    const rows = await billStockRows();
+    if (id === request && token === TOKEN) index(rows);
   }
   warehouse.addEventListener('change', refresh);
-  if (initialRows) index(initialRows);
-  else {
-    refresh();
-    // 无库存权限或查询失败时仍可选品，不把未知库存显示成零。
-    if (ME && (ME.is_admin || ME.perms?.stock !== false)) {
-      apiGet('/api/stock').then(index).catch(() => {});
-    }
-  }
-  return {byId, stock, quantity, refresh, index};
+  if (initialRows === undefined) reload();
+  else index(initialRows);
+  return {byId, stock, quantity, refresh, reload};
 }
 
 const BE_CFG = {

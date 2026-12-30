@@ -646,7 +646,9 @@ def _rows_api(path):
                     or any(isinstance(v, str) and len(v) > 256 for v in kwargs.values())):
                 return render()
             user = auth(kwargs.get('token', ''))
-            if path == '/api/report2/{rtype}':
+            if path in ('/api/stock', '/api/stock2'):
+                _require_stock_document(user, 'stock')
+            elif path == '/api/report2/{rtype}':
                 _require_report2(user, kwargs['rtype'])
             elif path.startswith('/api/report/'):
                 _require_report_menu(user, _LEGACY_REPORTS[path.rsplit('/', 1)[1]])
@@ -862,7 +864,7 @@ partner_routes('suppliers', 'suppliers')
 # ---------- 库存查询 ----------
 @app.get('/api/stock_history')
 def stock_history(date: str = '', wid: int = 0, token: str = ''):
-    auth(token)
+    _require_stock_document(auth(token), 'stock')
     d = (date or datetime.now().strftime('%Y-%m-%d'))[:10]
     today = datetime.now().strftime('%Y-%m-%d')
     c = db()
@@ -886,17 +888,18 @@ def stock_history(date: str = '', wid: int = 0, token: str = ''):
 
 @_rows_api('/api/stock')
 def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = False):
-    auth(token)
+    _require_stock_document(auth(token), 'stock')
     c = db()
-    method = cost_method_get(c)
-    amount, join = transfer_cost.valuation_sql(method)
-    sql = f'''SELECT s.pid, s.wid, p.code, p.name, p.spec, p.unit, w.name AS warehouse,
-             s.qty, {transfer_cost.unit_sql(method, amount)} AS price,
-             CASE WHEN s.qty=0 THEN 0 ELSE {amount} END AS total, p.price_in, p.price_sale
-             FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id {join} WHERE 1=1'''
     if for_bill:
         sql = ('SELECT s.pid,s.wid,s.qty FROM stock s JOIN products p ON s.pid=p.id '
                'JOIN warehouses w ON s.wid=w.id WHERE 1=1')
+    else:
+        method = cost_method_get(c)
+        amount, join = transfer_cost.valuation_sql(method)
+        sql = f'''SELECT s.pid, s.wid, p.code, p.name, p.spec, p.unit, w.name AS warehouse,
+                 s.qty, {transfer_cost.unit_sql(method, amount)} AS price,
+                 CASE WHEN s.qty=0 THEN 0 ELSE {amount} END AS total, p.price_in, p.price_sale
+                 FROM stock s JOIN products p ON s.pid=p.id JOIN warehouses w ON s.wid=w.id {join} WHERE 1=1'''
     args = []
     if kw:
         sql += ' AND (p.name LIKE ? OR p.code LIKE ? OR p.pym LIKE ?)'
@@ -5636,7 +5639,7 @@ def _ensure_stockcols():
 
 @_rows_api('/api/stock2')
 def stock2_list(wid: int = 0, kw: str = '', hide0: int = 0, token: str = ''):
-    auth(token)
+    _require_stock_document(auth(token), 'stock')
     c = db()
     method = cost_method_get(c)
     amount, join = transfer_cost.valuation_sql(method)

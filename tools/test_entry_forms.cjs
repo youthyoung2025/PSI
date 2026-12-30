@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--stock-read')) {
+      await stockRead();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--plan-review')) {
       await planReview();
       assert.deepEqual(errors,[]);
@@ -306,6 +311,87 @@ async function main() {
     await bomTreeReview();
     await planReview();
     await settings();
+    async function stockRead() {
+      const username='count-clerk', before=await stock();
+      const spare=(await api('products',{name:'空仓物料',code:'RM-002',pym:'KCWL',sort:'原料',unit:'米'})).id;
+      await api('users',{username,password,realname:'盘点员'});
+      async function limit() {
+        const u=(await api('users')).find(r=>r.username===username);
+        await api(`users/${u.id}/perms`,{perms:{'menu:stock':false}},'PUT',u.expected);
+      }
+      const page=await login(username);
+      const hints=f=>f.locator('#be_prod_dl option').filter({hasText:'RM-001'});
+      try {
+        const f=await open('misc_out',page);
+        await add(f);
+        const qty=f.locator('.line-stock');
+        assert.equal(await qty.textContent(),String(before));
+        await f.locator('#be_wid').selectOption({label:'备用仓库'});
+        assert.equal(await qty.textContent(),'不足 · 0');
+        await f.locator('#be_wid').selectOption('1');
+        assert.equal(await qty.textContent(),String(before));
+        await limit();
+        await btn(f,'保存').click();
+        await state(f,'待审核','保存');
+        await qty.waitFor({state:'detached'});
+        assert.equal(errors.pop(),'/api/stock 403');
+        assert.doesNotMatch(await hints(f).textContent(),/库存/);
+        assert.equal(await stock(),before);
+      } finally { await page.close(); }
+      const limited=await login(username);
+      const reads=[], counts=[];
+      limited.on('request',r=>{
+        if (new URL(r.url()).pathname.startsWith('/api/stock')) reads.push(r.url());
+        if (r.method()==='POST' && r.url()===url+'/api/check') counts.push(r.postDataJSON());
+      });
+      try {
+        assert.equal(await limited.evaluate(()=>navGuard('stock_query',true)),false);
+        for (const key of ['prod_in','misc_in','prod_out']) {
+          const f=await open(key,limited);
+          await hints(f).waitFor({state:'attached'});
+          assert.doesNotMatch(await hints(f).textContent(),/库存/);
+          await f.locator('#be_pick').click();
+          const choose=f.locator(`#dlg [data-pid="${pid}"]`);
+          await choose.waitFor();
+          assert.ok(await choose.evaluate(b=>b.closest('tr').textContent.includes('—')));
+          await choose.click();
+          await f.locator('#be_items [data-line]').waitFor();
+          assert.equal(await f.locator('.line-stock').count(),0);
+          if (key==='prod_out') {
+            await f.locator('#po2_dept').selectOption(String(dept.id));
+            await f.locator('#po2_receiver').selectOption('装配一组');
+            await btn(f,'保存').click();
+            await state(f,'待审核','保存');
+            assert.equal(await stock(),before);
+            await shot(limited,'stock-hidden-issue');
+          }
+        }
+        const count=await open('check',limited);
+        await count.locator('#load_check').click();
+        const blank=count.locator(`#bill_items input[data-pid="${pid}"]`);
+        assert.equal(await blank.inputValue(),'');
+        assert.doesNotMatch(await count.locator('#bill_items').textContent(),/账面数量|差异/);
+        await count.locator(`#bill_items input[data-pid="${spare}"]`).fill('0');
+        await shot(limited,'stock-hidden-count');
+        await count.locator('#save_check').click();
+        await count.locator('.entry-state').filter({hasText:'待审核'}).waitFor();
+        assert.deepEqual(counts.map(r=>r.items),[[{pid:spare,qty:0}]]);
+        assert.equal(await stock(),before);
+        assert.deepEqual(reads,[]);
+      } finally { await limited.close(); }
+      const issue=await open('prod_out');
+      await add(issue);
+      assert.equal(await issue.locator('.line-stock').textContent(),String(before));
+      await issue.locator('#be_wid').selectOption({label:'备用仓库'});
+      assert.match(await hints(issue).textContent(),/库存 0$/);
+      assert.equal(await issue.locator('.line-stock').textContent(),'不足 · 0');
+      await pc.route(url+'/api/stock?for_bill=1',route=>route.abort('connectionreset'),{times:1});
+      const failed=await open('misc_in');
+      await add(failed);
+      assert.equal(await failed.locator('.line-stock').count(),0);
+      assert.doesNotMatch(await hints(failed).textContent(),/库存/);
+      console.log('Verified warehouse switch, revocation, hidden stock, blind count, zero and unavailable quantities');
+    }
     async function planReview() {
       const before=await stock(), username='plan-reviewer';
       const product=(await api('products',{name:'线束',code:'FG-008',pym:'XS',sort:'成品',unit:'套'})).id;
@@ -2860,11 +2946,19 @@ async function main() {
       assert.ok(await btn(f,'审核').isDisabled());
       const delta = ({prod_out:-2,prod_in:2,misc_out:-2,misc_in:2})[key] || 0;
       assert.equal(await stock(),pending+delta);
+      if (delta) {
+        const hint=f.locator('#be_prod_dl option').filter({hasText:'RM-001'});
+        assert.ok((await hint.textContent()).endsWith('库存 '+(pending+delta)));
+      }
       if (key==='prod_out') await shot(pc,'prod-out-approved');
       await btn(f,'反审').click();
       await state(f,'待审核','审核');
       if (['purchase','sale'].includes(key)) assert.equal(await cash(),key==='purchase'?995:1000);
       assert.equal(await stock(),pending);
+      if (delta) {
+        const hint=f.locator('#be_prod_dl option').filter({hasText:'RM-001'});
+        assert.ok((await hint.textContent()).endsWith('库存 '+pending));
+      }
       assert.equal(await number(),num);
       if (key==='purchase') {
         const flow = 'approval_flow/' + encodeURIComponent('采购单');

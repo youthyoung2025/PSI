@@ -84,6 +84,46 @@ def test_source_query_required_for_stock_documents(viewer):
             assert client.post("/api/jobs/export", json={"kind": "report2:" + name}, headers=web).status_code == 403
 
 
+@pytest.mark.parametrize("reuse", ["0", "1"])
+def test_stock_menu_checked_before_lists_hints_and_shared_snapshots(viewer, monkeypatch, reuse):
+    client, server, web, deny = viewer
+    monkeypatch.setenv("JXC_SNAPSHOT_REUSE", reuse)
+    urls = ("/api/stock", "/api/stock?wid=1&for_bill=1", "/api/stock2?kw=Material",
+            "/api/stock_history", "/api/stock_history?date=2025-01-01&wid=1")
+    for key in ("menu:stock", "stock"):
+        deny(key)
+        for url in urls:
+            client.get(url).raise_for_status()
+        hits = server._snapshots.snapshot()["hits_total"]
+        statuses = {url: client.get(url, headers=web).status_code for url in urls}
+        assert client.get("/api/export/stock", headers=web).status_code == 403
+        assert client.get("/api/stock2?csv_export=1", headers=web).status_code == 403
+        assert set(statuses.values()) == {403}, statuses
+        assert server._snapshots.snapshot()["hits_total"] == hits
+    deny("menu:moves", "menu:export_all")
+    for url in urls:
+        client.get(url, headers=web).raise_for_status()
+    assert client.get(urls[1], headers=web).json() == [{"pid": 1, "wid": 1, "qty": 10}]
+    assert client.get("/api/export/stock", headers=web).status_code == 403
+    deny("menu:stock")
+    assert all(client.get(url, headers=web).status_code == 403 for url in urls)
+
+
+def test_issue_without_stock_menu_still_checks_stock_and_can_be_saved(app):
+    client, server = app
+    _, web, phone = account(client, server, "maker", {"menu:stock": False})
+    for headers, name in ((phone, "mobile"), (web, "desktop")):
+        assert client.get("/api/stock", headers=headers).status_code == 403
+        req = body(name)
+        req["items"][0]["qty"] = 11
+        assert client.post("/api/production/out_batch", headers=headers, json=req).status_code == 400
+        client.post("/api/production/out_batch", headers=headers, json=body(name)).raise_for_status()
+    options = client.get("/api/mobile/options/prod_out/products?wid=1", headers=phone).json()
+    assert options and all(p["available"] is None for p in options)
+    assert client.get("/api/products?for_bill=1", headers=web).json()
+    assert client.get("/api/stock?wid=1").json()[0]["qty"] == 10
+
+
 def test_dashboard_permission_applies_before_shared_cache(viewer):
     client, _, web, deny = viewer
     for key in ("menu:dashboard", "reports"):
