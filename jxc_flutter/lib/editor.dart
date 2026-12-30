@@ -23,7 +23,11 @@ class _EditorState extends State<Editor> {
   Data get f => form.fields;
   String error = '';
   String? savedNum;
-  bool loading = true, busy = false, dirty = false, uncertain = false;
+  bool loading = true,
+      busy = false,
+      dirty = false,
+      uncertain = false,
+      stale = false;
   final addKey = GlobalKey();
   @override
   void initState() {
@@ -43,6 +47,7 @@ class _EditorState extends State<Editor> {
         existing = await api.detail(d, {'num': widget.editNum});
         final head = existing['head'];
         if (d.type != 'production' ||
+            productionVersion(head) == null ||
             head['unposted'] != true ||
             !api.canAct(d, head, 'edit')) {
           throw const Problem('该单据已不可修改，请返回详情核对');
@@ -68,7 +73,7 @@ class _EditorState extends State<Editor> {
   }
 
   Future<void> save() async {
-    if (busy || uncertain) return;
+    if (busy || uncertain || stale) return;
     FocusScope.of(context).unfocus();
     late final Data body;
     try {
@@ -110,6 +115,7 @@ class _EditorState extends State<Editor> {
         await api.put(
           '${d.detailPath}/${Uri.encodeComponent(widget.editNum!)}',
           body,
+          expected: productionVersion(f)!,
         );
         if (mounted) {
           flash(context, '已修改 ${widget.editNum}');
@@ -162,6 +168,7 @@ class _EditorState extends State<Editor> {
         setState(() {
           busy = false;
           uncertain = e is Problem && e.uncertain;
+          stale = e is Problem && e.stale;
         });
         flash(context, errorText(e));
       }
@@ -518,7 +525,7 @@ class _EditorState extends State<Editor> {
     ]),
   );
   Widget content() => AbsorbPointer(
-    absorbing: busy || uncertain,
+    absorbing: busy || uncertain || stale,
     child: SingleChildScrollView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       child: Column(
@@ -593,10 +600,10 @@ class _EditorState extends State<Editor> {
             bottomNavigationBar: loading || error.isNotEmpty
                 ? null
                 : footer(
-                    uncertain
-                        ? const Text(
-                            '提交结果未确认，请先返回查单。',
-                            style: TextStyle(color: orange),
+                    uncertain || stale
+                        ? Text(
+                            stale ? '原单或权限已变化，请返回详情核对。' : '提交结果未确认，请先返回查单。',
+                            style: const TextStyle(color: orange),
                           )
                         : Row(
                             spacing: 12,

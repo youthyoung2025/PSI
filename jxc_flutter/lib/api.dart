@@ -197,8 +197,8 @@ abstract class Api {
   bool get productionViews => user['production_views'] == true;
   String get origin;
   Future<dynamic> get(String path, [Map<String, String> query = const {}]);
-  Future<Data> post(String path, Data body);
-  Future<Data> put(String path, Data body) async =>
+  Future<Data> post(String path, Data body, {String? expected});
+  Future<Data> put(String path, Data body, {required String expected}) async =>
       throw const Problem('当前连接不支持修改');
   Future<Data> delete(String path, {String? expected}) async =>
       throw const Problem('当前连接不支持删除');
@@ -207,7 +207,8 @@ abstract class Api {
         head['audit'] != '待审核' ||
         d.state(head) != '待审核' ||
         head['mobile_posted'] == true ||
-        (d.type == 'production' && head['unposted'] != true) ||
+        (d.type == 'production' &&
+            (head['unposted'] != true || productionVersion(head) == null)) ||
         ({'misc_in', 'misc_out'}.contains(d.key) &&
             head['stock_applied'] != 0)) {
       return '';
@@ -315,6 +316,10 @@ abstract class Api {
     final id = Uri.encodeComponent(s(row['num']));
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
+      if (d.type == 'production' &&
+          (out['head']?['num'] != row['num'] || rows(out['items']).isEmpty)) {
+        throw const Problem('生产单明细不匹配，请重新查询');
+      }
       if (d.type == 'bill') {
         if (out['head']?['num'] != row['num']) {
           throw const Problem('原单不匹配，请重新查询');
@@ -428,6 +433,12 @@ abstract class Api {
       throw const Problem('已结账，原单只读');
     }
     final num = detail['head']['num'];
+    final expected = d.type == 'production'
+        ? productionVersion(detail['head'])
+        : null;
+    if (d.type == 'production' && expected == null) {
+      throw const Problem('请升级服务器后重新核对生产单');
+    }
     final id = Uri.encodeComponent(num);
     final Data? step = detail['step'];
     switch (action) {
@@ -438,7 +449,7 @@ abstract class Api {
         }
         return delete(
           'mobile/document/${d.key}/$id',
-          expected: d.type == 'bill' ? changes['delete'] : null,
+          expected: d.type == 'bill' ? changes['delete'] : expected,
         );
       case 'convert':
         return _convert(d, detail['head']);
@@ -462,7 +473,7 @@ abstract class Api {
         }
         return post('${d.detailPath}/$id/audit', {
           'status': action == 'audit' ? '已审核' : '待审核',
-        });
+        }, expected: expected);
       default:
         throw const Problem('此操作不可用');
     }
@@ -528,7 +539,17 @@ class ServerApi extends Api {
   Future<dynamic> get(String path, [Map<String, String> query = const {}]) =>
       _send('GET', path, query, null);
   @override
-  Future<Data> post(String path, Data body) async {
+  Future<Data> post(String path, Data body, {String? expected}) async {
+    if (expected != null) {
+      final result = await _send('POST', path, {}, body, expected: expected);
+      if (result['ok'] != 1) {
+        throw const Problem('审核结果未确认，请返回查单。', uncertain: true);
+      }
+      if (result['unchanged'] == true) {
+        throw const Problem('单据状态已变化，未重复操作');
+      }
+      return result;
+    }
     final funds = const {
       'bank/bill',
       'fundbill',
@@ -556,7 +577,7 @@ class ServerApi extends Api {
               ?.key
         : path;
     if (key == null) throw const Problem('未知财务单据类型');
-    final expected = returned ? linesTotal(rows(body['items'])) : null;
+    final expectedTotal = returned ? linesTotal(rows(body['items'])) : null;
     final prefix = path == 'sale_return' ? 'XT' : 'CT';
     bool validNumber(dynamic number) =>
         number is String &&
@@ -606,7 +627,7 @@ class ServerApi extends Api {
                     receipt['amount'] == body['amount'])) &&
             (!returned ||
                 (receipt['kind'] == path &&
-                    receipt['total'] == expected &&
+                    receipt['total'] == expectedTotal &&
                     RegExp('^$prefix[0-9]{11,}\$').hasMatch(receipt['num'])))) {
           return receipt;
         }
@@ -620,8 +641,15 @@ class ServerApi extends Api {
   }
 
   @override
-  Future<Data> put(String path, Data body) async =>
-      await _send('PUT', path, {}, body);
+  Future<Data> put(String path, Data body, {required String expected}) async {
+    final result = await _send('PUT', path, {}, body, expected: expected);
+    if (result['ok'] != 1 ||
+        result['num'] != Uri.decodeComponent(path.split('/').last)) {
+      throw const Problem('修改结果未确认，请返回查单。', uncertain: true);
+    }
+    return result;
+  }
+
   @override
   Future<Data> delete(String path, {String? expected}) async {
     final result = await _send('DELETE', path, {}, null, expected: expected);
@@ -687,6 +715,7 @@ class ServerApi extends Api {
               : status == 401
               ? '账号或密码不正确'
               : '操作未完成，请检查权限和提交内容（$status）',
+          stale: expected != null && {403, 404, 409}.contains(status),
         );
       }
       if (write && result is! Data) throw unknown;

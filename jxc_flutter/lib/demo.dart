@@ -70,7 +70,7 @@ class DemoApi extends Api {
     },
   ];
   @override
-  Future<Data> post(String path, Data body) async =>
+  Future<Data> post(String path, Data body, {String? expected}) async =>
       throw const Problem('示例模式不提交单据');
   @override
   Future<void> refresh() async {}
@@ -238,6 +238,7 @@ class DemoApi extends Api {
         'operator': head['operator'] ?? '林晓',
         if (d.type == 'production') ...{
           'unposted': true,
+          'expected': '0' * 64,
           'audit': d.state(head),
         },
       },

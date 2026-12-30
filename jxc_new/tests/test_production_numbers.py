@@ -1,7 +1,7 @@
 # Modified in PSI 2.7.1-local (2026-12-16). See CHANGELOG.md.
 """Production numbering regressions. Always use a fresh, isolated database."""
 from concurrent.futures import ThreadPoolExecutor
-from conftest import TEST_PASSWORD
+from conftest import TEST_PASSWORD, production_headers, production_review
 from contextlib import closing
 from datetime import date
 from threading import Barrier
@@ -43,10 +43,10 @@ def test_mobile_then_pc_audit_and_reverse(app):
     num = mobile(client)
     pc = issue(client)
     assert pc != num
-    post(client, f"production/{num}/audit", status="已审核")
-    post(client, f"production/{pc}/audit", status="已审核")
+    production_review(client, num).raise_for_status()
+    production_review(client, pc).raise_for_status()
     assert_balanced(server, 5, [(num, 2), (pc, 3)])
-    post(client, f"production/{pc}/audit", status="待审核")
+    production_review(client, pc, "待审核").raise_for_status()
     assert_balanced(server, 8, [(num, 2)])
 
 
@@ -55,10 +55,12 @@ def test_delete_and_multiline_receipt(app):
     body = dict(wid=1, mdate=date.today().isoformat(), items=[{"pid": 2, "qty": 1}])
     first = post(client, "production/in_batch", **body)["num"]
     second = post(client, "production/in_batch", **body)["num"]
-    assert client.delete(f"/api/production/{first}").is_success
+    url = f"/api/production/{first}"
+    assert client.delete(url, headers=production_headers(client, url)).is_success
     third = post(client, "production/in_batch", **body)["num"]
     assert len({first, second, third}) == 3
-    assert client.delete(f"/api/production/{third}").is_success
+    url = f"/api/production/{third}"
+    assert client.delete(url, headers=production_headers(client, url)).is_success
     body["items"].append({"pid": 1, "qty": 4})
     fourth = post(client, "production/in_batch", **body)["num"]
     assert fourth not in (first, second, third)
@@ -97,7 +99,7 @@ def test_audit_rollback_then_concurrent_retry(app):
     client, server = app
     num = mobile(client)
     url = f"/api/mobile/document/prod_out/{num}/audit"
-    phone = phone_auth(client)
+    phone = production_headers(client, url, phone_auth(client))
     audit = {'status':'已审核'}
     with closing(server.db()) as c:
         c.execute("UPDATE stock SET qty=1 WHERE pid=1")

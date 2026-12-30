@@ -105,7 +105,8 @@ def test_inventory_and_production_dates(app, path):
     data = body(item(1, pid=1), dept="3", receiver="Worker")
     num = submit(client, path, data)["num"]
     if path.startswith("production/"):
-        submit(client, f"production/{num}/audit", {"status": "已审核"})
+        from conftest import production_review
+        production_review(client, num).raise_for_status()
     elif path.startswith("misc/misc_"):
         submit(client, f"{path}/{num}/audit", {"status": "已审核"})
     else:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import openpyxl
 import pytest
 from fastapi import HTTPException
+from conftest import production_review
 
 from test_production_permissions import account, body
 
@@ -221,7 +222,7 @@ def test_movements_live_menu_export_and_production_scope(app):
     client, server = app
     uid, web, phone = account(client, server, "watcher")
     doc = client.post("/api/production/out_batch", json=body("A")).json()["num"]
-    client.post(f"/api/production/{doc}/audit", json=dict(status="已审核")).raise_for_status()
+    production_review(client, doc).raise_for_status()
     other = client.post("/api/misc/misc_in", json=dict(wid=1, mdate="2026-11-30", reason="return",
                                                        items=[dict(pid=2, qty=1, price=8)])).json()["num"]
     assert client.get("/api/moves", params={"billnum": other}).json() == []

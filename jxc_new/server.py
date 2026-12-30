@@ -335,8 +335,9 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
-        if request.method in ('POST', 'PUT', 'DELETE') and path.startswith((
-                '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/', '/api/matplan/')):
+        if path.startswith(('/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/')):
+            with_epoch = True
+        if request.method in ('POST', 'PUT', 'DELETE') and path.startswith('/api/matplan/'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
         if not u:
@@ -4878,6 +4879,7 @@ def _production_actor(c, user):
     if current['id'] != user['id']:
         raise HTTPException(403, '操作账号已变更，请重新登录')
     _check_job_epoch(c, user.get('job_epoch'))
+    current['job_epoch'] = user['job_epoch']
     token = _ctx_token.get()
     if token:
         sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
@@ -4903,6 +4905,25 @@ def _production_change(c, user, num, action, mobile_key, new_date=None):
     actor = _production_actor(c, user)
     access.require(actor, rows, action, mobile_key)
     return rows, actor
+
+
+def _production_version(c, user, num):
+    # 必须在原单读取快照或写事务中取值。重建明细、重走审核和反结账都会使旧版本失效。
+    rows = [dict(r) for r in c.execute('SELECT * FROM productions WHERE num=? ORDER BY id', (num,))]
+    head = rows[0]
+    if not access.allowed(user, head):
+        return None
+    period = _period_state(c, (head['mdate'] or '')[:7])
+    last = c.execute('SELECT MAX(id) FROM production_audit_logs WHERE num=?', (num,)).fetchone()[0]
+    fields = ['production', user['job_epoch'], user['id'], period['revision'], last, rows]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _check_production_version(c, user, num, expected):
+    if not expected or expected != _production_version(c, user, num):
+        detail = ('生产单已变更，本次操作未执行，请重新核对原单' if expected else
+                  '生产操作需要核对原单，请刷新页面或升级客户端')
+        raise HTTPException(409, detail, headers={'X-JXC-Conflict': 'production-version'})
 
 
 @app.post('/api/production/in_batch')
@@ -4931,24 +4952,25 @@ def production_in_batch(req: dict, token: str = ''):
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,audit,price,stock_applied,keyman,plan_num) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (num, mdate, '生产入库', pid, wid, qty, user['username'], memo or it.get('memo', ''), dept, '待审核', price, 0, keyman, plan['num'] if plan else ''))
                 total_amt = bill_amount.money_sum(total_amt, bill_amount.line(qty, price))
+            expected = _production_version(c, user, num)
             c.commit()
         except HTTPException:
             c.rollback(); c.close(); raise
         except Exception as e:
             c.rollback(); c.close(); raise HTTPException(400, str(e))
         c.close()
-    return {'num': num, 'total': total_amt, 'materials': 0, 'audit': '待审核'}
+    return {'num': num, 'total': total_amt, 'materials': 0, 'audit': '待审核', 'expected': expected}
 
 class ProdAuditReq(BaseModel):
     status: str
     auditor: str = ''
 
 @app.post('/api/production/{num}/audit')
-def production_audit(num: str, req: ProdAuditReq, token: str = ''):
-    return _audit_production(auth(token), num, req)
+def production_audit(num: str, req: ProdAuditReq, token: str = '', expected: str = _BILL_EXPECTED):
+    return _audit_production(auth(token), num, req, expected)
 
 
-def _audit_production(user, num, req, mobile_key=None):
+def _audit_production(user, num, req, expected, mobile_key=None):
     """生产入库/领料审核与反审：保存待审核不动库存，审核时执行库存，反审时回冲。"""
     if req.status not in ('已审核', '待审核'):
         raise HTTPException(400, '生产单审核状态无效')
@@ -4957,7 +4979,8 @@ def _audit_production(user, num, req, mobile_key=None):
         rows, user = _production_change(c, user, num, action, mobile_key)
         old_audit = rows[0].get('audit') or '待审核'
         if old_audit == req.status:
-            return {'ok': 1}
+            return {'ok': 1, 'unchanged': True}
+        _check_production_version(c, user, num, expected)
         head = rows[0]
         ptype = head['ptype']
         plan = plans.lock(c, head['plan_num'])
@@ -4978,12 +5001,13 @@ def _audit_production(user, num, req, mobile_key=None):
             c.execute('UPDATE productions SET audit=?, auditor=? WHERE num=?',
                       (req.status, user.get('realname') or user['username'], num))
             plans.refresh(c, plan)
+            updated = _production_version(c, user, num)
             c.commit()
         except HTTPException:
             c.rollback(); raise
         except Exception as e:
             c.rollback(); raise HTTPException(400, str(e))
-    return {'ok': 1}
+    return {'ok': 1, 'expected': updated}
 
 
 
@@ -5019,7 +5043,10 @@ def _get_production(user, num, mobile_key=None):
     unposted = (all(r['audit'] == '待审核' and r['stock_applied'] == 0 and not r['mobile_posted']
                     and not r['receipt_moves_hash'] for r in rows)
                 and not c.execute('SELECT 1 FROM stock_moves WHERE billnum=? LIMIT 1', (num,)).fetchone())
-    c.close()
+    try:
+        expected = _production_version(c, user, num)
+    finally:
+        c.close()
     head = {k: r0.get(k) for k in ['num', 'mdate', 'ptype', 'wid', 'wid_name', 'receiver', 'keyman', 'memo', 'audit', 'auditor', 'operator', 'makedate']}
     head['dept'] = dept or ''
     head['mobile_posted'] = bool(r0['mobile_posted'])
@@ -5031,17 +5058,19 @@ def _get_production(user, num, mobile_key=None):
         if not unposted:
             head['actions'] = [a for a in head['actions'] if a not in ('edit', 'delete')]
     head['plan_num'] = r0['plan_num'] or ''
+    if head['actions']:
+        head['expected'] = expected
     items = [{'pid': r['pid'], 'pcode': r.get('pcode', ''), 'pname': r.get('pname', ''),
               'unit': r.get('unit', ''), 'spec': r.get('spec', ''), 'qty': r.get('qty', 0),
               'price': r.get('price', 0), 'memo': r.get('memo', '')} for r in rows]
     return {'head': head, 'items': items, 'logs': logs}
 
 @app.put('/api/production/{num}')
-def production_update(num: str, req: dict, token: str = ''):
-    return _update_production(auth(token), num, req)
+def production_update(num: str, req: dict, token: str = '', expected: str = _BILL_EXPECTED):
+    return _update_production(auth(token), num, req, expected)
 
 
-def _update_production(user, num, req, mobile_key=None):
+def _update_production(user, num, req, expected, mobile_key=None):
     items = req.get('items', [])
     if not items: raise HTTPException(400, '没有明细行')
     wid = int(req.get('wid'))
@@ -5059,6 +5088,7 @@ def _update_production(user, num, req, mobile_key=None):
         access.require_entry(user, access.KEYS[old[0]['ptype']], dept, 'edit')
         if any((r.get('audit') or '待审核') == '已审核' for r in old):
             raise HTTPException(400, '已审核单据请先反审后再修改')
+        _check_production_version(c, user, num, expected)
         ptype = old[0].get('ptype') or '生产领料'
         is_issue = ptype == '生产领料'
         if is_issue and not receiver: raise HTTPException(400, '领料人必填')
@@ -5085,27 +5115,29 @@ def _update_production(user, num, req, mobile_key=None):
             c.execute('UPDATE productions SET plan_num=? WHERE num=?', (plan_num, num))
             for plan in locked.values():
                 plans.refresh(c, plan)
+            updated = _production_version(c, user, num)
             c.commit()
         except HTTPException:
             c.rollback(); raise
         except Exception as e:
             c.rollback(); raise HTTPException(400, str(e))
-    return {'ok': 1, 'num': num}
+    return {'ok': 1, 'num': num, 'expected': updated}
 
 @app.delete('/api/production/{num}')
-def production_delete(num: str, token: str = ''):
-    return _delete_production(auth(token), num)
+def production_delete(num: str, token: str = '', expected: str = _BILL_EXPECTED):
+    return _delete_production(auth(token), num, expected)
 
 
-def _delete_production(user, num, mobile_key=None):
+def _delete_production(user, num, expected, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
-        rows, _ = _production_change(c, user, num, 'delete', mobile_key)
+        rows, user = _production_change(c, user, num, 'delete', mobile_key)
         if mobile_key:
             for row in rows:
                 _check_pending_delete(row, 'ptype', _WEB_PROD[mobile_key])
             _check_unposted(c, num, rows[0]['stock_applied'])
         if any((r.get('audit') or '待审核') == '已审核' for r in rows):
             raise HTTPException(400, '已审核单据请先反审后再删除')
+        _check_production_version(c, user, num, expected)
         plan = plans.lock(c, rows[0]['plan_num'])
         try:
             if any(int(r.get('stock_applied') or 0) == 1 for r in rows):
@@ -5234,6 +5266,7 @@ def _submit_issue(user, req, source):
             req = dict(req, wid=plan['wid'], memo='由领料计划转入', keyman=user.get('realname') or username,
                        items=[dict(r) for r in c.execute('SELECT pid,qty FROM material_plan_items WHERE num=?', (plan['num'],))])
         result = _save_issue(c, user, req, plan, 'SCQ' if source == 'batch' else 'SCL', digest)
+        result['expected'] = _production_version(c, user, result['num'])
         if request_id:
             revision = _issue_revision(user, _issue_receipt_rows(c, result['num']))
             c.execute('UPDATE issue_requests SET result=? WHERE username=? AND request_id=?',
@@ -7286,10 +7319,10 @@ def _check_unposted(c, num, applied):
 
 
 @app.put('/api/mobile/document/{key}/{num}')
-def web_document_update(key: str, num: str, req: dict):
+def web_document_update(key: str, num: str, req: dict, expected: str = _BILL_EXPECTED):
     if key not in _WEB_PROD:
         raise HTTPException(403, '该单据不支持手机修改')
-    return _update_production(_web_scope(key), num, req, key)
+    return _update_production(_web_scope(key), num, req, expected, key)
 
 
 @app.delete('/api/mobile/document/{key}/{num}')
@@ -7298,7 +7331,7 @@ def web_document_delete(key: str, num: str, expected: str = _BILL_EXPECTED):
     if key not in mobile_access.DELETE_IMPACT:
         raise HTTPException(403, '此类单据不支持手机删除')
     if key in _WEB_PROD:
-        return _delete_production(user, num, key)
+        return _delete_production(user, num, expected, key)
     _web_scope(key, 'write')
     if key in ('misc_in', 'misc_out'):
         return misc_del(key, num)
@@ -7318,9 +7351,9 @@ def web_document_delete(key: str, num: str, expected: str = _BILL_EXPECTED):
 
 
 @app.post('/api/mobile/document/{key}/{num}/audit')
-def web_document_audit(key: str, num: str, req: AuditReq):
+def web_document_audit(key: str, num: str, req: AuditReq, expected: str = _BILL_EXPECTED):
     if key in _WEB_PROD:
-        return _audit_production(_web_scope(key), num, ProdAuditReq(status=req.status), key)
+        return _audit_production(_web_scope(key), num, ProdAuditReq(status=req.status), expected, key)
     user = _web_scope(key, 'write')
     if req.status != '已审核':
         raise HTTPException(400, '仅支持审核')

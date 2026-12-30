@@ -11,6 +11,7 @@ from test_mobile_web import mobile
 from test_production_permissions import account
 from test_production_plan import plan_for
 from test_workflows import change_headers
+from conftest import production_headers, production_review
 
 PATH = '/api/production/out_batch'
 DAY = date.today().isoformat()
@@ -38,12 +39,12 @@ def test_same_request_retry_and_conflicting_body(app):
     assert sum(bool(r.json().get('replayed')) for r in results) == 4
     assert client.post(PATH, json=dict(body, receiver='B')).status_code == 409
     num = results[0].json()['num']
-    assert client.post(f'/api/production/{num}/audit', json={'status': '已审核'}).is_success
+    assert production_review(client, num).is_success
     assert client.post(PATH, json=body).json()['audit'] == '已审核'
     with closing(server.db()) as c:
         assert c.execute('SELECT COUNT(*) FROM productions').fetchone()[0] == 1
         assert c.execute('SELECT qty FROM stock').fetchone()[0] == 8
-    assert client.post(f'/api/production/{num}/audit', json={'status': '待审核'}).is_success
+    assert production_review(client, num, '待审核').is_success
     replay = client.post(PATH, json=body).json()
     assert replay['audit'] == '待审核' and replay['replayed'] and '_revision' not in replay
     with closing(server.db()) as c:
@@ -60,7 +61,8 @@ def test_issue_retry_never_confirms_a_changed_or_hidden_document(app, change):
     num = saved['num']
     assert client.post(PATH, headers=web, json=data).json() == dict(saved, replayed=True)
     if change == 'edited':
-        client.put('/api/production/' + num, json=dict(ISSUE, items=[dict(pid=1, qty=5)])).raise_for_status()
+        url = '/api/production/' + num
+        client.put(url, headers=production_headers(client, url), json=dict(ISSUE, items=[dict(pid=1, qty=5)])).raise_for_status()
     elif change == 'read_revoked':
         client.put(f'/api/users/{uid}/perms', json=dict(perms={'menu:q_prod_out': False})).raise_for_status()
         assert client.get('/api/production/' + num, headers=web).status_code in (403, 404)
@@ -130,7 +132,8 @@ def test_plan_conversion_and_deletion(app):
     confirmed = dict(body, duplicate_confirmation=warning.headers['X-JXC-Duplicate'])
     num = client.post(path, json=confirmed).json()['num']
     assert client.post(path, json=confirmed).json()['num'] == num
-    assert client.delete('/api/mobile/document/prod_out/' + num, headers=mobile(client)).is_success
+    url = '/api/mobile/document/prod_out/' + num
+    assert client.delete(url, headers=production_headers(client, url, mobile(client))).is_success
     assert client.get('/api/matplan/' + plan).json()['head']['status'] == '待领料'
     assert client.post(path, json=confirmed).status_code == 409
 
@@ -144,10 +147,10 @@ def test_phone_delete_after_reversal(app):
     assert client.delete('/api/production/' + num, headers=phone).status_code == 403
     assert client.delete(path.replace('prod_out', 'prod_in'), headers=phone).status_code == 404
     assert client.get(path, headers=phone).json()['head']['unposted']
-    assert client.post(path+'/audit', headers=phone, json=dict(status='已审核')).is_success
+    assert client.post(path+'/audit', headers=production_headers(client, path, phone), json=dict(status='已审核')).is_success
     assert client.delete(path, headers=phone).status_code == 409
-    assert client.post(f'/api/production/{num}/audit', json=dict(status='待审核')).is_success
-    assert client.delete(path, headers=phone).is_success
+    assert production_review(client, num, '待审核').is_success
+    assert client.delete(path, headers=production_headers(client, path, phone)).is_success
     assert client.delete(path, headers=phone).status_code == 404
     assert client.get('/api/mobile/queue', headers=phone).json() == []
     with closing(server.db()) as c:
@@ -172,8 +175,10 @@ def test_protected_issue_and_concurrent_delete(app):
         assert client.delete(path, headers=phone).status_code == 409
         c.execute("UPDATE productions SET stock_applied=0 WHERE num=?", (num,))
         c.commit()
-    delete, audit = concurrent(lambda: client.delete(path, headers=phone),
-                               lambda: client.post(f'/api/production/{num}/audit', json=dict(status='已审核')))
+    remove = production_headers(client, path, phone)
+    confirm = production_headers(client, '/api/production/' + num)
+    delete, audit = concurrent(lambda: client.delete(path, headers=remove),
+                               lambda: client.post(f'/api/production/{num}/audit', headers=confirm, json=dict(status='已审核')))
     assert (delete.status_code, audit.status_code) in ((200, 404), (409, 200))
     with closing(server.db()) as c:
         assert c.execute('SELECT qty FROM stock').fetchone()[0] == (10 if delete.is_success else 8)
@@ -221,6 +226,8 @@ def test_delete_pending_documents(app, key, path, extra):
     assert key in client.get('/api/mobile/workspace', headers=phone).json()['delete_impact']
     if key in ('purchase', 'sale'):
         phone = change_headers(client, url, 'delete', phone)
+    if key == 'prod_in':
+        phone = production_headers(client, url, phone)
     result = client.delete(url, headers=phone)
     assert result.is_success, result.text
     assert client.delete(url, headers=phone).status_code == 404

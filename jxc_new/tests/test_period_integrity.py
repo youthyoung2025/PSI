@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from test_mobile_web import mobile
 from test_production_permissions import account, grant
+from conftest import production_headers
 from test_workflows import MONTH, identity, line, order, parallel, post, review, scalar, trade
 
 
@@ -299,7 +300,7 @@ def test_closed_production_history_vs_actionable_review(trade, kind, title, appr
     closed, active = make(OTHER), make(MONTH)
     path = "/api/mobile/document/" + key + "/" + closed
     if approved:
-        client.post(path + "/audit", headers=phone, json=dict(status="已审核")).raise_for_status()
+        client.post(path + "/audit", headers=production_headers(client, path, phone), json=dict(status="已审核")).raise_for_status()
     qty = scalar(server, "SELECT qty FROM stock WHERE wid=1")
     post(client, "month_close/" + OTHER)
     assert work(client, phone) == {(key, False): 1}
@@ -323,7 +324,7 @@ def test_closed_production_history_vs_actionable_review(trade, kind, title, appr
     post(client, "period_reopen/" + OTHER)
     head = client.get(path, headers=phone).json()["head"]
     assert not head["period_closed"] and ("reverse" if approved else "audit") in head["actions"]
-    client.post(path + "/audit", headers=phone, json=body).raise_for_status()
+    client.post(path + "/audit", headers=production_headers(client, path, phone), json=body).raise_for_status()
     assert work(client, phone) == {(key, False): 2 if approved else 1}
 
 

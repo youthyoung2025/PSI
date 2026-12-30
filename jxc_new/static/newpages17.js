@@ -119,6 +119,14 @@ async function porderPage(kind, a, b, c) {
 }
 
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };
+// Mobile entry accepts names outside today's roster. Keep the original value until the department changes.
+function restoreProductionName(field, name) {
+  if (!name) return;
+  if (field.tagName==='SELECT' && !Array.from(field.options).some(o=>o.value===name)) {
+    field.add(new Option(name,name));
+  }
+  field.value = name;
+}
 /* ---- 生产入库单 易特式多行明细开单页 ---- */
 async function prodInPage(bar, grid) {
   const rule = (await apiGet('/api/production_permissions')).prod_in;
@@ -135,7 +143,12 @@ async function prodInPage(bar, grid) {
   const piDeptOpts = piDepts.map(function(d){ return '<option value="' + esc(d.name) + '">' + esc(d.name) + '</option>'; }).join('');
 
   const tools = entryForms.toolbar(bar,grid,{prefix:'pi',title:'生产入库单',query:'q_prod_in',
-    path:'/api/production/',rule,audit:true,hint:'审核只增加成品库存，原料由生产领料单扣减'});
+    path:'/api/production/',rule,audit:true,hint:'审核只增加成品库存，原料由生产领料单扣减',
+    onReadback(head,items) {
+      $('be_memo').value = head.memo || '';
+      PIN.items = items;
+      piRender();
+    }});
 
   grid.innerHTML =
     '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
@@ -232,11 +245,11 @@ async function prodInPage(bar, grid) {
       if (h.wid) $('be_wid').value = h.wid;
       if (h.dept) { const dd = piDepts.find(function(d){ return d.name === h.dept || String(d.id) === String(h.dept); }); if (dd) $('pi_dept').value = dd.name; }
       piFillStaff();
-      if (h.keyman) $('be_keyman').value = h.keyman;
+      restoreProductionName($('be_keyman'),h.keyman);
       if (h.memo) $('be_memo').value = h.memo;
       PIN.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
       piRender();
-      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed,h.expected);
     });
   }
 
@@ -264,12 +277,12 @@ async function prodInPage(bar, grid) {
     tools.run(async () => {
       const r = await api(saveApi, saveMethod, { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
       plan_num: $('pi_plan').value, dept: dept, keyman: keyman, memo: $('be_memo').value,
-      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; }) });
+      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; }) }, tools.expected);
       if (!tools.active()) return;
       $('pi_num').value = r.num || PIN.num;
       PIN.num = r.num || PIN.num;
       PIN.editMode = true;
-      await tools.saved(PIN.num);
+      if (!await tools.saved(PIN.num,r.audit,'edit',r.expected)) return;
       entryForms.success((wasEdit ? '已修改 ' : '已保存 ') + PIN.num);
     });
   };
@@ -314,6 +327,11 @@ async function prodOutPage(bar, grid) {
 
   const tools = entryForms.toolbar(bar,grid,{prefix:'po2',title:'生产领料单',query:'q_prod_out',
     path:'/api/production/',rule,audit:true,hint:'保存时校验库存，审核后扣减原料库存',
+    onReadback(head,items) {
+      $('be_memo').value = head.memo || '';
+      POUT.items = items;
+      po2Render();
+    },
     async onStockChange() {
       const rows = await apiGet('/api/stock');
       if (!tools.active()) return;
@@ -441,12 +459,12 @@ async function prodOutPage(bar, grid) {
       const dept = depts.find(d => d.name === h.dept) || depts.find(d => String(d.id) === String(h.dept));
       if (dept) $('po2_dept').value = dept.id;
       fillReceivers();
-      if (h.receiver) $('po2_receiver').value = h.receiver;
+      restoreProductionName($('po2_receiver'),h.receiver);
       if (h.keyman || h.operator) $('be_keyman').value = h.keyman || h.operator;
       if (h.memo) $('be_memo').value = h.memo;
       POUT.items = d.items;
       po2Render();
-      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed,h.expected);
     });
   }
 
@@ -464,12 +482,12 @@ async function prodOutPage(bar, grid) {
       plan_num: $('po2_plan').value, dept: dept, receiver: receiver, keyman: $('be_keyman').value, memo: $('be_memo').value,
       items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price || 0, memo: x.memo }; }) };
     await tools.run(async () => {
-      const r = wasEdit ? await api(saveApi, 'PUT', body) : await submitIssue(saveApi, body, this);
+      const r = wasEdit ? await api(saveApi, 'PUT', body, tools.expected) : await submitIssue(saveApi, body, this);
       if (!r || !this.isConnected) return;
       $('po2_num').value = r.num || POUT.num;
       POUT.num = r.num || POUT.num;
       POUT.editMode = true;
-      await tools.saved(POUT.num,r.audit);
+      if (!await tools.saved(POUT.num,r.audit,'edit',r.expected)) return;
       if (r.replayed) return alert('已保存过本次领料，沿用原单 ' + r.num);
       entryForms.success((wasEdit ? '已修改 ' : '已保存 ') + POUT.num);
     });

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
 from threading import Barrier
+from conftest import production_headers, production_review
 
 from test_production_reversal import post, receipt, audit, stocks, moves
 from test_mobile_web import mobile
@@ -26,8 +27,10 @@ def race(client, *calls):
     ready = Barrier(len(calls))
 
     def send(call):
+        url = '/api/' + call[0]
+        headers = production_headers(client, url) if call[0].startswith('production/') else {}
         ready.wait(timeout=10)
-        return client.post('/api/' + call[0], json=call[1]).status_code
+        return client.post(url, headers=headers, json=call[1]).status_code
 
     with ThreadPoolExecutor(max_workers=len(calls)) as pool:
         assert sorted(pool.map(send, calls)) == [200, 409]
@@ -41,14 +44,14 @@ def test_plan_stock_cycle(app):
     assert client.post('/api/matplan/toling', json=dict(num=plan, mdate='2026-12-12')).status_code == 409
     assert client.delete('/api/matplan/' + plan).status_code == 409
     doc = single(client, plan, 2, 1, 'in')
-    assert client.post(f'/api/production/{doc}/audit', json=dict(status='已审核')).status_code == 409
+    assert production_review(client, doc).status_code == 409
     assert not moves(server, doc)
     audit(client, issue)
     audit(client, issue)
     assert stocks(server).get(1) == 0
     audit(client, doc)
     assert stocks(server) == {1: 0, 2: 1} and moves(server, doc) == [(2, 1, 1, 1)]
-    assert client.post(f'/api/production/{issue}/audit', json=dict(status='待审核')).status_code == 409
+    assert production_review(client, issue, '待审核').status_code == 409
     assert stocks(server) == {1: 0, 2: 1}
     audit(client, doc, '待审核')
     assert stocks(server) == {1: 0, 2: 0}
@@ -68,7 +71,7 @@ def test_multiple_materials_and_returns(app):
     doc = receipt(client, plan=plan)
     audit(client, single(client, plan, qty=3))
     assert client.get('/api/matplan/' + plan).json()['head']['status'] == '部分领料'
-    assert client.post(f'/api/production/{doc}/audit', json=dict(status='已审核')).status_code == 409
+    assert production_review(client, doc).status_code == 409
     audit(client, single(client, plan, pid=3, qty=2))
     audit(client, doc)
     audit(client, single(client, plan, qty=2))
@@ -112,7 +115,7 @@ def test_existing_issue_link_and_mobile_receipt(app):
     assert client.post('/api/production/in_batch', json=dict(wid=1, items=[dict(pid=2, qty=1)])).status_code == 409
     doc = receipt(client, plan=plan)
     url = '/api/mobile/document/prod_in/' + doc
-    assert client.post(url + '/audit', headers=phone, json=dict(status='已审核')).is_success
+    assert client.post(url + '/audit', headers=production_headers(client, url, phone), json=dict(status='已审核')).is_success
     assert client.get(url, headers=phone).json()['head']['plan_num'] == plan
     assert stocks(server) == {1: 9, 2: 1}
 

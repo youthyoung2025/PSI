@@ -2,9 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
+from conftest import production_headers
 
 from test_production_permissions import account, body
 from test_production_plan import plan_for
@@ -18,6 +19,124 @@ def business_state(server):
     with closing(server.db()) as c:
         return {name: sorted(tuple(dict(row).values()) for row in c.execute('SELECT * FROM ' + name))
                 for name in tables}
+
+
+@pytest.mark.parametrize('kind', ['in', 'out'])
+@pytest.mark.parametrize('mobile', [False, True])
+@pytest.mark.parametrize('action', ['audit', 'delete', 'edit', 'cycle_edit', 'cycle_reverse'])
+def test_stale_production_detail_cannot_change_new_content_or_review_cycle(app, kind, mobile, action):
+    client, server = app
+    key = 'prod_' + kind
+    rule = dict(scope='all', audit=True, reverse=True, edit='scope', delete='scope')
+    _, web, phone = account(client, server, 'second', {'production': {key: rule}})
+    num = post(client, 'production/' + kind + '_batch', **body('A'))['num']
+    desk = '/api/production/' + num
+    url = '/api/mobile/document/' + key + '/' + num if mobile else desk
+    headers = phone if mobile else web
+    if action == 'cycle_reverse':
+        audit(client, num)
+    seen = client.get(url, headers=headers).json()
+    assert seen['items'][0]['qty'] == 1
+    old = {**headers, 'X-JXC-Expected': seen['head']['expected']}
+    if action == 'cycle_edit':
+        audit(client, num)
+        audit(client, num, '待审核')
+    else:
+        if action == 'cycle_reverse':
+            audit(client, num, '待审核')
+        data = body('B')
+        data['items'][0]['qty'] = 3
+        updated = client.put(desk, json=data, headers=production_headers(client, desk)).json()
+        assert updated['expected'] == client.get(desk).json()['head']['expected']
+        if action == 'cycle_reverse':
+            audit(client, num)
+    before = business_state(server)
+    if action in ('audit', 'cycle_reverse'):
+        status = '已审核' if action == 'audit' else '待审核'
+        result = client.post(url + '/audit', headers=old, json={'status': status})
+    elif action == 'delete':
+        result = client.delete(url, headers=old)
+    else:
+        result = client.put(url, headers=old, json=dict(body('Old'), revision=seen['head'].get('revision')))
+    assert result.status_code == 409, result.text
+    assert before == business_state(server)
+    fresh = client.get(url, headers=headers).json()
+    assert fresh['head']['expected'] != old['X-JXC-Expected']
+    assert fresh['items'][0]['qty'] == (1 if action == 'cycle_edit' else 3)
+    if action == 'audit':
+        ok = client.post(url + '/audit', headers=production_headers(client, url, headers), json={'status': status})
+        assert ok.json()['expected'] == client.get(url, headers=headers).json()['head']['expected']
+        assert stocks(server) == {1: 7 if kind == 'out' else 13}
+
+
+@pytest.mark.parametrize('case', ['missing', 'wrong_user', 'other_doc', 'edit', 'period', 'restore', 'late_line'])
+def test_production_confirmation_is_bound_to_operator_book_period_and_all_lines(app, case):
+    client, server = app
+    data = dict(body('A'), mdate='2025-05-03', items=[dict(pid=1, qty=2), dict(pid=1, qty=1)])
+    created = post(client, 'production/out_batch', **data)
+    num = created['num']
+    url = '/api/production/' + num
+    headers = production_headers(client, url)
+    assert created['expected'] == headers['X-JXC-Expected']
+    if case == 'missing':
+        headers = {}
+    elif case == 'wrong_user':
+        rule = dict(scope='all', audit=True, edit='scope', delete='scope')
+        _, actor, _ = account(client, server, 'reviewer', {'production': {'prod_out': rule}})
+        headers.update(actor)
+    elif case == 'other_doc':
+        other = post(client, 'production/out_batch', **dict(data, receiver='B'))
+        headers['X-JXC-Expected'] = other['expected']
+    elif case == 'edit':
+        client.put(url, json=data, headers=headers).raise_for_status()
+    elif case == 'period':
+        post(client, 'month_close/2025-05')
+        post(client, 'period_reopen/2025-05')
+    else:
+        with closing(server.db()) as c:
+            if case == 'restore':
+                c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+            else:
+                c.execute("UPDATE productions SET qty=4 WHERE id=(SELECT MAX(id) FROM productions)")
+            c.commit()
+    before = business_state(server)
+    for r in (client.put(url, json=data, headers=headers), client.delete(url, headers=headers),
+              client.post(url + '/audit', json={'status': '已审核'}, headers=headers)):
+        assert r.status_code == 409 and r.headers.get('X-JXC-Conflict') == 'production-version', r.text
+    assert business_state(server) == before
+
+
+@pytest.mark.parametrize('competing', ['edit', 'audit', 'delete'])
+def test_production_edit_races_another_operator(app, competing):
+    client, server = app
+    num = post(client, 'production/out_batch', **body('A'))['num']
+    url = '/api/production/' + num
+    rule = dict(scope='all', audit=True, edit='scope', delete='scope')
+    _, other, _ = account(client, server, 'reviewer', {'production': {'prod_out': rule}})
+    h1 = production_headers(client, url)
+    h2 = production_headers(client, url, other)
+    start = Barrier(2)
+
+    def change(action, headers):
+        start.wait(15)
+        if action == 'audit':
+            return client.post(url + '/audit', json=dict(status='已审核'), headers=headers)
+        if action == 'delete':
+            return client.delete(url, headers=headers)
+        qty = 3 if headers is h1 else 4
+        return client.put(url, json=dict(body('Changed'), items=[dict(pid=1, qty=qty)]), headers=headers)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(change, 'edit', h1), pool.submit(change, competing, h2)
+        one, two = first.result(), second.result()
+    assert one.is_success != two.is_success
+    assert (two if one.is_success else one).status_code in (400, 404, 409)
+    assert stocks(server) == {1: 9 if two.is_success and competing == 'audit' else 10}
+    final = client.get(url)
+    if two.is_success and competing == 'delete':
+        assert final.status_code == 404
+    else:
+        assert final.json()['items'][0]['qty'] == (3 if one.is_success else 4 if competing == 'edit' else 1)
 
 
 def before_lock(server, monkeypatch, change):
@@ -46,6 +165,7 @@ def test_current_production_rights_are_required_at_commit(app, monkeypatch, kind
     url = '/api/mobile/document/' + key + '/' + num if mobile else '/api/production/' + num
     headers = phone if mobile else desk
     head = client.get(url, headers=headers).json()['head']
+    headers = {**headers, 'X-JXC-Expected': head['expected']}
     assert action in head['actions']
     before = business_state(server)
 
@@ -97,6 +217,7 @@ def test_late_reviewer_cannot_post_after_identity_or_scope_changes(app, monkeypa
     doc = client.post('/api/production/out_batch', json=body('A'), headers=original).json()['num']
     path = '/api/mobile/document/prod_out/' + doc
     assert 'audit' in client.get(path, headers=phone).json()['head']['actions']
+    phone = production_headers(client, path, phone)
     before = business_state(server)
 
     def update(c):
@@ -133,6 +254,7 @@ def test_real_permission_update_while_mobile_edit_is_waiting(app, monkeypatch):
     num = post(client, 'production/in_batch', **body('A'))['num']
     url = '/api/mobile/document/prod_in/' + num
     head = client.get(url, headers=phone).json()['head']
+    phone = {**phone, 'X-JXC-Expected': head['expected']}
     data = dict(body('B', '2'), revision=head['revision'])
     before = business_state(server)
     started, proceed = Event(), Event()
@@ -169,6 +291,7 @@ def test_audit_log_records_current_operator_name_without_changing_owner(app, mon
     uid, desk, _ = account(client, server, 'auditor', {'production': {'prod_out': dict(scope='all', audit=True)}})
     num = post(client, 'production/out_batch', **body('A'))['num']
     path = '/api/production/' + num
+    desk = production_headers(client, path, desk)
     before_lock(server, monkeypatch, lambda c: c.execute("UPDATE users SET realname='New' WHERE id=?", (uid,)))
     client.post(path + '/audit', headers=desk, json={'status': '已审核'}).raise_for_status()
     result = client.get(path).json()

@@ -3566,6 +3566,14 @@ async function porderPage(kind, a, b, c) {
 }
 
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };
+// Mobile entry accepts names outside today's roster. Keep the original value until the department changes.
+function restoreProductionName(field, name) {
+  if (!name) return;
+  if (field.tagName==='SELECT' && !Array.from(field.options).some(o=>o.value===name)) {
+    field.add(new Option(name,name));
+  }
+  field.value = name;
+}
 /* ---- 生产入库单 易特式多行明细开单页 ---- */
 async function prodInPage(bar, grid) {
   const rule = (await apiGet('/api/production_permissions')).prod_in;
@@ -3582,7 +3590,12 @@ async function prodInPage(bar, grid) {
   const piDeptOpts = piDepts.map(function(d){ return '<option value="' + esc(d.name) + '">' + esc(d.name) + '</option>'; }).join('');
 
   const tools = entryForms.toolbar(bar,grid,{prefix:'pi',title:'生产入库单',query:'q_prod_in',
-    path:'/api/production/',rule,audit:true,hint:'审核只增加成品库存，原料由生产领料单扣减'});
+    path:'/api/production/',rule,audit:true,hint:'审核只增加成品库存，原料由生产领料单扣减',
+    onReadback(head,items) {
+      $('be_memo').value = head.memo || '';
+      PIN.items = items;
+      piRender();
+    }});
 
   grid.innerHTML =
     '<div style="background:#fffbe6;border:1px solid #e8d48a;border-radius:4px;padding:10px 14px;margin-bottom:8px;display:flex;align-items:center;gap:14px">' +
@@ -3679,11 +3692,11 @@ async function prodInPage(bar, grid) {
       if (h.wid) $('be_wid').value = h.wid;
       if (h.dept) { const dd = piDepts.find(function(d){ return d.name === h.dept || String(d.id) === String(h.dept); }); if (dd) $('pi_dept').value = dd.name; }
       piFillStaff();
-      if (h.keyman) $('be_keyman').value = h.keyman;
+      restoreProductionName($('be_keyman'),h.keyman);
       if (h.memo) $('be_memo').value = h.memo;
       PIN.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
       piRender();
-      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed,h.expected);
     });
   }
 
@@ -3711,12 +3724,12 @@ async function prodInPage(bar, grid) {
     tools.run(async () => {
       const r = await api(saveApi, saveMethod, { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
       plan_num: $('pi_plan').value, dept: dept, keyman: keyman, memo: $('be_memo').value,
-      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; }) });
+      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; }) }, tools.expected);
       if (!tools.active()) return;
       $('pi_num').value = r.num || PIN.num;
       PIN.num = r.num || PIN.num;
       PIN.editMode = true;
-      await tools.saved(PIN.num);
+      if (!await tools.saved(PIN.num,r.audit,'edit',r.expected)) return;
       entryForms.success((wasEdit ? '已修改 ' : '已保存 ') + PIN.num);
     });
   };
@@ -3761,6 +3774,11 @@ async function prodOutPage(bar, grid) {
 
   const tools = entryForms.toolbar(bar,grid,{prefix:'po2',title:'生产领料单',query:'q_prod_out',
     path:'/api/production/',rule,audit:true,hint:'保存时校验库存，审核后扣减原料库存',
+    onReadback(head,items) {
+      $('be_memo').value = head.memo || '';
+      POUT.items = items;
+      po2Render();
+    },
     async onStockChange() {
       const rows = await apiGet('/api/stock');
       if (!tools.active()) return;
@@ -3888,12 +3906,12 @@ async function prodOutPage(bar, grid) {
       const dept = depts.find(d => d.name === h.dept) || depts.find(d => String(d.id) === String(h.dept));
       if (dept) $('po2_dept').value = dept.id;
       fillReceivers();
-      if (h.receiver) $('po2_receiver').value = h.receiver;
+      restoreProductionName($('po2_receiver'),h.receiver);
       if (h.keyman || h.operator) $('be_keyman').value = h.keyman || h.operator;
       if (h.memo) $('be_memo').value = h.memo;
       POUT.items = d.items;
       po2Render();
-      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed);
+      tools.setDocument(editNum,h.audit,h.actions,false,h.period_closed,h.expected);
     });
   }
 
@@ -3911,12 +3929,12 @@ async function prodOutPage(bar, grid) {
       plan_num: $('po2_plan').value, dept: dept, receiver: receiver, keyman: $('be_keyman').value, memo: $('be_memo').value,
       items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price || 0, memo: x.memo }; }) };
     await tools.run(async () => {
-      const r = wasEdit ? await api(saveApi, 'PUT', body) : await submitIssue(saveApi, body, this);
+      const r = wasEdit ? await api(saveApi, 'PUT', body, tools.expected) : await submitIssue(saveApi, body, this);
       if (!r || !this.isConnected) return;
       $('po2_num').value = r.num || POUT.num;
       POUT.num = r.num || POUT.num;
       POUT.editMode = true;
-      await tools.saved(POUT.num,r.audit);
+      if (!await tools.saved(POUT.num,r.audit,'edit',r.expected)) return;
       if (r.replayed) return alert('已保存过本次领料，沿用原单 ' + r.num);
       entryForms.success((wasEdit ? '已修改 ' : '已保存 ') + POUT.num);
     });
@@ -6861,9 +6879,9 @@ const __VUE_Q_TPL = `
           </template>
           <template v-if="production && !s.row.mobile_posted && !s.row.period_closed">
             <el-button v-if="s.row.actions?.includes('edit')" size="small" type="primary" plain @click="editRow(s.row)">修改</el-button>
-            <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="deleteRow(s.row)">删除</el-button>
-            <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="auditRow(s.row)">审核</el-button>
-            <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="unauditRow(s.row)">反审</el-button>
+            <el-button v-if="s.row.actions?.includes('delete')" size="small" type="danger" plain @click="showDetail(s.row)">删除</el-button>
+            <el-button v-if="s.row.actions?.includes('audit')" size="small" type="success" plain @click="showDetail(s.row)">审核</el-button>
+            <el-button v-if="s.row.actions?.includes('reverse')" size="small" type="warning" plain @click="showDetail(s.row)">反审</el-button>
           </template>
           <template v-if="canManageMisc && !s.row.period_closed">
             <template v-if="s.row.audit==='待审核'">
@@ -6880,7 +6898,7 @@ const __VUE_Q_TPL = `
   ${JXC_LIST_FOOT}
 </div>
 
-<el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" width="840px">
+<el-dialog v-model="dlg" :title="'单据明细: ' + (curNum||'')" :width="production?'min(900px,96%)':'min(840px,96%)'">
   <el-alert v-if="curHead?.period_closed" title="已结账 · 原单只读" type="info" :closable="false"/>
   <el-descriptions v-if="curHead" :column="detailColumns" border size="small">
     <el-descriptions-item v-for="k in headKeys()" :key="k" :label="headLabel(k)">{{ headValue(k, curHead[k]) }}</el-descriptions-item>
@@ -6888,6 +6906,7 @@ const __VUE_Q_TPL = `
   <el-table v-if="curItems.length" :data="curItems" size="small" border style="margin-top:10px" max-height="320">
     <el-table-column prop="pcode" label="编码" width="110"/>
     <el-table-column prop="pname" label="名称" min-width="140"/>
+    <el-table-column v-if="production" prop="unit" label="单位" width="78"/>
     <el-table-column prop="qty" label="数量" width="135" align="right" :formatter="$decimal.column"/>
     <el-table-column prop="price" label="单价" width="135" align="right" :formatter="$decimal.column"/>
     <el-table-column prop="total" label="金额" width="135" align="right" :formatter="$decimal.column"/>
@@ -6904,6 +6923,9 @@ const __VUE_Q_TPL = `
     </el-table>
   </div>
   <template #footer>
+    <el-button v-if="productionActions.includes('delete')" type="danger" plain :disabled="changing" @click="changeProduction('delete')">删除单据</el-button>
+    <el-button v-if="productionActions.includes('audit')" type="success" :disabled="changing" @click="changeProduction('audit')">确认审核</el-button>
+    <el-button v-if="productionActions.includes('reverse')" type="warning" :disabled="changing" @click="changeProduction('reverse')">确认反审</el-button>
     <el-button v-if="tradeDelete" type="danger" plain :disabled="changing" @click="removeTrade">删除单据</el-button>
     <el-button @click="dlg=false">关闭</el-button>
   </template>
@@ -6951,6 +6973,11 @@ function mountQueryVue(key, bar, grid) {
       d2() { this.pageNo = 1; }
     },
     computed: {
+      productionActions() {
+        const h=this.curHead;
+        return this.production && this.dlg && h?.num===this.curNum && !h.period_closed && !h.mobile_posted &&
+          this.curItems.length && Array.isArray(h.actions) && /^[0-9a-f]{64}$/.test(h.expected) ? h.actions : [];
+      },
       exactNum() {
         const num = this.keyword.trim().toUpperCase();
         if (flow) return /^(?:CGD|XSD|BJ)\d{11,}$/.test(num) ? num : '';
@@ -7104,7 +7131,7 @@ function mountQueryVue(key, bar, grid) {
       },
       headKeys() {
         if (!this.curHead) return [];
-        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','inventory_tracked','period_closed'].indexOf(k) < 0; });
+        return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','expected','inventory_tracked','period_closed'].indexOf(k) < 0; });
       },
       editRow(row) {
         if (row.period_closed) return;
@@ -7153,6 +7180,28 @@ function mountQueryVue(key, bar, grid) {
           await this.load();
         }
       },
+      async changeProduction(action) {
+        if (this.changing || !this.productionActions.includes(action)) return;
+        const {num,expected}=this.curHead, base=__Q_DETAIL_API[key], path=base+encodeURIComponent(num);
+        const remove=action==='delete', status=action==='audit'?'已审核':'待审核';
+        if (remove && !confirm('删除生产单 '+num+'？删除后不可恢复。')) return;
+        this.changing=true;
+        try {
+          const result=remove ? await api(path,'DELETE',null,expected) :
+            await api(path+'/audit','POST',{status},expected);
+          if (result?.ok!==1) throw new Error('操作结果未确认，请重新查单');
+          entryForms.documentChanged(base,num,remove?'delete':'audit');
+          if (result.unchanged) ElementPlus.ElMessage.warning('单据状态已变化，未重复操作');
+          else entryForms.success((remove?'已删除 ':action==='audit'?'已审核 ':'已反审 ')+num);
+        } catch(e) {
+          if (e.stale || e.uncertain) entryForms.documentChanged(base,num,'edit');
+          ElementPlus.ElMessage.error(e.message);
+        } finally {
+          this.dlg=false;
+          this.changing=false;
+          await this.load();
+        }
+      },
       auditRow(row) { return this.changeAudit(row,'已审核'); },
       unauditRow(row) { return this.changeAudit(row,'待审核'); },
       async changeAudit(row,status) {
@@ -7192,12 +7241,14 @@ function mountQueryVue(key, bar, grid) {
         try {
           const d = await api(apiBase + encodeURIComponent(row.num));
           if (id !== detailRequest) return;
+          if (this.production && (d.head?.num!==row.num || d.head.ptype!==(key==='q_prod_out'?'生产领料':'生产入库') ||
+              !Array.isArray(d.items) || !d.items.length)) throw new Error('原单不匹配，请重新查询');
           if (key==='q_cg_in' || key==='q_xs_out') {
             if (d.head?.num!==row.num || !Array.isArray(d.items)) throw new Error('原单不匹配，请重新查询');
             if (/^[0-9a-f]{64}$/.test(d.changes?.delete)) this.tradeDelete=d.changes.delete;
           }
           this.curHead = cfg.returned ? returnSummary(d.head) : d.head || (d.rows ? null : d);
-          this.curItems = d.items || [];
+          this.curItems = this.production ? d.items.map(item=>({...item,total:jxcAmount.line(item.qty,item.price ?? 0)})) : d.items || [];
           this.batchMoves = d.batch_moves || null;
           this.curLogs = d.logs || [];
         } catch(e) {

@@ -3,7 +3,7 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from conftest import TEST_PASSWORD
+from conftest import TEST_PASSWORD, production_headers, production_review
 from contextlib import closing
 from datetime import date
 from threading import Barrier
@@ -124,7 +124,7 @@ def test_direct_issue_cross_device(app):
     with closing(server.db()) as c:
         assert c.execute('SELECT qty FROM stock WHERE pid=1').fetchone()[0]==10
     audit={'status':'已审核'}
-    assert client.post(f'/api/production/{num}/audit',json=audit).is_success
+    assert production_review(client, num).is_success
     detail=client.get('/api/mobile/document/prod_out/'+num,headers=phone).json()
     assert detail['head']['audit']=='已审核' and detail['head']['receiver']=='A'
     assert not detail['head']['mobile_posted']
@@ -133,7 +133,8 @@ def test_direct_issue_cross_device(app):
     data['duplicate_confirmation']=warning.headers['X-JXC-Duplicate']
     num=client.post('/api/production/out_batch',json=data).json()['num']
     assert client.post(f'/api/mobile/document/prod_in/{num}/audit',headers=phone,json=audit).status_code==404
-    assert client.post(f'/api/mobile/document/prod_out/{num}/audit',headers=phone,json=audit).is_success
+    url = f'/api/mobile/document/prod_out/{num}'
+    assert client.post(url+'/audit',headers=production_headers(client,url,phone),json=audit).is_success
     assert not client.get('/api/mobile/queue',headers=phone).json()
     assert client.get('/api/production/'+num).json()['head']['audit']=='已审核'
     with closing(server.db()) as c:

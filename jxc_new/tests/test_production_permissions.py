@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from conftest import production_headers, production_review
 from test_mobile_web import mobile
 
 
@@ -33,7 +34,7 @@ def test_production_maker_may_be_disabled_but_not_reassigned(app, kind):
     num = client.post(f'/api/production/{kind}_batch', headers=phone, json=body('recipient')).json()['num']
     doc = '/api/production/' + num
     if kind == 'in':
-        client.post(doc + '/audit', json=dict(status='已审核')).raise_for_status()
+        production_review(client, num).raise_for_status()
     before = client.get(doc).json()
     assert client.put(path, json=dict(username='renamed')).status_code == 409
     assert client.delete(path).status_code == 409
@@ -94,7 +95,7 @@ def test_production_batches_follow_document_visibility(app):
     nums = []
     for kind in ('in', 'out'):
         num = client.post('/api/production/' + kind + '_batch', json=doc).json()['num']
-        client.post(f'/api/production/{num}/audit', json={'status': '已审核'}).raise_for_status()
+        production_review(client, num).raise_for_status()
         nums.append(num)
     for url in ('/api/batches', '/api/cost/layers', '/api/batch_moves/' + nums[1]):
         assert client.get(url).json()
@@ -170,14 +171,14 @@ def test_cross_month_mine_review_and_number(app, key, kind, title):
         assert not listed(h, mine=1)
         assert not listed(h, pending=1)
     url = '/api/mobile/document/'+key+'/'+num+'/audit'
-    client.post(url,headers=mobile_review,json={'status':'已审核'}).raise_for_status()
+    client.post(url,headers=production_headers(client, url, mobile_review),json={'status':'已审核'}).raise_for_status()
     assert not listed(phone, mine=1)
     assert listed(phone, awaiting=1)==[other]
     assert not listed(mobile_review, pending=1)
     assert not queue(mobile_review)
     assert counts(maker)['mine']==0
     assert listed(phone, num=num)==[num,num]
-    client.post(url,headers=mobile_review,json={'status':'待审核'}).raise_for_status()
+    client.post(url,headers=production_headers(client, url, mobile_review),json={'status':'待审核'}).raise_for_status()
     assert counts(maker)['mine']==1
     assert listed(phone, mine=1)==[num,num]
     assert listed(mobile_review, pending=1)==[num,num]
@@ -229,13 +230,13 @@ def test_owner_only_and_separate_auditor(app, key, kind, title):
         assert client.post(create, headers=h, json=body('X')).status_code == 403
         assert client.delete(path, headers=h).status_code == 403
     assert client.get('/api/mobile/queue', headers=review).json() == [dict(key=key, count=2, status='待审核')]
-    client.post(mobile_doc + '/audit', headers=review, json=audit).raise_for_status()
+    client.post(mobile_doc + '/audit', headers=production_headers(client, mobile_doc, review), json=audit).raise_for_status()
     assert client.get(direct).json()['logs'][0]['username'] == 'auditor'
     assert len(client.get(query + '&pending=1', headers=review).json()) == 1
     reverse = dict(status='待审核')
     assert client.post(direct + '/audit', headers=supervisor, json=reverse).status_code == 403
     grant(client, rid, key, dict(policy, reverse=True, audit=False))
-    client.post(mobile_doc + '/audit', headers=review, json=reverse).raise_for_status()
+    client.post(mobile_doc + '/audit', headers=production_headers(client, mobile_doc, review), json=reverse).raise_for_status()
     assert not client.get('/api/mobile/queue', headers=review).json()
     assert client.get(direct).json()['head']['audit'] == '待审核'
     grant(client, uid, key, dict(scope='self', audit=True, self_audit=False))
@@ -243,7 +244,7 @@ def test_owner_only_and_separate_auditor(app, key, kind, title):
     assert client.post(direct + '/audit', headers=pc, json=audit).status_code == 403
     grant(client, uid, key, dict(scope='self', audit=True, self_audit=True))
     assert client.get('/api/mobile/queue', headers=phone).json()[0]['count'] == 1
-    client.post(direct + '/audit', headers=pc, json=audit).raise_for_status()
+    client.post(direct + '/audit', headers=production_headers(client, direct, pc), json=audit).raise_for_status()
     grant(client, rid, key, dict(scope='self'))
     assert client.get(mobile_doc, headers=review).status_code == 404
     assert not client.get('/api/moves', headers=review).json()
@@ -262,12 +263,13 @@ def test_changes_are_independent_and_respect_department(app):
     assert client.put(url, headers=pc, json=body('X', '2')).status_code == 403
     assert client.post('/api/production/out_batch', headers=phone, json=body('B', '2')).status_code == 403
     assert client.post('/api/matplan/toling', headers=pc, json=dict(body('X', '2'), num='A')).status_code == 403
-    client.put(url, headers=pc, json=body('X')).raise_for_status()
+    client.put(url, headers=production_headers(client, url, pc), json=body('X')).raise_for_status()
     assert client.get(url).json()['head']['operator'] == 'admin'
     assert client.delete(url, headers=pc).status_code == 403
     grant(client, uid, 'prod_out', dict(scope='all', edit='none', delete='scope', create=False))
     assert client.put(url, headers=pc, json=body('Y')).status_code == 403
-    client.delete('/api/mobile/document/prod_out/' + num, headers=phone).raise_for_status()
+    path = '/api/mobile/document/prod_out/' + num
+    client.delete(path, headers=production_headers(client, path, phone)).raise_for_status()
     assert client.get(url).status_code == 404
     for bad in [dict(scope='department', department=-1), dict(scope='any'), dict(audit=1), dict(self_audit=True)]:
         assert client.put(f'/api/users/{uid}/perms', json={'perms': {'production': {'prod_out': bad}}}).status_code == 400
@@ -321,12 +323,13 @@ def test_mobile_edit_only_checks_revision_and_scope(app, key, kind):
     assert len(client.get(options, headers=phone).json()['departments']) == 1
     assert client.get(options + '/products', headers=phone).status_code == 200
     req = dict(body('B'), revision=head['revision'])
+    phone = {**phone, 'X-JXC-Expected': head['expected']}
     assert client.post(path, headers=phone, json=req).status_code == 403
     assert client.put(url, headers=phone, json=dict(req, dept='2')).status_code == 403
     assert client.put(url, headers=phone, json=req).json()['num'] == num
     assert client.get(url, headers=phone).json()['head']['operator'] == 'admin'
     assert client.put(url, headers=phone, json=req).status_code == 409
-    client.post('/api/production/' + num + '/audit', json={'status':'已审核'}).raise_for_status()
+    production_review(client, num).raise_for_status()
     assert client.put(url, headers=phone, json=req).status_code == 409
 
 

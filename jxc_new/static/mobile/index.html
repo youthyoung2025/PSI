@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2920">
-  <script defer src="/static/amounts.js?v=2920"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2920"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2920"></script>
-  <script defer src="/static/mobile/business.js?v=2920"></script>
-  <script defer src="/static/mobile/app.js?v=2920"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2921">
+  <script defer src="/static/amounts.js?v=2921"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2921"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2921"></script>
+  <script defer src="/static/mobile/business.js?v=2921"></script>
+  <script defer src="/static/mobile/app.js?v=2921"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -147,6 +147,7 @@
         </template>
         <template v-else-if="view==='form'">
           <form class="document" @submit.prevent="save">
+            <p v-if="route.edit && reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
             <section class="panel form" v-if="d.type==='master'">
               <label>名称<input v-model.trim="f.name" required></label>
               <template v-if="d.key==='products'">
@@ -175,8 +176,10 @@
                 <label v-if="opts.departments">部门<select v-model="f.dept" :required="d.key==='prod_out'" @change="f.receiver=''">
                   <option value="">请选择部门</option><option v-for="x in opts.departments" :value="d.key==='prod_out'?x.id:x.name">{{x.name}}</option></select></label>
                 <label v-if="d.key==='prod_out'">领料人
-                  <select v-if="receivers.length" v-model="f.receiver" required>
-                    <option value="">请选择领料人</option><option v-for="s in receivers">{{s.name}}</option></select>
+                  <select v-if="receivers.length" aria-label="领料人" v-model="f.receiver" required>
+                    <option value="">请选择领料人</option>
+                    <option v-if="route.edit && f.receiver && !receivers.some(s=>s.name===f.receiver)">{{f.receiver}}</option>
+                    <option v-for="s in receivers">{{s.name}}</option></select>
                   <input v-else v-model.trim="f.receiver" :disabled="!f.dept" required :placeholder="f.dept?'请输入姓名':'请先选择部门'">
                 </label>
                 <label v-if="['order','bill','production','misc'].includes(d.type)">经办人<input v-model.trim="f.keyman"></label>
@@ -222,7 +225,7 @@
                 <strong v-if="d.priced">{{money(total)}}</strong>
                 <strong v-else>数量 {{qty(sumRows(f.items,'qty'))}}</strong>
               </div>
-              <button class="primary" :disabled="busy || uncertain">确认保存</button>
+              <button class="primary" :disabled="busy || uncertain || !!route.edit && !productionVersion">确认保存</button>
             </div>
           </form>
         </template>
@@ -233,6 +236,7 @@
             <p v-if="uncertain && d.type==='order'" class="warning" role="alert">转单结果未确认，请先核对来源单及出入库记录。</p>
             <p v-if="uncertain && d.type==='bill'" class="warning" role="alert">提交结果未知，请先查询单据再操作。</p>
             <p v-else-if="reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
+            <p v-else-if="d.type==='production' && head.actions?.length && !productionVersion" class="warning" role="alert">生产单操作需升级服务器后再核对。</p>
             <p v-else-if="d.type==='bill' && !head.period_closed && detail.review===undefined && can(d.key,'write') && ['待审核','审批中'].includes(state)" class="warning" role="alert">购销审核和撤回需升级服务器后操作。</p>
             <h2 class="balance" v-if="d.priced || d.funds">{{money(d.funds?head.amount:head.total!=null?amount(head):sumRows(detail.items))}}</h2>
             <h2 v-if="['stock','moves'].includes(d.type)" class="balance">{{qty(head.qty)}} {{head.unit}}</h2>

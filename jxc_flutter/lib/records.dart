@@ -487,36 +487,40 @@ class _DetailState extends State<Detail> {
   String get deleteImpact =>
       api.deleteImpact(d, head, changes: data['changes']);
 
-  Map<String, String> get actions => {
-    if (d.type == 'production' &&
-        state == '待审核' &&
-        head['unposted'] == true &&
-        api.canAct(d, head, 'edit'))
-      'edit': '修改',
-    if (data['step'] != null && head['period_closed'] != true)
-      'approve': '第 ${data['step']['level']} 级审批通过',
-    if (api.can(d.key, 'write')) ...{
-      if (d.type == 'order' &&
-          {'待下单', '待出库', '待入库'}.contains(state) &&
-          api.can(d.target, 'write'))
-        'convert': '转${docs[d.target]!.label}',
-      if (d.type == 'bill' &&
-          api.canAct(d, head, 'recall', review: data['review']))
-        'recall': '撤回审批',
-    },
-    if (d.review &&
-        state == '待审核' &&
-        head['mobile_posted'] != true &&
-        api.canAct(d, head, 'audit', review: data['review']))
-      'audit': d.type == 'bill' ? '提交审核' : '确认审核',
-    if (deleteImpact.isNotEmpty) 'delete': '删除单据',
-    if (d.type == 'production' &&
-        state == '已审核' &&
-        api.canAct(d, head, 'reverse'))
-      'reverse': '反审核',
-    if (d.type == 'bill' && state == '已审核' && api.can(d.summary))
-      'balance': '查看往来',
-  };
+  bool get missingVersion =>
+      d.type == 'production' && productionVersion(head) == null;
+  Map<String, String> get actions => missingVersion
+      ? {}
+      : {
+          if (d.type == 'production' &&
+              state == '待审核' &&
+              head['unposted'] == true &&
+              api.canAct(d, head, 'edit'))
+            'edit': '修改',
+          if (data['step'] != null && head['period_closed'] != true)
+            'approve': '第 ${data['step']['level']} 级审批通过',
+          if (api.can(d.key, 'write')) ...{
+            if (d.type == 'order' &&
+                {'待下单', '待出库', '待入库'}.contains(state) &&
+                api.can(d.target, 'write'))
+              'convert': '转${docs[d.target]!.label}',
+            if (d.type == 'bill' &&
+                api.canAct(d, head, 'recall', review: data['review']))
+              'recall': '撤回审批',
+          },
+          if (d.review &&
+              state == '待审核' &&
+              head['mobile_posted'] != true &&
+              api.canAct(d, head, 'audit', review: data['review']))
+            'audit': d.type == 'bill' ? '提交审核' : '确认审核',
+          if (deleteImpact.isNotEmpty) 'delete': '删除单据',
+          if (d.type == 'production' &&
+              state == '已审核' &&
+              api.canAct(d, head, 'reverse'))
+            'reverse': '反审核',
+          if (d.type == 'bill' && state == '已审核' && api.can(d.summary))
+            'balance': '查看往来',
+        };
   Future<void> act(String key, String title) async {
     if (loading || busy || uncertain || !actions.containsKey(key)) return;
     if (key == 'edit') {
@@ -651,6 +655,10 @@ class _DetailState extends State<Detail> {
             ),
             if (r['period_closed'] == true)
               const Text('已结账 · 原单只读', style: small),
+            if (missingVersion &&
+                r['actions'] is List &&
+                r['actions'].isNotEmpty)
+              const Text('生产单操作需升级服务器后再核对。', style: small),
             if (d.priced || d.funds)
               Text(
                 money(value),

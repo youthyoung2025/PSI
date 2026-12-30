@@ -7,6 +7,7 @@ from threading import Barrier
 
 import openpyxl
 import pytest
+from conftest import production_headers, production_review
 
 DAY = date.today().isoformat()
 MONTH = DAY[:7]
@@ -236,27 +237,29 @@ def test_outgoing_quantities_and_issue_edit(trade):
     for items in ([line(6), line(6)], [line(11)], [line(-3)], [line(0)]):
         assert client.post("/api/sale", json=order("sale", *items)).status_code == 400
         assert client.post("/api/production/out_batch", json=dict(**issue, items=items)).status_code == 400
-        assert client.put(path, json=dict(**issue, items=items)).status_code == 400
+        assert client.put(path, headers=production_headers(client, path), json=dict(**issue, items=items)).status_code == 400
     assert client.get(path).json()["items"][0]["qty"] == 3
     assert scalar(server, "SELECT qty FROM stock") == 10
     with closing(server.db()) as c:
         c.execute("UPDATE productions SET qty=-3")
         c.commit()
-    assert client.post(path + "/audit", json={"status":"已审核"}).status_code == 400
+    assert production_review(client, num).status_code == 400
 
 
 def test_issue_edit_then_audit(trade):
     client, server = trade
     data = dict(wid=1,mdate=DAY,dept="3",receiver="A",items=[line(3)],memo="head")
-    path = "production/" + post(client, "production/out_batch", **data)["num"]
-    res = client.put("/api/" + path, json={**data, "items": [line(2, 9, memo="line")]})
+    num = post(client, "production/out_batch", **data)["num"]
+    path = "production/" + num
+    res = client.put("/api/" + path, headers=production_headers(client, "/api/" + path),
+                     json={**data, "items": [line(2, 9, memo="line")]})
     assert res.is_success, res.text
     edited = client.get("/api/" + path).json()
     assert edited["head"]["audit"] == "待审核"
     item, = edited["items"]
     assert (item["qty"], item["price"], item["memo"]) == (2, 9, "line")
     assert scalar(server, "SELECT qty FROM stock") == 10
-    post(client, path + "/audit",status="已审核")
+    production_review(client, num).raise_for_status()
     assert scalar(server, "SELECT qty FROM stock") == 8
 
 
@@ -284,8 +287,8 @@ def test_competing_issue_audits(trade):
     paths = []
     for receiver in ('A', 'B'):
         num = post(client, "production/out_batch", wid=1, mdate=DAY, dept="3", receiver=receiver, items=[line(6)])["num"]
-        paths.append("/api/production/" + num + "/audit")
-    assert parallel(lambda: client.post(paths.pop(), json={"status":"已审核"})) == [200, 400]
+        paths.append(num)
+    assert parallel(lambda: production_review(client, paths.pop())) == [200, 400]
     assert scalar(server, "SELECT qty FROM stock") == 4
     assert scalar(server, "SELECT COUNT(*) FROM productions WHERE audit='已审核'") == 1
     assert scalar(server, "SELECT COUNT(*) FROM productions WHERE audit='待审核'") == 1
@@ -340,7 +343,7 @@ def test_mobile_posted_link_is_protected(trade):
     client, server = trade
     body = dict(wid=1, mdate=DAY, dept="3", receiver="A", items=[line(2)])
     num = post(client, "production/out_batch", **body)["num"]
-    post(client, "production/" + num + "/audit", status="已审核")
+    production_review(client, num).raise_for_status()
     with closing(server.db()) as c:
         c.execute("INSERT INTO material_requisitions(num,status,production_num) VALUES ('OLD','已过账',?)", (num,))
         c.commit()
@@ -547,7 +550,8 @@ def test_stock_and_pending_documents_protect_master_data(trade):
     doc = post(client, "production/in_batch", wid=2, mdate=DAY, items=[line(1, pid=2)])["num"]
     assert client.delete("/api/warehouses/2").status_code == 400
     assert client.delete("/api/products/2").status_code == 400
-    assert client.delete("/api/production/" + doc).is_success
+    url = "/api/production/" + doc
+    assert client.delete(url, headers=production_headers(client, url)).is_success
     post(client, "stock/adjpos", pid=2, wid=2, pos="R1")
     assert client.delete("/api/warehouses/2").is_success
     assert scalar(server, "SELECT COUNT(*) FROM stock WHERE wid=2") == 0

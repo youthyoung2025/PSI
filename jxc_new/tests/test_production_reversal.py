@@ -5,6 +5,7 @@ from datetime import date
 from threading import Barrier
 
 import pytest
+from conftest import production_headers, production_review
 
 
 def post(client, path, **body):
@@ -20,7 +21,7 @@ def receipt(client, *items, wid=1, plan=''):
 
 
 def audit(client, num, status="已审核"):
-    post(client, f"production/{num}/audit", status=status)
+    production_review(client, num, status).raise_for_status()
 
 
 def stocks(server, wid=1):
@@ -136,9 +137,10 @@ def test_single_receipt_legacy_material_type(app, action):
         audit(client, num, "待审核")
     elif action == "edit":
         plan = post(client, 'matplan', mdate=date.today().isoformat(), wid=1, pid=2, qty=2)['num']
-        assert client.put(url, json=dict(plan_num=plan, dept="Workshop", wid=1, items=[dict(pid=2, qty=2)])).is_success
+        assert client.put(url, headers=production_headers(client, url),
+                          json=dict(plan_num=plan, dept="Workshop", wid=1, items=[dict(pid=2, qty=2)])).is_success
     else:
-        assert client.delete(url).is_success
+        assert client.delete(url, headers=production_headers(client, url)).is_success
     assert stocks(server) == {1: 10, 2: 0}
     assert not moves(server, num)
 
@@ -153,7 +155,7 @@ def test_insufficient_finished_goods_rolls_back(app):
     with closing(server.db()) as c:
         c.execute("UPDATE stock SET qty=2 WHERE pid=2")
         c.commit()
-    result = client.post(f"/api/production/{num}/audit", json={"status": "待审核"})
+    result = production_review(client, num, "待审核")
     assert result.status_code == 400 and "库存不足" in result.text
     assert stocks(server) == {1: 4, 2: 2}
     assert moves(server, num) == before
@@ -204,7 +206,7 @@ def test_failed_receipt_has_no_partial_posting(app):
     day = date.today().isoformat()
     plan = post(client,'matplan',pid=2,qty=2,wid=1,mdate=day)['num']
     num = receipt(client, (2, 1), (2, 1),plan=plan)
-    response = client.post(f"/api/production/{num}/audit", json={"status": "已审核"})
+    response = production_review(client, num)
     assert response.status_code == 409 and "领料" in response.text
     assert not moves(server, num)
     assert stocks(server) == {1: 10}
@@ -225,7 +227,7 @@ def test_damaged_movements_refused(app, damage):
         c.execute(damage)
         c.commit()
     before = moves(server, num)
-    result = client.post(f"/api/production/{num}/audit", json={"status": "待审核"})
+    result = production_review(client, num, "待审核")
     assert result.status_code == 409 and "流水" in result.text
     assert stocks(server) == {1: 8, 2: 1}
     assert moves(server, num) == before
@@ -239,10 +241,12 @@ def test_simultaneous_approval_and_reversal(app):
     num = receipt(client, plan=plan)
     for status, expected in (("已审核", {1: 8, 2: 1}), ("待审核", {1: 8, 2: 0})):
         barrier = Barrier(4)
+        url = '/api/production/' + num
+        headers = production_headers(client, url)
 
         def submit(_):
             barrier.wait(timeout=15)
-            audit(client, num, status)
+            client.post(url + '/audit', json={'status': status}, headers=headers).raise_for_status()
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(submit, range(4)))

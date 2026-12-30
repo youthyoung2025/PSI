@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import date
 import pytest
+from conftest import production_headers, production_review
 
 DAY = date.today().isoformat()
 OK = {"status": "已审核"}
@@ -9,7 +10,9 @@ UNDO = {"status": "待审核"}
 
 
 def send(client, path, **body):
-    resp = client.post("/api/" + path, json=body)
+    url = "/api/" + path
+    headers = production_headers(client, url) if path.startswith('production/') and path.endswith('/audit') else {}
+    resp = client.post(url, json=body, headers=headers)
     assert resp.is_success, (path, resp.status_code, resp.text[:250])
     return resp.json()
 
@@ -142,7 +145,7 @@ def test_issue_reversal_requires_original_movement(app):
     with closing(server.db()) as c:
         c.execute("DELETE FROM stock_moves WHERE billnum=?", (n,))
         c.commit()
-    r = client.post("/api/production/" + n + "/audit", json=UNDO)
+    r = production_review(client, n, "待审核")
     assert (r.status_code, qty(server)) == (409, 8)
 
 
@@ -160,7 +163,7 @@ def test_decimal_split_issue(app):
     r = client.post("/api/production/out_batch", json=dict(mdate=DAY, wid=1, dept="3",
                     receiver="Tester", items=[line(0.1, 2), line(0.2, 2)]))
     if r.is_success:
-        r = client.post("/api/production/" + r.json()["num"] + "/audit", json=OK)
+        r = production_review(client, r.json()["num"])
     assert (r.status_code, qty(server, 2)) == (200, 0)
 
 
@@ -244,7 +247,7 @@ def test_damaged_issue_does_not_restore_stock(app, damage):
     with closing(server.db()) as c:
         c.execute(damage, (n,))
         c.commit()
-    r = client.post(f'/api/production/{n}/audit', json=UNDO)
+    r = production_review(client, n, "待审核")
     assert r.status_code == 409
     assert scalar(server, 'SELECT audit FROM productions WHERE num=?', n) == '已审核'
     assert (qty(server, 2), valuation(client)) == (8, 96)
@@ -303,8 +306,9 @@ def test_pending_issue_with_residual_move_cannot_post_or_delete(app):
     with closing(server.db()) as c:
         c.execute("INSERT INTO stock_moves(billnum,pid,wid,qty,direction) VALUES(?,1,1,2,-1)", (n,))
         c.commit()
-    assert client.post(f'/api/production/{n}/audit', json=OK).status_code == 409
-    assert client.delete('/api/production/' + n).status_code == 409
+    assert production_review(client, n).status_code == 409
+    url = '/api/production/' + n
+    assert client.delete(url, headers=production_headers(client, url)).status_code == 409
     assert qty(server) == 10
 
 
@@ -354,7 +358,7 @@ def test_290_opening_requires_cost_review_then_issue_and_reverse(app, method):
     assert server.migrations.apply_all() == []
     assert valuation(client) == 0 and layers(server) == [[], []]
     n = issue(client, line(2))
-    response = client.post(f'/api/production/{n}/audit', json=OK)
+    response = production_review(client, n)
     assert response.status_code == 409 and '期初' in response.text
     assert qty(server) == 10
     send(client, 'stock/adjcost', pid=1, wid=1, cost=7)
@@ -372,7 +376,7 @@ def test_missing_new_opening_batch_is_not_legacy(app):
         c.execute("DELETE FROM inv_batches WHERE pid=?", (pid,))
         c.commit()
     n = issue(client, line(2, pid))
-    assert client.post(f'/api/production/{n}/audit', json=OK).status_code == 409
+    assert production_review(client, n).status_code == 409
     assert qty(server, pid) == 10
 
 
@@ -395,11 +399,11 @@ def test_verified_quantity_ledger_and_new_batch_checks(app):
     with closing(server.db()) as c:
         c.execute("UPDATE inv_batches SET qty_remain=1 WHERE billnum=?", (new,))
         c.commit()
-    assert client.post(f'/api/production/{n}/audit', json=OK).status_code == 409
+    assert production_review(client, n).status_code == 409
     with closing(server.db()) as c:
         c.execute("DELETE FROM inv_batches WHERE billnum=?", (new,))
         c.commit()
-    assert client.post(f'/api/production/{n}/audit', json=OK).status_code == 409
+    assert production_review(client, n).status_code == 409
     assert qty(server) == 12
 
 
@@ -410,5 +414,5 @@ def test_unverified_old_receipts_still_block_issue(app):
                   "VALUES('OLD','其它入库',1,1,10,0,1)")
         c.commit()
     n = issue(client, line(1))
-    assert client.post(f'/api/production/{n}/audit', json=OK).status_code == 409
+    assert production_review(client, n).status_code == 409
     assert qty(server) == 10

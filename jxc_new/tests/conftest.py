@@ -12,6 +12,18 @@ from fastapi.testclient import TestClient
 TEST_PASSWORD = "Admin-test-Only-2026"
 
 
+def production_headers(client, url, headers=None):
+    """Read as the acting operator; keep this result for stale and concurrent requests."""
+    response = client.get(url.removesuffix('/audit'), headers=headers)
+    response.raise_for_status()
+    return {**(headers or {}), 'X-JXC-Expected': response.json()['head']['expected']}
+
+
+def production_review(client, num, status='已审核', headers=None):
+    url = '/api/production/' + num
+    return client.post(url + '/audit', headers=production_headers(client, url, headers), json={'status': status})
+
+
 @pytest.fixture(scope="session")
 def pg(tmp_path_factory):
     if os.environ.get("JXC_TEST_TEMP_PG") != "1":

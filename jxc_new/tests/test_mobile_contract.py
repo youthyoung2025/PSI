@@ -1,5 +1,6 @@
 """Compatibility with the existing 2.9.0 mobile and production worklists."""
 from contextlib import closing
+from conftest import production_headers
 from test_mobile_web import mobile
 
 
@@ -36,7 +37,8 @@ def test_phone_delete_pending(app):
     client, server = app
     h = mobile(client)
     num = client.post("/api/production/out_batch", headers=h, json=document()).json()["num"]
-    r = client.delete("/api/mobile/document/prod_out/" + num, headers=h)
+    url = "/api/mobile/document/prod_out/" + num
+    r = client.delete(url, headers=production_headers(client, url, h))
     assert r.status_code == 200
 
 

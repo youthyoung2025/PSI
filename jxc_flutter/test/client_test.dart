@@ -386,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.9'), findsOneWidget);
+    expect(find.text('0.3.10'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -1111,71 +1111,176 @@ void main() {
       expect(draft.build()['dept'], key == 'prod_out' ? '3' : '仓库部');
     }
   });
-  testWidgets('只有修改和查询权限的账号可修改待审原单，不能新建和审核', (t) async {
-    size(t, 320, 680);
-    final demo = DemoApi();
-    final d = docs['prod_out']!;
-    final opts = await demo.options(d);
-    final head = <String, dynamic>{
-      'num': 'SCQ001',
-      'mdate': demo.user['today'],
-      'wid': 1,
-      'dept': '装配车间',
-      'receiver': '王师傅',
-      'audit': '待审核',
-      'revision': 55,
-      'unposted': true,
-      'actions': ['edit'],
-      'plan_num': '',
-    };
-    final client = MockClient((req) async {
-      http.Response ok(dynamic data) =>
-          http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
-      switch (req.url.path) {
-        case '/api/mobile/workspace':
-          return ok({
-            'username': 'editor',
-            'today': demo.user['today'],
-            'rights': {
-              'prod_out': {'read': true, 'write': false},
-            },
-            'production': {
-              'prod_out': {'scope': 'all', 'edit': 'scope'},
-            },
-          });
-        case '/api/mobile/options/prod_out':
-          return ok(opts);
-        case '/api/mobile/document/prod_out/SCQ001':
-          if (req.method == 'PUT') {
-            final body = jsonDecode(utf8.decode(req.bodyBytes));
-            expect(body['revision'], 55);
-            expect(body['items'][0]['qty'], 1);
-            expect(body['dept'], '1');
-            head['revision'] = 56;
-            return ok({'ok': 1, 'num': 'SCQ001'});
+  for (final conflict in [false, true]) {
+    testWidgets(
+      conflict ? '生产改单冲突后保留表单并禁止再次保存' : '只有修改和查询权限的账号可修改待审原单，不能新建和审核',
+      (t) async {
+        size(t, 320, 680);
+        final demo = DemoApi();
+        final d = docs['prod_out']!;
+        final opts = await demo.options(d);
+        final head = <String, dynamic>{
+          'num': 'SCQ001',
+          'mdate': demo.user['today'],
+          'wid': 1,
+          'dept': '装配车间',
+          'receiver': '王师傅',
+          'audit': '待审核',
+          'revision': 55,
+          'expected': 'a' * 64,
+          'unposted': true,
+          'actions': ['edit'],
+          'plan_num': '',
+        };
+        int writes = 0;
+        final client = MockClient((req) async {
+          http.Response ok(dynamic data) =>
+              http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+          switch (req.url.path) {
+            case '/api/mobile/workspace':
+              return ok({
+                'username': 'editor',
+                'today': demo.user['today'],
+                'rights': {
+                  'prod_out': {'read': true, 'write': false},
+                },
+                'production': {
+                  'prod_out': {'scope': 'all', 'edit': 'scope'},
+                },
+              });
+            case '/api/mobile/options/prod_out':
+              return ok(opts);
+            case '/api/mobile/document/prod_out/SCQ001':
+              if (req.method == 'PUT') {
+                writes++;
+                expect(req.headers['X-JXC-Expected'], 'a' * 64);
+                final body = jsonDecode(utf8.decode(req.bodyBytes));
+                expect(body.containsKey('expected'), isFalse);
+                expect(body['revision'], 55);
+                expect(body['items'][0]['qty'], 1);
+                expect(body['dept'], '1');
+                if (conflict) return http.Response('{"detail":"stale"}', 409);
+                head['revision'] = 56;
+                return ok({'ok': 1, 'num': 'SCQ001'});
+              }
+              return ok({
+                'head': head,
+                'items': [
+                  {'pid': 1, 'pname': '材料', 'qty': 1, 'price': 3},
+                ],
+              });
+            default:
+              fail(req.url.path);
           }
-          return ok({
-            'head': head,
-            'items': [
-              {'pid': 1, 'pname': '材料', 'qty': 1, 'price': 3},
-            ],
-          });
-        default:
-          fail(req.url.path);
-      }
-    });
-    final api = ServerApi('https://erp.example.org', () {}, client: client);
+        });
+        final api = ServerApi('https://erp.example.org', () {}, client: client);
+        await t.pumpWidget(MaterialApp(home: Detail(api, d, head)));
+        await t.pumpAndSettle();
+        expect(find.text('确认审核'), findsNothing);
+        expect(find.text('删除单据'), findsNothing);
+        await tap(t, '修改');
+        expect(find.text('修改生产领料'), findsOneWidget);
+        await tap(t, '保存单据');
+        await tap(t, '确认保存');
+        expect(writes, 1);
+        if (conflict) {
+          expect(head['revision'], 55);
+          expect(find.text('修改生产领料'), findsOneWidget);
+          expect(find.text('保存单据'), findsNothing);
+          expect(find.text('原单或权限已变化，请返回详情核对。'), findsOneWidget);
+        } else {
+          expect(head['revision'], 56);
+          expect(find.text('修改'), findsOneWidget);
+        }
+        api.close();
+      },
+    );
+  }
+  testWidgets('缺少生产单版本只能查看，不从列表或旧服务发起操作', (t) async {
+    final d = docs['prod_in']!;
+    final head = <String, dynamic>{
+      'num': 'SCR001',
+      'audit': '待审核',
+      'unposted': true,
+      'actions': ['audit', 'delete', 'edit'],
+    };
+    final api = ServerApi(
+      'https://erp.example.org',
+      () {},
+      client: MockClient((req) async {
+        expect(req.method, 'GET');
+        final data = req.url.path.endsWith('workspace')
+            ? DemoApi().user
+            : {
+                'head': head,
+                'items': [
+                  {'pid': 1, 'pname': '材料', 'qty': 2},
+                ],
+              };
+        return http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+      }),
+    );
+    addTearDown(api.close);
     await t.pumpWidget(MaterialApp(home: Detail(api, d, head)));
     await t.pumpAndSettle();
+    expect(find.text('生产单操作需升级服务器后再核对。'), findsOneWidget);
     expect(find.text('确认审核'), findsNothing);
     expect(find.text('删除单据'), findsNothing);
-    await tap(t, '修改');
-    expect(find.text('修改生产领料'), findsOneWidget);
-    await tap(t, '保存单据');
-    await tap(t, '确认保存');
-    expect(head['revision'], 56);
-    expect(find.text('修改'), findsOneWidget);
-    api.close();
+    expect(find.text('修改'), findsNothing);
+    for (final value in [null, '123', 'x' * 64]) {
+      expect(
+        () => api.action(d, {
+          'head': {...head, 'expected': value},
+        }, 'audit'),
+        throwsA(isA<Problem>()),
+      );
+    }
+  });
+  test('反审仅回传已核对的版本，冲突和断线不重试', () async {
+    final d = docs['prod_in']!;
+    final head = <String, dynamic>{
+      'num': 'SCR001',
+      'audit': '已审核',
+      'expected': 'b' * 64,
+      'actions': ['reverse'],
+    };
+    int calls = 0;
+    final api = ServerApi(
+      'https://erp.example.org',
+      () {},
+      client: MockClient((req) async {
+        calls++;
+        expect(req.method, 'POST');
+        expect(req.url.path, '/api/mobile/document/prod_in/SCR001/audit');
+        expect(req.headers['X-JXC-Expected'], 'b' * 64);
+        expect(jsonDecode(utf8.decode(req.bodyBytes)), {'status': '待审核'});
+        return switch (calls) {
+          1 => http.Response('{"detail":"stale"}', 409),
+          2 => throw http.ClientException('lost'),
+          3 => http.Response('{"ok":1,"unchanged":true}', 200),
+          _ => http.Response('{"ok":1}', 200),
+        };
+      }),
+    );
+    addTearDown(api.close);
+    api.user = DemoApi().user;
+    Future<Data> reverse() => api.action(d, {'head': head}, 'reverse');
+    await expectLater(
+      reverse(),
+      throwsA(isA<Problem>().having((e) => e.stale, 'stale', true)),
+    );
+    await expectLater(
+      reverse(),
+      throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+    );
+    await expectLater(
+      reverse(),
+      throwsA(
+        isA<Problem>().having((e) => e.message, 'message', contains('未重复操作')),
+      ),
+    );
+    expect((await reverse())['ok'], 1);
+    expect(calls, 4);
   });
   test('生产领料只允许正数量，盘点允许清零', () async {
     final api = DemoApi();
@@ -1378,13 +1483,18 @@ void main() {
   test('删除入口须有服务端授权且单据待审、无库存记录、无历史关联', () {
     final api = DemoApi();
     final doc = docs['prod_out']!;
-    final head = <String, dynamic>{'audit': '待审核', 'unposted': true};
+    final head = <String, dynamic>{
+      'audit': '待审核',
+      'unposted': true,
+      'expected': 'a' * 64,
+    };
     expect(api.deleteImpact(doc, head), isNotEmpty);
     for (final change in [
       {'audit': '已审核'},
       {'audit': '审批中'},
       {'unposted': false},
       {'mobile_posted': true},
+      {'expected': ''},
     ]) {
       expect(api.deleteImpact(doc, {...head, ...change}), isEmpty);
     }
@@ -1459,22 +1569,23 @@ void main() {
           case '/api/mobile/document/prod_out/SCQ001':
             if (req.method == 'DELETE') {
               expect(req.headers['Authorization'], 'Bearer mw.test');
-              expect(req.headers.containsKey('X-JXC-Expected'), isFalse);
+              expect(req.headers['X-JXC-Expected'], 'd' * 64);
               list.clear();
               writes++;
               return ok({'ok': 1});
             }
             return ok({
-              'head': list.single,
+              'head': {...list.single, 'expected': 'd' * 64},
               'items': [
                 {'pname': '铝合金型材', 'qty': 1, 'price': 28.5},
               ],
             });
           case '/api/mobile/document/prod_out/SCQ001/audit':
+            expect(req.headers['X-JXC-Expected'], 'd' * 64);
             audit = jsonDecode(utf8.decode(req.bodyBytes))['status'];
             list.single['audit'] = audit;
             writes++;
-            return ok({'status': audit});
+            return ok({'ok': 1});
           default:
             fail(req.url.path);
         }

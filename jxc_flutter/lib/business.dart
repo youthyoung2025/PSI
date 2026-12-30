@@ -10,6 +10,13 @@ String productionNumber(String keyword) {
   return RegExp(r'^SC[QLR][0-9]{11,}$').hasMatch(number) ? number : '';
 }
 
+String? productionVersion(Data head) {
+  final value = head['expected'];
+  return value is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(value)
+      ? value
+      : null;
+}
+
 String first(Iterable<dynamic> values) =>
     values.map(s).where((x) => x.isNotEmpty).firstOrNull ?? '';
 String join(Iterable<dynamic> values, [String sep = ' · ']) =>
@@ -33,9 +40,10 @@ num subtotal(Data x) => lineAmount(x['qty'], x['price'], x['discont'] ?? 100);
 num linesTotal(Rows items) => sumAmounts(items.map(subtotal));
 
 class Problem implements Exception {
-  const Problem(this.message, {this.uncertain = false});
+  const Problem(this.message, {this.uncertain = false, this.stale = false});
   final String message;
   final bool uncertain;
+  final bool stale;
   @override
   String toString() => message;
 }
@@ -339,6 +347,7 @@ class Draft {
         'receiver',
         'plan_num',
         'revision',
+        'expected',
       ])
         k: head[k],
       'dept': dept?['id'],

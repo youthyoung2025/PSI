@@ -97,7 +97,8 @@ async function main() {
           return d.accept();
         }
         if (d.type()==='confirm' && reverseNum && d.message().includes(reverseNum)) return d.accept();
-        if (d.type()==='confirm' && discardDraft!==null && d.message()==='放弃当前单据未保存的修改？') {
+        if (d.type()==='confirm' && discardDraft!==null && ['放弃当前单据未保存的修改？',
+            '当前单据有未保存的修改，放弃修改并返回查询吗？'].includes(d.message())) {
           const accept=discardDraft;
           discardDraft=null;
           return accept?d.accept():d.dismiss();
@@ -216,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--production-version')) {
+      await productionVersion();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--inventory-dates')) {
       await inventoryDates();
       assert.deepEqual(errors,[]);
@@ -753,6 +759,156 @@ async function main() {
         await phone.close();
         await page.close();
       }
+    }
+    async function productionVersion() {
+      const username='production-reviewer';
+      await api('users',{username,password,realname:'生产复核员'});
+      const reviewer=(await api('users')).find(r=>r.username===username);
+      const rule={scope:'all',audit:true,reverse:true,edit:'scope',delete:'scope'};
+      await api(`users/${reviewer.id}/perms`,{perms:{production:{prod_out:rule,prod_in:rule}}},'PUT');
+      for (const key of ['prod_out','prod_in']) {
+        const issue=key==='prod_out', label=issue?'生产领料':'生产入库', sign=issue?-1:1;
+        const page=await login('admin'), phone=await mobileLogin(username);
+        const before=await stock(), writes=[];
+        try {
+          const mdate=await phone.locator('header time').innerText();
+          const body=qty=>({mdate,wid:1,dept:issue?String(dept.id):dept.name,keyman:'经办人',receiver:issue?'原领料人':'',
+            memo:'复核数量 '+qty,items:[{pid,qty,price:10}]});
+          const created=await api(`production/${issue?'out':'in'}_batch`,body(1));
+          const num=created.num, path='production/'+num, mobile='mobile/document/'+key+'/'+num;
+          const changed=async qty=>api(path,body(qty),'PUT',(await api(path)).head.expected);
+          const review=async status=>api(path+'/audit',{status},'POST',(await api(path)).head.expected);
+          for (const p of [page,phone]) p.on('request',r=>{
+            if (r.url().includes('/'+num) && r.method()!=='GET') writes.push([r.method(),r.headers()['x-jxc-expected']]);
+          });
+          await page.evaluate(pg=>nav(pg),'q_'+key);
+          const list=frame(page,'q_'+key), dlg=list.getByRole('dialog');
+          const row=list.locator('.el-table__row').filter({hasText:num}).first();
+          const rowAction=name=>row.getByRole('button',{name,exact:true});
+          const action=name=>phone.locator('.actionbar').getByRole('button',{name,exact:true});
+          const confirm=phone.getByRole('dialog').getByRole('button',{name:'确认',exact:true});
+          await rowAction('审核').click();
+          await dlg.getByText('复核数量 1').first().waitFor();
+          assert.doesNotMatch(await dlg.innerText(),/expected|[a-f0-9]{64}/);
+          assert.deepEqual(writes,[]);
+          await shot(page,'production-confirm-'+key);
+          await phone.locator('.group').getByRole('button',{name:label,exact:true}).click();
+          await phone.locator('button.record').filter({hasText:num}).click();
+          await action('确认审核').click();
+          await confirm.waitFor();
+          await changed(3);
+          await dlg.getByRole('button',{name:'确认审核'}).click();
+          await dlg.waitFor({state:'hidden'});
+          assert.equal(errors.pop(),'/api/'+path+'/audit 409');
+          assert.deepEqual(writes,[['POST',created.expected]]);
+          const [late]=await Promise.all([phone.waitForResponse(url+'/api/'+mobile+'/audit'),confirm.click()]);
+          assert.equal(late.status(),409);
+          await phone.getByRole('alert').filter({hasText:'生产单已变更'}).waitFor();
+          await phone.getByText('复核数量 3').first().waitFor();
+          assert.notEqual(writes[1][1],created.expected);
+          assert.match(writes[1][1],/^[a-f0-9]{64}$/);
+          assert.equal(await stock(),before);
+          await shot(phone,'production-stale-'+key);
+          await action('确认审核').click();
+          await confirm.click();
+          await action('反审核').waitFor();
+          assert.equal(await stock(),before+sign*3);
+          await action('反审核').click();
+          await confirm.waitFor();
+          await review('待审核');
+          await review('已审核');
+          const [reverse]=await Promise.all([phone.waitForResponse(url+'/api/'+mobile+'/audit'),confirm.click()]);
+          assert.equal(reverse.status(),409);
+          await phone.getByRole('alert').filter({hasText:'生产单已变更'}).waitFor();
+          assert.equal(await stock(),before+sign*3);
+          await action('反审核').click();
+          await confirm.click();
+          await action('修改').waitFor();
+          assert.equal(await stock(),before);
+          await action('修改').click();
+          const qty=phone.locator('.doc-items article input').first();
+          await qty.fill('4');
+          if (issue) assert.equal(await phone.getByLabel('领料人',{exact:true}).inputValue(),'原领料人');
+          await phone.getByRole('button',{name:'确认保存'}).click();
+          await confirm.waitFor();
+          await rowAction('删除').click();
+          await dlg.getByText('复核数量 3').first().waitFor();
+          const seen=await api(path);
+          await changed(5);
+          reverseNum=num;
+          await dlg.getByRole('button',{name:'删除单据'}).click();
+          await dlg.waitFor({state:'hidden'});
+          reverseNum='';
+          assert.equal(errors.pop(),'/api/'+path+' 409');
+          assert.deepEqual(writes.at(-1),['DELETE',seen.head.expected]);
+          const [edit]=await Promise.all([phone.waitForResponse(url+'/api/'+mobile),confirm.click()]);
+          assert.equal(edit.status(),409);
+          await phone.getByRole('alert').filter({hasText:'单据已被修改'}).waitFor();
+          assert.equal(await qty.inputValue(),'4');
+          assert.ok(await phone.getByRole('button',{name:'确认保存'}).isDisabled());
+          assert.equal((await api(path)).items[0].qty,5);
+          await rowAction('修改').click();
+          await state(list,'待审核','保存');
+          assert.equal(await list.locator('#be_keyman').inputValue(),'经办人');
+          if (issue) assert.equal(await list.locator('#po2_receiver').inputValue(),'原领料人');
+          const deskQty=list.locator('#be_items [data-field="qty"]').first();
+          assert.equal(await deskQty.inputValue(),'5');
+          await deskQty.fill('6');
+          const old=await api(path);
+          await changed(7);
+          await btn(list,'保存').click();
+          await list.locator('.entry-state').filter({hasText:'原单已修改'}).waitFor();
+          assert.deepEqual(writes.at(-1),['PUT',old.head.expected]);
+          assert.match(errors.pop(),/生产单已变更/);
+          assert.equal(errors.pop(),'/api/'+path+' 409');
+          assert.equal(await deskQty.inputValue(),'6');
+          for (const name of ['审核','反审','保存','打印']) assert.ok(await btn(list,name).isDisabled());
+          assert.equal((await api(path)).items[0].qty,7);
+          assert.equal(await stock(),before);
+          await shot(page,'production-draft-'+key);
+          discardDraft=true;
+          await btn(list,'单据查询').click();
+          await rowAction('修改').click();
+          await state(list,'待审核','保存');
+          assert.equal(discardDraft,null);
+          assert.equal(await deskQty.inputValue(),'7');
+          await deskQty.fill('8');
+          // Another save commits between our successful write and the toolbar's readback.
+          await page.route(url+'/api/'+path, async route=>{
+            assert.equal(route.request().method(),'PUT');
+            const response=await route.fetch();
+            assert.equal(response.status(),200);
+            await changed(9);
+            await route.fulfill({response});
+          },{times:1});
+          await btn(list,'保存').click();
+          await state(list,'原单已修改','单据查询');
+          assert.equal(await deskQty.inputValue(),'8');
+          assert.equal((await api(path)).items[0].qty,9);
+          assert.ok(await btn(list,'审核').isDisabled());
+          await btn(list,'单据查询').click();
+          await rowAction('修改').click();
+          await state(list,'待审核','审核');
+          assert.equal(await deskQty.inputValue(),'9');
+          await page.route(url+'/api/'+path+'/audit',async route=>{
+            assert.equal((await route.fetch()).status(),200);
+            await route.abort('connectionreset');
+          },{times:1});
+          await btn(list,'审核').click();
+          await state(list,'待核对','单据查询');
+          assert.match(errors.pop(),/审核状态未确认/);
+          for (const name of ['审核','反审','保存','打印']) assert.ok(await btn(list,name).isDisabled());
+          assert.equal(await stock(),before+sign*9);
+          await review('待审核');
+          assert.equal(await stock(),before);
+          await api(path,undefined,'DELETE',(await api(path)).head.expected);
+        } finally {
+          reverseNum='';
+          await phone.close();
+          await page.close();
+        }
+      }
+      console.log('Verified production review cycles, deletion and competing edits on desktop and mobile');
     }
     async function tradeEdit() {
       for (const key of ['sale','purchase']) {
@@ -1777,10 +1933,12 @@ async function main() {
         }
         if (key==='transfer') await f.locator('#tr_to').selectOption({label:'备用仓库'});
         await add(f);
+        if (key==='prod_in') await f.locator('#be_items [data-field="price"]').first().fill('0');
       }
       const trade = ['purchase','sale'].includes(key);
       const recovered = trade ? await loseReply(pc,key,btn(f,'保存')) : await btn(f,'保存').click();
       await state(f,'待审核','审核');
+      if (key==='prod_in') assert.equal(await f.locator('#be_items [data-field="price"]').first().inputValue(),'10');
       const number = async ()=>f.locator('.entry-heading').evaluate(()=>document.querySelector('.vb-num')?.textContent || document.querySelector('#grid [id$="_num"]')?.value);
       const num = await number();
       assert.ok(num);
@@ -1835,18 +1993,24 @@ async function main() {
         await btn(f,'单据查询').click();
         const row = frame(pc,'q_prod_out').locator('.el-table__row').filter({hasText:num}).first();
         await row.getByRole('button',{name:'审核',exact:true}).click();
+        const detail=frame(pc,'q_prod_out').getByRole('dialog');
+        await detail.getByRole('button',{name:'确认审核'}).click();
         await row.getByRole('button',{name:'反审',exact:true}).waitFor();
         await open(key);
-        await state(f,'已审核，修改未保存','反审');
+        await state(f,'原单已修改','单据查询');
         assert.equal(await stock(),pending-2);
         assert.ok(await qty.isDisabled());
-        await btn(f,'反审').click();
-        await state(f,'未保存修改','保存');
+        assert.ok(await btn(f,'反审').isDisabled());
+        await btn(f,'单据查询').click();
+        await row.getByRole('button',{name:'反审',exact:true}).click();
+        await detail.getByRole('button',{name:'确认反审'}).click();
+        await row.getByRole('button',{name:'审核',exact:true}).waitFor();
+        await open(key);
+        await state(f,'原单已修改','单据查询');
         assert.equal(await stock(),pending);
         assert.equal(await qty.inputValue(),'3');
         assert.ok(await btn(f,'审核').isDisabled());
-        await btn(f,'保存').click();
-        await state(f,'待审核','审核');
+        assert.ok(await btn(f,'保存').isDisabled());
         assert.equal(await number(),num);
       }
       if (key==='misc_out') {
@@ -2099,6 +2263,7 @@ async function main() {
       await closedQueue();
       await approvalConflict();
       await tradeEdit();
+      await productionVersion();
       await inventoryDates();
       assert.deepEqual(errors,[]);
     } catch (e) {

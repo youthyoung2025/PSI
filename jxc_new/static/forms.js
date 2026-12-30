@@ -112,11 +112,12 @@ const entryForms = (() => {
     }
   }
 
-  async function printDocument(title, path, num, returned) {
+  async function printDocument(title, path, num, returned, expected) {
     const preview = window.open('', '_blank');
     if (!preview) return alert('请允许本页打开打印窗口');
     try {
       const {head,items} = await apiGet(path + encodeURIComponent(num));
+      if (expected && expected!==head.expected) throw new Error('原单已变更，请重新核对');
       const warehouse = id => WAREHOUSES.find(w=>w.id===id)?.name || id;
       const subtitle = [num, head.mdate, returned ? '已退货' : head.audit, head.wid_name || warehouse(head.wid),
         warehouse(head.wid_to), head.dept, head.receiver, head.customer || head.supplier || head.partner || head.reason,
@@ -200,6 +201,7 @@ const entryForms = (() => {
     const {prefix, title, query, path, rule, audit, hint, onStockChange} = options;
     const page = window.__JXC_CUR_PG;
     const returned = query==='q_xs_ret' || query==='q_cg_ret';
+    const production = path==='/api/production/';
     const canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
     function postReturn(body) {
@@ -230,20 +232,20 @@ const entryForms = (() => {
     const save = $(saveId), badge = get('badge'), print = get('print'), reset = get('reset');
     const approve = get('audit'), reverse = get('unaudit');
     let num = '', state = '待保存', busy = false, dirty = false, actions = ['edit'], stale = false, refreshPending = false;
-    let uncertain = false, periodClosed = false;
+    let uncertain = false, periodClosed = false, expected;
     const active = () => save.isConnected;
     function sync() {
       if (!active()) return;
       const locked = busy || uncertain || stale || !actions.includes('edit');
       if (badge) {
-        badge.textContent = periodClosed ? state+' · 已结账' :
+        badge.textContent = uncertain ? '待核对' : periodClosed ? state+' · 已结账' :
           dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
         badge.classList.toggle('approved',!dirty && ['已审核','已保存','已退货'].includes(state));
       }
       if (reset) reset.disabled = busy;
-      if (print) print.disabled = busy || !num || dirty || stale || state==='载入失败';
-      if (approve) approve.disabled = busy || stale || dirty || !num || state!=='待审核' || !actions.includes('audit');
-      if (reverse) reverse.disabled = busy || stale || !num || state!=='已审核' || !actions.includes('reverse');
+      if (print) print.disabled = busy || uncertain || !num || dirty || stale || state==='载入失败';
+      if (approve) approve.disabled = busy || uncertain || stale || dirty || !num || state!=='待审核' || !actions.includes('audit');
+      if (reverse) reverse.disabled = busy || uncertain || stale || !num || state!=='已审核' || !actions.includes('reverse');
       save.disabled = locked;
       // Preserve fields that were already disabled, e.g. receiver before choosing a department.
       for (const field of grid.querySelectorAll(locked ? 'input:enabled,select:enabled,button:enabled' : '[data-entry-lock]')) {
@@ -255,15 +257,16 @@ const entryForms = (() => {
       if (num && !dirty && !busy && !save.disabled) { dirty = true; sync(); }
     }
     async function run(fn) {
-      if (busy || uncertain || !active()) return;
+      if (busy || uncertain || stale || !active()) return;
       busy = true;
       sync();
       try { await fn(); }
       catch (e) {
-        if (e.uncertain && (options.funds || returned)) {
+        if (production && e.stale) expire();
+        if (e.uncertain && (options.funds || returned || production)) {
           uncertain = true;
           state = '待核对';
-          save.querySelector('span').textContent = '待核对';
+          if (!production) save.querySelector('span').textContent = '待核对';
         }
         if (state==='载入中') state = '载入失败';
         if (active()) alert(e.message);
@@ -276,9 +279,14 @@ const entryForms = (() => {
         } else sync();
       }
     }
-    function setDocument(number, status, allowed, keepChanges = false, closed = false) {
+    function expire(message = '原单已修改，请重新查询') {
+      stale = true;
+      setDocument(num,message,[],true);
+    }
+    function setDocument(number, status, allowed, keepChanges = false, closed = false, version) {
       num = number;
       state = status;
+      expected = version;
       periodClosed = closed;
       if (!keepChanges) dirty = false;
       if (periodClosed || (!canQuery && number)) actions = [];
@@ -286,19 +294,28 @@ const entryForms = (() => {
       else if (!audit) actions = options.editable ? ['edit'] : [];
       else actions = status==='待审核' ? ['edit','audit'] : status==='已审核' ? ['reverse'] : [];
       if (options.createOnly) actions = actions.filter(a=>a!=='edit');
+      if (production && actions.length && !/^[0-9a-f]{64}$/.test(expected)) return expire('缺少原单版本，请重新查询');
       sync();
     }
-    async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit') {
+    async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit', version) {
       if (num) documentChanged(path,number,change);
-      setDocument(number,status,undefined,change==='audit');
+      if (stale) return false;
+      setDocument(number,status,undefined,change==='audit',false,version);
       await refresh(number,false);
+      return !stale && state!=='载入失败';
     }
     async function refresh(number,fromQuery = true) {
       if (rule?.read || fromQuery) {
         try {
-          const {head} = await apiGet(path + encodeURIComponent(number));
+          const {head,items} = await apiGet(path + encodeURIComponent(number));
           if (!active() || stale) return;
-          setDocument(number,head.audit,head.actions,true,head.period_closed);
+          // A later read may already describe another edit. Never pair it with our old lines.
+          if (production) {
+            if (head.num!==number || head.audit!==state || !Array.isArray(items) || !items.length ||
+                (head.actions?.length && (!expected || expected!==head.expected))) return expire();
+            if (expected && expected===head.expected) options.onReadback(head,items);
+          }
+          setDocument(number,head.audit,head.actions,true,head.period_closed,head.expected);
         } catch (e) {
           if (!active() || stale) return;
           setDocument(number,'载入失败',[],true);
@@ -313,17 +330,21 @@ const entryForms = (() => {
     function changeAudit(next) {
       if (periodClosed) return;
       return run(async () => {
-        try { await api(path + encodeURIComponent(num) + '/audit','POST',{status:next}); }
+        let result;
+        try { result = await api(path + encodeURIComponent(num) + '/audit','POST',{status:next},expected); }
         catch (e) {
-          if (e.message.includes('已结账')) refreshPending = true;
+          if (e.message.includes('已结账')) {
+            if (production) expire('已结账，请重新查询');
+            else refreshPending = true;
+          }
           throw e;
         }
         if (!active()) return;
-        await saved(num,next,'audit');
-        if (active()) success(next==='已审核' ? '已审核' : '已反审');
+        if (production && (result?.ok!==1 || result.unchanged)) return expire('状态已变化，请重新查询');
+        if (await saved(num,next,'audit',result?.expected) && active()) success(next==='已审核' ? '已审核' : '已反审');
       });
     }
-    if (print) print.onclick = () => printDocument(title,path,num,returned);
+    if (print) print.onclick = () => printDocument(title,path,num,returned,expected);
     if (reset) reset.onclick = () => {
       if (!uncertain || confirm('上次提交结果未确认。已核对原单或流水，仍要重置吗？')) nav(page);
     };
@@ -336,18 +357,17 @@ const entryForms = (() => {
       grid.onentrychange = changed;
       grid.canLeaveEntry = () => !busy && (!(dirty || (!num && grid.querySelector('[data-line]'))) ||
         confirm('当前单据有未保存的修改，放弃修改并返回查询吗？'));
-      // Only the audit state may be refreshed without replacing a draft's lines.
+      // Production review cycles also invalidate drafts, even after a reversal.
       grid.onDocumentChange = (source,number,change) => {
         if (!active() || source!==path || number!==num || !num) return;
-        if (change==='delete' || change==='edit') {
-          stale = true;
-          setDocument(num,change==='delete' ? '已删除' : '原单已修改，请重新查询',[],true);
+        if (production || change==='delete' || change==='edit') {
+          expire(change==='delete' ? '已删除' : undefined);
         } else if (busy) refreshPending = true;
         else if (!stale) run(()=>refresh(num));
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn};
+    return {run, saved, setDocument, active, postReturn, get expected() { return expected; }};
   }
 
   // The selected record may disappear when a status or date filter changes.
