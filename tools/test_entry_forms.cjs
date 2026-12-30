@@ -1475,6 +1475,23 @@ async function main() {
         await run.click();
         await f.locator('#grid').getByText('180',{exact:true}).waitFor();
         await f.locator('#grid').getByText('80',{exact:true}).waitFor();
+        const stopMaterial=stop=>api('products/'+pid,{name:'绝缘套管',code:'RM-001',pym:'JYTG',sort:'原料',unit:'米',stop},'PUT');
+        await stopMaterial(1);
+        await save.click();
+        const problem=f.locator('#mrp_state').filter({hasText:order.num}).filter({hasText:'RM-001'}).filter({hasText:'已停用'});
+        await problem.waitFor();
+        assert.equal(errors.pop(),'/api/mrp/run 409');
+        assert.ok(await save.isDisabled());
+        assert.equal(await f.locator('#grid td').count(),0);
+        await Promise.all([page.waitForResponse(url+'/api/mrp?review=1'),run.click()]);
+        await problem.waitFor();
+        assert.equal(errors.pop(),'/api/mrp 409');
+        assert.ok(await save.isDisabled());
+        assert.equal((await api('mrp/runs')).length,1);
+        await shot(page,'mrp-stopped-material');
+        await stopMaterial(0);
+        await run.click();
+        await f.locator('#grid').getByText('80',{exact:true}).waitFor();
         await setMainWarehouse(1);
         await save.click();
         await f.locator('#mrp_state').filter({hasText:'已变化'}).waitFor();
@@ -1492,7 +1509,7 @@ async function main() {
         },{times:1});
         await save.evaluate(b=>{b.click(); b.click();});
         await f.locator('#mrp_state').filter({hasText:'保存结果未确认'}).waitFor();
-        assert.equal(writes.length,3);
+        assert.equal(writes.length,4);
         assert.ok(await save.isDisabled());
         const saved=(await api('mrp/runs')).find(r=>r.pid===0);
         assert.ok(saved);
@@ -1546,20 +1563,22 @@ async function main() {
         const remove=history.locator(`[data-del="${saved.num}"]`), dialog=history.locator('.el-message-box');
         await remove.click();
         await dialog.getByRole('button',{name:'取消'}).click();
-        assert.equal(writes.length,3);
+        assert.equal(writes.length,4);
         await remove.click();
         await dialog.getByRole('button',{name:'确认删除'}).click();
         await history.locator('#mrp_notice').filter({hasText:'共 1 条记录'}).waitFor();
         assert.equal(await remove.count(),0);
-        assert.equal(writes.length,4);
+        assert.equal(writes.length,5);
         assert.ok(writes.every(r=>r.headers()['x-jxc-expected']?.length===64));
+        // The restored material gives the same result before the warehouse is closed.
+        assert.equal(writes[1].headers()['x-jxc-expected'],writes[2].headers()['x-jxc-expected']);
         assert.equal(new Set(writes.map(r=>r.headers()['x-jxc-expected'])).size,4);
         assert.equal(await stock(),before);
         await api('mrp/runs/'+manual.num,null,'DELETE');
         await api('porder/sale/'+order.num,null,'DELETE');
         await api('bom/'+(await api('bom/'+product))[0].id,null,'DELETE');
         await api('products/'+product,null,'DELETE');
-        console.log('Verified MRP scope, reviewed save, lost reply, refreshed history, deletion and manual plan');
+        console.log('Verified MRP scope, stopped material and warehouse, reviewed save, lost reply, history, deletion and manual plan');
       } finally { await page.close(); }
     }
     async function bomReview() {

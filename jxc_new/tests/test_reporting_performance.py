@@ -115,6 +115,82 @@ def test_mrp_single_snapshot(app):
     assert row['src'].count('销售订单') == 2
 
 
+def test_mrp_stopped_material_blocks_new_results_and_keeps_history(app):
+    client, server = app
+    product = dict(code='A', name='Material', unit='pc', sort='Part', pym='A')
+    client.put('/api/products/1', json=product).raise_for_status()
+    put(client, 'bom', pid=2, mid=1, qty=2)
+    day = date.today().isoformat()
+    order = put(client, 'porder/sale', partner='C', wid=1, mdate=day, items=[dict(pid=2, qty=3, price=1)])
+    manual = dict(pid=2, qty=3)
+    saved = put(client, 'mrp/run', **manual)
+    before = get(client, 'mrp?review=1')
+    headers = {'X-JXC-Client': 'desktop-web', 'X-JXC-Expected': before['expected']}
+    client.put('/api/products/1', json=dict(product, stop=1)).raise_for_status()
+    assert client.post('/api/matplan', json=dict(manual, wid=1, mdate=day)).status_code == 400
+    assert client.get('/api/bom_tree/2').status_code == 409
+    status = [client.get('/api/mrp', params=params).status_code for params in (manual, {})]
+    status.append(client.post('/api/mrp/run', json=manual).status_code)
+    status.append(client.post('/api/mrp/run', json={}, headers=headers).status_code)
+    assert status == [409] * 4
+    assert get(client, 'mrp/runs/' + saved['num'])['result'] == saved['rows']
+    assert [r['num'] for r in get(client, 'mrp/runs')] == [saved['num']]
+    client.put('/api/products/1', json=dict(product, stop=0)).raise_for_status()
+    fresh = put(client, 'mrp/run')
+    assert fresh['num'].endswith('002') and order['num'] in fresh['rows'][0]['src']
+    with closing(server.db()) as c:
+        assert c.execute('SELECT qty FROM stock WHERE pid=1').fetchone()[0] == 10
+        assert not c.execute('SELECT 1 FROM stock_moves').fetchone()
+
+
+@pytest.mark.parametrize('case', ['orphan', 'missing_id', 'self', 'missing_rate', 'zero', 'negative', 'precision'])
+def test_mrp_bad_recipe_cannot_become_finished_goods_or_zero_demand(app, case):
+    client, server = app
+    mid, rate = {
+        'orphan': (999, 1), 'missing_id': (None, 1), 'self': (2, 1), 'missing_rate': (1, None),
+        'zero': (1, 0), 'negative': (1, -1), 'precision': (1, 0.0000000001),
+    }[case]
+    with closing(server.db()) as c:
+        c.execute('INSERT INTO boms(pid,mid,qty) VALUES (2,?,?)', (mid, rate))
+        c.commit()
+    plan = dict(pid=2, qty=0.1)
+    read = client.get('/api/mrp', params=dict(plan, review=1))
+    write = client.post('/api/mrp/run', json=plan)
+    assert (read.status_code, write.status_code) == (409, 409)
+    assert 'rows' not in read.json() and 'expected' not in read.json()
+    assert get(client, 'mrp/runs') == []
+
+
+@pytest.mark.parametrize('case', ['stopped_product', 'missing_product', 'empty', 'mixed', 'null_qty'])
+def test_mrp_bad_open_order_not_silently_omitted_or_netted(app, case):
+    client, server = app
+    put(client, 'bom', pid=2, mid=1, qty=2)
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO sale_porders(num) VALUES ('XSD1'),('XSD2')")
+        c.execute("INSERT INTO sale_porder_items(num,pid,qty) VALUES ('XSD1',1,20)")
+        if case != 'empty':
+            c.execute("INSERT INTO sale_porder_items(num,pid,qty) VALUES ('XSD2',2,3)")
+        if case == 'stopped_product':
+            c.execute("UPDATE products SET stop=1 WHERE id=2")
+        elif case == 'missing_product':
+            c.execute("DELETE FROM products WHERE id=2")
+        elif case in ('mixed', 'null_qty'):
+            c.execute("INSERT INTO sale_porder_items(num,pid,qty) VALUES ('XSD2',2,?)",
+                      (-1 if case == 'mixed' else None,))
+        c.commit()
+    read = client.get('/api/mrp?review=1')
+    write = client.post('/api/mrp/run', json={})
+    assert (read.status_code, write.status_code) == (409, 409)
+    assert 'XSD2' in read.json()['detail'] and 'rows' not in read.json()
+    assert get(client, 'mrp/runs') == []
+    assert get(client, 'mrp?pid=1&qty=1')[0]['need'] == 1
+    with closing(server.db()) as c:
+        c.execute("UPDATE sale_porders SET status='已出库' WHERE num='XSD2'")
+        c.commit()
+    row, = get(client, 'mrp')
+    assert row['need'] == 20 and 'XSD1' in row['src']
+
+
 def _warehouse_plan(client, server):
     put(client, 'warehouses', name='Spare')
     put(client, 'bom', pid=2, mid=1, qty=3)

@@ -126,31 +126,49 @@ _PLANNING_STOCK = """SELECT s.pid, jxc_sum(s.qty) AS qty,
 def requirements(c, pid, qty):
     """保留原有按一层 BOM 展开和缺料排序逻辑，按订单合并需求，一次查得用量与库存。"""
     if pid and qty:
-        demand, args = "SELECT CAST(? AS BIGINT) AS pid, CAST(? AS DOUBLE PRECISION) AS qty, '手动计划' AS src", (pid, check(qty))
+        demand = """SELECT CAST(? AS BIGINT) AS pid, CAST(? AS DOUBLE PRECISION) AS qty,
+                           '手动计划' AS src, 0 AS invalid"""
+        args = (pid, check(qty))
     else:
-        demand = """SELECT i.pid, jxc_sum(i.qty) AS qty, '销售订单 ' || i.num AS src
-                    FROM sale_porder_items i JOIN sale_porders o ON i.num=o.num
-                    WHERE o.status='待出库' GROUP BY i.pid,i.num"""
+        # 先保留空单和异常行的标记，避免汇总后遗漏空单或正负数量相抵。
+        demand = """SELECT i.pid, jxc_sum(i.qty) AS qty, '销售订单 ' || o.num AS src,
+                           MAX(CASE WHEN i.qty IS NULL OR i.qty<=0 THEN 1 ELSE 0 END) AS invalid
+                    FROM sale_porders o LEFT JOIN sale_porder_items i ON i.num=o.num
+                    WHERE o.status='待出库' GROUP BY i.pid,o.num"""
         args = ()
+    # 只有成品确实没有配方行，才按成品计。缺失的材料或用量不能默认为成品或 1。
     sql = f"""WITH demand AS ({demand}), details AS (
-           SELECT COALESCE(b.mid,d.pid) AS mid, jxc_mul(d.qty,COALESCE(b.qty,1)) AS need,
-                  CASE WHEN b.mid IS NULL THEN d.src || '(无BOM,按成品计)' ELSE d.src END AS src
-           FROM demand d LEFT JOIN boms b ON b.pid=d.pid),
+           SELECT d.src,d.invalid,d.pid,fg.code AS fg_code,fg.stop AS fg_stop,b.id AS bid,
+                  CASE WHEN b.id IS NULL THEN d.pid ELSE b.mid END AS mid,
+                  CASE WHEN b.id IS NULL THEN d.qty
+                       WHEN b.mid<>d.pid AND b.qty>0 THEN jxc_mul(d.qty,b.qty) END AS need
+           FROM demand d LEFT JOIN products fg ON fg.id=d.pid LEFT JOIN boms b ON b.pid=d.pid),
            balances AS ({_PLANNING_STOCK} WHERE s.pid IN (SELECT mid FROM details) GROUP BY s.pid)
-           SELECT d.mid,d.need,d.src,p.code,p.name,p.unit,COALESCE(s.qty,0) AS stock,
+           SELECT d.*,p.code,p.name,p.unit,p.stop,COALESCE(s.qty,0) AS stock,
                   COALESCE(s.active_qty,0) AS active_stock
            FROM details d LEFT JOIN products p ON p.id=d.mid LEFT JOIN balances s ON s.pid=d.mid
            ORDER BY d.mid,d.src"""
     out = {}
     for r in c.execute(sql, args):
+        src = r['src']
+        if r['invalid']:
+            raise HTTPException(409, f'{src}：缺少明细或数量无效，请核对原单')
+        if not r['fg_code'] or r['fg_stop']:
+            raise HTTPException(409, f"{src}：成品 {r['fg_code'] or r['pid'] or ''} 缺失或已停用，请核对产品资料")
         key = r['mid']
+        if not r['code'] or r['stop']:
+            raise HTTPException(409, f"{src}：{r['fg_code']} 的材料 {r['code'] or key or ''} 缺失或已停用，请核对 BOM")
+        if not r['need'] or r['need'] < 0:
+            raise HTTPException(409, f"{src}：请核对 {r['fg_code']} 的 BOM 用量、材料及需求精度")
+        if r['bid'] is None:
+            src += '(无BOM,按成品计)'
         if key not in out:
-            out[key] = dict(pid=key, code=r['code'] or '', name=r['name'] or '', unit=r['unit'] or '',
+            out[key] = dict(pid=key, code=r['code'], name=r['name'] or '', unit=r['unit'] or '',
                             need=0, stock=r['stock'], active_stock=r['active_stock'], short=0, src='')
         line = out[key]
         line['need'] = money_sum(line['need'], r['need'])
         if len(line['src']) < 120:
-            line['src'] = (line['src'] + ('; ' if line['src'] else '') + r['src'])[:120]
+            line['src'] = (line['src'] + ('; ' if line['src'] else '') + src)[:120]
     for line in out.values():
         line['short'] = max(0, money_sum(line['need'], -line['active_stock']))
     return sorted(out.values(), key=lambda x: -x['short'])
