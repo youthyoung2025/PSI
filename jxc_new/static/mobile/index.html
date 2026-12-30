@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=298">
-  <script defer src="/static/amounts.js?v=298"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=298"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=298"></script>
-  <script defer src="/static/mobile/business.js?v=298"></script>
-  <script defer src="/static/mobile/app.js?v=298"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=299">
+  <script defer src="/static/amounts.js?v=299"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=299"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=299"></script>
+  <script defer src="/static/mobile/business.js?v=299"></script>
+  <script defer src="/static/mobile/app.js?v=299"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -35,6 +35,7 @@
       <button v-if="route.key" class="tool" aria-label="返回" @click="back"><ico name="ArrowLeft"></ico></button>
       <div v-else class="logo small"><ico name="Box"></ico></div>
       <h1>{{title}}<span v-if="view==='home'">工作台</span></h1>
+      <span v-if="verified" class="status done" role="status">已核实原单</span>
       <time v-if="view==='home' && user">{{user.today}}</time>
       <button v-if="view!=='form'" class="tool" aria-label="刷新" @click="load" :disabled="loading || busy"><ico name="Refresh"></ico></button>
       <button v-if="view==='list' && can(d.key,'write')" class="primary compact" @click="form(d.key)"><ico name="Plus"></ico>新建</button>
@@ -302,7 +303,7 @@
       </template>
     </section>
   </div>
-  <div class="toast" role="status" v-if="note">{{note}}</div>
+  <div class="toast" role="status" v-if="note && !verified">{{note}}</div>
 </div>
 </body>
 </html>

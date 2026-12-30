@@ -112,24 +112,53 @@ const BANK_BILL_TYPES = {
   qukuan: ['银行取款', null],
   zhuanzhang: ['银行转账', null]
 };
+function bankAccountOptions(accounts, showBalance = true) {
+  return accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+
+    (!showBalance || a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+}
+async function refreshBankEntry(load, saved) {
+  const source = $('b_account'), target = $('b_ato');
+  if (!source) return;
+  if (saved) {
+    $('b_amount').value = '0';
+    $('b_memo').value = '';
+    if ($('b_partner')) $('b_partner').value = '';
+    entryForms.success((saved.replayed?'已核实原单 ':'已保存 ') + saved.num);
+  }
+  // 变更已经提交。先隐藏旧余额，刷新失败或账户停用时不得自动改用第一个账户。
+  for (const option of source.options) option.textContent = option.value;
+  try {
+    const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
+    if (!source.isConnected) return;
+    for (const select of [source,target].filter(Boolean)) {
+      const value = select.value;
+      select.innerHTML = bankAccountOptions(accounts,select===source);
+      select.value = value;
+    }
+    await load();
+  } catch (e) {
+    if (source.isConnected) alert('操作已完成，余额或列表刷新失败，请重新查询。' + e.message);
+  }
+}
 async function bankBillPage(kind, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const info = BANK_BILL_TYPES[kind];
   const today = jxcUI.today();
   const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
-  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+  const acctOpts = bankAccountOptions(accounts);
   const query = {shoukuan:'q_c_rec',fukuan:'q_s_pay'}[kind] || 'bank_flow';
-  const tools = entryForms.toolbar(bar,grid,{prefix:'bb',title:info[0],query});
+  const tools = entryForms.toolbar(bar,grid,{prefix:'bb',title:info[0],query,funds:true});
+  const canRead = !['shoukuan','fukuan'].includes(kind) || navGuard(query,true);
   let partnerHtml = '';
   if (info[1]) {
     const src = info[1] === '客户' ? 'customers' : 'suppliers';
     const rows = await api('/api/' + src + '?for_bill=1');
-    partnerHtml = '<label>' + info[1] + '</label><select id="b_partner">' +
+    partnerHtml = '<label>' + info[1] + '</label><select id="b_partner"><option value="">请选择'+info[1]+'</option>' +
       rows.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + '</option>'; }).join('') + '</select>';
   }
   let toHtml = '';
   if (kind === 'zhuanzhang') {
-    toHtml = '<label>转入账户</label><select id="b_ato">' + accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('') + '</select>';
+    toHtml = '<label>转入账户</label><select id="b_ato">' + bankAccountOptions(accounts,false) + '</select>';
   }
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>日期</label><input id="b_date" type="date" value="' + today + '">' +
@@ -141,25 +170,26 @@ async function bankBillPage(kind, bar, grid) {
     '<div style="margin-top:16px"><b style="color:#2b528c">' + info[0] + '列表</b>' +
     ' <button id="bb_export" class="btn gray">全部流水导出</button></div><div id="bblist"></div></div>';
   financeExport($('bb_export'),'bankflow',()=>({}),'银行流水账');
+  const load = () => canRead && loadBBList(info[0],tools);
   $('bb_save').onclick = function() {
     tools.run(async () => {
-      const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
+      if (info[1] && !$('b_partner').value) throw new Error('请选择'+info[1]);
+      const r = await entryForms.postFunds('/api/bank/bill', { mdate: $('b_date').value, btype: info[0],
       account: $('b_account').value, account_to: $('b_ato') ? $('b_ato').value : '',
       partner: $('b_partner') ? $('b_partner').value : '', amount: pageDecimal('b_amount'),
-      way: $('b_way').value, memo: $('b_memo').value });
+      way: $('b_way').value, memo: $('b_memo').value },canRead);
       if (!tools.active()) return;
-      entryForms.success('已保存 ' + r.num);
-      nav(window.__JXC_CUR_PG);
+      await refreshBankEntry(load,r);
     });
   };
   if (kind==='zhuanzhang' && accounts.length>1) $('b_ato').selectedIndex=1;
-  if (['shoukuan','fukuan'].includes(kind) && !navGuard(query,true)) $('bblist').previousElementSibling.hidden=true;
-  else loadBBList(info[0]);
+  if (!canRead) $('bblist').previousElementSibling.hidden=true;
+  else await tools.run(load);
 }
-async function loadBBList(btype) {
+async function loadBBList(btype, tools) {
   const rows = await api('/api/bank/bills?btype=' + encodeURIComponent(btype));
   const el = $('bblist');
-  if (!el) return;
+  if (!el || !tools.active()) return;
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>账户</th><th>对方</th><th>金额</th><th>方式</th><th>备注</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
@@ -171,7 +201,10 @@ async function loadBBList(btype) {
   el.querySelectorAll('button[data-del]').forEach(function(b) {
     b.onclick = function() {
       if (!confirm('删除单据 ' + b.dataset.del + ' ?\n账户余额将自动回冲!')) return;
-      api('/api/bank/bill/' + b.dataset.del, 'DELETE').then(function(){ loadBBList(btype); }).catch(function(e){ alert(e.message); });
+      tools.run(async ()=>{
+        await api('/api/bank/bill/' + encodeURIComponent(b.dataset.del), 'DELETE');
+        if (tools.active()) await refreshBankEntry(()=>loadBBList(btype,tools));
+      });
     };
   });
 }

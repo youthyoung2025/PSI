@@ -118,6 +118,25 @@ const entryForms = (() => {
     }
   }
 
+  async function postFunds(path, body, canRead = true) {
+    const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
+    const btype = body.btype || body.ietype;
+    try {
+      const result = await api(path,'POST',{...body,request_id:id});
+      if (typeof result?.num==='string' && result.num.trim()) return result;
+    } catch (e) {
+      if (!e.uncertain) throw e;
+    }
+    // 旧服务器可能忽略请求号，断线后只核对回执，绝不自动重发。
+    if (canRead) {
+      const query = new URLSearchParams({btype,request_id:id});
+      const r = await api('/api/bank/receipt?'+query).catch(()=>null);
+      if (r?.request_id===id && r.btype===btype && r.amount===body.amount && r.replayed===true &&
+          typeof r.num==='string' && r.num.trim()) return r;
+    }
+    throw Object.assign(new Error('资金入账结果未确认，请先核对原单或银行流水，避免重复入账。'),{uncertain:true});
+  }
+
   // A saved production document is operable only after its own actions have loaded.
   function toolbar(bar, grid, options) {
     const {prefix, title, query, path, rule, audit, hint, onStockChange} = options;
@@ -145,10 +164,11 @@ const entryForms = (() => {
     const save = $(saveId), badge = get('badge'), print = get('print'), reset = get('reset');
     const approve = get('audit'), reverse = get('unaudit');
     let num = '', state = '待保存', busy = false, dirty = false, actions = ['edit'], stale = false, refreshPending = false;
+    let uncertain = false;
     const active = () => save.isConnected;
     function sync() {
       if (!active()) return;
-      const locked = busy || stale || !actions.includes('edit');
+      const locked = busy || uncertain || stale || !actions.includes('edit');
       if (badge) {
         badge.textContent = dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
         badge.classList.toggle('approved',!dirty && ['已审核','已保存','已退货'].includes(state));
@@ -168,11 +188,15 @@ const entryForms = (() => {
       if (num && !dirty && !busy && !save.disabled) { dirty = true; sync(); }
     }
     async function run(fn) {
-      if (busy || !active()) return;
+      if (busy || uncertain || !active()) return;
       busy = true;
       sync();
       try { await fn(); }
       catch (e) {
+        if (e.uncertain && options.funds) {
+          uncertain = true;
+          save.querySelector('span').textContent = '待核对';
+        }
         if (state==='载入中') state = '载入失败';
         if (active()) alert(e.message);
       }
@@ -226,7 +250,9 @@ const entryForms = (() => {
       });
     }
     if (print) print.onclick = () => printDocument(title,path,num,returned);
-    if (reset) reset.onclick = () => nav(page);
+    if (reset) reset.onclick = () => {
+      if (!uncertain || confirm('上次入账结果未确认。已核对原单或流水，仍要重置吗？')) nav(page);
+    };
     if (canQuery) get('query').onclick = () => openQuery(query);
     if (approve) approve.onclick = () => changeAudit('已审核');
     if (reverse) reverse.onclick = () => changeAudit('待审核');
@@ -446,5 +472,5 @@ const entryForms = (() => {
     const logo=document.getElementById(id);
     if (logo) logo.innerHTML=icon('Box');
   }
-  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success};
+  return {detail, lines, setup, icon, toolbar, button, openQuery, documentChanged, listActions, success, postFunds};
 })();

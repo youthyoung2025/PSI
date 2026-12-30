@@ -1,6 +1,10 @@
 """账户变动、银行流水和月结共用的收支方向。调用方持有期间锁并负责提交。"""
+import hashlib
+import json
+
 from fastapi import HTTPException
 
+import partner_guard as partners
 from amounts import money_sum
 
 
@@ -38,6 +42,97 @@ def require(user, kind, verb='read'):
 def positive(amount):
     if amount <= 0:
         raise HTTPException(400, '金额必须大于零')
+
+
+def bank_entry(req, kind, user, *, partner_only=False):
+    # 摘要和入库使用同一组字段。旧收付款接口只冲往来，空账户不能当成新版银行入账。
+    account = '' if partner_only else req.account
+    if not partner_only and not account.strip():
+        raise HTTPException(400, '请选择账户')
+    ie = kind in ('收入', '支出')
+    return dict(mdate=req.mdate, btype='银行' + kind if ie else kind, account=account,
+                account_to=req.account_to if kind == '银行转账' else '',
+                partner=req.category if ie else req.partner, amount=req.amount, way=req.way,
+                memo=kind + ':' + req.memo if ie else req.memo, operator=user['username'],
+                keyman=getattr(req, 'keyman', ''))
+
+
+_BANK_FIELDS = ('mdate', 'btype', 'account', 'account_to', 'partner', 'amount', 'way', 'memo', 'operator', 'keyman')
+
+
+def _digest(row):
+    payload = json.dumps([row[k] for k in _BANK_FIELDS], allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+# 回执、审核、删除和月结核对同一份原始字段。收支单还必须与同号银行流水一致。
+_RECORDED = """SELECT r.payload_hash,r.billnum,b.*,
+                (b.btype NOT IN ('银行收入','银行支出') OR
+                 ('银行'||i.ietype=b.btype AND i.mdate=b.mdate AND i.category=b.partner AND i.account=b.account
+                  AND i.amount=b.amount AND i.way=b.way AND i.ietype||':'||i.memo=b.memo AND i.keyman=b.keyman
+                  AND i.operator=b.operator AND i.audit=b.audit)) AS consistent
+               FROM trade_requests r LEFT JOIN bank_bills b ON b.num=r.billnum
+               LEFT JOIN income_expense i ON i.num=r.billnum
+               WHERE r.kind='bank' """
+
+
+def _matches(row):
+    return row['num'] and row['consistent'] and _digest(row) == row['payload_hash']
+
+
+def receipt(c, user, kind, request_id, digest=None):
+    require(user, kind, 'write')
+    require(user, kind)
+    expected = '银行' + kind if kind in ('收入', '支出') else kind
+    row = c.execute(_RECORDED + 'AND r.user_id=? AND r.request_id=?', (user['id'], request_id)).fetchone()
+    if not row:
+        raise HTTPException(404, '暂未查到资金回执，请核对原单')
+    if row['operator'] != user['username'] or row['btype'] != expected or not _matches(row):
+        raise HTTPException(409, '资金原单已变更、已删除或类型不符，请先核对原单')
+    if kind in ('收款单', '预收款'):
+        partners.check_contact(c, user, row['partner'])
+    if digest is not None and digest != row['payload_hash']:
+        raise HTTPException(409, '该资金请求已保存且内容不同，请先核对原单')
+    return dict(num=row['num'], btype=kind, amount=row['amount'], request_id=request_id, replayed=True)
+
+
+def claim(c, user, kind, request_id, entry):
+    digest = _digest(entry)
+    claimed = c.execute("INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,'bank',?,?) "
+                        "ON CONFLICT(user_id,kind,request_id) DO NOTHING", (user['id'], request_id, digest))
+    if not claimed.rowcount:
+        return receipt(c, user, kind, request_id, digest)
+
+
+def record(c, user, kind, req, entry, num):
+    if kind in ('收款单', '付款单', '预收款', '预付款'):
+        table = 'customers' if kind in ('收款单', '预收款') else 'suppliers'
+        settle = kind in ('收款单', '付款单')
+        partners.entry(c, user, table, req.partner, required=settle, balance=settle)
+        if settle:
+            c.execute('UPDATE ' + table + ' SET money=jxc_sub(money,?) WHERE name=?', (req.amount, req.partner))
+    if entry['account']:
+        post(c, entry['btype'], req.amount, entry['account'], entry['account_to'])
+    if kind in ('收入', '支出'):
+        c.execute('INSERT INTO income_expense(num,mdate,ietype,category,account,amount,way,memo,operator,keyman,audit) '
+                  'VALUES(?,?,?,?,?,?,?,?,?,?,?)', (num, req.mdate, kind, req.category, req.account, req.amount,
+                                                     req.way, req.memo, user['username'], req.keyman, '待审核'))
+    columns = ','.join(_BANK_FIELDS)
+    marks = ','.join('?' for _ in _BANK_FIELDS)
+    c.execute(f'INSERT INTO bank_bills(num,{columns}) VALUES(?,{marks})', (num, *(entry[k] for k in _BANK_FIELDS)))
+    if req.request_id:
+        c.execute("UPDATE trade_requests SET billnum=? WHERE user_id=? AND kind='bank' AND request_id=?",
+                  (num, user['id'], req.request_id))
+
+
+def verify_recorded(c, num, *, deleting=False):
+    saved = c.execute(_RECORDED + 'AND r.billnum=?', (num,)).fetchone()
+    if not saved:
+        return  # 旧单没有回执，沿用原有的流水核对。
+    if not _matches(saved):
+        raise HTTPException(409, '资金流水与原回执不符，请先核对原单')
+    if deleting:
+        c.execute("UPDATE trade_requests SET billnum=NULL WHERE kind='bank' AND billnum=?", (num,))
 
 
 def move(c, changes, *, reversing=()):
@@ -181,6 +276,9 @@ def voucher_lines(c, period):
 
 
 def verify_vouchers(c, period):
+    for row in c.execute(_RECORDED + 'AND (substr(b.mdate,1,7)=? OR substr(i.mdate,1,7)=?)', (period, period)):
+        if not _matches(row):
+            raise HTTPException(409, '资金流水与原回执不符，未结账，请核对单号：' + row['billnum'])
     # 逐单比较，避免两张方向相反的错单恰好抵消。账户互转在总账的净额为零。
     sql = """WITH posted AS (
                  SELECT srcnum,jxc_sum(CASE WHEN debit_acct='银行存款' THEN amount ELSE -amount END) AS net

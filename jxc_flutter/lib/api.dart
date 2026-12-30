@@ -403,27 +403,48 @@ class ServerApi extends Api {
       _send('GET', path, query, null);
   @override
   Future<Data> post(String path, Data body) async {
-    if (path != 'purchase' && path != 'sale') {
+    final funds = const {
+      'bank/bill',
+      'fundbill',
+      'income_expense',
+    }.contains(path);
+    if (!funds && path != 'purchase' && path != 'sale') {
       return await _send('POST', path, {}, body);
     }
+    final kind = s(body[path == 'income_expense' ? 'ietype' : 'btype']);
+    final key = funds
+        ? catalog
+              .where((d) => d.path == path && d.kind == kind)
+              .firstOrNull
+              ?.key
+        : path;
+    if (key == null) throw const Problem('未知资金单据类型');
     final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
     try {
       final Data result = await _send('POST', path, {}, {
         ...body,
         'request_id': id,
       });
-      if (s(result['num']).isEmpty) {
+      if (result['num'] is! String || s(result['num']).isEmpty) {
         throw const Problem('保存结果待核对，请先查询原单。', uncertain: true);
       }
       return result;
     } on Problem catch (e) {
-      if (!e.uncertain || !can(path)) rethrow;
+      if (!e.uncertain || !can(key) || !can(key, 'write')) rethrow;
       // 旧服务器可能没有回执接口。只查询，不能自动重发开单请求。
       try {
-        final receipt = await get('trade-receipt/$path', {'request_id': id});
+        final receipt = await get(
+          funds ? 'bank/receipt' : 'trade-receipt/$path',
+          {'request_id': id, if (funds) 'btype': kind},
+        );
         if (receipt is Data &&
             receipt['request_id'] == id &&
             receipt['replayed'] == true &&
+            (!funds ||
+                (receipt['btype'] == kind &&
+                    receipt['amount'] is num &&
+                    receipt['amount'] == body['amount'])) &&
+            receipt['num'] is String &&
             s(receipt['num']).isNotEmpty) {
           return receipt;
         }
@@ -481,7 +502,7 @@ class ServerApi extends Api {
       if (path == 'mobile/workspace' && status >= 500) {
         throw const Problem('服务器暂时不可用，请稍后重试');
       }
-      if (write && status >= 500) throw unknown;
+      if (write && (status >= 500 || status == 408)) throw unknown;
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       if (status < 200 || status >= 300) {
         final msg = result is Data ? result['detail'] : null;

@@ -1496,7 +1496,7 @@ def purchase_return_del(num: str, token: str = ''):
 
 
 # ---------- 收付款 ----------
-class PayReq(BaseModel):
+class PayReq(TradeRequest):
     mdate: str; partner: str; amount: Number; way: str = '现金'; memo: str = ''
 
 @app.post('/api/payment')
@@ -1509,20 +1509,7 @@ def receipt_add(req: PayReq, token: str = ''):
 
 
 def _partner_payment(req, user, btype):
-    funds.require(user, btype, 'write')
-    if not math.isfinite(req.amount) or req.amount <= 0:
-        raise HTTPException(400, '金额必须大于零')
-    table = 'customers' if btype == '收款单' else 'suppliers'
-    with DB_LOCK, closing(db()) as c:
-        num = new_num(BANK_PREFIX[btype])
-        _open_periods(c, req.mdate)
-        partners.entry(c, user, table, req.partner, required=True, balance=True)
-        if not c.execute('UPDATE ' + table + ' SET money=jxc_sub(money,?) WHERE name=?', (req.amount, req.partner)).rowcount:
-            raise HTTPException(400, '往来单位不存在')
-        c.execute("INSERT INTO bank_bills(num,mdate,btype,account,partner,amount,way,memo,operator) VALUES(?,?,?,'',?,?,?,?,?)",
-                  (num, req.mdate, btype, req.partner, req.amount, req.way, req.memo, user['username']))
-        c.commit()
-    return {'ok': 1, 'num': num}
+    return dict(_post_funds(req, user, btype, BANK_PREFIX, partner_only=True), ok=1)
 
 # ---------- 易特 jxc 迁移 ----------
 class MigReq(BaseModel):
@@ -2679,33 +2666,49 @@ def bank_accounts_upd(bid: int, req: BankAcctReq, token: str = ''):
         c.commit()
     return {'ok': 1}
 
-class BankBillReq(BaseModel):
+class BankBillReq(TradeRequest):
     mdate: str; btype: str; account: str; account_to: str = ''
-    partner: str = ''; amount: Number; way: str = '现金'; memo: str = ''
+    partner: str = ''; amount: Number; way: str = '现金'; memo: str = ''; keyman: str = ''
 
 BANK_PREFIX = {'收款单': 'SK', '付款单': 'FK', '银行存款': 'CK', '银行取款': 'QK', '银行转账': 'ZZ'}
 
 @app.post('/api/bank/bill')
 def bank_bill_add(req: BankBillReq, token: str = ''):
-    user = auth(token)
-    if req.btype not in BANK_PREFIX: raise HTTPException(400, '未知单据类型')
-    funds.require(user, req.btype, 'write')
+    return _post_funds(req, auth(token), req.btype, BANK_PREFIX)
+
+
+def _post_funds(req, user, kind, prefixes, *, partner_only=False):
+    if kind not in prefixes:
+        raise HTTPException(400, '未知资金单据类型')
+    funds.require(user, kind, 'write')
     funds.positive(req.amount)
-    if req.btype in ('收款单', '付款单') and not req.partner.strip():
+    if kind in ('收款单', '付款单', '预收款', '预付款') and not req.partner.strip():
         raise HTTPException(400, '请选择往来单位')
-    num = new_num(BANK_PREFIX[req.btype])
-    target = req.account_to if req.btype == '银行转账' else ''
     with DB_LOCK, closing(db()) as c:
+        actor = _trade_maker(c, user, req.mdate)
+        funds.require(actor, kind, 'write')
+        entry = funds.bank_entry(req, kind, actor, partner_only=partner_only)
+        if req.request_id:
+            existing = funds.claim(c, actor, kind, req.request_id, entry)
+            if existing:
+                return existing
         _open_periods(c, req.mdate)
-        if req.btype in ('收款单', '付款单'):
-            table = 'customers' if req.btype == '收款单' else 'suppliers'
-            partners.entry(c, user, table, req.partner, required=True, balance=True)
-            c.execute('UPDATE ' + table + ' SET money=jxc_sub(money,?) WHERE name=?', (req.amount, req.partner))
-        funds.post(c, req.btype, req.amount, req.account, target)
-        c.execute('INSERT INTO bank_bills(num,mdate,btype,account,account_to,partner,amount,way,memo,operator) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                  (num, req.mdate, req.btype, req.account, target, req.partner, req.amount, req.way, req.memo, user['username']))
+        num = _reserve_number(c, prefixes[kind])
+        funds.record(c, actor, kind, req, entry, num)
         c.commit()
     return {'num': num}
+
+
+@app.get('/api/bank/receipt')
+def bank_receipt(btype: str, request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        _begin_snapshot(c)
+        actor = _load_account(c, user['username'])
+        if actor['id'] != user['id']:
+            raise HTTPException(403, '制单账号已变更，请重新登录')
+        return funds.receipt(c, actor, btype, request_id)
+
 
 @app.get('/api/bank/bills')
 def bank_bills(btype: str = '', token: str = ''):
@@ -2735,6 +2738,7 @@ def bank_bill_del(num: str, token: str = ''):
         funds.require(user, row['btype'], 'write')
         _open_periods(c, row['mdate'])
         _check_pending_delete(row)
+        funds.verify_recorded(c, num, deleting=True)
         if row['btype'] in ('收款单', '付款单'):
             table = 'customers' if row['btype'] == '收款单' else 'suppliers'
             partners.lock_reversal(c, user, table, row['partner'])
@@ -3098,7 +3102,7 @@ def invoice_del(num: str, token: str = ''):
 # new_num 表映射: 发票/收支
 
 # ---------- 收入/支出管理 ----------
-class IEItem(BaseModel):
+class IEItem(TradeRequest):
     mdate: str; ietype: str; category: str = ''; account: str = '';
     amount: Number; way: str = '现金'; memo: str = ''; keyman: str = ''
 
@@ -3140,20 +3144,7 @@ def ie_list(ietype: str = '', token: str = ''):
 
 @app.post('/api/income_expense')
 def ie_add(req: IEItem, token: str = ''):
-    user = auth(token)
-    if req.ietype not in IE_PREFIX: raise HTTPException(400, '未知类型')
-    funds.require(user, req.ietype, 'write')
-    funds.positive(req.amount)
-    num = new_num(IE_PREFIX[req.ietype])
-    with DB_LOCK, closing(db()) as c:
-        _open_periods(c, req.mdate)
-        funds.post(c, '银行' + req.ietype, req.amount, req.account)
-        c.execute('INSERT INTO income_expense(num,mdate,ietype,category,account,amount,way,memo,operator,keyman,audit) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                  (num, req.mdate, req.ietype, req.category, req.account, req.amount, req.way, req.memo, user['username'], req.keyman, '待审核'))
-        c.execute('INSERT INTO bank_bills(num,mdate,btype,account,partner,amount,way,memo,operator,keyman) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                  (num, req.mdate, '银行' + req.ietype, req.account, req.category, req.amount, req.way, req.ietype + ':' + req.memo, user['username'], req.keyman))
-        c.commit()
-    return {'num': num}
+    return _post_funds(req, auth(token), req.ietype, IE_PREFIX)
 
 @app.delete('/api/income_expense/{num}')
 def ie_del(num: str, token: str = ''):
@@ -3169,6 +3160,7 @@ def _delete_income_expense(user, num, mobile_key=None):
         if bool(row['account']) != bool(mirror) or (mirror and (
                 mirror['btype'] != kind or any(mirror[k] != row[k] for k in ('account', 'mdate', 'amount')))):
             raise HTTPException(409, '收支单与银行流水不符，请先核对原单')
+        funds.verify_recorded(c, num, deleting=True)
         if row['account']:
             funds.post(c, kind, row['amount'], row['account'], reverse=True)
             c.execute('DELETE FROM bank_bills WHERE num=?', (num,))
@@ -5365,6 +5357,7 @@ def _audit_fund(user, num, status, *, prepaid, mobile_key=None):
     table = 'bank_bills' if prepaid else 'income_expense'
     with DB_LOCK, closing(db()) as c:
         row = _locked_fund(c, user, num, prepaid=prepaid, mobile_key=mobile_key)
+        funds.verify_recorded(c, num)
         old = row['audit'] or '待审核'
         if old not in ('待审核', '已审核'):
             raise HTTPException(409, '原单审核状态异常，请先核对')
@@ -5422,7 +5415,7 @@ def fundbill_list(btype: str, token: str = '', partner: str = '', d1: str = '', 
     c.close()
     return rows
 
-class FundBillReq(BaseModel):
+class FundBillReq(TradeRequest):
     btype: str
     partner: str
     mdate: str
@@ -5434,22 +5427,7 @@ class FundBillReq(BaseModel):
 
 @app.post('/api/fundbill')
 def fundbill_add(req: FundBillReq, token: str = ''):
-    user = auth(token)
-    if req.btype not in PREPAID_PREFIX:
-        raise HTTPException(400, '未知预收付类型')
-    funds.require(user, req.btype, 'write')
-    funds.positive(req.amount)
-    if not req.partner.strip():
-        raise HTTPException(400, '请选择往来单位')
-    num = new_num(PREPAID_PREFIX[req.btype])
-    with DB_LOCK, closing(db()) as c:
-        _open_periods(c, req.mdate)
-        partners.entry(c, user, 'customers' if req.btype == '预收款' else 'suppliers', req.partner)
-        funds.post(c, req.btype, req.amount, req.account)
-        c.execute('INSERT INTO bank_bills(num,mdate,account,btype,partner,amount,way,memo,operator,keyman,audit) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                  (num, req.mdate, req.account, req.btype, req.partner, req.amount, req.way, req.memo, user['username'], req.keyman, '待审核'))
-        c.commit()
-    return {'num': num}
+    return _post_funds(req, auth(token), req.btype, PREPAID_PREFIX)
 
 @app.delete('/api/fundbill/{num}')
 def fundbill_del(num: str, token: str = ''):
@@ -5460,6 +5438,7 @@ def _delete_fundbill(user, num, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         row = _locked_fund(c, user, num, prepaid=True, mobile_key=mobile_key)
         _check_pending_delete(row)
+        funds.verify_recorded(c, num, deleting=True)
         if row['account']:
             funds.post(c, row['btype'], row['amount'], row['account'], reverse=True)
         c.execute('DELETE FROM bank_bills WHERE num=?', (num,))

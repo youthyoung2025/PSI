@@ -106,7 +106,7 @@ async function _legacy_iePage(kind, bar, grid) {
   const info = IE_CFG[kind];
   const today = new Date().toISOString().slice(0, 10);
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = '<option value="">不动账户</option>' + accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
+  const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '</b> <button class="btn" onclick="nav(\'' + kind + '\')">刷新</button>';
   grid.innerHTML = '<div style="padding:10px;max-width:640px"><div class="frm">' +
     '<label>日期</label><input id="ie_date" type="date" value="' + today + '">' +
@@ -118,12 +118,20 @@ async function _legacy_iePage(kind, bar, grid) {
     '<div style="font-size:12px;color:#888;margin:6px 0">选了账户会自动记一笔银行流水并更新账户余额</div>' +
     '<div class="dlgbtns"><button class="btn green" id="ie_save">登记' + info[1] + '</button></div>' +
     '<div style="margin-top:16px"><b style="color:#2b528c">' + info[1] + '记录</b></div><div id="ie_list"></div></div>';
-  $('ie_save').onclick = function() {
-    api('/api/income_expense', 'POST', { mdate: $('ie_date').value, ietype: info[1],
-      category: $('ie_cat').value, account: $('ie_account').value,
-      amount: pageDecimal('ie_amount'), way: $('ie_way').value, memo: $('ie_memo').value })
-    .then(function(r) { alert(info[1] + '已登记! 单号: ' + r.num); loadIeList(); })
-    .catch(function(e) { alert(e.message); });
+  $('ie_save').onclick = async function() {
+    if (this.disabled) return;
+    this.disabled = true;
+    try {
+      const r = await entryForms.postFunds('/api/income_expense', { mdate: $('ie_date').value, ietype: info[1],
+        category: $('ie_cat').value, account: $('ie_account').value,
+        amount: pageDecimal('ie_amount'), way: $('ie_way').value, memo: $('ie_memo').value });
+      if (!this.isConnected) return;
+      entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
+      nav(kind);
+    } catch (e) {
+      this.disabled = !!e.uncertain;
+      alert(e.message);
+    }
   };
   loadIeList();
   function loadIeList() {

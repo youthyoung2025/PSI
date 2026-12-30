@@ -98,11 +98,11 @@ BQ_CFG.q_c_inv = { title: '客户发票查询', api: '/api/invoices?itype=' + en
 
 /* ---- 银行存取款(合并页) ---- */
 async function bankAccessPage(bar, grid) {
-  const tools = entryForms.toolbar(bar,grid,{prefix:'ba',title:'银行存取款',query:'bank_flow',saveId:'ba_go',
+  const tools = entryForms.toolbar(bar,grid,{prefix:'ba',title:'银行存取款',query:'bank_flow',saveId:'ba_go',funds:true,
     extra:entryForms.button('ba_export','全部流水导出','Download')});
   financeExport($('ba_export'),'bankflow',()=>({}),'银行流水账');
   const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
-  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+  const acctOpts = bankAccountOptions(accounts);
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>类型</label><select id="ba_type"><option>银行存款</option><option>银行取款</option></select>' +
     '<label>日期</label><input id="b_date" type="date" value="' + jxcUI.today() + '">' +
@@ -113,20 +113,19 @@ async function bankAccessPage(bar, grid) {
     '<div style="margin-top:14px"><b style="color:#2b528c">存取款记录</b></div><div id="ba_list"></div></div>';
   $('ba_go').onclick = function() {
     tools.run(async () => {
-      const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: $('ba_type').value,
+      const r = await entryForms.postFunds('/api/bank/bill', { mdate: $('b_date').value, btype: $('ba_type').value,
       account: $('b_account').value, amount: pageDecimal('b_amount'),
       way: $('b_way').value, memo: $('b_memo').value });
       if (!tools.active()) return;
-      entryForms.success('已保存 ' + r.num);
-      await loadBA();
+      await refreshBankEntry(loadBA,r);
     });
   };
-  loadBA();
+  await tools.run(loadBA);
   async function loadBA() {
     const rows = await Promise.all(['银行存款','银行取款'].map(type=>api('/api/bank/bills?btype='+encodeURIComponent(type))));
     const list = rows.flat().sort((a,b)=>(b.makedate||'').localeCompare(a.makedate||''));
     const el = $('ba_list');
-    if (!el) return;
+    if (!el || !tools.active()) return;
     let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>类型</th><th>账户</th><th>金额</th><th>方式</th><th>操作员</th></tr>';
     list.forEach(function(r) {
       h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
@@ -137,7 +136,10 @@ async function bankAccessPage(bar, grid) {
     el.querySelectorAll('button[data-del]').forEach(function(b) {
       b.onclick = function() {
         if (!confirm('删除 ' + b.dataset.del + ' ?\n账户余额将自动回冲!')) return;
-        api('/api/bank/bill/' + b.dataset.del, 'DELETE').then(function(){ loadBA(); }).catch(function(e){ alert(e.message); });
+        tools.run(async ()=>{
+          await api('/api/bank/bill/' + encodeURIComponent(b.dataset.del), 'DELETE');
+          if (tools.active()) await refreshBankEntry(loadBA);
+        });
       };
     });
   }

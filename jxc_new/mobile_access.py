@@ -134,6 +134,10 @@ def allowed(pages, method, path, query, body, production=None):
         if route in ('trade-receipt/sale', 'trade-receipt/purchase'):
             key = route.split('/')[1]
             return can(key) and can(key, 'write')
+        if route == 'bank/receipt':
+            return any(can(key) and can(key, 'write') for key in (
+                TYPED_POSTS[endpoint][1].get(query.get('btype'))
+                for endpoint in ('/api/bank/bill', '/api/fundbill', '/api/income_expense')))
         if route.startswith('mobile/options/'):
             key = route[15:].split('/')[0]
             return can(key, 'write') or editable(key)

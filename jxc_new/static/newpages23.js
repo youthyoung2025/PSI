@@ -273,15 +273,18 @@ async function iePage(ietype, bar, grid) {
       if (this.disabled) return;
       this.disabled = true;
       try {
-        const r = await api('/api/income_expense', 'POST', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
+        const r = await entryForms.postFunds('/api/income_expense', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
           mdate: $('ie_n_date').value, amount: pageDecimal('ie_n_amt'), keyman: $('ie_n_keyman').value, memo: $('ie_n_memo').value, way: '' });
         if (!this.isConnected) return;
         dlgClose();
         SEL = r;
-        entryForms.success('已保存 ' + r.num);
+        entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
         await load();
-      } catch(e) { alert(e.message); }
-      finally { this.disabled = false; }
+      } catch(e) {
+        if (!e.uncertain) this.disabled = false;
+        else this.querySelector('span').textContent = '待核对';
+        alert(e.message);
+      }
     };
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
@@ -413,15 +416,18 @@ async function fundBillPage(kind, bar, grid) {
       if (this.disabled) return;
       this.disabled = true;
       try {
-        const r = await api('/api/fundbill', 'POST', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
+        const r = await entryForms.postFunds('/api/fundbill', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
           amount: pageDecimal('fb_n_amt'), account: $('fb_n_acct').value, keyman: $('fb_n_keyman').value, memo: $('fb_n_memo').value, way: '' });
         if (!this.isConnected) return;
         dlgClose();
         SEL = r;
-        entryForms.success('已保存 ' + r.num);
+        entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
         await load();
-      } catch (e) { alert(e.message); }
-      finally { this.disabled = false; }
+      } catch (e) {
+        if (!e.uncertain) this.disabled = false;
+        else this.querySelector('span').textContent = '待核对';
+        alert(e.message);
+      }
     };
   };
   bar.querySelector('[data-act="del"]').onclick = function() {

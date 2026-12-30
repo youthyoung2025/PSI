@@ -209,6 +209,72 @@ void main() {
       expect(calls, ['POST', 'GET', 'POST', 'GET', 'POST', 'GET']);
     });
   }
+  for (final d in catalog.where((d) => d.funds && d.type != 'invoice')) {
+    test('${d.label}断线只核对本次资金回执，拒绝不匹配结果或越权查询', () async {
+      final ids = <String>[];
+      final requests = <http.Request>[];
+      final body = {
+        (d.type == 'expense' ? 'ietype' : 'btype'): d.kind,
+        'amount': 15.25,
+      };
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          requests.add(req);
+          if (req.method == 'POST') {
+            ids.add(jsonDecode(utf8.decode(req.bodyBytes))['request_id']);
+            if (ids.length == 2) return http.Response('{}', 200);
+            if (ids.length == 3) return http.Response('{}', 408);
+            return http.Response('bad gateway', 502);
+          }
+          if (ids.length == 6) return http.Response('{}', 404);
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'request_id': ids.length == 2 ? 'other' : ids.last,
+                'btype': ids.length == 3 ? 'other' : d.kind,
+                'amount': ids.length == 4 ? 15 : 15.25,
+                'num': ids.length == 5 ? ' ' : 'saved',
+                'replayed': true,
+              }),
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      final rights = {'read': true, 'write': true};
+      api.user = {
+        'rights': {d.key: rights},
+      };
+      expect((await api.post(d.path, body))['num'], 'saved');
+      for (var i = 2; i <= 8; i++) {
+        rights['read'] = i != 7;
+        rights['write'] = i != 8;
+        await expectLater(
+          api.post(d.path, body),
+          throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+        );
+      }
+      expect(ids.toSet(), hasLength(8));
+      expect(requests, hasLength(14));
+      for (var i = 0; i < 8; i++) {
+        final post = requests[i < 6 ? i * 2 : 6 + i];
+        expect(post.method, 'POST');
+        expect(post.url.path, '/api/${d.path}');
+        expect(ids[i], matches(RegExp(r'^[A-Za-z0-9_-]{22}$')));
+        if (i >= 6) continue;
+        final get = requests[i * 2 + 1];
+        expect(get.method, 'GET');
+        expect(get.url.path, '/api/bank/receipt');
+        expect(get.url.queryParameters, {
+          'request_id': ids[i],
+          'btype': d.kind,
+        });
+      }
+    });
+  }
   test('报表模块停用时限制四个报表查询，保留单独授予的开单权限', () async {
     for (final admin in [0, 1]) {
       final api = ServerApi(
@@ -320,7 +386,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.2'), findsOneWidget);
+    expect(find.text('0.3.3'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');

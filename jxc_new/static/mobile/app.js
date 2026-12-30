@@ -12,6 +12,7 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
+    verified(){return this.view==='detail' && this.note==='已核实原单 · '+this.head.num},
     saleBatchGroups(){
       const products = new Map()
       for(const m of this.detail?.batch_moves || []){
@@ -139,7 +140,7 @@ const app = createApp({
       } finally {clearTimeout(timeout)}
       if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
       if (!res.ok) {
-        if(res.status>=500 && method!=='GET' && !['login','logout','changepassword'].includes(path))this.uncertain=true
+        if((res.status>=500 || res.status===408) && method!=='GET' && !['login','logout','changepassword'].includes(path))this.uncertain=true
         const error=new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
         if(res.status===409)error.duplicate=res.headers.get('X-JXC-Duplicate')
         throw error
@@ -344,7 +345,7 @@ const app = createApp({
           body.revision=f.revision
           for(const item of body.items)if(item.memo===f.items[0].memo || !item.memo)item.memo=f.memo
         }
-        else if(d.key==='prod_out' || d.type==='bill')body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
+        else if(d.key==='prod_out' || d.receipt)body.request_id=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')
         const dept=this.opts.departments?.find(x=>x.id===f.dept)?.name || f.dept
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
           this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
@@ -376,13 +377,15 @@ const app = createApp({
     async createBill(d,body){
       try{
         const result=await this.api(d.path,'POST',body)
-        if(result?.num)return result
+        if(typeof result?.num==='string' && result.num.trim())return result
         this.uncertain=true
         throw new Error('保存结果待核对，请先查询原单。')
       }catch(e){
-        if(!this.uncertain || !this.can(d.key))throw e
-        const receipt=await this.api(`trade-receipt/${d.key}?request_id=${body.request_id}`).catch(()=>null)
-        if(receipt?.request_id!==body.request_id || !receipt.num || !receipt.replayed)throw e
+        if(!this.uncertain || !this.can(d.key) || !this.can(d.key,'write'))throw e
+        const path=d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
+        const receipt=await this.api(path+'request_id='+body.request_id).catch(()=>null)
+        if(receipt?.request_id!==body.request_id || typeof receipt.num!=='string' || !receipt.num.trim() ||
+           receipt.replayed!==true || (d.funds && (receipt.btype!==d.kind || receipt.amount!==body.amount)))throw e
         this.uncertain=false
         return receipt
       }
@@ -401,8 +404,8 @@ const app = createApp({
             this.load()
             return
           }
-          result=d.type==='bill'?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
-          message=result.replayed?(d.type==='bill'?'已核实原单':'沿用已保存的领料单'):'已保存'
+          result=d.receipt?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
+          message=result.replayed?(d.receipt?'已核实原单':'沿用已保存的领料单'):'已保存'
         }else if(a==='delete'){
           result=await this.api(`mobile/document/${d.key}/${id}`,'DELETE')
           if(result?.ok!==1)throw new Error('删除结果未确认，请刷新单据')

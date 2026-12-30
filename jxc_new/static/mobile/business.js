@@ -56,7 +56,8 @@ for (const [group, color, pages] of groups) {
     const priced = lines && !['transfer','check'].includes(type)
     const funds = ['bank','prepaid','expense','invoice'].includes(type)
     const review = ['bill','prepaid','expense','transfer','check','production'].includes(type) || ['misc_in','misc_out'].includes(key)
-    docs[key] = {key, label, icon, color, group, path, party, type, kind, lines, priced, funds, review,
+    const receipt = type === 'bill' || (funds && type !== 'invoice')
+    docs[key] = {key, label, icon, color, group, path, party, type, kind, lines, priced, funds, review, receipt,
       query:query || path, partnerLabel:party === 'customer' ? '客户' : '供应商'}
   }
 }

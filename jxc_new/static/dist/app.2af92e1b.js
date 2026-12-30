@@ -595,24 +595,53 @@ const BANK_BILL_TYPES = {
   qukuan: ['银行取款', null],
   zhuanzhang: ['银行转账', null]
 };
+function bankAccountOptions(accounts, showBalance = true) {
+  return accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+
+    (!showBalance || a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+}
+async function refreshBankEntry(load, saved) {
+  const source = $('b_account'), target = $('b_ato');
+  if (!source) return;
+  if (saved) {
+    $('b_amount').value = '0';
+    $('b_memo').value = '';
+    if ($('b_partner')) $('b_partner').value = '';
+    entryForms.success((saved.replayed?'已核实原单 ':'已保存 ') + saved.num);
+  }
+  // 变更已经提交。先隐藏旧余额，刷新失败或账户停用时不得自动改用第一个账户。
+  for (const option of source.options) option.textContent = option.value;
+  try {
+    const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
+    if (!source.isConnected) return;
+    for (const select of [source,target].filter(Boolean)) {
+      const value = select.value;
+      select.innerHTML = bankAccountOptions(accounts,select===source);
+      select.value = value;
+    }
+    await load();
+  } catch (e) {
+    if (source.isConnected) alert('操作已完成，余额或列表刷新失败，请重新查询。' + e.message);
+  }
+}
 async function bankBillPage(kind, bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const info = BANK_BILL_TYPES[kind];
   const today = jxcUI.today();
   const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
-  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+  const acctOpts = bankAccountOptions(accounts);
   const query = {shoukuan:'q_c_rec',fukuan:'q_s_pay'}[kind] || 'bank_flow';
-  const tools = entryForms.toolbar(bar,grid,{prefix:'bb',title:info[0],query});
+  const tools = entryForms.toolbar(bar,grid,{prefix:'bb',title:info[0],query,funds:true});
+  const canRead = !['shoukuan','fukuan'].includes(kind) || navGuard(query,true);
   let partnerHtml = '';
   if (info[1]) {
     const src = info[1] === '客户' ? 'customers' : 'suppliers';
     const rows = await api('/api/' + src + '?for_bill=1');
-    partnerHtml = '<label>' + info[1] + '</label><select id="b_partner">' +
+    partnerHtml = '<label>' + info[1] + '</label><select id="b_partner"><option value="">请选择'+info[1]+'</option>' +
       rows.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + '</option>'; }).join('') + '</select>';
   }
   let toHtml = '';
   if (kind === 'zhuanzhang') {
-    toHtml = '<label>转入账户</label><select id="b_ato">' + accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('') + '</select>';
+    toHtml = '<label>转入账户</label><select id="b_ato">' + bankAccountOptions(accounts,false) + '</select>';
   }
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>日期</label><input id="b_date" type="date" value="' + today + '">' +
@@ -624,25 +653,26 @@ async function bankBillPage(kind, bar, grid) {
     '<div style="margin-top:16px"><b style="color:#2b528c">' + info[0] + '列表</b>' +
     ' <button id="bb_export" class="btn gray">全部流水导出</button></div><div id="bblist"></div></div>';
   financeExport($('bb_export'),'bankflow',()=>({}),'银行流水账');
+  const load = () => canRead && loadBBList(info[0],tools);
   $('bb_save').onclick = function() {
     tools.run(async () => {
-      const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: info[0],
+      if (info[1] && !$('b_partner').value) throw new Error('请选择'+info[1]);
+      const r = await entryForms.postFunds('/api/bank/bill', { mdate: $('b_date').value, btype: info[0],
       account: $('b_account').value, account_to: $('b_ato') ? $('b_ato').value : '',
       partner: $('b_partner') ? $('b_partner').value : '', amount: pageDecimal('b_amount'),
-      way: $('b_way').value, memo: $('b_memo').value });
+      way: $('b_way').value, memo: $('b_memo').value },canRead);
       if (!tools.active()) return;
-      entryForms.success('已保存 ' + r.num);
-      nav(window.__JXC_CUR_PG);
+      await refreshBankEntry(load,r);
     });
   };
   if (kind==='zhuanzhang' && accounts.length>1) $('b_ato').selectedIndex=1;
-  if (['shoukuan','fukuan'].includes(kind) && !navGuard(query,true)) $('bblist').previousElementSibling.hidden=true;
-  else loadBBList(info[0]);
+  if (!canRead) $('bblist').previousElementSibling.hidden=true;
+  else await tools.run(load);
 }
-async function loadBBList(btype) {
+async function loadBBList(btype, tools) {
   const rows = await api('/api/bank/bills?btype=' + encodeURIComponent(btype));
   const el = $('bblist');
-  if (!el) return;
+  if (!el || !tools.active()) return;
   let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>账户</th><th>对方</th><th>金额</th><th>方式</th><th>备注</th><th>操作员</th></tr>';
   rows.forEach(function(r) {
     h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
@@ -654,7 +684,10 @@ async function loadBBList(btype) {
   el.querySelectorAll('button[data-del]').forEach(function(b) {
     b.onclick = function() {
       if (!confirm('删除单据 ' + b.dataset.del + ' ?\n账户余额将自动回冲!')) return;
-      api('/api/bank/bill/' + b.dataset.del, 'DELETE').then(function(){ loadBBList(btype); }).catch(function(e){ alert(e.message); });
+      tools.run(async ()=>{
+        await api('/api/bank/bill/' + encodeURIComponent(b.dataset.del), 'DELETE');
+        if (tools.active()) await refreshBankEntry(()=>loadBBList(btype,tools));
+      });
     };
   });
 }
@@ -1069,7 +1102,7 @@ async function _legacy_iePage(kind, bar, grid) {
   const info = IE_CFG[kind];
   const today = new Date().toISOString().slice(0, 10);
   const accounts = await api('/api/bank/accounts');
-  const acctOpts = '<option value="">不动账户</option>' + accounts.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
+  const acctOpts = accounts.filter(a=>!a.stop).map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + '</option>'; }).join('');
   bar.innerHTML = '<b style="color:#2b528c">' + info[0] + '</b> <button class="btn" onclick="nav(\'' + kind + '\')">刷新</button>';
   grid.innerHTML = '<div style="padding:10px;max-width:640px"><div class="frm">' +
     '<label>日期</label><input id="ie_date" type="date" value="' + today + '">' +
@@ -1081,12 +1114,20 @@ async function _legacy_iePage(kind, bar, grid) {
     '<div style="font-size:12px;color:#888;margin:6px 0">选了账户会自动记一笔银行流水并更新账户余额</div>' +
     '<div class="dlgbtns"><button class="btn green" id="ie_save">登记' + info[1] + '</button></div>' +
     '<div style="margin-top:16px"><b style="color:#2b528c">' + info[1] + '记录</b></div><div id="ie_list"></div></div>';
-  $('ie_save').onclick = function() {
-    api('/api/income_expense', 'POST', { mdate: $('ie_date').value, ietype: info[1],
-      category: $('ie_cat').value, account: $('ie_account').value,
-      amount: pageDecimal('ie_amount'), way: $('ie_way').value, memo: $('ie_memo').value })
-    .then(function(r) { alert(info[1] + '已登记! 单号: ' + r.num); loadIeList(); })
-    .catch(function(e) { alert(e.message); });
+  $('ie_save').onclick = async function() {
+    if (this.disabled) return;
+    this.disabled = true;
+    try {
+      const r = await entryForms.postFunds('/api/income_expense', { mdate: $('ie_date').value, ietype: info[1],
+        category: $('ie_cat').value, account: $('ie_account').value,
+        amount: pageDecimal('ie_amount'), way: $('ie_way').value, memo: $('ie_memo').value });
+      if (!this.isConnected) return;
+      entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
+      nav(kind);
+    } catch (e) {
+      this.disabled = !!e.uncertain;
+      alert(e.message);
+    }
   };
   loadIeList();
   function loadIeList() {
@@ -1894,11 +1935,11 @@ BQ_CFG.q_c_inv = { title: '客户发票查询', api: '/api/invoices?itype=' + en
 
 /* ---- 银行存取款(合并页) ---- */
 async function bankAccessPage(bar, grid) {
-  const tools = entryForms.toolbar(bar,grid,{prefix:'ba',title:'银行存取款',query:'bank_flow',saveId:'ba_go',
+  const tools = entryForms.toolbar(bar,grid,{prefix:'ba',title:'银行存取款',query:'bank_flow',saveId:'ba_go',funds:true,
     extra:entryForms.button('ba_export','全部流水导出','Download')});
   financeExport($('ba_export'),'bankflow',()=>({}),'银行流水账');
   const accounts = (await api('/api/bank/accounts')).filter(a=>!a.stop);
-  const acctOpts = accounts.map(a=>'<option value="'+esc(a.name)+'">'+esc(a.name)+(a.balance==null?'':' (余额'+jxcUI.money(a.balance)+')')+'</option>').join('');
+  const acctOpts = bankAccountOptions(accounts);
   grid.innerHTML = '<div style="padding:10px;max-width:600px"><div class="frm">' +
     '<label>类型</label><select id="ba_type"><option>银行存款</option><option>银行取款</option></select>' +
     '<label>日期</label><input id="b_date" type="date" value="' + jxcUI.today() + '">' +
@@ -1909,20 +1950,19 @@ async function bankAccessPage(bar, grid) {
     '<div style="margin-top:14px"><b style="color:#2b528c">存取款记录</b></div><div id="ba_list"></div></div>';
   $('ba_go').onclick = function() {
     tools.run(async () => {
-      const r = await api('/api/bank/bill', 'POST', { mdate: $('b_date').value, btype: $('ba_type').value,
+      const r = await entryForms.postFunds('/api/bank/bill', { mdate: $('b_date').value, btype: $('ba_type').value,
       account: $('b_account').value, amount: pageDecimal('b_amount'),
       way: $('b_way').value, memo: $('b_memo').value });
       if (!tools.active()) return;
-      entryForms.success('已保存 ' + r.num);
-      await loadBA();
+      await refreshBankEntry(loadBA,r);
     });
   };
-  loadBA();
+  await tools.run(loadBA);
   async function loadBA() {
     const rows = await Promise.all(['银行存款','银行取款'].map(type=>api('/api/bank/bills?btype='+encodeURIComponent(type))));
     const list = rows.flat().sort((a,b)=>(b.makedate||'').localeCompare(a.makedate||''));
     const el = $('ba_list');
-    if (!el) return;
+    if (!el || !tools.active()) return;
     let h = '<table><tr><th>操作</th><th>单号</th><th>日期</th><th>类型</th><th>账户</th><th>金额</th><th>方式</th><th>操作员</th></tr>';
     list.forEach(function(r) {
       h += '<tr><td><button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(r.num) + '">删</button></td>' +
@@ -1933,7 +1973,10 @@ async function bankAccessPage(bar, grid) {
     el.querySelectorAll('button[data-del]').forEach(function(b) {
       b.onclick = function() {
         if (!confirm('删除 ' + b.dataset.del + ' ?\n账户余额将自动回冲!')) return;
-        api('/api/bank/bill/' + b.dataset.del, 'DELETE').then(function(){ loadBA(); }).catch(function(e){ alert(e.message); });
+        tools.run(async ()=>{
+          await api('/api/bank/bill/' + encodeURIComponent(b.dataset.del), 'DELETE');
+          if (tools.active()) await refreshBankEntry(loadBA);
+        });
       };
     });
   }
@@ -4894,15 +4937,18 @@ async function iePage(ietype, bar, grid) {
       if (this.disabled) return;
       this.disabled = true;
       try {
-        const r = await api('/api/income_expense', 'POST', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
+        const r = await entryForms.postFunds('/api/income_expense', { ietype: itype, category: $('ie_n_cat').value, account: $('ie_n_acct').value,
           mdate: $('ie_n_date').value, amount: pageDecimal('ie_n_amt'), keyman: $('ie_n_keyman').value, memo: $('ie_n_memo').value, way: '' });
         if (!this.isConnected) return;
         dlgClose();
         SEL = r;
-        entryForms.success('已保存 ' + r.num);
+        entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
         await load();
-      } catch(e) { alert(e.message); }
-      finally { this.disabled = false; }
+      } catch(e) {
+        if (!e.uncertain) this.disabled = false;
+        else this.querySelector('span').textContent = '待核对';
+        alert(e.message);
+      }
     };
   };
   bar.querySelector('[data-act="del"]').onclick = function() {
@@ -5034,15 +5080,18 @@ async function fundBillPage(kind, bar, grid) {
       if (this.disabled) return;
       this.disabled = true;
       try {
-        const r = await api('/api/fundbill', 'POST', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
+        const r = await entryForms.postFunds('/api/fundbill', { btype: btype, partner: $('fb_n_partner').value, mdate: $('fb_n_date').value,
           amount: pageDecimal('fb_n_amt'), account: $('fb_n_acct').value, keyman: $('fb_n_keyman').value, memo: $('fb_n_memo').value, way: '' });
         if (!this.isConnected) return;
         dlgClose();
         SEL = r;
-        entryForms.success('已保存 ' + r.num);
+        entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
         await load();
-      } catch (e) { alert(e.message); }
-      finally { this.disabled = false; }
+      } catch (e) {
+        if (!e.uncertain) this.disabled = false;
+        else this.querySelector('span').textContent = '待核对';
+        alert(e.message);
+      }
     };
   };
   bar.querySelector('[data-act="del"]').onclick = function() {

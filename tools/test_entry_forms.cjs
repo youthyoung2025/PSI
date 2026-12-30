@@ -73,7 +73,7 @@ async function main() {
       prod_in:{scope:'self',create:true,audit:false,reverse:false}
     }}},'PUT');
     browser = await chromium.launch({channel:process.env.TEST_BROWSER || undefined,headless:true});
-    let scopeWarnings=0, flowWarnings=0;
+    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, reverseNum='';
     const login = async username=>{
       const page = await browser.newPage({viewport:{width:1440,height:860}});
       page.setDefaultTimeout(7000);
@@ -87,6 +87,11 @@ async function main() {
           flowWarnings++;
           return d.dismiss();
         }
+        if (d.type()==='alert' && d.message().includes('资金入账结果未确认')) {
+          fundsWarnings++;
+          return d.accept();
+        }
+        if (d.type()==='confirm' && reverseNum && d.message().includes(reverseNum)) return d.accept();
         if (!/已保存|已修改|已提交|调拨完成|^初始化完成, 已清空: 库存$/.test(d.message())) errors.push(d.message());
         await d.accept();
       });
@@ -408,33 +413,102 @@ async function main() {
       assert.deepEqual(await api(pathFor('采购单')),[{level:1,approver:'admin'}]);
       console.log('Verified late approval configuration response, guarded save and cancelled removal');
     }
-    async function loseReply(page,key,save) {
+    async function loseReply(page,key,save,kind) {
       const target = `${url}/api/${key}`;
+      const lookup = kind ? '/api/bank/receipt' : `/api/trade-receipt/${key}`;
       const attempts = [];
+      const reads = [];
+      const observe = req=>{
+        if (new URL(req.url()).pathname===lookup) reads.push(req.method());
+      };
       const discard = async route=>{
         if (route.request().method()!=='POST') return route.continue();
         const response = await route.fetch();
-        attempts.push({id:route.request().postDataJSON().request_id, num:(await response.json()).num});
+        const body = route.request().postDataJSON();
+        attempts.push({id:body.request_id, num:(await response.json()).num, amount:body.amount});
         await route.abort('connectionreset');
       };
+      page.on('request',observe);
       await page.route(target,discard);
       try {
         const [response] = await Promise.all([
-          page.waitForResponse(r=>new URL(r.url()).pathname===`/api/trade-receipt/${key}`),
+          page.waitForResponse(r=>new URL(r.url()).pathname===lookup),
           save.click()
         ]);
-        assert.equal(response.request().method(),'GET');
+        assert.deepEqual(reads,['GET']);
         assert.equal(response.status(),200);
         const receipt = await response.json();
         assert.match(receipt.request_id,/^[a-f0-9]{32}$/);
         assert.equal(receipt.replayed,true);
-        assert.deepEqual(attempts,[{id:receipt.request_id,num:receipt.num}]);
+        assert.equal(receipt.btype,kind);
+        assert.deepEqual(attempts,[{id:receipt.request_id,num:receipt.num,amount:receipt.amount}]);
         return receipt.num;
       } finally {
+        page.off('request',observe);
         await page.unroute(target,discard);
       }
     }
-    async function mobileLostReply(key) {
+    const cashEntries = async ()=>api('bankflow?account='+encodeURIComponent('备用金账户'));
+    async function bankLostReply(key,kind,sign) {
+      const f = await open(key);
+      const before = await cash(), count = (await cashEntries()).length;
+      await f.locator('#b_account').selectOption('备用金账户');
+      if (key==='bankaccess') await f.locator('#ba_type').selectOption(kind);
+      if (key==='zhuanzhang') await f.locator('#b_ato').selectOption('现金账户');
+      if (key==='shoukuan' || key==='fukuan') await f.locator('#b_partner').selectOption(key==='shoukuan'?'试用客户':'试用供应商');
+      await f.locator('#b_amount').fill('15.25');
+      const num = await loseReply(pc,'bank/bill',btn(f,'保存'),kind);
+      await f.locator('#ba_list tr,#bblist tr').filter({hasText:num}).waitFor();
+      assert.equal(await f.locator('#b_amount').inputValue(),'0');
+      assert.equal(await f.locator('#b_account').inputValue(),'备用金账户');
+      if (key==='bankaccess') assert.equal(await f.locator('#ba_type').inputValue(),kind);
+      if (key==='zhuanzhang') assert.equal(await f.locator('#b_ato').inputValue(),'现金账户');
+      if (key==='shoukuan' || key==='fukuan') assert.equal(await f.locator('#b_partner').inputValue(),'');
+      assert.equal(await cash(),before+sign*15.25);
+      assert.equal(await f.locator('#b_account option:checked').innerText(),`备用金账户 (余额${(before+sign*15.25).toFixed(2)})`);
+      const rows = await cashEntries();
+      assert.equal(rows.length,count+1);
+      assert.equal(rows.filter(r=>r.num===num).length,1);
+      if (key==='bankaccess' && sign===1) await shot(pc,'bank-access-recovered');
+      if (key==='bankaccess' || key==='zhuanzhang') {
+        reverseNum=num;
+        const del=f.locator(`button[data-del="${num}"]`);
+        await del.click();
+        await del.waitFor({state:'detached'});
+        reverseNum='';
+        assert.equal(await cash(),before);
+        assert.equal(await f.locator('#b_account option:checked').innerText(),`备用金账户 (余额${before.toFixed(2)})`);
+        assert.equal((await cashEntries()).length,count);
+      }
+      console.log('Verified desktop funds after lost reply',kind);
+    }
+    async function wrongBankReceipt() {
+      const f = await open('shoukuan');
+      await f.locator('#b_partner').selectOption('试用客户');
+      await f.locator('#b_amount').fill('15');
+      const attempts = [];
+      const reject = async route=>{
+        attempts.push(route.request().method());
+        if (route.request().method()==='POST') return route.abort('connectionreset');
+        const id = new URL(route.request().url()).searchParams.get('request_id');
+        await route.fulfill({json:{num:'SK-wrong',amount:16,request_id:id,btype:'收款单',replayed:true}});
+      };
+      const intercept = /\/api\/bank\/(?:bill$|receipt\?)/;
+      await pc.route(intercept,reject);
+      try {
+        await btn(f,'保存').click();
+        await btn(f,'待核对').waitFor();
+        assert.equal(fundsWarnings,1);
+        assert.ok(await f.locator('#bb_save').isDisabled());
+        await f.locator('#bb_save').evaluate(el=>el.click());
+        assert.deepEqual(attempts,['POST','GET']);
+        assert.equal(await f.locator('#b_amount').inputValue(),'15');
+        console.log('Verified mismatched bank receipt blocks second save');
+      } finally {
+        await pc.unroute(intercept,reject);
+      }
+    }
+    async function mobileLogin() {
       const page = await browser.newPage({viewport:{width:390,height:850},hasTouch:true});
       page.setDefaultTimeout(9000);
       page.on('pageerror',e=>errors.push(e.message));
@@ -442,6 +516,36 @@ async function main() {
       await page.getByPlaceholder('请输入账号').fill('admin');
       await page.getByPlaceholder('请输入密码').fill(password);
       await page.getByRole('button',{name:'登录',exact:true}).click();
+      return page;
+    }
+    async function mobileBankReply(label,key,kind,sign) {
+      const page = await mobileLogin();
+      await page.locator('.group').getByRole('button',{name:label,exact:true}).click();
+      await page.getByRole('button',{name:'新建'}).click();
+      if (kind==='收入') {
+        await page.getByLabel('收支类别').fill('运费');
+      } else {
+        await page.locator('.party .choice').click();
+        await page.locator('.choices button').filter({hasText:sign>0?'试用客户':'试用供应商'}).click();
+      }
+      const before = await cash(), count = (await cashEntries()).length;
+      await page.locator('.doc-fields select').first().selectOption({label:'备用金账户'});
+      await page.getByPlaceholder('最多 10 位小数').fill('15.25');
+      await page.getByRole('button',{name:'确认保存'}).click();
+      const num = await loseReply(page,key,page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}),kind);
+      await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
+      await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
+      assert.equal(await page.locator('.toast').count(),0);
+      assert.equal(await cash(),before+sign*15.25);
+      const rows = await cashEntries();
+      assert.equal(rows.length,count+1);
+      assert.equal(rows.filter(r=>r.num===num).length,1);
+      await shot(page,'mobile-funds-'+key.replace('/','-'));
+      await page.close();
+      console.log('Verified mobile funds after lost reply',kind);
+    }
+    async function mobileLostReply(key) {
+      const page = await mobileLogin();
       const sale = key==='sale';
       await page.locator('.group').getByRole('button',{name:sale?'销售出库':'采购入库',exact:true}).click();
       await page.getByRole('button',{name:'新建'}).click();
@@ -743,12 +847,15 @@ async function main() {
         }
         await f.locator('#dlg select[id$="_acct"]').selectOption('备用金账户');
         await f.locator('#dlg input[id$="_amt"]').fill('10');
-        await f.locator('#dlg .entry-actions .el-button--primary').click();
-        await f.locator('tr[data-i]').filter({hasText:'待审核'}).first().waitFor();
+        const pre = key.endsWith('prepaid');
+        const kind = {income:'收入',expense:'支出',s_prepaid:'预付款',c_prepaid:'预收款'}[key];
+        const before = await cash();
+        const num = await loseReply(pc,pre?'fundbill':'income_expense',f.locator('#dlg .entry-actions .el-button--primary'),kind);
+        await f.locator('tr[data-i]').filter({hasText:num}).filter({hasText:'待审核'}).waitFor();
+        assert.equal(await cash(),before+(['收入','预收款'].includes(kind)?10:-10));
         await btn(f,'审核').click();
         await f.locator('tr[data-i]').filter({hasText:'已审核'}).first().waitFor();
         assert.ok(await btn(f,'删除').isDisabled());
-        const pre = key.endsWith('prepaid');
         const prefix = pre?'fb':'ie';
         await f.locator(`#${prefix}_days`).selectOption('all');
         assert.equal(await f.locator(`#${prefix}_d1`).inputValue(),'');
@@ -784,6 +891,12 @@ async function main() {
       await flowEditor();
       await verifyReportExport();
       for (const key of ['purchase','sale']) await mobileLostReply(key);
+      for (const args of [['shoukuan','收款单',1],['fukuan','付款单',-1],['zhuanzhang','银行转账',-1],
+                          ['bankaccess','银行存款',1],['bankaccess','银行取款',-1]]) await bankLostReply(...args);
+      await wrongBankReceipt();
+      await mobileBankReply('客户收款','bank/bill','收款单',1);
+      await mobileBankReply('供应商预付','fundbill','预付款',-1);
+      await mobileBankReply('收入单','income_expense','收入',1);
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');
