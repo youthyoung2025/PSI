@@ -360,7 +360,8 @@ async def _token_mw(request, call_next):
             with_epoch = True
         if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
-                    '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers') or (
+                    '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
+                    '/api/custprice', '/api/partno') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
@@ -2511,7 +2512,7 @@ def _mrp_stamp(user, *fields):
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
-def _check_planning_review(request, expected, subject='运算结果'):
+def _check_web_review(request, expected, subject='运算结果'):
     if request is None:
         return
     provided = request.headers.getlist('X-JXC-Expected')
@@ -2553,7 +2554,7 @@ def mrp_save(req: MrpSaveReq, token: str = '', request: Request = None):
     with DB_LOCK, closing(db()) as c:
         actor = _settings_actor(c, user)
         out = _mrp_rows(c, actor, req.pid, req.qty, saving=True)
-        _check_planning_review(request, _mrp_stamp(user, 'save', req.pid, float(req.qty), out))
+        _check_web_review(request, _mrp_stamp(user, 'save', req.pid, float(req.qty), out))
         num = _reserve_number(c, 'MR')
         cur = c.cursor()
         cur.execute('INSERT INTO mrp_runs(num,mdate,pid,plan_qty,note,result,operator) VALUES(?,?,?,?,?,?,?)',
@@ -2616,7 +2617,7 @@ def mrp_runs_del(num: str, token: str = '', request: Request = None):
             raise HTTPException(404, '运算记录不存在或无权查看')
         if not _mrp_may_delete(actor, row):
             raise HTTPException(403, '仅保存人或管理员可以删除运算记录')
-        _check_planning_review(request, _mrp_stamp(user, 'delete', dict(row)))
+        _check_web_review(request, _mrp_stamp(user, 'delete', dict(row)))
         c.execute('DELETE FROM mrp_runs WHERE num=?', (num,))
         c.commit()
     return {'ok': 1}
@@ -3217,62 +3218,119 @@ def quote_tosale(req: ToBillReq, token: str = ''):
     return _convert_order('quote', req, auth(token))
 
 # ---------- 客户协议价 ----------
-class CustPriceReq(BaseModel):
+class CustPriceReq(BaseModel, extra='forbid'):
     customer: str; pid: StockId; price: Number
 
 
-def _customer_items(user, key, customer):
-    partners.check_menu(user, key)
-    table, field = ('customer_prices', 'price') if key == 'custprice' else ('customer_partno', 'partno')
+_CUSTOMER_ITEMS = {'custprice': ('customer_prices', 'price'), 'partno': ('customer_partno', 'partno')}
+_CustomerItemId = Annotated[int, Field(gt=0, le=2**63-1)]
+
+
+def _customer_item_review(user, key, row):
+    data = dict(row)
+    fields = [key, user['job_epoch'], user['id'], data.pop('customer_id'), data]
+    data['expected'] = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+    return data
+
+
+def _customer_pair(c, user, key, customer, pid):
+    partners.check_contact(c, user, customer)
+    table, field = _CUSTOMER_ITEMS[key]
+    row = c.execute(f'SELECT a.id AS customer_id,a.name AS customer,p.id AS pid,p.code,p.name,i.id,i.{field} '
+                    f'FROM customers a CROSS JOIN products p LEFT JOIN {table} i ON i.customer=a.name AND i.pid=p.id '
+                    'WHERE a.name=? AND p.id=? AND COALESCE(a.stop,0)=0 AND COALESCE(p.stop,0)=0',
+                    (customer, pid)).fetchone()
+    if not row:
+        raise HTTPException(409, '客户或商品已变化，请刷新后重新选择')
+    return _customer_item_review(user, key, row)
+
+
+def _customer_item_rows(c, user, key, *, review, customer='', item_id=None):
+    table, field = _CUSTOMER_ITEMS[key]
     where, args = partners.customer_filter(user, 'i.customer')
     if customer:
         where += ' AND i.customer=?'
         args += (customer,)
-    sql = (f'SELECT i.id,i.customer,i.pid,p.code,p.name,i.{field} FROM {table} i '
-           f'JOIN products p ON p.id=i.pid WHERE {where} ORDER BY i.customer,p.code')
-    with closing(db()) as c:
-        return [dict(row) for row in c.execute(sql, args)]
+    if item_id is not None:
+        where += ' AND i.id=?'
+        args += (item_id,)
+    extra = ',a.id AS customer_id' if review else ''
+    join = 'LEFT JOIN customers a ON a.name=i.customer ' if review else ''
+    product_join = 'LEFT JOIN' if item_id is not None else 'JOIN'
+    sql = (f'SELECT i.id,i.customer,i.pid,p.code,p.name,i.{field}{extra} FROM {table} i '
+           f'{product_join} products p ON p.id=i.pid {join}WHERE {where} ORDER BY i.customer,p.code')
+    return [_customer_item_review(user, key, row) if review else dict(row) for row in c.execute(sql, args)]
 
 
-def _delete_customer_item(user, key, item_id):
+def _customer_items(user, key, customer, review, pid):
     partners.check_menu(user, key)
-    table = 'customer_prices' if key == 'custprice' else 'customer_partno'
+    with closing(db()) as c:
+        if review:
+            _begin_snapshot(c)
+            _check_job_epoch(c, user['job_epoch'])
+            if pid is not None:
+                return _customer_pair(c, user, key, customer, pid)
+        return _customer_item_rows(c, user, key, review=review, customer=customer)
+
+
+def _save_customer_item(user, key, req, request):
+    partners.check_menu(user, key)
+    table, field = _CUSTOMER_ITEMS[key]
+    value = getattr(req, field)
+    if key == 'custprice' and value < 0:
+        raise HTTPException(400, '协议价不能为负数')
+    if key == 'partno' and not value.strip():
+        raise HTTPException(400, '客户料号不能为空，请填写料号或删除已有记录')
     with DB_LOCK, closing(db()) as c:
         user = _partner_writer(c, user, key)
-        where, args = partners.customer_filter(user, 'customer')
-        if not c.execute(f'DELETE FROM {table} WHERE id=? AND {where}', (item_id, *args)).rowcount:
+        partners.entry(c, user, 'customers', req.customer, required=True)
+        # 首次新增还没有资料行可锁。保存和删除均先锁商品，再核对原值。
+        catalog.products(c, [req.pid], exclusive=True)
+        pair = _customer_pair(c, user, key, req.customer, req.pid)
+        _check_web_review(request, pair['expected'], '客户、商品或原记录')
+        c.execute(f'INSERT INTO {table}(customer,pid,{field}) VALUES(?,?,?) '
+                  f'ON CONFLICT(customer,pid) DO UPDATE SET {field}=excluded.{field}',
+                  (req.customer, req.pid, value))
+        c.commit()
+    return {'ok': 1}
+
+
+def _delete_customer_item(user, key, item_id, request):
+    partners.check_menu(user, key)
+    table, _ = _CUSTOMER_ITEMS[key]
+    with DB_LOCK, closing(db()) as c:
+        user = _partner_writer(c, user, key)
+        where, args = partners.customer_filter(user, 'i.customer')
+        item = c.execute(f'SELECT i.pid FROM {table} i WHERE i.id=? AND {where}', (item_id, *args)).fetchone()
+        if not item:
             raise HTTPException(404, '资料不存在或未授权')
+        # 停用商品和旧库中已无商品的孤立记录仍允许清理。
+        _locked_row(c, 'SELECT id FROM products WHERE id=?', (item['pid'],))
+        rows = _customer_item_rows(c, user, key, review=True, item_id=item_id)
+        if not rows or rows[0]['pid'] != item['pid']:
+            raise HTTPException(409, '原记录已变化，请刷新后核对')
+        _check_web_review(request, rows[0]['expected'], '客户、商品或原记录')
+        if c.execute(f'DELETE FROM {table} WHERE id=?', (item_id,)).rowcount != 1:
+            raise HTTPException(409, '原记录已被删除，请刷新后核对')
         c.commit()
     return {'ok': 1}
 
 
 @app.get('/api/custprice')
-def custprice_list(customer: str = '', token: str = ''):
-    return _customer_items(auth(token), 'custprice', customer)
+def custprice_list(customer: str = '', token: str = '', review: bool = False, pid: int | None = Query(None, gt=0, le=2**63-1)):
+    return _customer_items(auth(token), 'custprice', customer, review, pid)
 
 @app.post('/api/custprice')
-def custprice_set(req: CustPriceReq, token: str = ''):
-    user = auth(token)
-    partners.check_menu(user, 'custprice')
-    if req.price < 0:
-        raise HTTPException(400, '协议价不能为负数')
-    with DB_LOCK, closing(db()) as c:
-        user = _partner_writer(c, user, 'custprice')
-        partners.entry(c, user, 'customers', req.customer, required=True)
-        catalog.products(c, [req.pid])
-        c.execute('INSERT INTO customer_prices(customer,pid,price) VALUES(?,?,?) '
-                  'ON CONFLICT(customer,pid) DO UPDATE SET price=excluded.price',
-                  (req.customer, req.pid, req.price))
-        c.commit()
-    return {'ok': 1}
+def custprice_set(req: CustPriceReq, token: str = '', request: Request = None):
+    return _save_customer_item(auth(token), 'custprice', req, request)
 
 @app.delete('/api/custprice/{cid}')
-def custprice_del(cid: int, token: str = ''):
-    return _delete_customer_item(auth(token), 'custprice', cid)
+def custprice_del(cid: _CustomerItemId, token: str = '', request: Request = None):
+    return _delete_customer_item(auth(token), 'custprice', cid, request)
 
 # 报价/订单自动使用客户协议价
 @app.get('/api/custprice/get')
-def custprice_get(customer: str, pid: int, token: str = ''):
+def custprice_get(customer: str, pid: _CustomerItemId, token: str = ''):
     user = auth(token)
     partners.check_menu(user, 'custprice')
     where, args = partners.customer_filter(user, 'customer')
@@ -3401,7 +3459,7 @@ def matplan_del(num: str, token: str = '', request: Request = None):
             raise HTTPException(403, '仅制单人或管理员可以删除材料领用计划')
         if plan['status'] != '待领料' or plans.linked(c, num):
             raise HTTPException(409, '已有业务单据的计划不能删除')
-        _check_planning_review(request, _plan_delete_stamp(actor, plan), '材料领用计划')
+        _check_web_review(request, _plan_delete_stamp(actor, plan), '材料领用计划')
         c.execute('DELETE FROM material_plan_items WHERE num=?', (num,))
         c.execute('DELETE FROM material_plans WHERE num=?', (num,))
         c.commit()
@@ -4559,30 +4617,20 @@ def _customer_choices(c, user, fields, *, active=False, order='id'):
 
 
 # ---------- 客户料号维护 ----------
-class PartNoReq(BaseModel):
-    customer: str; pid: StockId; partno: str = ''
+class PartNoReq(BaseModel, extra='forbid'):
+    customer: str; pid: StockId; partno: str
 
 @app.get('/api/partno')
-def partno_list(customer: str = '', token: str = ''):
-    return _customer_items(auth(token), 'partno', customer)
+def partno_list(customer: str = '', token: str = '', review: bool = False, pid: int | None = Query(None, gt=0, le=2**63-1)):
+    return _customer_items(auth(token), 'partno', customer, review, pid)
 
 @app.post('/api/partno')
-def partno_set(req: PartNoReq, token: str = ''):
-    user = auth(token)
-    partners.check_menu(user, 'partno')
-    with DB_LOCK, closing(db()) as c:
-        user = _partner_writer(c, user, 'partno')
-        partners.entry(c, user, 'customers', req.customer, required=True)
-        catalog.products(c, [req.pid])
-        c.execute('INSERT INTO customer_partno(customer,pid,partno) VALUES(?,?,?) '
-                  'ON CONFLICT(customer,pid) DO UPDATE SET partno=excluded.partno',
-                  (req.customer, req.pid, req.partno))
-        c.commit()
-    return {'ok': 1}
+def partno_set(req: PartNoReq, token: str = '', request: Request = None):
+    return _save_customer_item(auth(token), 'partno', req, request)
 
 @app.delete('/api/partno/{pid2}')
-def partno_del(pid2: int, token: str = ''):
-    return _delete_customer_item(auth(token), 'partno', pid2)
+def partno_del(pid2: _CustomerItemId, token: str = '', request: Request = None):
+    return _delete_customer_item(auth(token), 'partno', pid2, request)
 
 
 

@@ -898,47 +898,104 @@ async function loadQoList() {
   });
 }
 
-/* ---- 客户协议价 ---- */
-async function custPricePage(bar, grid) {
-  const customers = await apiGet('/api/customers');
-  const custOpts = customers.map(function(s){ return '<option value="' + esc(s.name) + '">' + esc(s.name) + '</option>'; }).join('');
-  bar.innerHTML = '<b style="color:#2b528c">客户协议价</b> <span style="font-size:12px;color:#888">客户专用价, 报价单选商品时自动带出</span>' +
-    ' <button class="btn" onclick="nav(\'custprice\')">刷新</button>';
-  grid.innerHTML = '<div style="padding:10px"><div class="frm" style="max-width:640px;grid-template-columns:90px 1fr 90px 1fr 70px auto">' +
-    '<label>客户</label><select id="cp_cust">' + custOpts + '</select>' +
-    '<label>商品</label><select id="cp_pid"></select>' +
-    '<label>协议价</label><input id="cp_price" type="number" step="any" value="0">' +
-    '<label></label><button class="btn green" id="cp_save">保存</button></div>' +
-    '<div style="margin-top:10px"><label style="font-size:13px">查看客户</label><select id="cp_view"><option value="">全部</option>' + custOpts + '</select></div>' +
-    '<div id="cp_list" style="margin-top:10px"></div></div>';
-  apiGet('/api/products').then(function(rows) {
-    $('cp_pid').innerHTML = rows.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + ' (售价' + jxcUI.num(r.price_sale) + ')</option>'; }).join('');
-  });
-  $('cp_save').onclick = function() {
-    if (!$('cp_cust').value) { alert('请选择客户'); return; }
-    api('/api/custprice', 'POST', { customer: $('cp_cust').value, pid: parseInt($('cp_pid').value), price: pageDecimal('cp_price') })
-      .then(function(){ loadCpList(); }).catch(function(e){ alert(e.message); });
+/* ---- 客户协议价与客户料号共用同一套核对和提交规则 ---- */
+function customerItemEditor(key) {
+  const price = key === 'custprice', field = price ? 'price' : 'partno';
+  const base = '/api/' + key, review = base + '?review=1';
+  const label = price ? '协议价' : '客户料号';
+  const display = value => value == null || value === '' ? '空白' : price ? jxcUI.money(value) : value;
+  return {
+    price, field, label, display, title: price ? '客户协议价' : '客户料号维护',
+    customer:'', pid:null, draft:'', viewCust:'', customers:[], products:[], rows:[], pair:null,
+    request:0, loading:false, selecting:false, saving:false, notice:'',
+    get locked() { return this.saving || this.loading || !!this.notice; },
+    get ready() {
+      return !this.locked && !this.selecting && !!this.draft.trim() && !!this.pair?.expected &&
+        this.pair.customer === this.customer && this.pair.pid === this.pid;
+    },
+    get current() {
+      if (!this.pair) return '';
+      return this.pair.id == null ? '尚未设置' : '当前' + label + '：' + display(this.pair[field]);
+    },
+    async load(mode='refresh') {
+      if (this.saving || (mode!=='refresh' && this.locked)) return;
+      const request = ++this.request;
+      this.notice = '';
+      this.selecting = mode==='select';
+      this.loading = !this.selecting;
+      if (this.selecting) this.draft = '';
+      if (mode!=='filter') this.pair = null;
+      if (!this.selecting) this.rows = [];
+      try {
+        if (mode==='refresh') {
+          const [customers, products] = await Promise.all([apiGet('/api/customers?for_bill=1'), apiGet('/api/products?for_bill=1')]);
+          if (request!==this.request) return;
+          this.customers = Object.freeze(customers.map(c=>({value:c.name,label:c.name})));
+          this.products = Object.freeze(products.map(p=>({value:p.id,code:p.code,name:p.name,
+            label:p.code+' '+p.name+(price ? ' (售价'+jxcUI.num(p.price_sale)+')' : '')})));
+          if (!this.customers.some(c=>c.value===this.customer)) this.customer = '';
+          if (!this.customers.some(c=>c.value===this.viewCust)) this.viewCust = '';
+          if (!this.products.some(p=>p.value===this.pid)) this.pid = null;
+        }
+        const {customer, pid, viewCust} = this;
+        const [rows, pair] = await Promise.all([
+          this.selecting ? this.rows : apiGet(review + (viewCust ? '&customer='+encodeURIComponent(viewCust) : '')),
+          mode==='filter' ? this.pair : customer && pid ? apiGet(review+'&customer='+encodeURIComponent(customer)+'&pid='+pid) : null
+        ]);
+        if (request!==this.request) return;
+        if (!Array.isArray(rows) || rows.some(r=>!r.expected || !r.id || (viewCust && r.customer!==viewCust))) {
+          throw new Error('列表未确认，请刷新后核对');
+        }
+        if (customer && pid) {
+          const product = this.products.find(p=>p.value===pid);
+          if (!pair?.expected || pair.customer!==customer || pair.pid!==pid || !product ||
+              product.code!==pair.code || product.name!==pair.name) throw new Error('客户或商品已变化，请刷新后核对');
+          if (!viewCust || viewCust===customer) {
+            const listed = rows.find(r=>r.pid===pid && r.customer===customer);
+            if (listed?.expected !== (pair.id == null ? undefined : pair.expected)) throw new Error(label+'已变化，请刷新后核对');
+          }
+        }
+        this.rows = Object.freeze(rows);
+        this.pair = pair && Object.freeze(pair);
+      } catch (e) {
+        if (request!==this.request) return;
+        this.pair = null;
+        this.rows = [];
+        this.notice = '加载失败：'+e.message;
+      } finally {
+        if (request===this.request) this.loading = this.selecting = false;
+      }
+    },
+    async change(row, ask) {
+      if (this.locked || this.selecting || (row ? !this.rows.includes(row) : !this.ready)) return;
+      const original = row || this.pair;
+      const title = original.customer+'，'+original.code+' '+original.name+'，';
+      const value = row ? null : price ? jxcUI.atLeast(this.draft,0) : this.draft;
+      const before = original.id == null ? '未设置' : display(original[field]);
+      this.saving = true;
+      try {
+        if (row || original.id != null || value===0) {
+          const note = row ? '确认删除'+label+' '+before+'？' : label+'从 '+before+' 改为 '+display(value)+'？';
+          if (!await ask(title+note, row ? '确认删除' : '确认保存')) return;
+        }
+        const body = row ? null : {customer:original.customer,pid:original.pid,[field]:value};
+        const result = await api(row ? base+'/'+row.id : base, row ? 'DELETE' : 'POST',body,original.expected);
+        if (result?.ok!==1) throw Object.assign(new Error(),{uncertain:true});
+        if (!row || row.id===this.pair?.id) this.draft = '';
+      } catch (e) {
+        this.pair = null;
+        this.rows = [];
+        this.notice = e.uncertain ? '处理结果未确认，请刷新核对'+label+'。' : e.message;
+        return;
+      } finally { this.saving = false; }
+      await this.load(row && row.id!==this.pair?.id ? 'filter' : 'saved');
+      return true;
+    }
   };
-  $('cp_view').onchange = loadCpList;
-  loadCpList();
 }
-async function loadCpList() {
-  const cust = $('cp_view').value;
-  const rows = await api('/api/custprice' + (cust ? '?customer=' + encodeURIComponent(cust) : ''));
-  const el = $('cp_list');
-  if (!el) return;
-  let h = '<table><tr><th>客户</th><th>编码</th><th>商品</th><th>协议价</th><th>删除</th></tr>';
-  rows.forEach(function(r) {
-    h += '<tr><td>' + esc(r.customer) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td>' +
-      '<td style="text-align:right">' + jxcUI.num(r.price) + '</td>' +
-      '<td><button class="btn red" style="padding:2px 8px" data-cid="' + r.id + '">删</button></td></tr>';
-  });
-  el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无协议价</div>');
-  el.querySelectorAll('button[data-cid]').forEach(function(b) {
-    b.onclick = function() {
-      api('/api/custprice/' + b.dataset.cid, 'DELETE').then(function(){ loadCpList(); }).catch(function(e){ alert(e.message); });
-    };
-  });
+
+function custPricePage(bar, grid) {
+  return customerItemPage(bar, grid, 'custprice');
 }
 
 /* ---- 材料领用计划 ---- */
@@ -2747,43 +2804,66 @@ async function custAuthPage(bar, grid) {
 }
 
 /* ---- 客户料号维护 ---- */
-async function partnoPage(bar, grid) {
-  bar.innerHTML = '<b style="color:#2b528c">客户料号维护</b>' +
-    ' <span style="font-size:12px;color:#888">维护客户自编料号与本系统商品编码的对应关系</span>' +
-    ' <button class="btn" onclick="nav(\'partno\')">刷新</button>';
-  const [customers, products] = await Promise.all([apiGet('/api/customers'), apiGet('/api/products')]);
-  const custOpts = customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
-  const prodOpts = products.map(function(x){ return '<option value="' + x.id + '">' + esc(x.code) + ' ' + esc(x.name) + '</option>'; }).join('');
-  grid.innerHTML = '<div style="padding:10px"><div class="frm" style="grid-template-columns:90px 1fr 90px 1fr 90px auto;max-width:720px">' +
-    '<label>客户</label><select id="pn_cust">' + custOpts + '</select>' +
-    '<label>商品</label><select id="pn_pid">' + prodOpts + '</select>' +
-    '<label>客户料号</label><input id="pn_no" placeholder="客户自编料号">' +
-    '<label></label><button class="btn green" id="pn_save">保存</button></div>' +
-    '<div style="margin-top:8px"><label style="font-size:13px">查看客户</label><select id="pn_view"><option value="">全部</option>' + custOpts + '</select></div>' +
-    '<div id="pn_list" style="margin-top:10px"></div></div>';
-  $('pn_save').onclick = function() {
-    if (!$('pn_cust').value) { alert('请选择客户'); return; }
-    api('/api/partno', 'POST', { customer: $('pn_cust').value, pid: parseInt($('pn_pid').value), partno: $('pn_no').value })
-      .then(function(){ loadPn(); status('已保存'); }).catch(function(e){ alert(e.message); });
-  };
-  $('pn_view').onchange = loadPn;
-  loadPn();
-  async function loadPn() {
-    const cust = $('pn_view').value;
-    const rows = await api('/api/partno' + (cust ? '?customer=' + encodeURIComponent(cust) : ''));
-    const el = $('pn_list');
-    let h = '<table><tr><th>客户</th><th>商品编码</th><th>商品名称</th><th>客户料号</th><th>删除</th></tr>';
-    rows.forEach(function(r) {
-      h += '<tr><td>' + esc(r.customer) + '</td><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.partno) + '</td>' +
-        '<td><button class="btn red" style="padding:2px 8px;font-size:12px" data-id="' + r.id + '">删</button></td></tr>';
-    });
-    el.innerHTML = h + '</table>' + (rows.length ? '' : '<div style="padding:10px;color:#888">暂无料号记录</div>');
-    el.querySelectorAll('button[data-id]').forEach(function(b) {
-      b.onclick = function() {
-        api('/api/partno/' + b.dataset.id, 'DELETE').then(function(){ loadPn(); }).catch(function(e){ alert(e.message); });
-      };
+function partnoPage(bar, grid) {
+  return customerItemPage(bar, grid, 'partno');
+}
+
+function customerItemPage(bar, grid, key) {
+  const editor = customerItemEditor(key);
+  bar.innerHTML = '<b>'+editor.title+'</b> <button class="btn">刷新</button>';
+  const refresh = bar.querySelector('button');
+  grid.innerHTML = `<div style="padding:12px">
+    <div class="vcfg-form">
+      <label>客户 <select aria-label="客户"></select></label>
+      <label>商品 <select aria-label="商品"></select></label>
+      <label>${editor.label} <input aria-label="${editor.label}" ${editor.price?'inputmode="decimal"':''}></label>
+      <button class="btn green">保存</button>
+      <label>查看客户 <select aria-label="查看客户"></select></label>
+    </div><p role="status"></p><div class="item-list"></div></div>`;
+  const [customer,product,filter] = grid.querySelectorAll('select');
+  const input = grid.querySelector('input'), save = grid.querySelector('button');
+  const notice = grid.querySelector('[role=status]'), list = grid.querySelector('.item-list');
+  const options = items => items.map(r=>`<option value="${esc(r.value)}">${esc(r.label)}</option>`).join('');
+  function render() {
+    if (!list.isConnected) return;
+    customer.innerHTML = '<option value="">选择客户</option>'+options(editor.customers);
+    product.innerHTML = '<option value="">选择商品</option>'+options(editor.products);
+    filter.innerHTML = '<option value="">全部</option>'+options(editor.customers);
+    customer.value = editor.customer;
+    product.value = editor.pid || '';
+    filter.value = editor.viewCust;
+    input.value = editor.draft;
+    notice.textContent = editor.notice || editor.current;
+    notice.style.color = editor.notice ? '#b42318' : '';
+    refresh.disabled = editor.saving || editor.loading;
+    customer.disabled = product.disabled = editor.locked;
+    filter.disabled = editor.locked || editor.selecting;
+    input.disabled = editor.locked || !editor.pair;
+    save.disabled = !editor.ready;
+    list.innerHTML = `<table><tr><th>客户</th><th>商品编码</th><th>商品名称</th><th>${editor.label}</th><th>操作</th></tr>`+
+      editor.rows.map(r=>`<tr><td>${esc(r.customer)}</td><td>${esc(r.code)}</td><td>${esc(r.name)}</td>
+        <td>${esc(editor.display(r[editor.field]))}</td><td><button class="btn red">删除</button></td></tr>`).join('')+'</table>';
+    list.querySelectorAll('button').forEach((button,i)=>{
+      const row = editor.rows[i];
+      button.disabled = editor.locked || editor.selecting;
+      button.onclick = ()=>run(editor.change(row, text=>confirm(text)));
     });
   }
+  async function run(action) {
+    render();
+    try { await action; } catch (e) { alert(e.message); }
+    render();
+  }
+  customer.onchange = product.onchange = ()=>{
+    editor.customer = customer.value;
+    editor.pid = Number(product.value) || null;
+    run(editor.load('select'));
+  };
+  filter.onchange = ()=>{ editor.viewCust = filter.value; run(editor.load('filter')); };
+  input.oninput = ()=>{ editor.draft = input.value; save.disabled = !editor.ready; };
+  save.onclick = ()=>run(editor.change(null, text=>confirm(text)));
+  refresh.onclick = ()=>run(editor.load());
+  return run(editor.load());
 }
 
 /* ==== /static/newpages11.js ==== */

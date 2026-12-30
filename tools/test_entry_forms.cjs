@@ -267,6 +267,13 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--customer-items')) {
+      await api('customers',{name:'复核客户'});
+      await customerItem('custprice');
+      await customerItem('partno');
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--tier-prices')) {
       await tierPrices();
       assert.deepEqual(errors,[]);
@@ -1134,6 +1141,126 @@ async function main() {
         await api('products/'+material,null,'DELETE');
         console.log('Verified BOM stock privacy, last item, stale change, lost reply, deletion and fallback');
       } finally { await page.close(); }
+    }
+    async function customerItem(key) {
+      const price=key==='custprice', field=price?'price':'partno', label=price?'协议价':'客户料号';
+      const customer='试用客户', endpoint=url+'/api/'+key;
+      const set=value=>api(key,{customer,pid,[field]:value});
+      const value=async()=>(await api(key))[0]?.[field];
+      const old=price?6:'A', changed=price?9:'C', draft=price?0:'B', final=price?11:'D';
+      await set(old);
+      const page=await login('admin'), f=frame(page,key);
+      const pane=f.locator('.vcfg-wrap'), form=pane.locator('.vcfg-form'), row=pane.locator('.el-table__row');
+      const input=form.locator('.el-input__inner').last();
+      const button=name=>pane.getByRole('button',{name,exact:true});
+      const save=button('保存'), remove=button('删除'), refresh=button('刷新');
+      const current=text=>pane.locator('.vcfg-sub').filter({hasText:text}).waitFor();
+      const dialog=f.locator('.el-message-box');
+      const choose=name=>dialog.getByRole('button',{name,exact:true}).click();
+      const pick=async(text,next)=>{
+        await form.getByText(text,{exact:true}).click();
+        await f.locator('.el-select-dropdown:visible').getByText(next).click();
+      };
+      const writes=[];
+      page.on('request',r=>{
+        if (r.url().startsWith(endpoint) && r.method()!=='GET') writes.push(r);
+      });
+      let release;
+      const pause=new Promise(resolve=>release=resolve);
+      try {
+        await page.evaluate(k=>nav(k),key);
+        await row.waitFor();
+        const late=endpoint+'?review=1&customer='+encodeURIComponent('复核客户')+'&pid='+pid;
+        await page.route(late,async route=>{
+          const response=await route.fetch();
+          await pause;
+          await route.fulfill({response});
+        },{times:1});
+        await pick('选择客户','复核客户');
+        await Promise.all([page.waitForRequest(late),pick('选择商品',/RM-001 绝缘套管/)]);
+        assert.ok(await save.isDisabled());
+        await pick('复核客户',customer);
+        await current(price?'6.00':'A');
+        const pending=page.waitForResponse(late);
+        release();
+        await (await pending).finished();
+        await input.fill('5');
+        await input.fill('');
+        assert.ok(await save.isDisabled());
+        await save.evaluate(b=>b.click());
+        assert.equal(await value(),old);
+        await input.fill(String(draft));
+        await save.click();
+        await dialog.getByText(price?/试用客户.*RM-001.*6\.00 改为 0\.00/:/试用客户.*RM-001.*A 改为 B/).waitFor();
+        await choose('取消');
+        assert.equal(writes.length,0);
+        await set(changed);
+        await save.click();
+        await choose('确认保存');
+        await pane.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+key+' 409');
+        assert.ok(await save.isDisabled());
+        assert.equal(await value(),changed);
+        assert.equal(await input.inputValue(),String(draft));
+        await shot(page,key+'-conflict');
+        await refresh.click();
+        await current(price?'9.00':'C');
+        await page.route(endpoint,async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await save.click();
+        assert.ok(await save.isDisabled());
+        await save.evaluate(b=>b.click());
+        await choose('确认保存');
+        await pane.locator('.el-alert').filter({hasText:'结果未确认'}).waitFor();
+        await save.evaluate(b=>b.click());
+        assert.equal(writes.length,2);
+        assert.equal(await value(),draft);
+        await refresh.click();
+        await current(price?'0.00':'B');
+        assert.equal(await input.inputValue(),String(draft));
+        const id=(await api(key))[0].id;
+        await remove.click();
+        await dialog.getByText(new RegExp('试用客户.*RM-001.*确认删除'+label)).waitFor();
+        await set(final);
+        await choose('确认删除');
+        await pane.locator('.el-alert').filter({hasText:'已变化'}).waitFor();
+        assert.equal(errors.pop(),'/api/'+key+'/'+id+' 409');
+        assert.equal(await value(),final);
+        await refresh.click();
+        await current(price?'11.00':'D');
+        await shot(page,key+'-reviewed');
+        await remove.click();
+        await choose('确认删除');
+        await current('尚未设置');
+        assert.deepEqual(await api(key),[]);
+        assert.equal(await input.inputValue(),'');
+        if (price) {
+          await input.fill('0');
+          await save.click();
+          await dialog.getByText(/未设置 改为 0\.00/).waitFor();
+          await choose('取消');
+          assert.deepEqual(await api(key),[]);
+        }
+        await f.locator('body').evaluate((_,k)=>{
+          const open=k==='custprice'?custPricePage:partnoPage;
+          return open(document.getElementById('bar'),document.getElementById('grid'));
+        },key);
+        const fallback=f.locator('#grid');
+        await fallback.getByLabel('客户',{exact:true}).selectOption(customer);
+        await fallback.getByLabel('商品',{exact:true}).selectOption(String(pid));
+        const draftBox=fallback.getByLabel(label,{exact:true});
+        await draftBox.fill('   ');
+        assert.ok(await fallback.getByRole('button',{name:'保存'}).isDisabled());
+        await draftBox.fill(price?'4.25':'A-012');
+        await fallback.getByRole('button',{name:'保存'}).click();
+        await fallback.locator('.item-list').getByText(price?'4.25':'A-012',{exact:true}).waitFor();
+        assert.equal(writes.length,5);
+        assert.ok(writes.every(r=>r.headers()['x-jxc-expected']?.length===64));
+        assert.equal(await value(),price?4.25:'A-012');
+        console.log('Verified empty input, stale save and delete, lost reply, explicit zero, late selection and fallback',key);
+      } finally { release(); await page.close(); }
     }
     async function tierPrices() {
       const limited=await login('maker'), hits=[];

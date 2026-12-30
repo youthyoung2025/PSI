@@ -33,58 +33,40 @@
   ${JXC_LIST_FOOT}
 </div>`;
 
-  var CP_TPL = `
+  var ITEM_TPL = `
 <div class="vcfg-wrap">
-  <div class="vcfg-head"><span class="vcfg-title">客户协议价</span><span class="vcfg-sub">客户专用价，报价单选商品时自动带出</span></div>
+  <div class="vcfg-head">
+    <span class="vcfg-title">{{ editor.title }}</span>
+    <span class="vcfg-sub" role="status">{{ editor.current }}</span>
+  </div>
   <div class="vcfg-form">
     <span class="vcfg-label">客户</span>
-    <el-select-v2 v-model="customer" filterable clearable placeholder="选择客户" style="width:220px" :options="customers"/>
+    <el-select-v2 v-model="editor.customer" filterable clearable placeholder="选择客户" style="width:200px"
+      :disabled="editor.locked" @change="editor.load('select')" :options="editor.customers"/>
     <span class="vcfg-label">商品</span>
-    <el-select-v2 v-model="pid" filterable clearable placeholder="选择商品" style="width:280px" :options="products"/>
-    <span class="vcfg-label">协议价</span>
-    <el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(price)" @update:model-value="price=$event" style="width:120px"/>
-    <el-button type="primary" :icon="Check" @click="save">保存</el-button>
-    <el-button :icon="Refresh" @click="loadRows">刷新</el-button>
+    <el-select-v2 v-model="editor.pid" filterable clearable placeholder="选择商品" style="width:270px"
+      :disabled="editor.locked" @change="editor.load('select')" :options="editor.products"/>
+    <span class="vcfg-label">{{ editor.label }}</span>
+    <el-input v-model="editor.draft" :aria-label="editor.label" :inputmode="editor.price?'decimal':'text'"
+      :disabled="editor.locked || !editor.pair" :class="{'decimal-field':editor.price}" style="width:150px"/>
+    <el-button type="primary" :icon="Check" :disabled="!editor.ready" @click="change(null)">保存</el-button>
+    <el-button :icon="Refresh" :disabled="editor.saving || editor.loading" @click="editor.load()">刷新</el-button>
     <span class="vcfg-label" style="margin-left:auto">查看客户</span>
-    <el-select-v2 v-model="viewCust" clearable placeholder="全部" style="width:180px" filterable @change="pageNo=1; loadRows()" :options="customers"/>
+    <el-select-v2 v-model="editor.viewCust" clearable placeholder="全部" style="width:170px" filterable
+      :disabled="editor.locked || editor.selecting" @change="pageNo=1; editor.load('filter')" :options="editor.customers"/>
   </div>
-  <div class="vcfg-table" v-loading="loading">
-    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" empty-text="暂无协议价">
+  <el-alert v-if="editor.notice" :title="editor.notice" type="warning" :closable="false" show-icon/>
+  <div class="vcfg-table" v-loading="editor.loading">
+    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" :empty-text="editor.notice?'待核对':'暂无记录'">
       <el-table-column prop="customer" label="客户" min-width="180"/>
       <el-table-column prop="code" label="商品编码" width="140"/>
       <el-table-column prop="name" label="商品名称" min-width="220"/>
-      <el-table-column prop="price" label="协议价" width="120" align="right" :formatter="$decimal.column"/>
-      <el-table-column label="操作" width="90" align="center">
-        <template #default="s"><el-button link type="danger" :icon="Delete" @click="del(s.row)">删除</el-button></template>
+      <el-table-column :prop="editor.field" :label="editor.label" width="180" :align="editor.price?'right':'left'">
+        <template #default="s">{{ editor.display(s.row[editor.field]) }}</template>
       </el-table-column>
-    </el-table>
-  </div>
-  ${JXC_LIST_FOOT}
-</div>`;
-
-  var PN_TPL = `
-<div class="vcfg-wrap">
-  <div class="vcfg-head"><span class="vcfg-title">客户料号维护</span><span class="vcfg-sub">维护客户自编料号与本系统商品编码的对应关系</span></div>
-  <div class="vcfg-form">
-    <span class="vcfg-label">客户</span>
-    <el-select-v2 v-model="customer" filterable clearable placeholder="选择客户" style="width:220px" :options="customers"/>
-    <span class="vcfg-label">商品</span>
-    <el-select-v2 v-model="pid" filterable clearable placeholder="选择商品" style="width:280px" :options="products"/>
-    <span class="vcfg-label">客户料号</span>
-    <el-input v-model="partno" placeholder="客户自编料号" style="width:200px"/>
-    <el-button type="primary" :icon="Check" @click="save">保存</el-button>
-    <el-button :icon="Refresh" @click="loadRows">刷新</el-button>
-    <span class="vcfg-label" style="margin-left:auto">查看客户</span>
-    <el-select-v2 v-model="viewCust" clearable placeholder="全部" style="width:180px" filterable @change="pageNo=1; loadRows()" :options="customers"/>
-  </div>
-  <div class="vcfg-table" v-loading="loading">
-    <el-table ref="listTable" :data="pageRows" border stripe size="small" height="100%" empty-text="暂无料号记录">
-      <el-table-column prop="customer" label="客户" min-width="180"/>
-      <el-table-column prop="code" label="商品编码" width="140"/>
-      <el-table-column prop="name" label="商品名称" min-width="220"/>
-      <el-table-column prop="partno" label="客户料号" width="180"/>
       <el-table-column label="操作" width="90" align="center">
-        <template #default="s"><el-button link type="danger" :icon="Delete" @click="del(s.row)">删除</el-button></template>
+        <template #default="s"><el-button link type="danger" :icon="Delete"
+          :disabled="editor.locked || editor.selecting" @click="change(s.row)">删除</el-button></template>
       </el-table-column>
     </el-table>
   </div>
@@ -92,49 +74,11 @@
 </div>`;
 
   // 保留可搜索的完整选项，按可见区域渲染；不跨页面或用户共享数据。
-  async function productOptions(showPrice) {
+  async function productOptions() {
     const products = await apiGet('/api/products?for_bill=1');
     return Vue.markRaw(products.map(p => Object.freeze({
-      value: p.id, label: p.code + ' ' + p.name + (showPrice ? ' (售价' + jxcUI.num(p.price_sale) + ')' : '')
+      value: p.id, label: p.code + ' ' + p.name
     })));
-  }
-
-  // 快速切换客户、成品时，迟到的响应不能覆盖当前选择的明细。
-  async function loadDetails(vm, url) {
-    const request = ++vm.rowRequest;
-    vm.loading = !!url;
-    if (!url) { vm.rows = []; return; }
-    try {
-      const rows = await apiGet(url);
-      if (request === vm.rowRequest) vm.rows = Vue.markRaw(rows);
-    } catch (e) {
-      if (request === vm.rowRequest) {
-        vm.rows = [];
-        ElementPlus.ElMessage.error('加载失败: ' + e.message);
-      }
-    } finally {
-      if (request === vm.rowRequest) vm.loading = false;
-    }
-  }
-
-  function baseMethods(apiBase) {
-    return {
-      async init() {
-        try {
-          const [customers, products] = await Promise.all([
-            apiGet('/api/customers?for_bill=1'),
-            productOptions(apiBase === '/api/custprice'),
-            this.loadRows()
-          ]);
-          this.customers = Vue.markRaw(customers.map(c => Object.freeze({value:c.name, label:c.name})));
-          this.products = products;
-        } catch (e) { ElementPlus.ElMessage.error(e.message); }
-      },
-      loadRows() {
-        const query = this.viewCust ? '?customer=' + encodeURIComponent(this.viewCust) : '';
-        return loadDetails(this, apiBase + query);
-      }
-    };
   }
 
   function mountBomVue(bar, grid) {
@@ -164,7 +108,7 @@
           this.notice = '';
           try {
             if (refresh) {
-              const options = await productOptions(false);
+              const options = await productOptions();
               if (id!==this.rowRequest) return;
               this.products = options;
               if (!this.pid && options.length) this.pid = options[0].value;
@@ -221,77 +165,33 @@
     return true;
   }
 
-  function mountCustPriceVue(bar, grid) {
+  function mountCustomerItem(bar, grid, key, id) {
     bar.innerHTML = '';
-    grid.innerHTML = '<div id="vue-cp-app" style="height:100%"></div>';
+    grid.innerHTML = '<div id="'+id+'" style="height:100%"></div>';
     var app = Vue.createApp({
       mixins: [jxcPagedList('rows')],
-      template: CP_TPL,
-      data: function () { return { customers: [], products: [], customer: '', pid: null, price: 0, viewCust: '', rows: [], rowRequest: 0, loading: false }; },
-      methods: Object.assign(baseMethods('/api/custprice'), {
-        async save() {
-          if (!this.customer || !this.pid) { ElementPlus.ElMessage.warning('请选择客户和商品'); return; }
+      template: ITEM_TPL,
+      data() { return { editor:customerItemEditor(key) }; },
+      computed: { rows() { return this.editor.rows; } },
+      methods: {
+        async change(row) {
+          const ask = (note, action)=>ElementPlus.ElMessageBox.confirm(note, this.editor.title, {
+            type:'warning', confirmButtonText:action, cancelButtonText:'取消'
+          }).then(()=>true, ()=>false);
           try {
-            await api('/api/custprice', 'POST', { customer: this.customer, pid: this.pid, price: jxcAmount.check(this.price) });
-            ElementPlus.ElMessage.success('协议价已保存');
-            this.price = 0;
-            await this.loadRows();
-          } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        },
-        async del(r) {
-          try {
-            await ElementPlus.ElMessageBox.confirm('确定删除该协议价?', '提示', { type: 'warning' });
-            await api('/api/custprice/' + r.id, 'DELETE');
-            ElementPlus.ElMessage.success('已删除');
-            await this.loadRows();
-          } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
+            if (await this.editor.change(row, ask)) ElementPlus.ElMessage.success(row ? '已删除' : '已保存');
+          } catch (e) { ElementPlus.ElMessage.error(e.message); }
         }
-      }),
-      mounted() { this.init(); }
+      },
+      mounted() { this.editor.load(); }
     });
-    app.config.globalProperties.$decimal = jxcUI;
     app.use(ElementPlus);
     if (window.ElementPlusIconsVue) Object.keys(ElementPlusIconsVue).forEach(function (k) { app.component(k, ElementPlusIconsVue[k]); });
-    app.mount('#vue-cp-app');
-    return true;
-  }
-
-  function mountPartnoVue(bar, grid) {
-    bar.innerHTML = '';
-    grid.innerHTML = '<div id="vue-pn-app" style="height:100%"></div>';
-    var app = Vue.createApp({
-      mixins: [jxcPagedList('rows')],
-      template: PN_TPL,
-      data: function () { return { customers: [], products: [], customer: '', pid: null, partno: '', viewCust: '', rows: [], rowRequest: 0, loading: false }; },
-      methods: Object.assign(baseMethods('/api/partno'), {
-        async save() {
-          if (!this.customer || !this.pid) { ElementPlus.ElMessage.warning('请选择客户和商品'); return; }
-          try {
-            await api('/api/partno', 'POST', { customer: this.customer, pid: this.pid, partno: this.partno || '' });
-            ElementPlus.ElMessage.success('客户料号已保存');
-            this.partno = '';
-            await this.loadRows();
-          } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        },
-        async del(r) {
-          try {
-            await ElementPlus.ElMessageBox.confirm('确定删除该客户料号?', '提示', { type: 'warning' });
-            await api('/api/partno/' + r.id, 'DELETE');
-            ElementPlus.ElMessage.success('已删除');
-            await this.loadRows();
-          } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
-        }
-      }),
-      mounted() { this.init(); }
-    });
-    app.config.globalProperties.$decimal = jxcUI;
-    app.use(ElementPlus);
-    if (window.ElementPlusIconsVue) Object.keys(ElementPlusIconsVue).forEach(function (k) { app.component(k, ElementPlusIconsVue[k]); });
-    app.mount('#vue-pn-app');
+    app.mount('#'+id);
     return true;
   }
 
   window.mountBomVue = mountBomVue;
-  window.mountCustPriceVue = mountCustPriceVue;
-  window.mountPartnoVue = mountPartnoVue;
+  window.mountCustPriceVue = (bar, grid)=>mountCustomerItem(bar, grid, 'custprice', 'vue-cp-app');
+  window.mountPartnoVue = (bar, grid)=>mountCustomerItem(bar, grid, 'partno', 'vue-pn-app');
 })();

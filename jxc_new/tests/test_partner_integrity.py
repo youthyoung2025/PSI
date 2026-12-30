@@ -15,6 +15,7 @@ from test_workflows import DAY, delete_bill, edit_bill, line, order, post, scala
 
 
 PARTIES = [("customers", "sale", "C"), ("suppliers", "purchase", "S")]
+TERMS = [("custprice", "price", 6, 0), ("partno", "partno", "A", "B")]
 
 
 def _change_access(server, monkeypatch, headers, uid, key, change):
@@ -113,7 +114,7 @@ def test_demoted_writer_obeys_customer_scope(trade, monkeypatch, key, action):
     assert client.get(url).json() == before
 
 
-@pytest.mark.parametrize("key,field,initial,updated", [("custprice", "price", 6, 0), ("partno", "partno", "A", "B")])
+@pytest.mark.parametrize("key,field,initial,updated", TERMS)
 def test_customer_item_requires_exact_product_id(trade, key, field, initial, updated):
     client, _ = trade
     url = "/api/" + key
@@ -125,6 +126,125 @@ def test_customer_item_requires_exact_product_id(trade, key, field, initial, upd
     post(client, key, customer="C", pid=1, **{field: updated})
     row, = client.get(url).json()
     assert row[field] == updated
+
+
+def _term_review(client, key, headers=None, customer="C", pid=1):
+    response = client.get("/api/" + key, params=dict(review=1, customer=customer, pid=pid), headers=headers)
+    response.raise_for_status()
+    row = response.json()
+    assert row["customer"] == customer and row["pid"] == pid and len(row["expected"]) == 64
+    assert "customer_id" not in row and "job_epoch" not in row
+    return row
+
+
+def _term_headers(row, headers=None):
+    return {**(headers or {}), "X-JXC-Client": "desktop-web", "X-JXC-Expected": row["expected"]}
+
+
+@pytest.mark.parametrize("key,field,initial,updated", TERMS)
+def test_customer_item_review_is_specific_to_one_account_book_and_pair(trade, key, field, initial, updated):
+    client, server = trade
+    _, web, _ = account(client, server, "clerk")
+    post(client, "customers", name="D")
+    url = "/api/" + key
+    empty = _term_review(client, key)
+    assert empty["id"] is None and empty[field] is None
+    other = "partno" if key == "custprice" else "custprice"
+    data = dict(customer="C", pid=1, **{field: initial})
+    for h in [{"X-JXC-Client": "desktop-web"}, {"X-JXC-Expected": ""}, _term_headers(empty, web),
+              _term_headers(_term_review(client, other)), _term_headers(_term_review(client, key, pid=2)),
+              _term_headers(_term_review(client, key, customer="D")), [("X-JXC-Expected", empty["expected"])] * 2]:
+        assert client.post(url, headers=h, json=data).status_code == 409
+    for invalid in [dict(data, expected=empty["expected"]), dict(customer="C", pid=1)]:
+        assert client.post(url, headers=_term_headers(empty), json=invalid).status_code == 422
+    for missing in ["", "   "]:
+        assert client.post(url, json={**data, field: missing}).status_code == (422 if key == "custprice" else 400)
+    assert client.get(url).json() == []
+    post(client, key, **dict(data, customer="D"))
+    post(client, key, **dict(data, pid=2))
+    client.post(url, headers=_term_headers(empty), json=data).raise_for_status()
+    assert client.post(url, headers=_term_headers(empty), json=data).status_code == 409
+    row = _term_review(client, key)
+    assert row in client.get(url + "?review=1&customer=C").json()
+    assert all("expected" not in r for r in client.get(url).json())
+    target = url + "/" + str(row["id"])
+    assert client.delete(target, headers={"X-JXC-Client": "desktop-web"}).status_code == 409
+    assert client.delete(target, headers=_term_headers(row, web)).status_code == 409
+    for sql, params in [("UPDATE settings SET value='other' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,)),
+                        ("UPDATE products SET name='renamed' WHERE id=1", ())]:
+        old = _term_review(client, key)
+        with closing(server.db()) as c:
+            c.execute(sql, params)
+            c.commit()
+        assert client.delete(target, headers=_term_headers(old)).status_code == 409
+        assert client.post(url, headers=_term_headers(old), json={**data, field: updated}).status_code == 409
+        assert _term_review(client, key)[field] == initial
+    client.post(url, headers=_term_headers(_term_review(client, key)), json={**data, field: updated}).raise_for_status()
+    final = _term_review(client, key)
+    assert final[field] == updated
+    if key == "custprice":
+        assert client.get(url + "/get?customer=C&pid=1").json() == {"price": 0}
+    client.delete(target, headers=_term_headers(final)).raise_for_status()
+    assert _term_review(client, key)["id"] is None
+    if key == "custprice":
+        assert client.get(url + "/get?customer=C&pid=1").json() == {"price": None}
+    assert len(client.get(url).json()) == 2
+
+
+@pytest.mark.parametrize("key,field,initial,updated", TERMS)
+def test_customer_item_review_scope_and_stopped_history(trade, key, field, initial, updated):
+    client, server = trade
+    uid, web, _ = account(client, server, "clerk")
+    post(client, "customers", name="D")
+    post(client, key, customer="C", pid=1, **{field: initial})
+    url = "/api/" + key
+    details = url + "?review=1&customer=C&pid=1"
+    saved = _term_review(client, key, web)
+    post(client, "custauth", username="clerk", customers=["D"])
+    assert client.get(details, headers=web).status_code == 403
+    assert client.get(url + "?review=1", headers=web).json() == []
+    assert client.delete(url + "/1", headers=_term_headers(saved, web)).status_code == 404
+    assert client.post(url, headers=_term_headers(saved, web),
+                       json=dict(customer="C", pid=1, **{field: updated})).status_code == 403
+    client.put(f"/api/users/{uid}/perms", json=dict(perms={"menu:" + key: False})).raise_for_status()
+    assert client.get(url + "?review=1&customer=D&pid=1", headers=web).status_code == 403
+    assert client.delete(url + "/" + str(2**63)).status_code == 422
+    assert client.get(url + "?review=1&customer=C&pid=" + str(2**63)).status_code == 422
+    with closing(server.db()) as c:
+        c.execute("UPDATE products SET stop=1 WHERE id=1")
+        c.commit()
+    assert client.get(details).status_code == 409
+    row, = client.get(url + "?review=1").json()
+    assert row[field] == initial
+    client.delete(url + "/1", headers=_term_headers(row)).raise_for_status()
+    assert client.get(url).json() == []
+
+
+@pytest.mark.parametrize("key,field,initial,updated", TERMS)
+@pytest.mark.parametrize("action", ["create", "replace", "delete"])
+def test_customer_item_concurrent_writers(trade, key, field, initial, updated, action):
+    client, server = trade
+    _, web, _ = account(client, server, "clerk")
+    url = "/api/" + key
+    if action != "create":
+        post(client, key, customer="C", pid=1, **{field: initial})
+    views = [_term_review(client, key, h) for h in [{}, web]]
+    headers = [_term_headers(views[0]), _term_headers(views[1], web)]
+    values = [updated, 9 if key == "custprice" else "X"]
+    start = Barrier(2)
+
+    def submit(i):
+        start.wait(timeout=15)
+        if i and action == "delete":
+            return client.delete(url + "/" + str(views[i]["id"]), headers=headers[i]).status_code
+        return client.post(url, headers=headers[i], json=dict(customer="C", pid=1, **{field: values[i]})).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(submit, [0, 1]))
+    assert sorted(results) == [200, 409]
+    winner = results.index(200)
+    expected = [] if action == "delete" and winner else [values[winner]]
+    assert [r[field] for r in client.get(url).json()] == expected
 
 
 @pytest.mark.parametrize("table,kind,name", PARTIES)
