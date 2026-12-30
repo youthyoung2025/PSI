@@ -19,7 +19,7 @@ from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form, Query, Header
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -2298,8 +2298,11 @@ def bom_del(bid: int, token: str = '', request: Request = None):
     return {'ok': 1}
 
 # ---------- 生产入库/领料 ----------
+ProductionId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
+
+
 class ProdReq(BaseModel):
-    mdate: str; wid: int; pid: int; qty: Number; memo: str = ''
+    mdate: str; wid: ProductionId; pid: ProductionId; qty: Number; memo: str = ''
     plan_num: str = ''
     dept: str = ''
     receiver: str = ''
@@ -3195,8 +3198,8 @@ def custprice_get(customer: str, pid: int, token: str = ''):
 # ---------- 材料领用计划 ----------
 class MatPlanReq(BaseModel):
     mdate: str
-    wid: int = Field(strict=True, gt=0, le=2**63-1)
-    pid: int = Field(strict=True, gt=0, le=2**63-1)
+    wid: ProductionId
+    pid: ProductionId
     qty: Number
     memo: str = ''
 
@@ -5183,8 +5186,20 @@ def _reverse_receipt(c, rows, num):
     c.execute('UPDATE productions SET receipt_moves_hash=NULL WHERE num=?', (num,))
 
 
-class ProdItem(BaseModel):
-    pid: int; qty: Number; price: Number = 0; memo: str = ''
+def _production_lines(req):
+    # 批量开单和编辑保留原始请求供领料重试核对，禁止 int() 把小数或布尔值转成其他编号。
+    wid, items = req.get('wid'), req.get('items')
+    if type(wid) is not int or not 0 < wid <= 2**63-1:
+        raise HTTPException(400, '请核对生产单仓库编号')
+    if not isinstance(items, list) or not items:
+        raise HTTPException(400, '请填写生产单明细')
+    for index, item in enumerate(items, 1):
+        pid = item.get('pid') if isinstance(item, dict) else None
+        if type(pid) is not int or not 0 < pid <= 2**63-1:
+            raise HTTPException(400, f'请核对生产单第 {index} 行商品编号')
+    if 'plan_num' in req and not isinstance(req['plan_num'], str):
+        raise HTTPException(400, '请核对材料领用计划号')
+    return wid, items
 
 
 def _production_maker(c, user, key, dept):
@@ -5228,11 +5243,11 @@ def _check_production_version(c, user, num, expected):
 def production_in_batch(req: dict, token: str = ''):
     user = auth(token)
     access.require_entry(user, 'prod_in', req.get('dept'))
-    mdate = req.get('mdate') or date.today().isoformat()
-    wid = int(req.get('wid')); dept = str(req.get('dept') or '').strip()
+    mdate = req.get('mdate', date.today().isoformat())
+    order_flow.validate_date(mdate)
+    wid, items = _production_lines(req)
+    dept = str(req.get('dept') or '').strip()
     keyman = req.get('keyman', ''); memo = req.get('memo', '')
-    items = req.get('items', [])
-    if not items: raise HTTPException(400, '没有明细行')
     with DB_LOCK:
         c = db()
         cur = c.cursor()
@@ -5244,7 +5259,7 @@ def production_in_batch(req: dict, token: str = ''):
             products = plans.validate(c, plan, '生产入库', wid, items)
             num = _next_production_num(c, 'SCR')
             for it in items:
-                pid = int(it['pid']); qty = bill_amount.check(it.get('qty', 1)); price = bill_amount.check(it.get('price', 0))
+                pid = it['pid']; qty = bill_amount.check(it['qty']); price = bill_amount.check(it.get('price', 0))
                 if not price: price = products[pid]['price_in'] or 0
                 if price < 0: raise HTTPException(400, '成品入库单价不能为负数')
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,audit,price,stock_applied,keyman,plan_num) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -5369,10 +5384,12 @@ def production_update(num: str, req: dict, token: str = '', expected: str = _BIL
 
 
 def _update_production(user, num, req, expected, mobile_key=None):
-    items = req.get('items', [])
-    if not items: raise HTTPException(400, '没有明细行')
-    wid = int(req.get('wid'))
+    wid, items = _production_lines(req)
+    if 'mdate' in req:
+        order_flow.validate_date(req['mdate'])
     dept = str(req.get('dept') or '').strip()
+    if not isinstance(req.get('receiver', ''), str):
+        raise HTTPException(400, '请核对领料人')
     receiver = (req.get('receiver') or '').strip()
     if not dept: raise HTTPException(400, '生产部门必填')
     with DB_LOCK, closing(db()) as c:
@@ -5404,7 +5421,7 @@ def _update_production(user, num, req, expected, mobile_key=None):
                 _check_outgoing(c, wid, items)
             c.execute('DELETE FROM productions WHERE num=?', (num,))
             for it in items:
-                pid = int(it['pid']); qty = bill_amount.check(it.get('qty', 1)); price = bill_amount.check(it.get('price') or 0)
+                pid = it['pid']; qty = bill_amount.check(it['qty']); price = bill_amount.check(it.get('price') or 0)
                 if price < 0: raise HTTPException(400, '单价不能为负数')
                 cur.execute('INSERT INTO productions(num,mdate,ptype,pid,wid,qty,operator,memo,dept,receiver,audit,price,stock_applied,keyman) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (num, req.get('mdate') or old[0].get('mdate'), ptype, pid, wid, qty,
@@ -5536,6 +5553,7 @@ def _replay_issue(c, user, req, source, stored):
 
 def _submit_issue(user, req, source):
     access.require_entry(user, 'prod_out', req.get('dept'))
+    order_flow.validate_date(req.get('mdate'))
     request_id = req.get('request_id', '')
     if not isinstance(request_id, str) or len(request_id) > 128 or request_id.strip() != request_id or '\0' in request_id:
         raise HTTPException(400, '领料请求编号无效')
@@ -5600,18 +5618,14 @@ def _save_issue(c, user, req, plan, prefix, digest):
 @app.post('/api/production/out_batch')
 def production_out_batch(req: dict, token: str = ''):
     user = auth(token)
-    try:
-        wid = int(req.get('wid'))
-        mdate = date.fromisoformat(req.get('mdate')).isoformat()
-    except (TypeError, ValueError, OverflowError):
-        raise HTTPException(400, '请核对领料日期和仓库')
+    _production_lines(req)
     dept = str(req.get('dept') or '').strip()
-    receiver = str(req.get('receiver') or '').strip()
-    items = req.get('items', [])
+    if not isinstance(req.get('receiver', ''), str):
+        raise HTTPException(400, '请核对领料人')
+    receiver = req.get('receiver', '').strip()
     if not dept: raise HTTPException(400, '领料部门必填')
     if not receiver: raise HTTPException(400, '领料人必填')
-    if not items: raise HTTPException(400, '没有明细行')
-    return _submit_issue(user, dict(req, wid=wid, mdate=mdate, dept=dept, receiver=receiver), 'batch')
+    return _submit_issue(user, dict(req, dept=dept, receiver=receiver), 'batch')
 
 
 

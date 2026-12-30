@@ -21,7 +21,7 @@ def tables(kind):
 
 def validate_date(value):
     try:
-        if date.fromisoformat(value).isoformat() != value:
+        if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
             raise ValueError
     except ValueError:
         raise HTTPException(400, '请填写有效日期，格式为 YYYY-MM-DD') from None

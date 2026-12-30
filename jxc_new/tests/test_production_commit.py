@@ -15,10 +15,86 @@ from test_production_reversal import audit, post, stocks
 def business_state(server):
     tables = ('productions', 'production_audit_logs', 'stock', 'stock_moves', 'inv_batches',
               'batch_moves', 'cost_moves', 'material_plans', 'material_plan_items',
-              'inventory_reversals', 'cost_layers', 'issue_requests', 'periods', 'vouchers')
+              'inventory_reversals', 'cost_layers', 'issue_requests', 'periods', 'vouchers', 'production_sequences')
     with closing(server.db()) as c:
         return {name: sorted(tuple(dict(row).values()) for row in c.execute('SELECT * FROM ' + name))
                 for name in tables}
+
+
+@pytest.mark.parametrize('kind', ['in', 'out'])
+@pytest.mark.parametrize('mobile', [False, True])
+def test_production_identity_and_date_are_not_coerced(app, kind, mobile):
+    client, server = app
+    _, desk, phone = account(client, server, 'production-clerk')
+    headers = phone if mobile else desk
+    base = dict(body('A'), mdate='2028-02-29', request_id='only-valid-post', items=[dict(pid=1, qty=0.25)])
+    path = '/api/production/' + kind + '_batch'
+    bad = [dict(wid=value) for value in (None, False, True, 0, -1, 1.9, '1', 2**63)]
+    bad += [dict(items=[*base['items'], dict(pid=value, qty=1)]) for value in (True, 1.9, '1', 0, 2**63)]
+    bad += [dict(mdate=value) for value in (None, False, '', '2026-02-29', '20261201', '2026-12-01 extra')]
+    bad += [dict(items=value) for value in ([None], [dict(qty=1)], {'pid': 1}, '1')]
+    bad += [dict(plan_num=False)]
+    if kind == 'out':
+        bad.append(dict(receiver=['A']))
+    before = business_state(server)
+    for change in bad:
+        result = client.post(path, headers=headers, json={**base, **change})
+        assert result.status_code == 400, (change, result.status_code)
+    assert business_state(server) == before
+    made = client.post(path, headers=headers, json=base)
+    made.raise_for_status()
+    num = made.json()['num']
+    if kind == 'out':
+        replay = client.post(path, headers=headers, json=base).json()
+        assert replay['replayed'] and replay['num'] == num
+    edit = ('/api/mobile/document/prod_' + kind + '/' if mobile else '/api/production/') + num
+    original = client.get(edit, headers=headers).json()
+    head = original['head']
+    assert head['mdate'] == '2028-02-29' and head['wid'] == 1
+    assert original['items'][0]['qty'] == 0.25
+    confirmed = {**headers, 'X-JXC-Expected': head['expected']}
+    before = business_state(server)
+    for change in bad:
+        data = {**base, 'revision': head.get('revision'), **change}
+        result = client.put(edit, headers=confirmed, json=data)
+        assert result.status_code == 400, (change, result.status_code)
+    assert client.get(edit, headers=headers).json() == original
+    assert business_state(server) == before
+    edited = dict(base, revision=head.get('revision'), items=[dict(pid=1, qty=0.5)])
+    del edited['mdate']
+    client.put(edit, headers=confirmed, json=edited).raise_for_status()
+    assert client.get(edit, headers=headers).json()['head']['mdate'] == '2028-02-29'
+    audit(client, num)
+    assert stocks(server) == {1: 9.5 if kind == 'out' else 10.5}
+
+
+@pytest.mark.parametrize('kind', ['in', 'out'])
+def test_single_production_input_before_numbering(app, kind):
+    client, server = app
+    path = '/api/production/' + kind
+    before = business_state(server)
+    data = dict(wid=1, pid=1, qty=0.5, mdate='2026-12-01')
+    for value in (True, 1.9, '1', 0, 2**63):
+        for key in ('pid', 'wid'):
+            assert client.post(path, json={**data, key: value}).status_code == 422
+    for value in ('', '2026-12-01 00:00:00'):
+        assert client.post(path, json=dict(data, mdate=value)).status_code == 400
+    assert business_state(server) == before
+    client.post(path, json=data).raise_for_status()
+    assert stocks(server) == {1: 10}
+
+
+def test_plan_issue_rejects_malformed_day_before_claiming_request(app):
+    client, server = app
+    plan = plan_for(client)
+    data = dict(num=plan, request_id='plan-day', dept='3', receiver='A')
+    before = business_state(server)
+    for day in ('2026-12-01 bad', '2026-02-30', ''):
+        assert client.post('/api/matplan/toling', json=dict(data, mdate=day)).status_code == 400
+    assert business_state(server) == before
+    issue = post(client, 'matplan/toling', **data, mdate='2026-12-01')
+    assert issue['audit'] == '待审核'
+    assert stocks(server) == {1: 10}
 
 
 @pytest.mark.parametrize('kind', ['in', 'out'])
