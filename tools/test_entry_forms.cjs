@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--product-opening')) {
+      await productOpening();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--stock-history')) {
       await stockHistory();
       assert.deepEqual(errors,[]);
@@ -491,6 +496,88 @@ async function main() {
         await shot(pc,'count-desktop-uncertain');
       } finally { await phone.close(); }
       console.log('Verified stale desktop and phone counts, original inputs, refreshed quantities and lost save reply');
+    }
+    async function productOpening() {
+      await api('users',{username:'catalog',password,realname:'档案员'});
+      const clerk=(await api('users')).find(r=>r.username==='catalog');
+      await api(`users/${clerk.id}/perms`,{perms:{'menu:stock':false,'menu:dataimport':false}},'PUT');
+      const limited=await login('catalog');
+      for (const page of [limited,pc]) {
+        const opening=page===pc, code=opening?'INIT-01':'PLAIN-01';
+        const f=frame(page,'products'), dialog=f.locator('.product-dialog');
+        const field=label=>dialog.locator('.el-form-item').filter({has:f.locator('label').filter({hasText:label})});
+        await f.getByRole('button',{name:'新增',exact:true}).click();
+        await dialog.waitFor();
+        assert.equal(await f.getByRole('button',{name:'导入',exact:true}).count(),Number(opening));
+        assert.equal(await field('期初仓库').count(),Number(opening));
+        await field('产品编号').locator('input').fill(code);
+        await field('产品名称').locator('input').fill('保护套管');
+        await field('拼音码').locator('input').fill('BHTG');
+        await field('计量单位').locator('.el-select').click();
+        const unit=field('计量单位').locator('input').first();
+        await unit.fill('件');
+        await f.locator('.el-select-dropdown__item:visible').filter({hasText:/^件$/}).first().click();
+        await field('产品类别').locator('.el-select').click();
+        await f.locator('.el-select-dropdown__item:visible').filter({hasText:'耗材'}).first().click();
+        if (opening) {
+          await field('期初库存').locator('input').fill('3');
+          await field('期初成本').locator('input').fill('5');
+        }
+        await shot(page,opening?'product-opening':'product-no-stock');
+        const save=dialog.getByRole('button',{name:'保存',exact:true});
+        const route='**/api/products', sent=[];
+        let release;
+        const gate=new Promise(resolve=>{release=resolve;});
+        await page.route(route,async r=>{
+          if (r.request().method()==='POST') {
+            sent.push(r.request().postDataJSON());
+            await gate;
+          }
+          await r.continue();
+        });
+        const posted=r=>r.url()===url+'/api/products' && r.request().method()==='POST';
+        const done=page.waitForResponse(posted);
+        try {
+          await Promise.all([page.waitForRequest(r=>r.url()===url+'/api/products' && r.method()==='POST'),save.click()]);
+          assert.ok(await save.isDisabled());
+          assert.ok(await dialog.getByRole('button',{name:'取消',exact:true}).isDisabled());
+          await save.evaluate(b=>b.click());
+        } finally { release(); }
+        const response=await done;
+        assert.equal(response.status(),200);
+        await dialog.waitFor({state:'hidden'});
+        assert.equal(sent.length,1);
+        const initial=Object.keys(sent[0]).filter(k=>k.startsWith('init_')).sort();
+        assert.deepEqual(initial,opening?['init_price','init_qty','init_wid']:[]);
+        const product=(await response.json()).id;
+        const rows=(await api('stock2')).filter(r=>r.pid===product);
+        assert.deepEqual(rows.map(r=>[r.wid,r.qty,r.amount]),opening?[[1,3,15]]:[]);
+        await f.locator('.vp-row').filter({hasText:code}).first().dblclick();
+        await dialog.waitFor();
+        assert.equal(await field('期初仓库').count(),0);
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+      }
+      await limited.close();
+      await pc.evaluate(()=>nav('dataimport'));
+      const imports=frame(pc,'dataimport'), kind=imports.locator('#im_kind');
+      const file=imports.locator('#im_file'), go=imports.locator('#im_go');
+      const csv={name:'products.csv',mimeType:'text/csv',buffer:Buffer.from('编码,名称,进价\nNEW-01,线夹,6.25\nNEW-01,线夹,1')};
+      await file.setInputFiles(csv);
+      await kind.selectOption('customers');
+      assert.equal(await file.inputValue(),'');
+      await kind.selectOption('products');
+      await file.setInputFiles(csv);
+      let resume;
+      const pause=new Promise(resolve=>{resume=resolve;});
+      await pc.route('**/api/import',async r=>{await pause; await r.continue();},{times:1});
+      try {
+        const [req]=await Promise.all([pc.waitForRequest('**/api/import'),go.click()]);
+        assert.equal(req.postDataJSON().kind,'products');
+        assert.ok(await go.isDisabled() && await kind.isDisabled() && await file.isDisabled());
+      } finally { resume(); }
+      await imports.locator('#im_result').filter({hasText:'新增 1 条, 跳过(重复/无效) 1 条'}).waitFor();
+      assert.equal((await api('products?kw=NEW-01'))[0].price_in,6.25);
+      console.log('Verified catalog-only creation, opening stock, submission lock and edit restrictions');
     }
     async function stockHistory() {
       const route='**/api/stock_history?*';

@@ -306,18 +306,32 @@ async function importPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">数据导入</b> <span style="font-size:12px;color:#888">支持CSV文件(用Excel另存为CSV即可), 首行为表头, 已存在自动跳过</span>';
   grid.innerHTML = '<div style="padding:16px;max-width:640px">' +
     '<div class="frm">' +
-    '<label>导入类型</label><select id="im_kind"><option value="products">商品资料</option><option value="customers">客户资料</option><option value="suppliers">供应商资料</option></select>' +
+    '<label>导入类型</label><select id="im_kind">' +
+    (navGuard('products',true) ? '<option value="products">商品资料</option>' : '<option value="" disabled selected>请选择</option>') +
+    (navGuard('customers',true) ? '<option value="customers">客户资料</option>' : '') +
+    (navGuard('suppliers',true) ? '<option value="suppliers">供应商资料</option>' : '') + '</select>' +
     '<label>CSV文件</label><input type="file" id="im_file" accept=".csv,.txt"></div>' +
     '<div style="margin-top:10px;font-size:13px;color:#2b528c">商品CSV列: 编码,名称,拼音码,分类,规格,单位,进价,售价<br>' +
     '客户/供应商CSV列: 名称,全称,联系人,电话,手机,地址</div>' +
     '<div class="dlgbtns"><button class="btn green" id="im_go">开始导入</button></div>' +
     '<div id="im_result" style="margin-top:12px;color:#27863f"></div></div>';
-  $('im_go').onclick = function() {
-    const f = $('im_file').files[0];
+  const kinds = $('im_kind'), file = $('im_file'), go = $('im_go'), result = $('im_result');
+  kinds.onchange = function() {
+    file.value = '';
+    result.textContent = '';
+    go.disabled = !kinds.value;
+  };
+  kinds.onchange();
+  go.onclick = async function() {
+    const kind = kinds.value;
+    if (!kind || go.disabled) return;
+    const f = file.files[0];
     if (!f) { alert('请选择CSV文件'); return; }
-    const reader = new FileReader();
-    reader.onload = function() {
-      const text = reader.result;
+    go.disabled = kinds.disabled = file.disabled = true;
+    result.textContent = '';
+    try {
+      const text = await f.text();
+      if (!go.isConnected) return;
       const lines = text.split(/\r?\n/).filter(function(l){ return l.trim(); });
       if (lines.length < 2) { alert('文件为空或只有表头'); return; }
       const header = lines[0].split(',').map(function(s){ return s.trim(); });
@@ -326,7 +340,6 @@ async function importPage(bar, grid) {
         customers: ['name', 'allname', 'person', 'phone', 'mobile', 'address'],
         suppliers: ['name', 'allname', 'person', 'phone', 'mobile', 'address']
       };
-      const kind = $('im_kind').value;
       const fields = FIELD_MAP[kind];
       const rows = [];
       for (let i = 1; i < lines.length; i++) {
@@ -341,7 +354,7 @@ async function importPage(bar, grid) {
             if (!row[key]) continue;
             try { row[key] = jxcUI.num(jxcAmount.check(row[key])); }
             catch (e) {
-              $('im_result').textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
+              result.textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
               return;
             }
           }
@@ -349,11 +362,10 @@ async function importPage(bar, grid) {
         if (Object.keys(row).length) rows.push(row);
       }
       if (!rows.length) { alert('没有解析到有效数据(检查表头是否匹配)'); return; }
-      api('/api/import', 'POST', { kind: kind, rows: rows }).then(function(r) {
-        $('im_result').textContent = '导入完成: 新增 ' + r.added + ' 条, 跳过(重复/无效) ' + r.skipped + ' 条';
-      }).catch(function(e) { $('im_result').textContent = '失败: ' + e.message; });
-    };
-    reader.readAsText(f, 'utf-8');
+      const r = await api('/api/import', 'POST', { kind, rows });
+      result.textContent = '导入完成: 新增 ' + r.added + ' 条, 跳过(重复/无效) ' + r.skipped + ' 条';
+    } catch (e) { result.textContent = '失败: ' + e.message; }
+    finally { go.disabled = kinds.disabled = file.disabled = false; }
   };
 }
 const FIELD_LABEL = { '编码': 'code', '名称': 'name', '商品名称': 'name', '拼音码': 'pym', '分类': 'sort', '规格': 'spec', '单位': 'unit', '进价': 'price_in', '售价': 'price_sale', '全称': 'allname', '联系人': 'person', '电话': 'phone', '手机': 'mobile', '地址': 'address' };

@@ -9,6 +9,142 @@ from test_production_permissions import account
 from test_stock_access import _before_write
 
 DAY = date.today().isoformat()
+PRODUCT = dict(code="OPEN", name="New", pym="N", unit="pc", sort="Parts")
+OPENING = dict(PRODUCT, init_wid=1, init_qty=3, init_price=5)
+
+
+@pytest.mark.parametrize("denied", ["products", "menu:products"])
+def test_product_write_requires_both_module_and_menu(app, denied):
+    client, server = app
+    _, web, mobile = account(client, server, "clerk", {denied: False})
+    for headers in [web, mobile]:
+        assert client.post("/api/products", json=PRODUCT, headers=headers).status_code == 403
+    pid = client.post("/api/products", json=PRODUCT).json()["id"]
+    path = "/api/products/" + str(pid)
+    assert client.put(path, json=dict(PRODUCT, name="changed"), headers=web).status_code == 403
+    assert client.delete(path, headers=web).status_code == 403
+    image = "/api/product_img/" + str(pid)
+    client.post(image, json={"img": "data"}, headers={}).raise_for_status()
+    assert client.get(image, headers=web).status_code == 403
+    assert client.post(image, json={"img": ""}, headers=web).status_code == 403
+    assert client.get(image).json() == {"img": "data"}
+    data = dict(kind="products", rows=[dict(PRODUCT, code="OTHER")])
+    assert client.post("/api/import", json=data, headers=web).status_code == 403
+    assert client.get("/api/products?kw=OTHER").json() == []
+    assert client.get("/api/products?kw=OPEN").json()[0]["name"] == "New"
+    if denied == "menu:products":
+        assert client.get("/api/products?for_bill=1&kw=OPEN", headers=web).json()[0]["id"] == pid
+
+
+@pytest.mark.parametrize("denied", ["stock", "menu:stock", "mobile"])
+def test_product_creation_is_separate_from_opening_stock(app, denied):
+    client, server = app
+    _, web, mobile = account(client, server, "clerk", {} if denied == "mobile" else {denied: False})
+    for headers in ([mobile] if denied == "mobile" else [web, mobile]):
+        assert client.post("/api/products", json=OPENING, headers=headers).status_code == 403
+    headers = mobile if denied == "mobile" else web
+    pid = client.post("/api/products", json=PRODUCT, headers=headers).json()["id"]
+    with closing(server.db()) as c:
+        for table in ("stock", "stock_moves", "inv_batches", "cost_layers"):
+            assert not c.execute(f"SELECT 1 FROM {table} WHERE pid=?", (pid,)).fetchone()
+
+
+@pytest.mark.parametrize("action,change,expected", [
+    ("create", "stock", 403), ("create", "restore", 409), ("edit", "menu:products", 403),
+    ("delete", "logout", 401), ("import", "menu:dataimport", 403), ("import", "products", 403),
+    ("image", "menu:products", 403),
+])
+def test_product_write_rechecks_account_before_commit(app, monkeypatch, action, change, expected):
+    client, server = app
+    uid, web, _ = account(client, server, "clerk")
+    pid = client.post("/api/products", json=dict(PRODUCT, code="OLD")).json()["id"]
+    route = "/api/products/" + str(pid)
+    before = client.get("/api/products").json()
+
+    def invalidate(c):
+        if change == "logout":
+            c.execute("DELETE FROM auth_tokens WHERE username='clerk'")
+        elif change == "restore":
+            c.execute("UPDATE settings SET value='new' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+        else:
+            c.execute("UPDATE users SET perms=? WHERE id=?", ('{"' + change + '":false}', uid))
+
+    _before_write(server, monkeypatch, invalidate)
+    if action == "create":
+        result = client.post("/api/products", json=OPENING, headers=web)
+    elif action == "import":
+        result = client.post("/api/import", json=dict(kind="products", rows=[PRODUCT]), headers=web)
+    elif action == "delete":
+        result = client.delete(route, headers=web)
+    elif action == "image":
+        result = client.post("/api/product_img/" + str(pid), json={"img": "x"}, headers=web)
+    else:
+        result = client.put(route, json=PRODUCT, headers=web)
+    assert result.status_code == expected
+    assert client.get("/api/products").json() == before
+    assert client.get("/api/product_img/" + str(pid)).json() == {"img": ""}
+
+
+def test_product_opening_rejects_wrong_warehouse_and_invalid_values(app):
+    client, server = app
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO warehouses(name,stop) VALUES ('Closed',1)")
+        c.commit()
+    for wid in (True, False, "1", 1.0, 1.1, -1, 2**63):
+        assert client.post("/api/products", json=dict(OPENING, init_wid=wid)).status_code == 422
+    for changes in (dict(init_wid=0), dict(init_wid=2), dict(init_wid=99), dict(init_price=-1),
+                    dict(init_qty=-1), dict(init_qty=0)):
+        assert client.post("/api/products", json=OPENING | changes).status_code == 400
+    assert client.get("/api/products?kw=OPEN").json() == []
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO periods(period,status) VALUES(?,'已结账')", (DAY[:7],))
+        c.commit()
+    assert client.post("/api/products", json=OPENING).status_code == 409
+    pid = client.post("/api/products", json=dict(PRODUCT, init_wid=0)).json()["id"]
+    route = "/api/products/" + str(pid)
+    assert client.put(route, json=dict(OPENING, name="changed")).status_code == 400
+    assert client.get("/api/products?kw=OPEN").json()[0]["name"] == "New"
+    client.delete(route).raise_for_status()
+    assert client.put(route, json=PRODUCT).status_code == 404
+
+
+@pytest.mark.parametrize("method", ["moving", "fifo"])
+def test_product_opening_tracks_operator_and_duplicate_submit(app, method):
+    client, server = app
+    client.post("/api/cost_method", json={"method": method}).raise_for_status()
+    _, web, _ = account(client, server, "clerk")
+    start = Barrier(2)
+
+    def submit(headers):
+        start.wait(timeout=20)
+        return client.post("/api/products", headers=headers, json=OPENING)
+
+    with ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(submit, [web, {}]))
+    assert sorted(r.status_code for r in outcomes) == [200, 400]
+    winner, = [i for i, r in enumerate(outcomes) if r.is_success]
+    pid = outcomes[winner].json()["id"]
+    stock, = [r for r in client.get("/api/stock2").json() if r["pid"] == pid]
+    assert (stock["qty"], stock["amount"]) == (3, 15)
+    with closing(server.db()) as c:
+        row, = c.execute("SELECT * FROM stock_moves WHERE pid=?", (pid,))
+        assert (row["operator"], row["mdate"], row["billnum"]) == (("clerk", "admin")[winner], DAY, "QC" + str(pid))
+        assert (row["wid"], row["qty"], row["price"], row["direction"]) == (1, 3, 5, 1)
+        assert c.execute("SELECT COUNT(*) FROM inv_batches WHERE pid=?", (pid,)).fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM cost_layers WHERE pid=?", (pid,)).fetchone()[0] == int(method == "fifo")
+
+
+def test_product_import_count_tracks_committed_rows(app):
+    client, _ = app
+    rows = [PRODUCT, dict(PRODUCT, price_in=10), dict(PRODUCT, code="EMPTY", name=" "),
+            dict(PRODUCT, code="OTHER", price_in="", price_sale="6.25"), dict(PRODUCT, code="A")]
+    r = client.post("/api/import", json=dict(kind="products", rows=rows))
+    assert r.json() == dict(added=2, skipped=3)
+    assert client.get("/api/products?kw=OPEN").json()[0]["price_in"] == 0
+    assert client.get("/api/products?kw=OTHER").json()[0]["price_sale"] == 6.25
+    rows = [dict(PRODUCT, code="ROLLBACK"), dict(PRODUCT, code="BAD", price_sale="1.00000000001")]
+    assert client.post("/api/import", json=dict(kind="products", rows=rows)).status_code == 422
+    assert client.get("/api/products?kw=ROLLBACK").json() == []
 
 
 @pytest.mark.parametrize("path", ["bom", "bom_item"])

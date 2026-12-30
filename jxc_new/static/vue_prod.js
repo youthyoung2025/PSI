@@ -11,8 +11,8 @@ const __VUE_PROD_TPL = `
     <el-button type="primary" :icon="icons.Plus" @click="openEdit()">新增</el-button>
     <el-button :disabled="!current" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
     <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
-    <el-button :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
-    <input ref="file" type="file" accept=".csv,.xlsx" style="display:none" @change="doImport">
+    <el-button v-if="canImport" :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
+    <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
     <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
     </div>
@@ -61,8 +61,9 @@ const __VUE_PROD_TPL = `
     <el-pagination background layout="prev,pager,next" :pager-count="5" :total="total" :page-size="pageSize" :current-page="page" @current-change="goPage"/>
   </div>
 
-  <el-dialog v-model="dlg" :title="form.id ? '修改产品' : '新增产品'" width="930px" class="product-dialog" destroy-on-close>
-    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" class="vp-form" scroll-to-error>
+  <el-dialog v-model="dlg" :title="form.id ? '修改产品' : '新增产品'" width="930px" class="product-dialog" destroy-on-close
+             :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving">
+    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" class="vp-form" scroll-to-error :disabled="saving">
       <h3>基本信息</h3>
       <el-row :gutter="14">
         <el-col :span="8"><el-form-item label="产品编号" prop="code"><el-input v-model="form.code" placeholder="必填"/></el-form-item></el-col>
@@ -97,17 +98,17 @@ const __VUE_PROD_TPL = `
         <el-col :span="8" v-for="(m,i) in ['memo4','memo5','memo6']" :key="m"><el-form-item :label="'备注'+(i+4)"><el-input v-model="form[m]"/></el-form-item></el-col>
       </el-row>
       </details>
-      <h3 v-if="!form.id">期初信息</h3>
-      <el-row :gutter="14" v-if="!form.id">
+      <h3 v-if="!form.id && canOpenStock">期初信息</h3>
+      <el-row :gutter="14" v-if="!form.id && canOpenStock">
         <el-col :span="8"><el-form-item label="期初仓库"><el-select v-model="form.init_wid" placeholder="请选择" style="width:100%"><el-option v-for="w in whs" :key="w.id" :label="w.name" :value="w.id"/></el-select></el-form-item></el-col>
         <el-col :span="8"><el-form-item label="期初库存"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.init_qty)" @update:model-value="form.init_qty=$event" style="width:100%"/></el-form-item></el-col>
         <el-col :span="8"><el-form-item label="期初成本"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.init_price)" @update:model-value="form.init_price=$event" style="width:100%"/></el-form-item></el-col>
       </el-row>
     </el-form>
     <template #footer>
-      <el-button @click="dlg=false">取消</el-button>
-      <el-button v-if="!form.id" type="success" plain @click="save(true)">保存并继续新增</el-button>
-      <el-button type="primary" @click="save(false)">保存</el-button>
+      <el-button :disabled="saving" @click="dlg=false">取消</el-button>
+      <el-button v-if="!form.id" type="success" plain :disabled="saving" @click="save(true)">保存并继续新增</el-button>
+      <el-button type="primary" :disabled="saving" @click="save(false)">保存</el-button>
     </template>
   </el-dialog>
 </div>`;
@@ -159,6 +160,7 @@ function mountProductsVue(bar, grid) {
     data() {
       return {
         icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true), canExport:navGuard('export_all',true),
+        canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
@@ -221,7 +223,7 @@ function mountProductsVue(bar, grid) {
         return { id: 0, code: '', name: '', pym: '', barcode: '', cas: '', unit: '', spec: '', color: '', brand: '', sort: this.cat || '',
           supplier: '', position: '', lowqty: 0, maxqty: 0, price_in: 0, price_maxin: 0, price_min: 0,
           price_sale: 0, price_sale2: 0, price_sale3: 0, price_sale4: 0, memo: '', memo2: '', memo3: '', memo4: '', memo5: '', memo6: '',
-          stop: 0, init_wid: this.whs[0] ? this.whs[0].id : 1, init_qty: 0, init_price: 0 };
+          stop: 0, init_wid: this.whs[0]?.id, init_qty: 0, init_price: 0 };
       },
       async openEdit(r) {
         // 列表和查询不依赖编辑器用的供应商、仓库和四类字典。
@@ -229,11 +231,11 @@ function mountProductsVue(bar, grid) {
           const keys = ['unit','spec','color','brand'];
           editorData = Promise.all([
             api('/api/suppliers?for_bill=1').catch(() => []),
-            api('/api/warehouses'),
+            this.canOpenStock ? api('/api/warehouses') : [],
             ...keys.map(k => api('/api/dict/' + k).catch(() => []))
           ]).then(([suppliers,whs,...dicts]) => {
             this.suppliers = Vue.markRaw(suppliers);
-            this.whs = whs;
+            this.whs = whs.filter(w=>!w.stop);
             keys.forEach((k,i) => this.dicts[k] = dicts[i].map(x => x.name));
           });
         }
@@ -244,20 +246,26 @@ function mountProductsVue(bar, grid) {
         this.$nextTick(() => this.$refs.fref && this.$refs.fref.clearValidate());
       },
       async save(keep) {
-        await this.$refs.fref.validate(async ok => {
-          if (!ok) return;
-          try {
-            const fields = ['lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2',
-              'price_sale3','price_sale4','init_qty','init_price'];
-            const body = {...this.form, ...jxcUI.checkedFields(this.form,fields)};
-            if (body.id) { await api('/api/products/' + body.id, 'PUT', body); }
-            else { await api('/api/products', 'POST', body); }
-            ElementPlus.ElMessage.success('保存成功');
-            if (keep) { this.form = this.emptyForm(); }
-            else { this.dlg = false; }
-            await this.load();
-          } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        });
+        if (this.saving) return;
+        this.saving = true;
+        try {
+          if (!await this.$refs.fref.validate().catch(()=>false)) return;
+          const fields = ['lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2',
+            'price_sale3','price_sale4','init_qty','init_price'];
+          const body = {...this.form, ...jxcUI.checkedFields(this.form,fields)};
+          if (body.id || !this.canOpenStock) {
+            for (const key of ['init_wid','init_qty','init_price']) delete body[key];
+          } else if (+body.init_qty && !body.init_wid) {
+            throw new Error('请选择可用的期初仓库');
+          }
+          if (body.id) { await api('/api/products/' + body.id, 'PUT', body); }
+          else { await api('/api/products', 'POST', body); }
+          ElementPlus.ElMessage.success('保存成功');
+          if (keep) { this.form = this.emptyForm(); }
+          else { this.dlg = false; }
+          await this.load();
+        } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
+        finally { this.saving = false; }
       },
       async delRow() {
         if (!this.current) return;

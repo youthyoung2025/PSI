@@ -1742,18 +1742,32 @@ async function importPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">数据导入</b> <span style="font-size:12px;color:#888">支持CSV文件(用Excel另存为CSV即可), 首行为表头, 已存在自动跳过</span>';
   grid.innerHTML = '<div style="padding:16px;max-width:640px">' +
     '<div class="frm">' +
-    '<label>导入类型</label><select id="im_kind"><option value="products">商品资料</option><option value="customers">客户资料</option><option value="suppliers">供应商资料</option></select>' +
+    '<label>导入类型</label><select id="im_kind">' +
+    (navGuard('products',true) ? '<option value="products">商品资料</option>' : '<option value="" disabled selected>请选择</option>') +
+    (navGuard('customers',true) ? '<option value="customers">客户资料</option>' : '') +
+    (navGuard('suppliers',true) ? '<option value="suppliers">供应商资料</option>' : '') + '</select>' +
     '<label>CSV文件</label><input type="file" id="im_file" accept=".csv,.txt"></div>' +
     '<div style="margin-top:10px;font-size:13px;color:#2b528c">商品CSV列: 编码,名称,拼音码,分类,规格,单位,进价,售价<br>' +
     '客户/供应商CSV列: 名称,全称,联系人,电话,手机,地址</div>' +
     '<div class="dlgbtns"><button class="btn green" id="im_go">开始导入</button></div>' +
     '<div id="im_result" style="margin-top:12px;color:#27863f"></div></div>';
-  $('im_go').onclick = function() {
-    const f = $('im_file').files[0];
+  const kinds = $('im_kind'), file = $('im_file'), go = $('im_go'), result = $('im_result');
+  kinds.onchange = function() {
+    file.value = '';
+    result.textContent = '';
+    go.disabled = !kinds.value;
+  };
+  kinds.onchange();
+  go.onclick = async function() {
+    const kind = kinds.value;
+    if (!kind || go.disabled) return;
+    const f = file.files[0];
     if (!f) { alert('请选择CSV文件'); return; }
-    const reader = new FileReader();
-    reader.onload = function() {
-      const text = reader.result;
+    go.disabled = kinds.disabled = file.disabled = true;
+    result.textContent = '';
+    try {
+      const text = await f.text();
+      if (!go.isConnected) return;
       const lines = text.split(/\r?\n/).filter(function(l){ return l.trim(); });
       if (lines.length < 2) { alert('文件为空或只有表头'); return; }
       const header = lines[0].split(',').map(function(s){ return s.trim(); });
@@ -1762,7 +1776,6 @@ async function importPage(bar, grid) {
         customers: ['name', 'allname', 'person', 'phone', 'mobile', 'address'],
         suppliers: ['name', 'allname', 'person', 'phone', 'mobile', 'address']
       };
-      const kind = $('im_kind').value;
       const fields = FIELD_MAP[kind];
       const rows = [];
       for (let i = 1; i < lines.length; i++) {
@@ -1777,7 +1790,7 @@ async function importPage(bar, grid) {
             if (!row[key]) continue;
             try { row[key] = jxcUI.num(jxcAmount.check(row[key])); }
             catch (e) {
-              $('im_result').textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
+              result.textContent = '第 ' + (i+1) + ' 行' + (key === 'price_in' ? '进价' : '售价') + '有误，' + e.message;
               return;
             }
           }
@@ -1785,11 +1798,10 @@ async function importPage(bar, grid) {
         if (Object.keys(row).length) rows.push(row);
       }
       if (!rows.length) { alert('没有解析到有效数据(检查表头是否匹配)'); return; }
-      api('/api/import', 'POST', { kind: kind, rows: rows }).then(function(r) {
-        $('im_result').textContent = '导入完成: 新增 ' + r.added + ' 条, 跳过(重复/无效) ' + r.skipped + ' 条';
-      }).catch(function(e) { $('im_result').textContent = '失败: ' + e.message; });
-    };
-    reader.readAsText(f, 'utf-8');
+      const r = await api('/api/import', 'POST', { kind, rows });
+      result.textContent = '导入完成: 新增 ' + r.added + ' 条, 跳过(重复/无效) ' + r.skipped + ' 条';
+    } catch (e) { result.textContent = '失败: ' + e.message; }
+    finally { go.disabled = kinds.disabled = file.disabled = false; }
   };
 }
 const FIELD_LABEL = { '编码': 'code', '名称': 'name', '商品名称': 'name', '拼音码': 'pym', '分类': 'sort', '规格': 'spec', '单位': 'unit', '进价': 'price_in', '售价': 'price_sale', '全称': 'allname', '联系人': 'person', '电话': 'phone', '手机': 'mobile', '地址': 'address' };
@@ -2323,6 +2335,7 @@ async function productsPage(bar, grid) {
     if (!confirm('删除产品 ' + PROD_SELECTED.code + ' ' + PROD_SELECTED.name + ' ?')) return;
     api('/api/products/' + PROD_SELECTED.id, 'DELETE').then(function(){ PROD_SELECTED = null; loadProd(); }).catch(function(e){ alert(e.message); });
   };
+  $('pp_imp').hidden = !navGuard('dataimport',true);
   $('pp_imp').onclick = function(){ nav('dataimport'); };
   $('pp_exp').onclick = function(){ doExport('products', '产品资料.xlsx'); };
   $('pp_barcode').onclick = printBarcode;
@@ -2501,7 +2514,8 @@ function prodDialog(pid) {
   const loadAndShow = async function(r, img) {
     const cats = await api('/api/categories');
     const suppliers = await api('/api/suppliers');
-    const whs = WAREHOUSES.length ? WAREHOUSES : await loadWarehouses();
+    const opening = isNew && navGuard('stock',true);
+    const whs = opening ? (WAREHOUSES.length ? WAREHOUSES : await loadWarehouses()).filter(w=>!w.stop) : [];
     const catOpts = cats.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.sort === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
     const supOpts = suppliers.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.supplier === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
     const whOpts = whs.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
@@ -2535,7 +2549,7 @@ function prodDialog(pid) {
       '<label>参与折扣</label><select id="pf_discont_yn"><option value="0">否</option><option value="1"' + (r.discont_yn ? ' selected' : '') + '>是</option></select>' +
       '<label>停用</label><select id="pf_stop"><option value="0">否</option><option value="1"' + (r.stop ? ' selected' : '') + '>是</option></select>' +
       '<label>排序码</label><input id="pf_sortcode" value="' + esc(r.sortcode || '') + '"></div>';
-    if (isNew) {
+    if (opening) {
       h += '<div class="frm" style="grid-template-columns:70px 1fr 90px 1fr 90px 1fr;gap:7px 8px;margin-top:8px;background:#f0f7ff;padding:8px;border-radius:4px">' +
         '<label>仓库</label><select id="pf_init_wid">' + whOpts + '</select>' +
         '<label>期初库存</label><input id="pf_init_qty" type="number" step="any" value="0">' +
@@ -2608,11 +2622,12 @@ function prodDialog(pid) {
         if (!validate(d)) return;
         let newId = pid0;
         if (isNew) {
-          const r = await api('/api/products', 'POST', Object.assign(d, {
-            init_wid: parseInt($('pf_init_wid') ? $('pf_init_wid').value || 0 : 0),
+          if (opening) Object.assign(d, {
+            init_wid: Number($('pf_init_wid').value),
             init_qty: pageDecimal('pf_init_qty'),
             init_price: pageDecimal('pf_init_price')
-          }));
+          });
+          const r = await api('/api/products', 'POST', d);
           newId = r.id;
         } else {
           await api('/api/products/' + pid0, 'PUT', d);
@@ -6090,8 +6105,8 @@ const __VUE_PROD_TPL = `
     <el-button type="primary" :icon="icons.Plus" @click="openEdit()">新增</el-button>
     <el-button :disabled="!current" :icon="icons.Edit" @click="openEdit(current)">修改</el-button>
     <el-button type="danger" plain :disabled="!current" :icon="icons.Delete" @click="delRow">删除</el-button>
-    <el-button :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
-    <input ref="file" type="file" accept=".csv,.xlsx" style="display:none" @change="doImport">
+    <el-button v-if="canImport" :icon="icons.Upload" @click="$refs.file.click()">导入</el-button>
+    <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
     <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
     </div>
@@ -6140,8 +6155,9 @@ const __VUE_PROD_TPL = `
     <el-pagination background layout="prev,pager,next" :pager-count="5" :total="total" :page-size="pageSize" :current-page="page" @current-change="goPage"/>
   </div>
 
-  <el-dialog v-model="dlg" :title="form.id ? '修改产品' : '新增产品'" width="930px" class="product-dialog" destroy-on-close>
-    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" class="vp-form" scroll-to-error>
+  <el-dialog v-model="dlg" :title="form.id ? '修改产品' : '新增产品'" width="930px" class="product-dialog" destroy-on-close
+             :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving">
+    <el-form ref="fref" :model="form" :rules="rules" label-width="92px" class="vp-form" scroll-to-error :disabled="saving">
       <h3>基本信息</h3>
       <el-row :gutter="14">
         <el-col :span="8"><el-form-item label="产品编号" prop="code"><el-input v-model="form.code" placeholder="必填"/></el-form-item></el-col>
@@ -6176,17 +6192,17 @@ const __VUE_PROD_TPL = `
         <el-col :span="8" v-for="(m,i) in ['memo4','memo5','memo6']" :key="m"><el-form-item :label="'备注'+(i+4)"><el-input v-model="form[m]"/></el-form-item></el-col>
       </el-row>
       </details>
-      <h3 v-if="!form.id">期初信息</h3>
-      <el-row :gutter="14" v-if="!form.id">
+      <h3 v-if="!form.id && canOpenStock">期初信息</h3>
+      <el-row :gutter="14" v-if="!form.id && canOpenStock">
         <el-col :span="8"><el-form-item label="期初仓库"><el-select v-model="form.init_wid" placeholder="请选择" style="width:100%"><el-option v-for="w in whs" :key="w.id" :label="w.name" :value="w.id"/></el-select></el-form-item></el-col>
         <el-col :span="8"><el-form-item label="期初库存"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.init_qty)" @update:model-value="form.init_qty=$event" style="width:100%"/></el-form-item></el-col>
         <el-col :span="8"><el-form-item label="期初成本"><el-input inputmode="decimal" class="decimal-field" :model-value="$decimal.cell(form.init_price)" @update:model-value="form.init_price=$event" style="width:100%"/></el-form-item></el-col>
       </el-row>
     </el-form>
     <template #footer>
-      <el-button @click="dlg=false">取消</el-button>
-      <el-button v-if="!form.id" type="success" plain @click="save(true)">保存并继续新增</el-button>
-      <el-button type="primary" @click="save(false)">保存</el-button>
+      <el-button :disabled="saving" @click="dlg=false">取消</el-button>
+      <el-button v-if="!form.id" type="success" plain :disabled="saving" @click="save(true)">保存并继续新增</el-button>
+      <el-button type="primary" :disabled="saving" @click="save(false)">保存</el-button>
     </template>
   </el-dialog>
 </div>`;
@@ -6238,6 +6254,7 @@ function mountProductsVue(bar, grid) {
     data() {
       return {
         icons: Vue.markRaw(ElementPlusIconsVue), columns: [], canConfigure:navGuard('categories',true), canExport:navGuard('export_all',true),
+        canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
         form: {},
@@ -6300,7 +6317,7 @@ function mountProductsVue(bar, grid) {
         return { id: 0, code: '', name: '', pym: '', barcode: '', cas: '', unit: '', spec: '', color: '', brand: '', sort: this.cat || '',
           supplier: '', position: '', lowqty: 0, maxqty: 0, price_in: 0, price_maxin: 0, price_min: 0,
           price_sale: 0, price_sale2: 0, price_sale3: 0, price_sale4: 0, memo: '', memo2: '', memo3: '', memo4: '', memo5: '', memo6: '',
-          stop: 0, init_wid: this.whs[0] ? this.whs[0].id : 1, init_qty: 0, init_price: 0 };
+          stop: 0, init_wid: this.whs[0]?.id, init_qty: 0, init_price: 0 };
       },
       async openEdit(r) {
         // 列表和查询不依赖编辑器用的供应商、仓库和四类字典。
@@ -6308,11 +6325,11 @@ function mountProductsVue(bar, grid) {
           const keys = ['unit','spec','color','brand'];
           editorData = Promise.all([
             api('/api/suppliers?for_bill=1').catch(() => []),
-            api('/api/warehouses'),
+            this.canOpenStock ? api('/api/warehouses') : [],
             ...keys.map(k => api('/api/dict/' + k).catch(() => []))
           ]).then(([suppliers,whs,...dicts]) => {
             this.suppliers = Vue.markRaw(suppliers);
-            this.whs = whs;
+            this.whs = whs.filter(w=>!w.stop);
             keys.forEach((k,i) => this.dicts[k] = dicts[i].map(x => x.name));
           });
         }
@@ -6323,20 +6340,26 @@ function mountProductsVue(bar, grid) {
         this.$nextTick(() => this.$refs.fref && this.$refs.fref.clearValidate());
       },
       async save(keep) {
-        await this.$refs.fref.validate(async ok => {
-          if (!ok) return;
-          try {
-            const fields = ['lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2',
-              'price_sale3','price_sale4','init_qty','init_price'];
-            const body = {...this.form, ...jxcUI.checkedFields(this.form,fields)};
-            if (body.id) { await api('/api/products/' + body.id, 'PUT', body); }
-            else { await api('/api/products', 'POST', body); }
-            ElementPlus.ElMessage.success('保存成功');
-            if (keep) { this.form = this.emptyForm(); }
-            else { this.dlg = false; }
-            await this.load();
-          } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
-        });
+        if (this.saving) return;
+        this.saving = true;
+        try {
+          if (!await this.$refs.fref.validate().catch(()=>false)) return;
+          const fields = ['lowqty','maxqty','price_in','price_maxin','price_min','price_sale','price_sale2',
+            'price_sale3','price_sale4','init_qty','init_price'];
+          const body = {...this.form, ...jxcUI.checkedFields(this.form,fields)};
+          if (body.id || !this.canOpenStock) {
+            for (const key of ['init_wid','init_qty','init_price']) delete body[key];
+          } else if (+body.init_qty && !body.init_wid) {
+            throw new Error('请选择可用的期初仓库');
+          }
+          if (body.id) { await api('/api/products/' + body.id, 'PUT', body); }
+          else { await api('/api/products', 'POST', body); }
+          ElementPlus.ElMessage.success('保存成功');
+          if (keep) { this.form = this.emptyForm(); }
+          else { this.dlg = false; }
+          await this.load();
+        } catch (e) { ElementPlus.ElMessage.error('保存失败: ' + e.message); }
+        finally { this.saving = false; }
       },
       async delRow() {
         if (!this.current) return;

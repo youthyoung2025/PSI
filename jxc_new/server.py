@@ -354,7 +354,7 @@ async def _token_mw(request, call_next):
                 'purchase_return', 'porder', 'quote', 'bank', 'payment', 'receipt', 'fundbill',
                 'income_expense', 'invoices', 'approval_flow', 'users', 'custauth', 'changepassword',
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
-                'bom', 'bom_item', 'import'):
+                'bom', 'bom_item', 'import', 'products', 'product_img'):
             with_epoch = True
         if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
@@ -583,11 +583,13 @@ def make_crud(table, order='id'):
 
 
 
-def _dyn_insert(c, table, d):
+def _dyn_insert(c, table, d, *, unique_code=False):
     have = set(r[1] for r in c.execute('PRAGMA table_info(' + table + ')'))
     cols = [k for k in d.keys() if k in have]
-    c.execute('INSERT INTO ' + table + '(' + ','.join(cols) + ') VALUES(' + ','.join(['?'] * len(cols)) + ')',
-              [d[k] for k in cols])
+    sql = 'INSERT INTO ' + table + '(' + ','.join(cols) + ') VALUES(' + ','.join(['?'] * len(cols)) + ')'
+    if unique_code:
+        sql += ' ON CONFLICT(code) DO NOTHING'
+    return c.execute(sql, [d[k] for k in cols])
 
 def _dyn_update(c, table, d, pid):
     have = set(r[1] for r in c.execute('PRAGMA table_info(' + table + ')'))
@@ -611,7 +613,8 @@ class ProductReq(BaseModel):
     price_min: Number = 0; price_member: Number = 0
     lowqty: Number = 0; maxqty: Number = 0; safeqty: Number = 0
     supplier: str = ''; stop: int = 0; sortcode: str = ''; discont_yn: int = 0
-    init_wid: int = 0; init_qty: Number = 0; init_price: Number = 0
+    init_wid: int = Field(default=0, strict=True, ge=0, le=2**63-1)
+    init_qty: Number = 0; init_price: Number = 0
     memo: str = ''; memo2: str = ''; memo3: str = ''; memo4: str = ''; memo5: str = ''; memo6: str = ''
 
 _PRODUCT_ORDER = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, "
@@ -698,61 +701,88 @@ def products_list(kw: str = '', token: str = '', for_bill: bool = False, categor
     return JSONResponse(rows) if for_bill else rows
 
 
+def _require_product_write(user, *, opening=False, importing=False):
+    if not user['rights'].get('products', {}).get('write'):
+        raise HTTPException(403, '没有产品资料维护权限')
+    if importing and not user['is_admin'] and user['perms'].get('menu:dataimport') is False:
+        raise HTTPException(403, '没有数据导入权限')
+    # 建档可独立于库存。只有电脑端有直接调整库存的入口。
+    if opening and (_ctx_web_user.get() or not user['rights'].get('stock', {}).get('read')):
+        raise HTTPException(403, '没有期初库存录入权限，可不填期初信息新建产品')
+
+
+def _product_writer(c, user, *, opening=False, importing=False):
+    current = _inventory_actor(c, user)
+    _require_product_write(current, opening=opening, importing=importing)
+    return current
+
+
 @app.post('/api/products')
 def products_add(req: ProductReq, token: str = ''):
     user = auth(token)
+    _require_product_write(user, opening=bool(req.init_qty))
     for _v, _label in [(req.code, '产品编号'), (req.name, '产品名称'), (req.pym, '拼音码'), (req.unit, '计量单位'), (req.sort, '产品类别')]:
         if not str(_v or '').strip(): raise HTTPException(400, _label + '必填')
+    if req.init_qty < 0 or req.init_price < 0 or (req.init_qty and not req.init_wid) or (req.init_price and not req.init_qty):
+        raise HTTPException(400, '请检查期初仓库、数量和单价')
     with DB_LOCK, closing(db()) as c:
+        day = date.today().isoformat()
+        if req.init_qty:
+            _open_periods(c, day)
+        user = _product_writer(c, user, opening=bool(req.init_qty))
         if req.supplier:
             partners.entry(c, user, 'suppliers', req.supplier, required=True)
-        if _check_unique(c, 'products', 'code', req.code):
-            c.close(); raise HTTPException(400, f'商品编码 {req.code} 已存在')
         d = req.model_dump()
         init_wid, init_qty, init_price = d.pop('init_wid', 0), d.pop('init_qty', 0), d.pop('init_price', 0)
-        _dyn_insert(c, 'products', d)
+        if init_qty:
+            catalog.warehouses(c, init_wid)
+        if not _dyn_insert(c, 'products', d, unique_code=True).rowcount:
+            raise HTTPException(400, f'商品编码 {req.code} 已存在')
         pid = c.execute('SELECT last_insert_rowid()').fetchone()[0]
         if init_qty:
-            _open_periods(c, date.today().isoformat())
-            catalog.warehouses(c, init_wid)
-            if not math.isfinite(init_qty) or init_qty <= 0 or not math.isfinite(init_price) or init_price < 0:
-                raise HTTPException(400, '请检查期初仓库、数量和单价')
-            bill, day = 'QC' + str(pid), date.today().isoformat()
+            bill = 'QC' + str(pid)
             stock_add(c, pid, init_wid, init_qty, init_price, +1, tracked=True)
             cost_in(c.cursor(), c, pid, init_wid, init_qty, init_price, bill, day)
             batch_in(c.cursor(), c, pid, init_wid, init_qty, init_price, bill, day, bill)
-            c.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator) VALUES(?,?,?,?,?,?,?,?)',
-                      ('QC' + str(pid), '期初库存', pid, init_wid, init_qty, init_price or 0, +1, '系统'))
-        c.commit(); c.close()
+            c.execute('INSERT INTO stock_moves(billnum,btype,pid,wid,qty,price,direction,operator,mdate) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (bill, '期初库存', pid, init_wid, init_qty, init_price, +1, user['username'], day))
+        c.commit()
     return {'id': pid}
 
 @app.put('/api/products/{pid}')
 def products_upd(pid: int, req: ProductReq, token: str = ''):
     user = auth(token)
+    _require_product_write(user)
+    if req.init_qty or req.init_price:
+        raise HTTPException(400, '修改产品资料不能重设期初库存，请核对库存后单独调整')
     for _v, _label in [(req.code, '产品编号'), (req.name, '产品名称'), (req.pym, '拼音码'), (req.unit, '计量单位'), (req.sort, '产品类别')]:
         if not str(_v or '').strip(): raise HTTPException(400, _label + '必填')
     with DB_LOCK, closing(db()) as c:
+        user = _product_writer(c, user)
+        old = _locked_row(c, 'SELECT supplier FROM products WHERE id=?', (pid,))
+        if not old:
+            raise HTTPException(404, '商品不存在，请刷新产品资料')
         if _check_unique(c, 'products', 'code', req.code, pid):
-            c.close(); raise HTTPException(400, f'商品编码 {req.code} 已存在')
+            raise HTTPException(400, f'商品编码 {req.code} 已存在')
         d2 = req.model_dump()
         if 'supplier' not in req.model_fields_set:
             d2.pop('supplier')
         elif req.supplier:
-            old = c.execute('SELECT supplier FROM products WHERE id=?', (pid,)).fetchone()
-            if old and old['supplier'] == req.supplier:
+            if old['supplier'] == req.supplier:
                 d2.pop('supplier')
             else:
                 partners.entry(c, user, 'suppliers', req.supplier, required=True)
         for k2 in ('init_wid', 'init_qty', 'init_price'):
             d2.pop(k2, None)
         _dyn_update(c, 'products', d2, pid)
-        c.commit(); c.close()
+        c.commit()
     return {'ok': 1}
 
 @app.delete('/api/products/{pid}')
 def products_del(pid: int, token: str = ''):
-    auth(token)
+    user = auth(token)
     with DB_LOCK, closing(db()) as c:
+        _product_writer(c, user)
         catalog.delete_product(c, pid)
         c.commit()
     return {'ok': 1}
@@ -4220,6 +4250,29 @@ def _import_bom(user, rows):
     return {'added': added, 'skipped': skipped}
 
 
+def _import_products(user, rows):
+    _require_product_write(user, importing=True)
+    added = 0
+    with DB_LOCK, closing(db()) as c:
+        user = _product_writer(c, user, importing=True)
+        for row in rows:
+            text = [row.get(key, '') for key in IMPORT_FIELDS['products'][:6]]
+            if any(not isinstance(v, (str, int, float)) or isinstance(v, bool) for v in text):
+                continue
+            if not all(str(v).strip() for v in text[:2]):
+                continue
+            prices = [bill_amount.check(row.get(key)) for key in ('price_in', 'price_sale')]
+            # 避免一次重复编码使 PostgreSQL 整批回滚，而响应仍报告部分成功。
+            result = c.execute('INSERT INTO products(code,name,pym,sort,spec,unit,price_in,price_sale) '
+                               'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(code) DO NOTHING',
+                               [*map(str, text), *prices])
+            added += result.rowcount
+        c.commit()
+    skipped = len(rows) - added
+    _slog(user['username'], '数据导入', f'products 新增{added} 跳过{skipped}')
+    return {'added': added, 'skipped': skipped}
+
+
 @app.post('/api/import')
 def import_data(req: ImportReq, token: str = ''):
     user = auth(token)
@@ -4229,6 +4282,8 @@ def import_data(req: ImportReq, token: str = ''):
     fields = IMPORT_FIELDS[req.kind]
     if req.kind == 'bom':
         return _import_bom(user, req.rows)
+    if req.kind == 'products':
+        return _import_products(user, req.rows)
     if req.kind in ('customers', 'suppliers'):
         partners.check_menu(user, req.kind)
         with DB_LOCK, closing(db()) as c:
@@ -4241,31 +4296,18 @@ def import_data(req: ImportReq, token: str = ''):
             c.commit()
         _slog(user['username'], '数据导入', f'{req.kind} 新增{added} 跳过{skipped}')
         return {'added': added, 'skipped': skipped}
-    numf = {'price_in', 'price_sale'}
     added, skipped = 0, 0
     with DB_LOCK:
         c = db()
         cur = c.cursor()
         for row in req.rows:
             try:
-                vals = []
-                for f in fields:
-                    v = row.get(f, '')
-                    if f in numf and v != '':
-                        v = bill_amount.check(v)
-                    vals.append(v)
-                if req.kind == 'products':
-                    if not vals[0] or cur.execute('SELECT 1 FROM products WHERE code=?', (vals[0],)).fetchone():
-                        skipped += 1; continue
-                    cur.execute('INSERT INTO products(code,name,pym,sort,spec,unit,price_in,price_sale) VALUES(?,?,?,?,?,?,?,?)', vals)
-                elif req.kind == 'staff':
+                vals = [row.get(f, '') for f in fields]
+                if req.kind == 'staff':
                     if not vals[0]:
                         skipped += 1; continue
                     cur.execute('INSERT INTO staff(name,sex,position,phone,idcard) VALUES(?,?,?,?,?)', vals)
                 added += 1
-            except bill_amount.AmountError:
-                c.rollback(); c.close()
-                raise
             except Exception:
                 skipped += 1
         c.commit(); c.close()
@@ -4397,7 +4439,8 @@ def _ensure_pimg():
 
 @app.get('/api/product_img/{pid}')
 def product_img_get(pid: int, token: str = ''):
-    auth(token)
+    if not auth(token)['rights'].get('products', {}).get('read'):
+        raise HTTPException(403, '没有产品资料查看权限')
     c = db()
     row = c.execute('SELECT img FROM product_images WHERE pid=?', (pid,)).fetchone()
     c.close()
@@ -4405,10 +4448,12 @@ def product_img_get(pid: int, token: str = ''):
 
 @app.post('/api/product_img/{pid}')
 def product_img_set(pid: int, req: dict, token: str = ''):
-    auth(token)
+    user = auth(token)
     img = (req or {}).get('img', '')
+    if not isinstance(img, str): raise HTTPException(400, '图片格式无效')
     if len(img) > 500000: raise HTTPException(400, '图片太大(限300KB)')
     with DB_LOCK, closing(db()) as c:
+        _product_writer(c, user)
         catalog.products(c, [pid], active=False)
         c.execute('INSERT INTO product_images(pid,img) VALUES(?,?) ON CONFLICT(pid) DO UPDATE SET img=?', (pid, img, img))
         c.commit()

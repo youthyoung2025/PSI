@@ -72,6 +72,7 @@ async function productsPage(bar, grid) {
     if (!confirm('删除产品 ' + PROD_SELECTED.code + ' ' + PROD_SELECTED.name + ' ?')) return;
     api('/api/products/' + PROD_SELECTED.id, 'DELETE').then(function(){ PROD_SELECTED = null; loadProd(); }).catch(function(e){ alert(e.message); });
   };
+  $('pp_imp').hidden = !navGuard('dataimport',true);
   $('pp_imp').onclick = function(){ nav('dataimport'); };
   $('pp_exp').onclick = function(){ doExport('products', '产品资料.xlsx'); };
   $('pp_barcode').onclick = printBarcode;
@@ -250,7 +251,8 @@ function prodDialog(pid) {
   const loadAndShow = async function(r, img) {
     const cats = await api('/api/categories');
     const suppliers = await api('/api/suppliers');
-    const whs = WAREHOUSES.length ? WAREHOUSES : await loadWarehouses();
+    const opening = isNew && navGuard('stock',true);
+    const whs = opening ? (WAREHOUSES.length ? WAREHOUSES : await loadWarehouses()).filter(w=>!w.stop) : [];
     const catOpts = cats.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.sort === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
     const supOpts = suppliers.map(function(x){ return '<option value="' + esc(x.name) + '"' + (r.supplier === x.name ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('');
     const whOpts = whs.map(function(w){ return '<option value="' + w.id + '">' + esc(w.name) + '</option>'; }).join('');
@@ -284,7 +286,7 @@ function prodDialog(pid) {
       '<label>参与折扣</label><select id="pf_discont_yn"><option value="0">否</option><option value="1"' + (r.discont_yn ? ' selected' : '') + '>是</option></select>' +
       '<label>停用</label><select id="pf_stop"><option value="0">否</option><option value="1"' + (r.stop ? ' selected' : '') + '>是</option></select>' +
       '<label>排序码</label><input id="pf_sortcode" value="' + esc(r.sortcode || '') + '"></div>';
-    if (isNew) {
+    if (opening) {
       h += '<div class="frm" style="grid-template-columns:70px 1fr 90px 1fr 90px 1fr;gap:7px 8px;margin-top:8px;background:#f0f7ff;padding:8px;border-radius:4px">' +
         '<label>仓库</label><select id="pf_init_wid">' + whOpts + '</select>' +
         '<label>期初库存</label><input id="pf_init_qty" type="number" step="any" value="0">' +
@@ -357,11 +359,12 @@ function prodDialog(pid) {
         if (!validate(d)) return;
         let newId = pid0;
         if (isNew) {
-          const r = await api('/api/products', 'POST', Object.assign(d, {
-            init_wid: parseInt($('pf_init_wid') ? $('pf_init_wid').value || 0 : 0),
+          if (opening) Object.assign(d, {
+            init_wid: Number($('pf_init_wid').value),
             init_qty: pageDecimal('pf_init_qty'),
             init_price: pageDecimal('pf_init_price')
-          }));
+          });
+          const r = await api('/api/products', 'POST', d);
           newId = r.id;
         } else {
           await api('/api/products/' + pid0, 'PUT', d);
