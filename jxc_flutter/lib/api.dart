@@ -573,7 +573,12 @@ class ServerApi extends Api {
         !returned &&
         path != 'purchase' &&
         path != 'sale') {
-      return await _send('POST', path, {}, body);
+      final result = await _send('POST', path, {}, body);
+      if (path == 'check' &&
+          !RegExp(r'^PD\d{11,}$').hasMatch(s(result['num']))) {
+        throw const Problem('盘点保存结果待核对，请先查单。', uncertain: true);
+      }
+      return result;
     }
     final kindField = switch (path) {
       'income_expense' => 'ietype',

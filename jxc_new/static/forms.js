@@ -263,7 +263,7 @@ const entryForms = (() => {
       try { await fn(); }
       catch (e) {
         if (versioned && e.stale) expire();
-        if (e.uncertain && (options.funds || returned || versioned)) {
+        if (e.uncertain && (options.funds || returned || versioned || prefix==='ck')) {
           uncertain = true;
           state = '待核对';
           if (!versioned) save.querySelector('span').textContent = '待核对';

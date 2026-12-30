@@ -5,11 +5,15 @@ from datetime import date
 from threading import Barrier
 
 import pytest
+from conftest import count_body
+from test_production_permissions import account
 
 DAY = date.today().isoformat()
 
 
 def post(client, path, **body):
+    if path == 'check':
+        body = count_body(client, body)
     response = client.post('/api/' + path, json=body)
     assert response.is_success, response.text
     return response.json()
@@ -111,7 +115,7 @@ def test_refuse_damaged_balance_or_spent_return(app):
         c.execute('UPDATE stock SET qty=1 WHERE pid=2')
         c.commit()
     body = dict(wid=1, mdate=DAY, items=[item(1, pid=1), item(0)])
-    assert client.post('/api/check', json=body).status_code == 409
+    assert client.post('/api/check', json=count_body(client, body)).status_code == 409
     with closing(server.db()) as c:
         assert c.execute('SELECT qty FROM stock WHERE pid=1').fetchone()[0] == 10
         assert c.execute("SELECT COUNT(*) FROM stock_moves WHERE btype='库存盘点'").fetchone()[0] == 0
@@ -164,3 +168,107 @@ def test_stock_adjust_checks_period_and_sign(app):
     assert client.post(url, json=body).status_code == 400
     post(client, 'month_close/' + DAY[:7])
     assert client.post(url, json=dict(body, value=1)).status_code == 409
+
+
+def count_state(server):
+    with closing(server.db()) as c:
+        return {table: [dict(r) for r in c.execute('SELECT * FROM ' + table + ' ORDER BY 1,2')]
+                for table in ('stock', 'stock_moves', 'cost_layers', 'inv_batches', 'cost_moves', 'batch_moves',
+                              'purchase_orders', 'purchase_items', 'misc_stock', 'misc_stock_items',
+                              'inventory_reversals', 'production_sequences')}
+
+
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+@pytest.mark.parametrize('mobile', [False, True])
+@pytest.mark.parametrize('blind', [False, True])
+def test_stale_count_rejects_whole_document(app, method, mobile, blind):
+    client, server = app
+    post(client, 'cost_method', method=method)
+    bill(client, 'purchase', item(10))
+    _, web, phone = account(client, server, 'checker', {'menu:stock': not blind})
+    path = '/api/mobile/options/check/products?wid=1' if mobile else '/api/check/options?wid=1'
+    headers = phone if mobile else web
+
+    def load():
+        rows = client.get(path, headers=headers).json()
+        assert {r['id'] for r in rows} == {1, 2}
+        assert all('last_move' not in r and len(r['count_version']) == 64 for r in rows)
+        if blind:
+            assert all(r['available'] is None for r in rows)
+        return {r['id']: r['count_version'] for r in rows}
+
+    stamps = load()
+    def submit():
+        lines = [dict(pid=pid, qty=qty, count_version=stamps[pid]) for pid, qty in [(1, 8), (2, 10)]]
+        return client.post('/api/check', headers=headers, json=dict(wid=1, mdate=DAY, items=lines))
+
+    bill(client, 'sale', item(3, 8))
+    assert balances(app)[:3] == (7, 35, 7)
+    before = count_state(server)
+    conflict = submit()
+    assert conflict.status_code == 409 and conflict.headers['X-JXC-Conflict'] == 'count-version'
+    assert count_state(server) == before
+    bill(client, 'purchase', item(3))
+    assert balances(app)[:3] == (10, 50, 10)
+    before = count_state(server)
+    assert submit().status_code == 409
+    assert count_state(server) == before
+    stamps = load()
+    submit().raise_for_status()
+    assert client.get('/api/stock?kw=Material').json()[0]['qty'] == 8
+
+
+@pytest.mark.parametrize('change', ['missing', 'account', 'warehouse', 'product', 'permission', 'epoch'])
+def test_count_version_matches_review_scope(app, change):
+    client, server = app
+    bill(client, 'purchase', item(10))
+    _, web, _ = account(client, server, 'counter')
+    post(client, 'warehouses', name='Second')
+    body = count_body(client, dict(wid=1, mdate=DAY, items=[item(9)]), web)
+    if change == 'missing':
+        del body['items'][0]['count_version']
+    elif change == 'account':
+        web = None
+    elif change == 'warehouse':
+        body['wid'] = 2
+    elif change == 'product':
+        body['items'][0]['pid'] = 1
+    else:
+        with closing(server.db()) as c:
+            if change == 'permission':
+                c.execute("UPDATE users SET perms=? WHERE username='counter'", ('{"menu:stock":false}',))
+            else:
+                c.execute("UPDATE settings SET value='new-book' WHERE key='_psi_job_epoch'")
+            c.commit()
+    before = count_state(server)
+    response = client.post('/api/check', headers=web, json=body)
+    assert response.status_code == 409 and response.headers['X-JXC-Conflict'] == 'count-version'
+    assert count_state(server) == before
+
+
+def test_count_rejects_ambiguous_identity_and_date(app):
+    client, server = app
+    body = count_body(client, dict(wid=1, mdate=DAY, items=[item(0, pid=1)]))
+    before = count_state(server)
+    for bad in (dict(wid=True), dict(items=[dict(body['items'][0], pid='1')]), dict(mdate=DAY+'T12:00')):
+        assert client.post('/api/check', json={**body, **bad}).status_code in (400, 422)
+    assert count_state(server) == before
+    client.post('/api/check', json=body).raise_for_status()
+    assert client.get('/api/stock?wid=1').json()[0]['qty'] == 0
+
+
+def test_competing_counts_apply_once(app):
+    client, server = app
+    bill(client, 'purchase', item(10))
+    original = count_body(client, dict(wid=1, mdate=DAY, items=[item(9)]))
+    start = Barrier(2)
+    def submit(qty):
+        data = dict(original, items=[dict(original['items'][0], qty=qty)])
+        start.wait()
+        return client.post('/api/check', json=data).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, [8, 9]))
+    assert sorted(results) == [200, 409]
+    qty = 8 + results.index(200)
+    assert balances(app)[:3] == (qty, qty * 5, qty)
+    assert len(count_state(server)['misc_stock']) == 1

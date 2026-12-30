@@ -217,6 +217,11 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    if (process.argv.includes('--count-review')) {
+      await countReview();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--stock-read')) {
       await stockRead();
       assert.deepEqual(errors,[]);
@@ -311,6 +316,60 @@ async function main() {
     await bomTreeReview();
     await planReview();
     await settings();
+    async function countReview() {
+      const before=await stock(), phone=await mobileLogin();
+      const count=await open('check'), save=count.locator('#save_check');
+      const input=count.locator(`#bill_items input[data-pid="${pid}"]`);
+      const posts=[];
+      for (const page of [phone,pc]) page.on('request',r=>{
+        if (r.method()==='POST' && r.url()===url+'/api/check') posts.push(r.postDataJSON());
+      });
+      try {
+        await count.locator('#load_check').click();
+        assert.equal(await input.inputValue(),String(before));
+        await phone.locator('.group').getByRole('button',{name:'库存盘点',exact:true}).click();
+        await phone.getByRole('button',{name:'新建'}).click();
+        const warehouse=phone.locator('.doc-fields select').first();
+        await warehouse.selectOption('1');
+        await phone.getByRole('button',{name:'添加商品'}).click();
+        await phone.locator('.choices button').filter({hasText:'RM-001'}).click();
+        assert.ok(await warehouse.isDisabled());
+        await phone.getByLabel('实盘数量').fill(String(before));
+        await api('stock/adjust',{pid,wid:1,value:-3,mode:'add'});
+        const alert=pc.waitForEvent('dialog');
+        await save.click();
+        const message=(await alert).message();
+        assert.match(message,/整单未保存/);
+        assert.deepEqual(errors.splice(0),['/api/check 409',message]);
+        assert.equal(await input.inputValue(),String(before));
+        await phone.getByRole('button',{name:'确认保存'}).click();
+        await phone.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click();
+        await phone.getByText(/整单未保存/).first().waitFor();
+        await shot(phone,'count-mobile-conflict');
+        assert.equal(await phone.getByLabel('实盘数量').inputValue(),String(before));
+        assert.equal(await stock(),before-3);
+        assert.equal(posts.length,2);
+        assert.equal(posts[0].items[0].count_version,posts[1].items[0].count_version);
+        await phone.getByRole('button',{name:'删除明细'}).click();
+        assert.ok(await warehouse.isEnabled());
+        await count.locator('#load_check').click();
+        assert.equal(await input.inputValue(),String(before-3));
+        await input.fill(String(before));
+        await pc.route(url+'/api/check',async route=>{
+          assert.equal((await route.fetch()).status(),200);
+          await route.abort('connectionreset');
+        },{times:1});
+        await save.evaluate(b=>{b.click();b.click();});
+        await count.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
+        assert.match(errors.pop(),/未确认保存结果/);
+        assert.ok(await save.isDisabled());
+        assert.equal(await stock(),before);
+        assert.equal(posts.length,3);
+        assert.notEqual(posts[0].items[0].count_version,posts[2].items[0].count_version);
+        await shot(pc,'count-desktop-uncertain');
+      } finally { await phone.close(); }
+      console.log('Verified stale desktop and phone counts, original inputs, refreshed quantities and lost save reply');
+    }
     async function stockRead() {
       const username='count-clerk', before=await stock();
       const spare=(await api('products',{name:'空仓物料',code:'RM-002',pym:'KCWL',sort:'原料',unit:'米'})).id;
@@ -375,7 +434,8 @@ async function main() {
         await shot(limited,'stock-hidden-count');
         await count.locator('#save_check').click();
         await count.locator('.entry-state').filter({hasText:'待审核'}).waitFor();
-        assert.deepEqual(counts.map(r=>r.items),[[{pid:spare,qty:0}]]);
+        assert.deepEqual(counts.map(r=>r.items.map(({pid,qty})=>({pid,qty}))),[[{pid:spare,qty:0}]]);
+        assert.match(counts[0].items[0].count_version,/^[a-f0-9]{64}$/);
         assert.equal(await stock(),before);
         assert.deepEqual(reads,[]);
       } finally { await limited.close(); }

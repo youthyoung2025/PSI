@@ -12,6 +12,13 @@ from fastapi.testclient import TestClient
 TEST_PASSWORD = "Admin-test-Only-2026"
 
 
+def count_body(client, body, headers=None):
+    response = client.get("/api/check/options", params={"wid": body["wid"]}, headers=headers)
+    response.raise_for_status()
+    stamps = {r["id"]: r["count_version"] for r in response.json()}
+    return dict(body, items=[dict(it, count_version=stamps[it["pid"]]) for it in body["items"]])
+
+
 def production_headers(client, url, headers=None):
     """Read as the acting operator; keep this result for stale and concurrent requests."""
     response = client.get(url.removesuffix('/audit'), headers=headers)

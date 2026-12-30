@@ -79,11 +79,11 @@ tr:hover td { background: #eef4fb; }
 #bill_items { margin-top: 8px; }
 #bill_items input { width: 70px; padding: 4px 6px; border: 1px solid #c0c8d4; border-radius: 3px; }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2936">
-<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2936">
-<link rel="stylesheet" href="/static/forms.css?v=2936">
-<link rel="stylesheet" href="/static/workspace.css?v=2936">
-<link rel="stylesheet" href="/static/desktop280.css?v=2936">
+<link rel="stylesheet" href="/static/theme.css?v=2937">
+<link rel="stylesheet" href="/static/vendor/element-plus.css?v=2937">
+<link rel="stylesheet" href="/static/forms.css?v=2937">
+<link rel="stylesheet" href="/static/workspace.css?v=2937">
+<link rel="stylesheet" href="/static/desktop280.css?v=2937">
 </head>
 <body>
 
@@ -461,7 +461,7 @@ function api(path, method, body, expected) {
   const posting = (method === 'POST' || method === 'PUT') && /^\/api\/(sale|purchase)(?:\/[^/?]+)?$/.test(path) ||
     method === 'POST' && ['/api/bank/bill','/api/fundbill','/api/income_expense','/api/invoices','/api/purchase_return','/api/sale_return',
       '/api/porder/sale/tobill','/api/porder/purchase/tobill','/api/quote/tosale','/api/production/in_batch',
-      '/api/misc/misc_in','/api/misc/misc_out','/api/matplan'].includes(path);
+      '/api/misc/misc_in','/api/misc/misc_out','/api/matplan','/api/check'].includes(path);
   function unknown(error) {
     if (!posting && !expected) throw error;
     const problem = new Error(account?'操作结果未确认，请刷新并核对操作员资料和权限。':
@@ -1346,12 +1346,13 @@ async function checkPage(bar, grid) {
     for (const inp of inputs) {
       if (!inp.reportValidity()) return;
       if (!inp.required && inp.value === '') continue;
-      items.push({pid:Number(inp.dataset.pid), qty:jxcUI.atLeast(inp.value,0)});
+      items.push({pid:Number(inp.dataset.pid), qty:jxcUI.atLeast(inp.value,0), count_version:inp.dataset.version});
     }
     if (!items.length) { alert('无盘点数据'); return; }
     tools.run(async () => {
       const r = await api('/api/check', 'POST', { mdate: $('b_date').value, wid: parseInt($('b_wid').value), memo: $('b_memo').value, items });
       if (!tools.active()) return;
+      if (!/^PD\d{11,}$/.test(r?.num)) throw Object.assign(new Error('盘点保存结果待核对，请先查单。'),{uncertain:true});
       $('ck_num').value=r.num;
       await tools.saved(r.num);
       entryForms.success('盘点单已提交 ' + r.num);
@@ -1364,18 +1365,19 @@ async function loadCheck() {
   const request = ++checkRequest;
   const box = $('bill_items');
   box.oninput = null;
-  if (!navGuard('stock',true)) return loadBlindCount(box,request);
-  box.textContent = '正在载入库存…';
+  box.textContent = '正在载入盘点商品…';
   let rows;
-  try { rows = await api('/api/stock?wid=' + wid); }
+  try { rows = await countChoices(wid); }
   catch (e) { if (request === checkRequest) box.textContent = e.message; return; }
   if (request !== checkRequest || !box.isConnected) return;
+  if (!rows.length) { box.textContent = '暂无盘点商品'; return; }
+  if (rows[0].available === null) return renderBlindCount(box,rows);
   const header = '<tr><th>编码</th><th>名称</th><th>仓库</th><th>账面数量</th><th>实盘数量</th><th>差异</th></tr>';
   box.innerHTML = '<table>'+header+rows.map(r => {
-    const qty = jxcUI.num(r.qty);
+    const qty = jxcUI.num(r.available);
     return '<tr><td>'+esc(r.code)+'</td><td>'+esc(r.name)+'</td><td>'+esc(r.warehouse)+'</td>'+
       '<td style="text-align:right">'+qty+'</td>'+
-      '<td><input type="number" step="any" min="0" required value="'+qty+'" data-pid="'+Number(r.pid)+
+      '<td><input type="number" step="any" min="0" required value="'+qty+'" data-version="'+r.count_version+'" data-pid="'+Number(r.id)+
       '" data-original="'+qty+'" aria-label="实盘数量" style="width:156px"></td>'+
       '<td class="diff" style="text-align:right">0</td></tr>';
   }).join('')+'</table>';
@@ -1652,22 +1654,22 @@ async function loadWarehouses() {
   return WAREHOUSES;
 }
 </script>
-<script src="/static/amounts.js?v=2936"></script>
-<script src="/static/vendor/vue.global.prod.js?v=2936"></script>
-<script src="/static/vendor/element-plus.full.min.js?v=2936"></script>
-<script src="/static/vendor/element-plus-icons.iife.min.js?v=2936"></script>
-<script src="/static/forms.js?v=2936"></script>
-<script src="/static/dist/app.ac427d09.js?v=2936"></script>
-<script src="/static/vue_menu.js?v=2936"></script>
-<script src="/static/vue_warehouse.js?v=2936"></script>
-<script src="/static/vue_crud.js?v=2936"></script>
-<script src="/static/vue_bom_pages.js?v=2936"></script>
-<script src="/static/vue_settings.js?v=2936"></script>
-<script src="/static/vue_users.js?v=2936"></script>
-<script src="/static/vue_invoice.js?v=2936"></script>
-<script src="/static/vue_page_shell.js?v=2936"></script>
-<script src="/static/workspace.js?v=2936"></script>
-<script src="/static/desktop280.js?v=2936"></script>
+<script src="/static/amounts.js?v=2937"></script>
+<script src="/static/vendor/vue.global.prod.js?v=2937"></script>
+<script src="/static/vendor/element-plus.full.min.js?v=2937"></script>
+<script src="/static/vendor/element-plus-icons.iife.min.js?v=2937"></script>
+<script src="/static/forms.js?v=2937"></script>
+<script src="/static/dist/app.bc2f8d06.js?v=2937"></script>
+<script src="/static/vue_menu.js?v=2937"></script>
+<script src="/static/vue_warehouse.js?v=2937"></script>
+<script src="/static/vue_crud.js?v=2937"></script>
+<script src="/static/vue_bom_pages.js?v=2937"></script>
+<script src="/static/vue_settings.js?v=2937"></script>
+<script src="/static/vue_users.js?v=2937"></script>
+<script src="/static/vue_invoice.js?v=2937"></script>
+<script src="/static/vue_page_shell.js?v=2937"></script>
+<script src="/static/workspace.js?v=2937"></script>
+<script src="/static/desktop280.js?v=2937"></script>
 <script>
 /* 启动放在所有 Vue / 页面脚本加载完之后, 避免 productsPage 等函数尚未定义 */
 if (TOKEN) {

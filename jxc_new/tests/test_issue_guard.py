@@ -11,7 +11,7 @@ from test_mobile_web import mobile
 from test_production_permissions import account
 from test_production_plan import plan_for
 from test_workflows import change_headers
-from conftest import production_headers, production_review
+from conftest import count_body, production_headers, production_review
 
 PATH = '/api/production/out_batch'
 DAY = date.today().isoformat()
@@ -221,6 +221,8 @@ def test_delete_pending_documents(app, key, path, extra):
         c.commit()
     data = dict(wid=1, mdate=DAY, items=[dict(pid=1, qty=1, price=2)], account='现金账户',
                 amount=1, partner='C', **extra)
+    if key == 'check':
+        data = count_body(client, data)
     num = client.post('/api/'+path, json=data).json()['num']
     url = f'/api/mobile/document/{key}/{num}'
     assert key in client.get('/api/mobile/workspace', headers=phone).json()['delete_impact']

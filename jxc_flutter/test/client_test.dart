@@ -147,6 +147,46 @@ void main() {
       expect(api.can('prod_out'), isFalse);
     }
   });
+  test('盘点回执必须是盘点单号，未确认时不重发', () async {
+    final replies = [
+      '{}',
+      '{"num":"CG20261230001"}',
+      '{"num":"PD20261230001"}',
+    ];
+    var calls = 0;
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        expect(req.url.path, '/api/check');
+        expect(req.method, 'POST');
+        return http.Response(replies[calls++], 200);
+      }),
+    );
+    for (var i = 0; i < 2; i++) {
+      await expectLater(
+        api.post('check', {}),
+        throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+      );
+      expect(calls, i + 1);
+    }
+    expect((await api.post('check', {}))['num'], 'PD20261230001');
+  });
+  test('盘点使用选品时的确认信息，兼容隐藏库存与实盘为零', () async {
+    final api = DemoApi(), doc = docs['check']!;
+    final f = Draft(doc, await api.options(doc), api.user);
+    f.fields['wid'] = 1;
+    f.add({...api.goods.first, 'available': null});
+    f.items.first['qty'] = '0';
+    for (final stamp in [null, '', 'old']) {
+      f.items.first['count_version'] = stamp;
+      expect(f.build, throwsA(isA<Problem>()));
+    }
+    f.items.first['count_version'] = 'a' * 64;
+    expect(f.build()['items'], [
+      {'pid': api.goods.first['id'], 'qty': 0, 'count_version': 'a' * 64},
+    ]);
+  });
   test('重复提交保护', () async {
     var calls = 0;
     final api = ServerApi(
@@ -386,7 +426,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.11'), findsOneWidget);
+    expect(find.text('0.3.12'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -1392,7 +1432,7 @@ void main() {
     expect(f.build, throwsA(isA<Problem>()));
     final stock = Draft(docs['check']!, f.options, api.user);
     stock.fields['wid'] = 1;
-    stock.add(api.goods.first);
+    stock.add((await api.products(docs['check']!, 1, '')).first);
     expect(stock.build, throwsA(isA<Problem>()));
     stock.items.first['qty'] = '0';
     expect(stock.build()['items'][0]['qty'], 0);

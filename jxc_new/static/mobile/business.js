@@ -194,6 +194,10 @@ function buildBody(d,f,opts) {
     if (['sale','sale_order','quote'].includes(d.key)) required(+x.price > 0,row+'销售单价须大于零')
     if (d.key === 'sale') required(valid(x.discont) && x.discont <= 100,row+'折扣须在 0 至 100 之间')
     const qty = jxcAmount.check(x.qty), price = jxcAmount.check(x.price), discont = jxcAmount.check(x.discont ?? 100)
+    if (d.key === 'check') {
+      required(/^[a-f0-9]{64}$/.test(x.count_version),row+'缺少盘点确认信息，请重新选品或升级服务')
+      return {pid:x.pid,qty,count_version:x.count_version}
+    }
     return {pid:x.pid,qty,price,discont,batchno:x.batchno || '',memo:x.memo || ''}
   })
   const total = d.priced ? jxcAmount.moneySumArray(body.items.map(x => jxcAmount.line(x.qty,x.price,x.discont))) : 0

@@ -110,6 +110,7 @@ class DemoApi extends Api {
   @override
   Future<Rows> products(Doc d, dynamic wid, String kw) async => goods
       .where((g) => join(g.values).toLowerCase().contains(kw.toLowerCase()))
+      .map((g) => d.key == 'check' ? {...g, 'count_version': '0' * 64} : g)
       .toList();
   @override
   Future<dynamic> get(

@@ -5,6 +5,7 @@ from io import BytesIO
 
 import openpyxl
 import pytest
+from conftest import count_body
 
 DAY = date.today().isoformat()
 
@@ -118,7 +119,7 @@ def test_direct_cost_price_is_not_recovered_from_truncated_line(app, method):
     else:
         assert r.status_code == 409
         assert cost() == 1.0000000001
-    post(cl,'check',wid=1,mdate=DAY,items=[dict(pid=2,qty=1)])
+    post(cl,'check',**count_body(cl,dict(wid=1,mdate=DAY,items=[dict(pid=2,qty=1)])))
 
 
 def test_migrate_v30_and_keep_legacy_values(app):

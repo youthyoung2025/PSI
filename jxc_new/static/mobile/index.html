@@ -9,12 +9,12 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2936">
-  <script defer src="/static/amounts.js?v=2936"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2936"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2936"></script>
-  <script defer src="/static/mobile/business.js?v=2936"></script>
-  <script defer src="/static/mobile/app.js?v=2936"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2937">
+  <script defer src="/static/amounts.js?v=2937"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2937"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2937"></script>
+  <script defer src="/static/mobile/business.js?v=2937"></script>
+  <script defer src="/static/mobile/app.js?v=2937"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -163,7 +163,7 @@
               <label>业务日期<input type="date" v-model="f.mdate" :readonly="lockedInvoice" required></label>
               <label v-if="d.party" class="party">{{d.partnerLabel}}<button type="button" class="choice" :disabled="lockedInvoice" :aria-label="f.partner || '请选择'+d.partnerLabel" @click="choose('partners')"><span>{{f.partner || '请选择'+d.partnerLabel}}</span><ico name="ArrowRight"></ico></button></label>
               <template v-if="d.lines">
-                <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
+                <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required :disabled="d.key==='check' && f.items.length>0" @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
                   <option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id">{{w.name}}</option>
                 </select></label>
                 <label v-if="d.key==='transfer'">调入仓库<select v-model="f.wid_to" required><option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id" :disabled="w.id===f.wid">{{w.name}}</option></select></label>

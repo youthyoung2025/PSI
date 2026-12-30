@@ -5,6 +5,7 @@ from threading import Barrier
 
 import pytest
 
+from conftest import count_body
 from test_workflows import delete_bill, edit_bill
 
 
@@ -94,7 +95,7 @@ def test_backdated_trades_updates_returns_and_counts(app):
     submit(client, "sale/" + sale, body(item(4), day="2025-01-04", customer="C"), "PUT")
     submit(client, "sale_return", body(item(1), day="2025-01-05", partner="C"))
     submit(client, "purchase_return", body(item(2), day="2025-01-06", partner="S"))
-    submit(client, "check", body(item(3), day="2025-01-07"))
+    submit(client, "check", count_body(client, body(item(3), day="2025-01-07")))
     assert [balance(f"2025-01-{i:02d}") for i in range(1, 8)] == [0, 10, 10, 6, 7, 5, 3]
 
 

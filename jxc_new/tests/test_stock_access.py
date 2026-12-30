@@ -6,7 +6,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from conftest import misc_headers
+from conftest import count_body, misc_headers
 from test_production_permissions import account
 
 
@@ -62,7 +62,8 @@ def test_write_only_cannot_read_audit_or_delete(clerk, key, query, kind):
     client, server, web, phone, deny = clerk
     deny("menu:" + query)
     route = "/api/" + ("misc/" + key if key.startswith("misc") else key)
-    num = client.post(route, json=dict(BODY, wid_from=1, wid_to=2), headers=web).json()["num"]
+    data = count_body(client, BODY, web) if key == "check" else dict(BODY, wid_from=1, wid_to=2)
+    num = client.post(route, json=data, headers=web).json()["num"]
     before = snapshot(server)
     mobile = f"/api/mobile/document/{key}/{num}"
     assert client.get(mobile, headers=phone).status_code == 403
@@ -142,7 +143,8 @@ def test_plan_lookup_does_not_grant_history_or_conversion(clerk):
 @pytest.mark.parametrize("key", ["check", "transfer"])
 def test_repeat_audit_preserves_first_auditor(clerk, key):
     client, server, web, _, _ = clerk
-    num = client.post("/api/" + key, json=dict(BODY, wid_from=1, wid_to=2)).json()["num"]
+    data = count_body(client, BODY) if key == "check" else dict(BODY, wid_from=1, wid_to=2)
+    num = client.post("/api/" + key, json=data).json()["num"]
     url = "/api/miscq/" + num + "/audit"
     client.post(url, json=APPROVE).raise_for_status()
     before = snapshot(server)
@@ -177,7 +179,8 @@ def _revoke(key):
 
 def _seed_stock(client, key):
     path = "/api/" + (key if key in ("check", "transfer") else "misc/" + key)
-    num = client.post(path, json=dict(BODY, wid_from=1, wid_to=2)).json()["num"]
+    data = count_body(client, BODY) if key == "check" else dict(BODY, wid_from=1, wid_to=2)
+    num = client.post(path, json=data).json()["num"]
     return num, ("/api/miscq" if key in ("check", "transfer") else path) + "/" + num
 
 

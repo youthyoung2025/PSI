@@ -2,7 +2,7 @@
 from contextlib import closing
 from datetime import date
 import pytest
-from conftest import misc_headers, production_headers, production_review
+from conftest import count_body, misc_headers, production_headers, production_review
 
 DAY = date.today().isoformat()
 OK = {"status": "已审核"}
@@ -10,6 +10,8 @@ UNDO = {"status": "待审核"}
 
 
 def send(client, path, **body):
+    if path == "check":
+        body = count_body(client, body)
     url = "/api/" + path
     headers = production_headers(client, url) if path.startswith('production/') and path.endswith('/audit') else {}
     if path.startswith(('misc/', 'miscq/')) and path.endswith('/audit'):
@@ -172,7 +174,7 @@ def test_issued_material_then_stock_count(app):
     send(client, "cost_method", method="fifo")
     buy(client, 10)
     audit(client, issue(client, line(4, 2)))
-    r = client.post("/api/check", json=dict(mdate=DAY, wid=1, items=[line(6, 2)]))
+    r = client.post("/api/check", json=count_body(client, dict(mdate=DAY, wid=1, items=[line(6, 2)])))
     assert (r.status_code, qty(server, 2)) == (200, 6), r.text
 
 

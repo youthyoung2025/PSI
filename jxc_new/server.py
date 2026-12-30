@@ -356,7 +356,8 @@ async def _token_mw(request, call_next):
                 'company', 'sysconfig', 'userprefs', 'credit_mode', 'customer_credit', 'price_tiers',
                 'bom', 'bom_item', 'import'):
             with_epoch = True
-        if path in ('/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
+        if path in ('/api/check/options', '/api/mobile/options/check/products',
+                    '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
@@ -1440,10 +1441,74 @@ def users_del(uid: int, token: str = '', request: Request = None):
 
 
 # ---------- 盘点单 ----------
+StockId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
+
+
 class CheckItem(BaseModel):
-    pid: int; qty: Number
+    pid: StockId
+    qty: Number
+    count_version: str = ''
+
+
 class CheckReq(BaseModel):
-    mdate: str; wid: int; memo: str = ''; items: list[CheckItem]
+    mdate: str; wid: StockId; memo: str = ''; items: list[CheckItem]
+
+
+def _count_version(user, wid, pid, qty, last_move):
+    # 同量出入库后余量可能没变。流水标识随业务变化，不能仅比较数量。
+    fields = ['count', user['job_epoch'], user['id'], wid, pid, float(qty or 0), last_move,
+              bool(user['rights'].get('stock', {}).get('read'))]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def _count_choices(user, wid, kw=None):
+    _require_stock_document(user, 'check', 'create')
+    if not 0 < wid <= 2**63-1:
+        raise HTTPException(400, '请选择有效的盘点仓库')
+    visible = user['rights'].get('stock', {}).get('read')
+    mobile = kw is not None
+    sql = '''SELECT p.id,p.code,p.name,p.spec,p.unit,p.barcode,0 AS price,
+                    w.name AS warehouse,COALESCE(s.qty,0) AS available,
+                    (SELECT max(m.id) FROM stock_moves m WHERE m.pid=p.id AND m.wid=w.id) AS last_move
+             FROM products p CROSS JOIN warehouses w LEFT JOIN stock s ON s.pid=p.id AND s.wid=w.id
+             WHERE w.id=? AND COALESCE(w.stop,0)=0'''
+    args = [wid]
+    if mobile or not visible:
+        sql += ' AND COALESCE(p.stop,0)=0'
+    else:
+        sql += ' AND s.pid IS NOT NULL'
+    if kw:
+        sql += ' AND (' + ' OR '.join('LOWER(p.' + col + ') LIKE LOWER(?)'
+                                       for col in ('name', 'code', 'pym', 'spec', 'barcode')) + ')'
+        args += ['%' + kw + '%'] * 5
+    if mobile:
+        sql += ' ORDER BY CASE WHEN p.barcode=? OR p.code=? THEN 0 ELSE 1 END,p.id LIMIT 80'
+        args += [kw, kw]
+    else:
+        sql += ' ORDER BY p.code,p.id'
+    with closing(db()) as c:
+        rows = [dict(row) for row in c.execute(sql, args)]
+    for row in rows:
+        row['count_version'] = _count_version(user, wid, row['id'], row['available'], row.pop('last_move'))
+        if not visible:
+            row['available'] = None
+    return rows
+
+
+@app.get('/api/check/options')
+def check_options(wid: int, token: str = ''):
+    return _count_choices(auth(token), wid)
+
+
+def _verify_count(c, user, req, book):
+    # Inventory 已按商品顺序锁定库存。核对整张单后才允许写入任一差异。
+    for it in req.items:
+        last = c.execute('SELECT max(id) FROM stock_moves WHERE pid=? AND wid=?', (it.pid, req.wid)).fetchone()[0]
+        current = _count_version(user, req.wid, it.pid, book.before[it.pid]['qty'], last)
+        if current != it.count_version:
+            raise HTTPException(409, '盘点期间库存或权限已变更，整单未保存，请重新载入商品并核对实盘数量',
+                                headers={'X-JXC-Conflict': 'count-version'})
+
 
 def _inventory(c, num, wid, day, user, pids):
     from inventory_sync import Inventory
@@ -1455,6 +1520,7 @@ def _inventory(c, num, wid, day, user, pids):
 def check_add(req: CheckReq, token: str = ''):
     user = auth(token)
     _require_stock_document(user, 'check', 'create')
+    order_flow.validate_date(req.mdate)
     if not req.items:
         raise HTTPException(400, '明细为空')
     if len({i.pid for i in req.items}) != len(req.items) or any(
@@ -1463,8 +1529,12 @@ def check_add(req: CheckReq, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         _open_periods(c, req.mdate)
         user = _stock_actor(c, user, 'check', 'create')
+        if any(not it.count_version for it in req.items):
+            raise HTTPException(409, '缺少盘点确认信息，整单未保存，请升级客户端并重新载入商品',
+                                headers={'X-JXC-Conflict': 'count-version'})
         num = _reserve_number(c, 'PD')
         book = _inventory(c, num, req.wid, req.mdate, user, (i.pid for i in req.items))
+        _verify_count(c, user, req, book)
         c.execute("INSERT INTO purchase_orders(num,mdate,supplier,wid,keyman,total,paid,paytype,memo,operator) "
                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
                   (num, req.mdate, '库存盘点', req.wid, user['realname'], 0, 0, '-', req.memo, user['username']))
@@ -2301,11 +2371,8 @@ def bom_del(bid: int, token: str = '', request: Request = None):
     return {'ok': 1}
 
 # ---------- 生产入库/领料 ----------
-ProductionId = Annotated[int, Field(strict=True, gt=0, le=2**63-1)]
-
-
 class ProdReq(BaseModel):
-    mdate: str; wid: ProductionId; pid: ProductionId; qty: Number; memo: str = ''
+    mdate: str; wid: StockId; pid: StockId; qty: Number; memo: str = ''
     plan_num: str = ''
     dept: str = ''
     receiver: str = ''
@@ -3201,8 +3268,8 @@ def custprice_get(customer: str, pid: int, token: str = ''):
 # ---------- 材料领用计划 ----------
 class MatPlanReq(BaseModel):
     mdate: str
-    wid: ProductionId
-    pid: ProductionId
+    wid: StockId
+    pid: StockId
     qty: Number
     memo: str = ''
 
@@ -7722,8 +7789,10 @@ def web_products(key: str, kw: str = '', wid: int = 0):
     user = _web_form_user(key)
     if key not in mobile_access.LINES:
         raise HTTPException(400, '该单据无商品明细')
+    if key == 'check':
+        return _count_choices(user, wid, kw)
     price = 'p.price_sale' if key in mobile_access.CUSTOMER else 'p.price_in'
-    if key in ('transfer', 'check'):
+    if key == 'transfer':
         price = '0'
     fields = 'COALESCE(s.qty,0)' if user['rights'].get('stock', {}).get('read') else 'NULL'
     sql = f'''SELECT p.id,p.name,p.code,p.spec,p.unit,p.barcode,{price} AS price,{fields} AS available

@@ -10,8 +10,8 @@ String productionNumber(String keyword) {
   return RegExp(r'^SC[QLR][0-9]{11,}$').hasMatch(number) ? number : '';
 }
 
-String? inventoryVersion(Data head) {
-  final value = head['expected'];
+String? inventoryVersion(Data head, {String field = 'expected'}) {
+  final value = head[field];
   return value is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(value)
       ? value
       : null;
@@ -501,11 +501,22 @@ class Draft {
     body['items'] = items.indexed.map((pair) {
       final (i, x) = pair;
       final label = '第 ${i + 1} 行';
+      if (d.key == 'check') {
+        final version = inventoryVersion(x, field: 'count_version');
+        if (version == null) {
+          throw Problem('$label缺少盘点确认信息，请重新选品或升级服务');
+        }
+        return <String, dynamic>{
+          'pid': x['pid'],
+          'qty': valid(x['qty'], '$label实盘数量'),
+          'count_version': version,
+        };
+      }
       final discount = d.key == 'sale' ? valid(x['discont'], '$label折扣') : 100;
       if (discount > 100) throw Problem('$label折扣不能超过 100%');
       return {
         'pid': x['pid'],
-        'qty': valid(x['qty'], '$label数量', positive: d.key != 'check'),
+        'qty': valid(x['qty'], '$label数量', positive: true),
         'price': d.priced
             ? valid(
                 x['price'],

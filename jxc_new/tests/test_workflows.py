@@ -7,13 +7,15 @@ from threading import Barrier
 
 import openpyxl
 import pytest
-from conftest import production_headers, production_review
+from conftest import count_body, production_headers, production_review
 
 DAY = date.today().isoformat()
 MONTH = DAY[:7]
 
 
 def post(client, path, **body):
+    if path == "check":
+        body = count_body(client, body)
     response = client.post("/api/" + path, json=body)
     assert response.is_success, response.text
     return response.json()

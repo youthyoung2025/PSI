@@ -2976,18 +2976,21 @@ async function billStockRows() {
   return apiGet('/api/stock?for_bill=1').catch(() => null);
 }
 
-async function loadBlindCount(box, request) {
-  box.textContent = '正在载入盘点商品…';
-  try {
-    const rows = await apiGet('/api/products?for_bill=1');
-    if (request !== checkRequest || !box.isConnected) return;
-    box.innerHTML = '<table><tr><th>编码</th><th>名称</th><th>规格</th><th>单位</th><th>实盘数量</th></tr>' +
-      rows.map(p => '<tr><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') +
-        '</td><td>' + esc(p.unit || '') + '</td><td><input type="number" step="any" min="0" data-pid="' +
-        Number(p.id) + '" placeholder="未盘点" aria-label="实盘数量" style="width:156px"></td></tr>').join('') + '</table>';
-  } catch (e) {
-    if (request === checkRequest && box.isConnected) box.textContent = e.message;
+async function countChoices(wid) {
+  const rows = await apiGet('/api/check/options?wid=' + wid);
+  if (!Array.isArray(rows) || rows.some(r => !Number.isSafeInteger(r?.id) || r.id <= 0 ||
+      !/^[a-f0-9]{64}$/.test(r.count_version) ||
+      (rows[0].available === null ? r.available !== null : !Number.isFinite(r.available)))) {
+    throw new Error('盘点数据不完整，请重新载入或升级服务');
   }
+  return rows;
+}
+
+function renderBlindCount(box, rows) {
+  box.innerHTML = '<table><tr><th>编码</th><th>名称</th><th>规格</th><th>单位</th><th>实盘数量</th></tr>' +
+    rows.map(p => '<tr><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') +
+      '</td><td>' + esc(p.unit || '') + '</td><td><input type="number" step="any" min="0" data-pid="' +
+      p.id + '" data-version="' + p.count_version + '" placeholder="未盘点" aria-label="实盘数量" style="width:156px"></td></tr>').join('') + '</table>';
 }
 
 // null 是无权查看或读取失败，只有成功返回的空列表才意味着零库存。

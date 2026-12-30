@@ -372,7 +372,7 @@ const app = createApp({
         if(f.items.some(r=>r.pid===p.id) && this.d.type!=='bill')return this.flash('已添加此商品，请直接修改数量')
         let price
         try { price=jxcAmount.fmt(jxcAmount.check(p.price)) } catch(e) {return this.flash(e.message)}
-        f.items.push({pid:p.id,pname:p.name,pcode:p.code,spec:p.spec,unit:p.unit,available:p.available,
+        f.items.push({pid:p.id,pname:p.name,pcode:p.code,spec:p.spec,unit:p.unit,available:p.available,count_version:p.count_version,
           qty:this.d.key==='check'?'':1,price,discont:100,batchno:'',memo:''})
       }
       this.close()
@@ -489,6 +489,10 @@ const app = createApp({
             return
           }
           result=d.receipt?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
+          if(d.key==='check' && !/^PD\d{11,}$/.test(result?.num)){
+            this.uncertain=true
+            throw new Error('盘点保存结果待核对，请先查单。')
+          }
           message=result.replayed?(d.receipt?'已核实原单':'沿用已保存的领料单'):'已保存'
         }else if(a==='delete'){
           if(d.type==='bill' && (!m.expected || m.expected!==this.billDelete))throw new Error('请刷新原单后重新核对')
