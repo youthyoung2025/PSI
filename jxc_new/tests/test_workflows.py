@@ -451,11 +451,13 @@ def test_sale_edit_checks_net_credit_and_rolls_back(trade):
     with closing(server.db()) as c:
         c.execute("INSERT INTO customers(name,money,credit_limit) VALUES('D',5,10)")
         c.commit()
-    assert edit_bill(client, url, json=order("sale", customer="D")).status_code == 400
+    replacement = order("sale", customer="D", paid=0, pay_account="", freight=0, misc_fee=0, discount=0)
+    assert edit_bill(client, url, json=order("sale", customer="D")).status_code == 409
+    assert edit_bill(client, url, json=replacement).status_code == 400
     assert scalar(server, "SELECT money FROM customers WHERE name='C'") == 20
     assert scalar(server, "SELECT money FROM customers WHERE name='D'") == 5
     post(client, "credit_mode", mode="warn")
-    assert edit_bill(client, url, json=order("sale", customer="D")).is_success
+    assert edit_bill(client, url, json=replacement).is_success
     assert scalar(server, "SELECT money FROM customers WHERE name='C'") == 0
     assert scalar(server, "SELECT money FROM customers WHERE name='D'") == 15
 

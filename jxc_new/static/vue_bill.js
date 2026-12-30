@@ -279,7 +279,9 @@ function mountBillVue(kind, bar, grid) {
         try {
           const items = this.items.map(x => ({ pid:x.pid, qty:jxcAmount.check(x.qty), price:jxcAmount.check(x.price),
             memo:x.memo||'', batchno:x.batchno||'', discont:jxcAmount.check(x.discont ?? 100) }));
-          body = {...this.h, ...jxcUI.checkedFields(this.h,['freight','misc_fee','discount','paid']), items};
+          // 下拉框清空时可能给出 undefined；漏传账户在改单接口中表示保留原值。
+          body = {...this.h, pay_account:this.h.pay_account ?? '',
+            ...jxcUI.checkedFields(this.h,['freight','misc_fee','discount','paid']), items};
         } catch (e) { ElementPlus.ElMessage.error(e.message); return; }
         if (!Number.isFinite(this.payable)) { ElementPlus.ElMessage.error('请核对数量、单价和费用，合计无法无损表示'); return; }
         if (this.payable<0) { ElementPlus.ElMessage.error('优惠不能超过本单金额'); return; }

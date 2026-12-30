@@ -3,7 +3,7 @@ from contextlib import closing
 
 import pytest
 
-from test_finance_integrity import opening
+from test_finance_integrity import balance, net_debit, opening
 from test_invoice_integrity import invoice, race
 from test_order_integrity import make
 from test_production_permissions import account
@@ -237,6 +237,107 @@ def test_settlement_edit_preserves_omitted_method_and_date_but_accepts_explicit_
     check(edit, edit.get("paytype", body["paytype"]), edit.get("pay_date", body["pay_date"]))
     check(edit | {"paytype": "现金", "pay_date": ""}, "现金", "")
     check(edit | {"paytype": "", "pay_date": "2025-04-06"}, "", "2025-04-06")
+
+
+@pytest.mark.parametrize("kind,party,menu,sign", [
+    ("sale", "customer", "shoukuan", 1), ("purchase", "supplier", "fukuan", -1)])
+def test_partial_payment_changes_need_confirmation_and_keep_all_ledgers(trade, kind, party, menu, sign):
+    client, server = trade
+    opening(server, 100, 20)
+    _, restricted, _ = account(client, server, "limited", {"menu:" + menu: False})
+    post(client, party + "s", name="D")
+    body = order(kind, paid=3, pay_account="现金账户", request_id="settled")
+    num = post(client, kind, **body)["num"]
+    url = f"/api/{kind}/{num}"
+    before = snapshot(server)
+    old = client.get(url).json()["changes"]
+    for change in ({"paid": 4}, {"pay_account": "银行账户"}, {"pay_account": ""},
+                   {party: "D"}, {"paid": 3, party: "D"}, {"mdate": "2020-03-20"}):
+        result = edit_bill(client, url, json=order(kind, **change))
+        assert result.status_code == 409 and "同时提交" in result.text
+    for change in ({}, {"paid": 0}, {"paid": 3, "pay_account": ""}):
+        assert edit_bill(client, url, json=order(kind, **change), headers=restricted).status_code == 403
+    assert snapshot(server) == before
+    assert post(client, kind, **body)["num"] == num
+    assert client.get(url).json()["changes"] == old
+    edit_bill(client, url, json=order(kind, paid=3, pay_account="")).raise_for_status()
+    assert balance(server) == 100 and client.get("/api/bankflow").json() == []
+    assert scalar(server, f"SELECT money FROM {party}s WHERE name<>?", "D") == 7
+    edit_bill(client, url, json=order(kind, paid=4, pay_account="银行账户")).raise_for_status()
+    assert balance(server, "银行账户") == 20 + sign * 4
+    assert scalar(server, f"SELECT money FROM {party}s WHERE name<>?", "D") == 6
+    delete_bill(client, url).raise_for_status()
+    assert balance(server, "银行账户") == 20
+
+
+@pytest.mark.parametrize("kind", ["sale", "purchase"])
+def test_account_on_unpaid_bill_does_not_authorize_an_implicit_bank_entry(trade, kind):
+    client, server = trade
+    opening(server)
+    num = post(client, kind, **order(kind, pay_account="现金账户"))["num"]
+    url = f"/api/{kind}/{num}"
+    edit_bill(client, url, json=order(kind, memo="check")).raise_for_status()
+    assert client.get(url).json()["head"]["pay_account"] == "现金账户"
+    assert edit_bill(client, url, json=order(kind, paid=3)).status_code == 409
+    assert client.get("/api/bankflow").json() == [] and balance(server) == 100
+    edit_bill(client, url, json=order(kind, paid=3, pay_account="")).raise_for_status()
+    assert client.get("/api/bankflow").json() == [] and balance(server) == 100
+
+
+@pytest.mark.parametrize("kind,sign,party,account", [
+    ("sale", 1, "customers", "应收账款"), ("purchase", -1, "suppliers", "应付账款")])
+@pytest.mark.parametrize("omitted", [
+    ("paid",), ("pay_account",), ("paid", "pay_account"), ("freight",), ("misc_fee",), ("discount",),
+    ("paid", "pay_account", "freight", "misc_fee", "discount")])
+def test_omitted_trade_amounts_do_not_reverse_cash_or_change_debt(trade, kind, sign, party, account, omitted):
+    client, server = trade
+    opening(server)
+    terms = dict(paid=3, pay_account="现金账户", freight=2, misc_fee=1, discount=0.5000000001)
+    body = order(kind, **terms)
+    num = post(client, kind, **body)["num"]
+    url = f"/api/{kind}/{num}"
+    before = snapshot(server)
+    changed = {k: v for k, v in body.items() if k not in omitted}
+    edit_bill(client, url, json=changed | {"memo": "checked"}).raise_for_status()
+    head = client.get(url).json()["head"]
+    assert (balance(server), scalar(server, f"SELECT money FROM {party}"),
+            scalar(server, "SELECT COUNT(*) FROM bank_bills")) == (100 + sign * 3, 9.4999999999, 1)
+    assert {k: head[k] for k in terms} == terms
+    assert scalar(server, "SELECT memo FROM bank_bills WHERE num=?", num) == "checked"
+    after = snapshot(server)
+    for table in ("customers", "suppliers", "bank_accounts", "stock", "stock_moves", "inv_batches", "batch_moves"):
+        assert after[table] == before[table]
+    post(client, "month_close/" + MONTH)
+    assert sign * net_debit(client, account) == 9.4999999999
+    assert sign * net_debit(client, "银行存款") == 3
+    post(client, "period_reopen/" + MONTH)
+    edit_bill(client, url, json=order(kind, paid=0, freight=0, misc_fee=0, discount=0)).raise_for_status()
+    assert scalar(server, f"SELECT money FROM {party}") == 10
+    assert balance(server) == 100 and client.get("/api/bankflow").json() == []
+    delete_bill(client, url).raise_for_status()
+    assert scalar(server, f"SELECT money FROM {party}") == 0 and balance(server) == 100
+
+
+@pytest.mark.parametrize("kind,sign", [("sale", 1), ("purchase", -1)])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_omitted_unposted_settlement_neither_charges_nor_clears(trade, kind, sign, legacy):
+    client, server = trade
+    opening(server)
+    num = post(client, kind, **order(kind, paid=3))["num"]
+    url = f"/api/{kind}/{num}"
+    if legacy:
+        with closing(server.db()) as c:
+            c.execute(f"UPDATE {kind}_orders SET pay_account='现金账户' WHERE num=?", (num,))
+            c.commit()
+    edit_bill(client, url, json=order(kind, memo="checked")).raise_for_status()
+    head = client.get(url).json()["head"]
+    assert (head["paid"], head["pay_account"]) == (3, "现金账户" if legacy else "")
+    assert client.get("/api/bankflow").json() == [] and balance(server) == 100
+    post(client, "month_close/" + MONTH)
+    assert sign * net_debit(client, "随单收付待核") == 3
+    post(client, "period_reopen/" + MONTH)
+    delete_bill(client, url).raise_for_status()
+    assert balance(server) == 100
 
 
 @pytest.mark.parametrize("method", ["moving", "fifo"])

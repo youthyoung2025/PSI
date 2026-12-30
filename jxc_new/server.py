@@ -5073,11 +5073,23 @@ def purchase_audit(num: str, req: TradeAuditReq, token: str = ''):
 def sale_audit(num: str, req: TradeAuditReq, token: str = ''):
     return _audit_bill(num, '销售单', req, auth(token))
 
-def _retain_settlement(old, req):
-    # 部分客户端没有结算方式或收付日期输入框。只有明确提交字段才替换原值。
-    for field in ('paytype', 'pay_date'):
-        if field not in req.model_fields_set:
+def _retain_settlement(old, req, party):
+    # 先记录原始提交范围；给模型赋值也会把字段标为已提交。
+    supplied = req.model_fields_set.copy()
+    for field in ('paytype', 'pay_date', 'pay_account'):
+        if field not in supplied:
             setattr(req, field, old[field] or '')
+    for field in ('freight', 'misc_fee', 'discount', 'paid'):
+        if field not in supplied:
+            setattr(req, field, old[field] or 0)
+    if 'paid' in supplied and req.paid == 0 and 'pay_account' not in supplied:
+        req.pay_account = ''
+    if req.paid <= 0 or {'paid', 'pay_account'} <= supplied:
+        return
+    # 不能靠推断的账户扣款，也不能把原收付悄悄转给另一家或移到另一个期间。
+    if (req.pay_account != (old['pay_account'] or '') or (req.pay_account and req.paid != old['paid'])
+            or (old['paid'] and (old[party] != getattr(req, party) or old['mdate'] != req.mdate))):
+        raise HTTPException(409, '随单收付有变动，请核对后同时提交已收付金额和账户，未指定账户请明确传空')
 
 
 def _same_trade_posting(old, rows, req, *, sale):
@@ -5135,7 +5147,7 @@ def purchase_upd(num: str, req: PurchaseReq, token: str = '', expected: str = _B
     if not req.items: raise HTTPException(400, '明细为空')
     with DB_LOCK, closing(db()) as c:
         old, user, old_items = _editable_bill(c, user, '采购单', num, 'edit', expected, req.mdate)
-        _retain_settlement(old, req)
+        _retain_settlement(old, req, 'supplier')
         partners.lock_reversal(c, user, 'suppliers', old['supplier'], req.supplier)
         order_flow.check_edit(c, 'purchase', num, req)
         keep = _same_trade_posting(old, old_items, req, sale=False)
@@ -5173,7 +5185,7 @@ def sale_upd(num: str, req: SaleReq, token: str = '', expected: str = _BILL_EXPE
     partners.check_document(user, 'sale', read=True)
     with DB_LOCK, closing(db()) as c:
         old, user, old_items = _editable_bill(c, user, '销售单', num, 'edit', expected, req.mdate)
-        _retain_settlement(old, req)
+        _retain_settlement(old, req, 'customer')
         partners.lock_reversal(c, user, 'customers', old['customer'], req.customer)
         agreed = order_flow.check_edit(c, 'sale', num, req)
         cur = c.cursor()

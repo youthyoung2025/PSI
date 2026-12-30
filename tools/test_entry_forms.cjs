@@ -74,12 +74,17 @@ async function main() {
       prod_in:{scope:'self',create:true,audit:false,reverse:false}
     }}},'PUT');
     browser = await chromium.launch({channel:process.env.TEST_BROWSER || undefined,headless:true});
-    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, returnWarnings=0, reverseNum='', discardDraft=null;
+    let scopeWarnings=0, flowWarnings=0, fundsWarnings=0, returnWarnings=0, reverseNum='', discardDraft=null, clearAccount=null;
     const login = async (username,options={})=>{
       const page = await browser.newPage({viewport:{width:1440,height:860},...options});
       page.setDefaultTimeout(7000);
       page.on('pageerror',e=>errors.push(e.message));
       page.on('dialog',async d=>{
+        if (clearAccount && d.type()==='confirm' && d.message().includes('随单收付待核')) {
+          const accept=clearAccount==='accept';
+          clearAccount=null;
+          return accept?d.accept():d.dismiss();
+        }
         if (d.type()==='confirm' && d.message().includes('接洽全部客户')) {
           scopeWarnings++;
           return d.dismiss();
@@ -2952,8 +2957,32 @@ async function main() {
             assert.equal(bills[0].amount,3);
             actual.push([key,shown,doc.head.pay_date,doc.head.paytype,bills[0].way]);
             expected.push([key,pay_date,pay_date,paytype,paytype]);
-            if (!pay_date) await shot(page,'terms-'+key);
-            await api(path,null,'DELETE',doc.changes.delete);
+            let remove=doc.changes.delete;
+            if (!pay_date) {
+              await shot(page,'terms-'+key);
+              const account=f.locator('.vb-head .el-form-item').filter({hasText:sale?'收款账户':'付款账户'}).locator('.el-select');
+              await account.hover();
+              await account.locator('.el-select__clear').click();
+              clearAccount='cancel';
+              await btn(f,'保存').click();
+              assert.equal(clearAccount,null);
+              assert.deepEqual((await api(path)).head,doc.head);
+              clearAccount='accept';
+              const [cleared]=await Promise.all([
+                page.waitForResponse(r=>r.url()===url+'/api/'+path && r.request().method()==='PUT'),
+                btn(f,'保存').click()
+              ]);
+              assert.equal(clearAccount,null);
+              assert.equal(cleared.request().postDataJSON().pay_account,'');
+              assert.equal(cleared.status(),200);
+              await state(f,'待审核','保存');
+              const pending=await api(path);
+              assert.equal(pending.head.pay_account,'');
+              assert.equal(pending.head.paid,3);
+              assert.equal((await api('bankflow')).some(r=>r.num===num),false);
+              remove=pending.changes.delete;
+            }
+            await api(path,null,'DELETE',remove);
             assert.equal(await stock(),before);
           }
         }
