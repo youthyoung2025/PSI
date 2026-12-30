@@ -174,34 +174,51 @@ def post(c, kind, amount, account, target='', *, reverse=False):
     move(c, changes, reversing=changes if reverse else ())
 
 
+TRADE_ENTRY = 'b.num AS bank_num,b.mdate AS bank_day,b.btype,b.account,b.account_to,b.partner,b.amount,b.way'
+
+
+def check_trade_entry(head, entry, *, sale):
+    """同号流水已存在时必须逐项匹配；旧单完全没有流水时仍列待核。"""
+    kind, party = ('随单收款', 'customer') if sale else ('随单付款', 'supplier')
+    if (entry['btype'] != kind or entry['account_to'] or not (entry['account'] or '').strip()
+            or entry['account'] != head['pay_account'] or (head['paid'] or 0) <= 0 or entry['amount'] != head['paid']
+            or entry['bank_day'] != head['mdate'] or entry['partner'] != head[party]
+            or (entry['way'] or '') != (head['paytype'] or '')):
+        raise HTTPException(409, '随单收付与原单不符，请核对银行流水：' + head['num'])
+
+
+def trade_entry(c, head, *, sale):
+    entry = c.execute(f'SELECT {TRADE_ENTRY} FROM bank_bills b WHERE b.num=?' +
+                      (' FOR UPDATE' if c._is_pg else ''), (head['num'],)).fetchone()
+    if entry:
+        check_trade_entry(head, entry, sale=sale)
+    return entry
+
+
 def settle_trade(c, user, num, *, sale, req=None, old=None):
     """在购销事务末尾调整随单资金；同一账户只记新旧差额。"""
     paid = req.paid if req else 0
-    if not paid and not (old and old['paid']):
+    has_payment = paid or (old and old['paid'])
+    if has_payment:
+        require(user, '收款单' if sale else '付款单', 'write')
+    # 已收付被错误清零时仍可能有同号流水，不能直接删单留下孤立流水。
+    recorded = trade_entry(c, old, sale=sale) if old else None
+    if not has_payment:
         return
-    require(user, '收款单' if sale else '付款单', 'write')
     kind = '随单收款' if sale else '随单付款'
     direction = 1 if sale else -1
     target = req.pay_account if paid else ''
     changes = {}
     reversing = set()
-    recorded = None
-    if old:
-        # 旧版本只存账户名称，不据此推断发生过银行收付。
-        recorded = c.execute('SELECT * FROM bank_bills WHERE num=?' +
-                             (' FOR UPDATE' if c._is_pg else ''), (num,)).fetchone()
-        if recorded:
-            if (recorded['btype'] != kind or not recorded['account'] or recorded['account'] != old['pay_account'] or
-                    recorded['amount'] != old['paid'] or recorded['mdate'] != old['mdate']):
-                raise HTTPException(409, '随单收付与原单不符，请核对银行流水')
-            source = recorded['account']
-            changes[source] = -direction * recorded['amount']
-            if source != target or (paid == old['paid'] and req.mdate == old['mdate']):
-                reversing.add(source)
-        elif old['pay_account'] and old['paid'] and target:
-            if (old['pay_account'], old['paid']) != (target, paid):
-                raise HTTPException(409, '历史单据没有配套流水，请先核对并清除原随单收付')
-            return
+    if recorded:
+        source = recorded['account']
+        changes[source] = -direction * recorded['amount']
+        if source != target or (paid == old['paid'] and req.mdate == old['mdate']):
+            reversing.add(source)
+    elif old and old['pay_account'] and old['paid'] and target:
+        if (old['pay_account'], old['paid']) != (target, paid):
+            raise HTTPException(409, '历史单据没有配套流水，请先核对并清除原随单收付')
+        return
     if target:
         changes[target] = money_sum(changes.get(target, 0), direction * paid)
     move(c, changes, reversing=reversing)
@@ -288,15 +305,18 @@ def verify_vouchers(c, period):
             raise HTTPException(409, '资金流水与原回执不符，未结账，请核对单号：' + row['billnum'])
     # 逐单比较，避免两张方向相反的错单恰好抵消。账户互转在总账的净额为零。
     sql = """WITH posted AS (
-                 SELECT srcnum,jxc_sum(CASE WHEN debit_acct='银行存款' THEN amount ELSE -amount END) AS net
+                 SELECT srcnum,jxc_sum(CASE WHEN debit_acct='银行存款' THEN amount ELSE -amount END) AS net,
+                        MAX(CASE WHEN source IN ('随单收款','随单付款') THEN source END) AS trade_kind
                  FROM vouchers WHERE period=? AND (debit_acct='银行存款' OR credit_acct='银行存款')
                  GROUP BY srcnum
              )
-             SELECT b.num,b.btype,b.amount,COALESCE(p.net,0) AS posted
+             SELECT b.num,b.btype,b.amount,COALESCE(p.net,0) AS posted,p.trade_kind
              FROM bank_bills b LEFT JOIN posted p ON p.srcnum=b.num
-             WHERE substr(b.mdate,1,7)=? AND b.account<>'' AND b.btype<>'银行转账'"""
+             WHERE substr(b.mdate,1,7)=? AND b.btype<>'银行转账'
+               AND (b.account<>'' OR b.btype IN ('随单收款','随单付款'))"""
     for r in c.execute(sql, (period, period)):
         kind = r['btype']
         amount = r['amount'] or 0
-        if kind not in MOVEMENTS or r['posted'] != (amount if kind in INFLOWS else -amount):
+        missing = kind in ('随单收款', '随单付款') and r['trade_kind'] != kind
+        if missing or kind not in MOVEMENTS or r['posted'] != (amount if kind in INFLOWS else -amount):
             raise HTTPException(409, '银行流水与凭证不符，未结账，请核对单号：' + r['num'])

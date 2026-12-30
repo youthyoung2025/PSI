@@ -5048,6 +5048,8 @@ def _audit_bill(num, btype, req, user):
         current = _bill_review(c, actor, btype, dict(head, period_closed=False), items, levels)
         if current['review'] != {'action': req.action, 'status': req.status, 'expected': req.expected}:
             raise HTTPException(409, '单据或审批流程已变更，请刷新原单后重新核对')
+        if req.action == 'audit':
+            funds.trade_entry(c, head, sale=btype == '销售单')
         if levels:
             _check_approvers(c, btype, levels, head)
         c.execute('DELETE FROM bill_approvals WHERE billnum=? AND btype=?', (num, btype))
@@ -7055,6 +7057,7 @@ def approve_bill(num: str, req: ApprovalStep, token: str = ''):
             raise HTTPException(409, '审批步骤已失效，请刷新待办')
         if not _can_review(account, steps[0]):
             raise HTTPException(403, '当前级别未指派给此账号')
+        funds.trade_entry(c, head, sale=req.btype == '销售单')
         c.execute("UPDATE bill_approvals SET status='已审批', approver=?, ts=? WHERE id=?",
                   (account['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'), req.id))
         _log_approval(c, num, req.btype, '审批通过 L' + str(req.level), account['username'], level=req.level)

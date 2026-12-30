@@ -3,6 +3,7 @@
 from collections import defaultdict
 from fastapi import HTTPException
 
+import funds
 from amounts import cut, money_sum, net
 
 
@@ -14,12 +15,16 @@ def voucher_lines(c, period, *, sale):
     else:
         view, prefix, name, main, counter = 'trade_purchases', 'CT%', '采购', '采购入库', '库存商品'
         control, payment = '应付账款', '随单付款'
-    sql = f"""SELECT t.num,t.mdate,t.total,t.freight,t.misc_fee,t.discount,t.paid,b.num AS matched
-              FROM {view} t LEFT JOIN bank_bills b ON b.num=t.num AND b.btype=?
-                AND b.account=t.pay_account AND b.account<>'' AND b.amount=t.paid AND b.mdate=t.mdate
+    party = 'customer' if sale else 'supplier'
+    sql = f"""SELECT t.num,t.mdate,t.total,t.freight,t.misc_fee,t.discount,t.paid,t.pay_account,
+                     t.paytype,t.{party},{funds.TRADE_ENTRY}
+              FROM {view} t LEFT JOIN bank_bills b ON b.num=t.num
               WHERE t.num NOT LIKE ? AND substr(t.mdate,1,7)=? ORDER BY t.num"""
-    for r in c.execute(sql, (payment, prefix, period)):
-        settlement = '银行存款' if r['matched'] else '随单收付待核'
+    for r in c.execute(sql, (prefix, period)):
+        # 同一行已包含单头和银行字段。仅按单号连接，避免跨月错账被误判为无流水。
+        if r['bank_num'] is not None:
+            funds.check_trade_entry(r, r, sale=sale)
+        settlement = '银行存款' if r['bank_num'] is not None else '随单收付待核'
         for label, account, amount in (
             (main, counter, r['total']),
             (name + '运费', name + '运费', r['freight']),

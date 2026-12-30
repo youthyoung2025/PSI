@@ -7,7 +7,7 @@ from test_finance_integrity import balance, net_debit, opening
 from test_invoice_integrity import invoice, race
 from test_order_integrity import make
 from test_production_permissions import account
-from test_workflows import MONTH, delete_bill, edit_bill, line, order, parallel, post, review, scalar, trade
+from test_workflows import MONTH, delete_bill, edit_bill, identity, line, order, parallel, post, review, scalar, trade
 
 
 @pytest.fixture(params=["sale", "purchase"])
@@ -282,6 +282,85 @@ def test_account_on_unpaid_bill_does_not_authorize_an_implicit_bank_entry(trade,
     assert client.get("/api/bankflow").json() == [] and balance(server) == 100
     edit_bill(client, url, json=order(kind, paid=3, pay_account="")).raise_for_status()
     assert client.get("/api/bankflow").json() == [] and balance(server) == 100
+
+
+@pytest.mark.parametrize("kind,label", [("sale", "销售单"), ("purchase", "采购单")])
+@pytest.mark.parametrize("action", ["audit", "approve", "edit", "delete", "close"])
+def test_inline_bank_mismatch_blocks_posting_without_rewriting_evidence(trade, kind, label, action):
+    client, server = trade
+    opening(server)
+    body = order(kind, paid=3, pay_account="现金账户", paytype="银行转账", request_id="paid")
+    num = post(client, kind, **body)["num"]
+    url = f"/api/{kind}/{num}"
+    if action == "approve":
+        post(client, "approval_flow/" + label, levels=[dict(level=1, approver="A")])
+        review(client, url[5:])
+        actor = identity(client, "A")
+        step, = client.get("/api/approvals/pending", headers=actor).json()
+
+    def attempt():
+        if action == "approve":
+            return client.post("/api/approve/" + num, json=step, headers=actor)
+        if action == "audit":
+            return client.post(url + "/audit", json=client.get(url).json()["review"])
+        if action == "edit":
+            return edit_bill(client, url, json=order(kind, memo="checked"))
+        if action == "delete":
+            return delete_bill(client, url)
+        return client.post("/api/month_close/" + MONTH)
+
+    with closing(server.db()) as c:
+        original = dict(c.execute("SELECT * FROM bank_bills WHERE num=?", (num,)).fetchone())
+    for field, value in (("partner", "different"), ("way", "支票"), ("mdate", "2020-01-01"),
+                         ("account_to", "银行账户"), ("account", ""), ("amount", 1), ("btype", "银行转账"),
+                         ("paid", 0)):
+        table = kind + "_orders" if field == "paid" else "bank_bills"
+        with closing(server.db()) as c:
+            c.execute(f"UPDATE {table} SET {field}=? WHERE num=?", (value, num))
+            c.commit()
+        before = snapshot(server)
+        result = attempt()
+        assert result.status_code == 409 and num in result.text, (field, result.text)
+        assert snapshot(server) == before
+        assert not scalar(server, "SELECT COUNT(*) FROM periods")
+        with closing(server.db()) as c:
+            c.execute(f"UPDATE {table} SET {field}=? WHERE num=?", (3 if field == "paid" else original[field], num))
+            c.commit()
+    assert post(client, kind, **body)["num"] == num
+    attempt().raise_for_status()
+
+
+@pytest.mark.parametrize("kind", ["sale", "purchase"])
+def test_cross_month_inline_mismatch_is_not_treated_as_legacy(trade, kind):
+    client, server = trade
+    opening(server)
+    body = order(kind, mdate="2025-01-31", paid=3, pay_account="现金账户")
+    num = post(client, kind, **body)["num"]
+    with closing(server.db()) as c:
+        c.execute("UPDATE bank_bills SET mdate='2025-02-01' WHERE num=?", (num,))
+        c.commit()
+    before = snapshot(server)
+    for month in ("2025-01", "2025-02"):
+        result = client.post("/api/month_close/" + month)
+        assert result.status_code == 409 and num in result.text
+        assert snapshot(server) == before
+        assert not scalar(server, "SELECT COUNT(*) FROM periods")
+    post(client, "month_close/2025-03")
+
+
+@pytest.mark.parametrize("kind", ["随单收款", "随单付款"])
+@pytest.mark.parametrize("bank,amount", [("", 3), ("现金账户", 0)])
+def test_orphan_inline_bank_entry_needs_a_matching_voucher(trade, kind, bank, amount):
+    client, server = trade
+    with closing(server.db()) as c:
+        c.execute("INSERT INTO bank_bills(num,btype,account,amount,mdate) VALUES('missing',?,?,?,'2025-02-01')",
+                  (kind, bank, amount))
+        c.commit()
+    before = snapshot(server)
+    result = client.post("/api/month_close/2025-02")
+    assert result.status_code == 409 and "missing" in result.text
+    assert snapshot(server) == before
+    assert not scalar(server, "SELECT COUNT(*) FROM periods")
 
 
 @pytest.mark.parametrize("kind,sign,party,account", [
