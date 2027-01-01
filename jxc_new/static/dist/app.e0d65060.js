@@ -913,27 +913,39 @@ function customerItemEditor(key) {
   return {
     price, field, label, display, title: price ? '客户协议价' : '客户料号维护',
     customer:'', pid:null, draft:'', viewCust:'', customers:[], products:[], rows:[], pair:null,
-    request:0, loading:false, selecting:false, saving:false, notice:'',
-    get locked() { return this.saving || this.loading || !!this.notice; },
+    request:0, loading:false, selecting:false, saving:false, masked:false, notice:'',
+    get locked() { return this.masked || this.saving || this.loading || !!this.notice; },
     get ready() {
       return !this.locked && !this.selecting && !!this.draft.trim() && !!this.pair?.expected &&
         this.pair.customer === this.customer && this.pair.pid === this.pid;
     },
     get current() {
-      if (!this.pair) return '';
+      if (this.masked || !this.pair) return '';
       return this.pair.id == null ? '尚未设置' : '当前' + label + '：' + display(this.pair[field]);
     },
+    resume() {
+      this.masked = true;
+      this.rows = [];
+      // 切回页面不能替代操作员核对冲突或丢失的保存回执。
+      if (this.saving || this.notice) {
+        this.notice ||= '请刷新后核对'+label+'。';
+        return;
+      }
+      return this.load('resume');
+    },
     async load(mode='refresh') {
-      if (this.saving || (mode!=='refresh' && this.locked)) return;
+      const refresh = mode==='refresh' || mode==='resume';
+      if (this.saving || (!refresh && this.locked)) return;
+      const expected = mode==='resume' && this.draft && this.pair?.expected;
       const request = ++this.request;
       this.notice = '';
       this.selecting = mode==='select';
       this.loading = !this.selecting;
       if (this.selecting) this.draft = '';
-      if (mode!=='filter') this.pair = null;
+      if (mode!=='filter' && mode!=='resume') this.pair = null;
       if (!this.selecting) this.rows = [];
       try {
-        if (mode==='refresh') {
+        if (refresh) {
           const [customers, products] = await Promise.all([apiGet('/api/customers?for_bill=1'), apiGet('/api/products?for_bill=1')]);
           if (request!==this.request) return;
           this.customers = Object.freeze(customers.map(c=>({value:c.name,label:c.name})));
@@ -942,6 +954,7 @@ function customerItemEditor(key) {
           if (!this.customers.some(c=>c.value===this.customer)) this.customer = '';
           if (!this.customers.some(c=>c.value===this.viewCust)) this.viewCust = '';
           if (!this.products.some(p=>p.value===this.pid)) this.pid = null;
+          if (!this.customer || !this.pid) this.draft = '';
         }
         const {customer, pid, viewCust} = this;
         const [rows, pair] = await Promise.all([
@@ -953,6 +966,7 @@ function customerItemEditor(key) {
           throw new Error('列表未确认，请刷新后核对');
         }
         if (customer && pid) {
+          if (expected && expected!==pair?.expected) throw new Error(label+'已变化，请刷新后核对');
           const product = this.products.find(p=>p.value===pid);
           if (!pair?.expected || pair.customer!==customer || pair.pid!==pid || !product ||
               product.code!==pair.code || product.name!==pair.name) throw new Error('客户或商品已变化，请刷新后核对');
@@ -963,6 +977,7 @@ function customerItemEditor(key) {
         }
         this.rows = Object.freeze(rows);
         this.pair = pair && Object.freeze(pair);
+        if (refresh) this.masked = false;
       } catch (e) {
         if (request!==this.request) return;
         this.pair = null;
@@ -984,6 +999,7 @@ function customerItemEditor(key) {
           const note = row ? '确认删除'+label+' '+before+'？' : label+'从 '+before+' 改为 '+display(value)+'？';
           if (!await ask(title+note, row ? '确认删除' : '确认保存')) return;
         }
+        if (this.masked) return;
         const body = row ? null : {customer:original.customer,pid:original.pid,[field]:value};
         const result = await api(row ? base+'/'+row.id : base, row ? 'DELETE' : 'POST',body,original.expected);
         if (result?.ok!==1) throw Object.assign(new Error(),{uncertain:true});
@@ -2913,6 +2929,7 @@ function customerItemPage(bar, grid, key) {
   const options = items => items.map(r=>`<option value="${esc(r.value)}">${esc(r.label)}</option>`).join('');
   function render() {
     if (!list.isConnected) return;
+    grid.querySelector('.vcfg-form').style.display = editor.masked ? 'none' : '';
     customer.innerHTML = '<option value="">选择客户</option>'+options(editor.customers);
     product.innerHTML = '<option value="">选择商品</option>'+options(editor.products);
     filter.innerHTML = '<option value="">全部</option>'+options(editor.customers);
@@ -2950,6 +2967,9 @@ function customerItemPage(bar, grid, key) {
   input.oninput = ()=>{ editor.draft = input.value; save.disabled = !editor.ready; };
   save.onclick = ()=>run(editor.change(null, text=>confirm(text)));
   refresh.onclick = ()=>run(editor.load());
+  document.addEventListener('jxc-pane-show',()=>{
+    if (list.isConnected) run(editor.resume());
+  });
   return run(editor.load());
 }
 
@@ -7446,22 +7466,22 @@ async function rep2Page(kind, bar, grid) { return mountReportVue(kind, bar, grid
 const __VUE_Q_TPL = `
 <div class="vp-wrap query-page">
   <div class="vp-toolbar list-head">
-    <h2>{{cfg.title}}</h2><span class="list-count">共 {{filtered.length}} 条</span>
+    <h2>{{cfg.title}}</h2><span v-if="!loadError" class="list-count">共 {{filtered.length}} 条</span>
     <el-radio-group v-if="production" v-model="view" size="small" aria-label="生产单据范围" @change="changeView">
       <el-radio-button label="list">单据查询</el-radio-button>
       <el-radio-button label="mine">我制单的待审单据{{counts.mine==null?'':' · '+counts.mine}}</el-radio-button>
       <el-radio-button v-if="counts.review!=null" label="review">待我审核 · {{counts.review}}</el-radio-button>
     </el-radio-group>
     <div class="list-tools">
-      <el-button :icon="icons.Printer" :disabled="loading" @click="doPrint">打印</el-button>
-      <el-button v-if="canExport" :disabled="loading" :icon="icons.Download" @click="exportCsv">导出</el-button>
+      <el-button :icon="icons.Printer" :disabled="loading || !!loadError" @click="doPrint">打印</el-button>
+      <el-button v-if="canExport" :disabled="loading || !!loadError" :icon="icons.Download" @click="exportCsv">导出</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
     <el-input v-model="keyword" clearable :prefix-icon="icons.Search" @keyup.enter="load"
       :placeholder="cfg.cols.some(c=>c[0]==='pcode')?'单号、产品或仓库':'搜索单号或单据内容'" aria-label="搜索单据" class="filter-key"/>
-    <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners"
-      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="customerQuery && $event && refreshPartners()" @change="load"/>
+    <el-select-v2 v-if="canPickPartner" v-model="partner" filterable clearable class="filter-party" :options="partners" :disabled="!!flow && loading"
+      :placeholder="cfg.partnerSrc==='suppliers'?'全部供应商':'全部客户'" @visible-change="(customerQuery || flow) && $event && refreshPartners()" @change="load"/>
     <span v-if="acrossDates" class="list-count">{{exactNum?'完整单号':flow?audit:'待审核'}} · 不限日期</span>
     <div v-else class="date-pair">
       <el-date-picker v-model="d1" type="date" placeholder="开始日期" value-format="YYYY-MM-DD"/>
@@ -7480,7 +7500,7 @@ const __VUE_Q_TPL = `
   </div>
   <div class="vp-table" :class="{'issue-table':cfgKey==='q_prod_out'}" v-loading="loading">
     <el-table ref="listTable" :data="pageRows" highlight-current-row @sort-change="sortList" stripe size="small" height="100%" :show-summary="!!cfg.totals" :summary-method="summary" @row-dblclick="showDetail">
-      <template #empty><div class="list-empty"><el-icon><component :is="icons.FolderOpened"/></el-icon>暂无符合条件的单据</div></template>
+      <template #empty><div class="list-empty" :role="loadError?'alert':null"><el-icon><component :is="loadError?icons.Warning:icons.FolderOpened"/></el-icon>{{loadError || '暂无符合条件的单据'}}</div></template>
       <el-table-column v-if="cfgKey!=='q_prod_out' && !flow" type="index" :index="listIndex" label="#" width="64" align="center" fixed="left"/>
       <el-table-column v-for="c in displayCols" :key="c[0]" :prop="c[0]" :label="c[1]" :min-width="colWidth(c)"
         :align="c[2]==='r'?'right':'left'" sortable="custom" :fixed="c[0]==='num' && !flow?'left':false">
@@ -7581,7 +7601,7 @@ function mountQueryVue(key, bar, grid) {
     mixins: [jxcPagedList('filtered')],
     template: __VUE_Q_TPL,
     components: { SaleBatchList },
-    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false,
+    data() { return { icons:Vue.markRaw(ElementPlusIconsVue), cfg, cfgKey: key, rows: [], partners: [], partner: '', d1: today.slice(0,8)+'01', d2: today, audit: '', keyword: '', loading: false, loadError:'',
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
       canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
@@ -7649,8 +7669,39 @@ function mountQueryVue(key, bar, grid) {
         if (!this.canPickPartner) return;
         const id = ++partnerRequest;
         this.partners = [];
-        const rows = await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>[]);
-        if (id === partnerRequest) this.partners = Vue.markRaw(rows.map(p=>({label:p.name,value:p.name})));
+        const rows = await api('/api/' + cfg.partnerSrc + '?for_query=1').catch(()=>null);
+        if (id !== partnerRequest || !rows) return;
+        this.partners = Vue.markRaw(rows.map(p=>({label:p.name,value:p.name})));
+        return rows;
+      },
+      async resumeOrderQuery() {
+        // 切回标签时，先让旧列表、详情和下拉请求失效，包括尚未返回的请求。
+        const id=++request, selected=this.partner;
+        ++detailRequest;
+        ++partnerRequest;
+        this.loading=false;
+        this.loadError='';
+        this.rows=[];
+        this.partner='';
+        this.partners=[];
+        this.dlg=false;
+        this.curHead=null;
+        this.curNum='';
+        this.curItems=[];
+        this.curLogs=[];
+        if (selected) {
+          this.loading=true;
+          const options=await this.refreshPartners();
+          if (id!==request) return;
+          this.loading=false;
+          if (!options) {
+            this.loadError='无法核对往来单位，请重新查询';
+            return;
+          }
+          if (options.some(p=>p.name===selected)) this.partner=selected;
+          else ElementPlus.ElMessage.warning('原往来单位已不在可选范围内，已清除该筛选');
+        }
+        this.load();
       },
       colWidth(c) {
         if (this.compactOrder && c[0]==='num') return Math.max(144, this.orderWidth - this.actionWidth);
@@ -7688,6 +7739,7 @@ function mountQueryVue(key, bar, grid) {
         }
         const id = ++request;
         this.loading = true;
+        this.loadError = '';
         try {
           const params = [];
           if (this.cfg.ptype) params.push('ptype=' + encodeURIComponent(this.cfg.ptype));
@@ -7709,7 +7761,8 @@ function mountQueryVue(key, bar, grid) {
         } catch(e) {
           if (id === request) {
             this.rows=[]; this.counts={};
-            ElementPlus.ElMessage.error('加载失败: '+e.message);
+            if (flow) this.loadError='加载失败: '+e.message;
+            else ElementPlus.ElMessage.error('加载失败: '+e.message);
           }
         }
         finally { if (id === request) this.loading = false; }
@@ -7723,10 +7776,12 @@ function mountQueryVue(key, bar, grid) {
       },
       async doPrint() {
         if (!this.orderedRows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
+        const id = request;
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        if ((this.customerQuery || this.production) && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
+        if (flow && id !== request) return;
+        if ((flow || this.customerQuery || this.production) && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
         const rows = this.orderedRows;
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },
@@ -7738,6 +7793,7 @@ function mountQueryVue(key, bar, grid) {
       },
       headLabel(k) {
         if (k === 'plan_num') return '材料领用计划';
+        if (flow && k === 'custom_num') return '自定义单号';
         if (cfg.returned && k === 'supplier') return cfg.partnerSrc==='customers' ? '客户' : '供应商';
         if (cfg.returned && k === 'total') return '退货金额';
         if (this.misc && k==='btype') return '单据类型';
@@ -7886,15 +7942,19 @@ function mountQueryVue(key, bar, grid) {
         this.dlg = true;
       }
     },
-    beforeUnmount() { orderResize?.disconnect(); },
+    beforeUnmount() {
+      orderResize?.disconnect();
+      if (flow) document.removeEventListener('jxc-pane-show',this.resumeOrderQuery);
+    },
     async mounted() {
       if (flow) {
+        document.addEventListener('jxc-pane-show',this.resumeOrderQuery);
         orderResize = new ResizeObserver(([entry])=>{
           if (entry.contentRect.width) this.orderWidth = Math.floor(entry.contentRect.width);
         });
         orderResize.observe(this.$refs.listTable.$el.parentElement);
       }
-      await Promise.all([this.load(), this.customerQuery ? null : this.refreshPartners()]);
+      await Promise.all([this.load(), flow || this.customerQuery ? null : this.refreshPartners()]);
     }
   });
   app.config.globalProperties.$decimal = jxcUI;

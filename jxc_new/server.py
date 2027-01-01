@@ -352,7 +352,8 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
                                       '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/',
-                                      '/api/finance/', '/api/bank/', '/api/export/', '/api/report/', '/api/report2/'))
+                                      '/api/finance/', '/api/bank/', '/api/export/', '/api/report/', '/api/report2/',
+                                      '/api/porder/', '/api/quote/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/bom_tree/', '/api/batch_moves/',
                             '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
@@ -372,7 +373,7 @@ async def _token_mw(request, call_next):
                     '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/products', '/api/stock', '/api/stock2', '/api/stock_history', '/api/moves',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
-                    '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
+                    '/api/quote', '/api/customers', '/api/suppliers', '/api/custauth', '/api/custprice/get',
                     '/api/bankflow', '/api/invoices', '/api/invoices/receipt', '/api/fundbill',
                     '/api/income_expense', '/api/income_expense_q',
                     '/api/dashboard', '/api/dashboard2', '/api/customers_credit',
@@ -595,18 +596,6 @@ def login(req: LoginReq, request: Request = None):
     RX.rate_reset(rl_key)
     return {'token': token, 'username': row['username'], 'realname': row['realname'], 'is_admin': row['is_admin'],
             'perms': perms, 'restricted_customers': restricted_customers}
-
-# ---------- 通用 CRUD 基类 ----------
-def make_crud(table, order='id'):
-    def list_items(token: str = ''):
-        auth(token)
-        c = db()
-        rows = [dict(r) for r in c.execute(f'SELECT * FROM {table} ORDER BY {order}')]
-        c.close()
-        return rows
-    return list_items
-
-
 
 def _dyn_insert(c, table, d, *, unique_code=False):
     have = set(r[1] for r in c.execute('PRAGMA table_info(' + table + ')'))
@@ -987,19 +976,30 @@ def _partner_writer(c, user, key):
     return current
 
 
+def _partner_reader(c, user, key, *, picker=False):
+    current = _read_actor(c, user)
+    # 电脑端开单和查询可单独选取往来单位；手机开单另有按单据授权的选项接口。
+    if not picker or _ctx_web_user.get():
+        partners.check_menu(current, key)
+    elif not current['is_admin'] and current['perms'].get(key) is False:
+        raise HTTPException(403, '没有该模块权限: ' + key)
+    return current
+
+
+def _partner_rows(user, table, *, for_bill=False, for_query=False):
+    fields = 'name,person,mobile' if for_bill else ('name,stop' if for_query else '*')
+    with closing(db()) as c:
+        current = _partner_reader(c, user, table, picker=for_bill or for_query)
+        if table == 'customers':
+            return _customer_choices(c, current, fields, active=for_bill)
+        where = ' WHERE COALESCE(stop,0)=0' if for_bill else ''
+        return [dict(r) for r in c.execute(f'SELECT {fields} FROM suppliers{where} ORDER BY id')]
+
+
 def partner_routes(table, prefix):
     @app.get(f'/api/{prefix}')
     def _list(token: str = '', for_bill: bool = False, for_query: bool = False):
-        u = auth(token)
-        if not (for_bill or for_query):
-            partners.check_menu(u, table)
-        fields = 'name,person,mobile' if for_bill else ('name,stop' if for_query else '*')
-        with closing(db()) as c:
-            if table == 'customers':
-                rows = _customer_choices(c, u, fields, active=for_bill)
-            else:
-                where = ' WHERE COALESCE(stop,0)=0' if for_bill else ''
-                rows = [dict(r) for r in c.execute(f'SELECT {fields} FROM {table}{where} ORDER BY id')]
+        rows = _partner_rows(auth(token), table, for_bill=for_bill, for_query=for_query)
         return JSONResponse(rows) if for_bill or for_query else rows
     @app.post(f'/api/{prefix}')
     def _add(req: PartnerReq, token: str = ''):
@@ -1379,12 +1379,9 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
     elif table == 'stock':
         rows = stock_list(token, kw, wid)
         fn = '库存查询.xlsx'
-    elif table == 'customers':
-        with closing(db()) as c:
-            rows = _customer_choices(c, user, '*')
-        fn = '客户资料.xlsx'
-    elif table == 'suppliers':
-        rows = make_crud('suppliers')(token); fn = '供应商资料.xlsx'
+    elif table in ('customers', 'suppliers'):
+        rows = _partner_rows(user, table)
+        fn = '客户资料.xlsx' if table == 'customers' else '供应商资料.xlsx'
     elif table in ('sale', 'purchase'):
         rows = _trade_list(user, table, export=True)
         for row in rows:
@@ -1499,6 +1496,13 @@ def _account_admin(token):
     return user
 
 
+def _admin_reader(c, user):
+    current = _read_actor(c, user)
+    if not current['is_admin']:
+        raise HTTPException(403, '管理员权限已变更，请重新登录')
+    return current
+
+
 def _lock_admin_change(c, user):
     # 先串行化授权，再锁发起人和目标账号，避免两位管理员互相变更时反向等锁。
     if c._is_pg:
@@ -1520,8 +1524,7 @@ def _account_stamp(actor, row):
 def users_list(token: str = ''):
     actor = _account_admin(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        _check_job_epoch(c, actor['job_epoch'])
+        actor = _admin_reader(c, actor)
         users = [dict(r) for r in c.execute(f'SELECT {_ACCOUNT_COLUMNS} FROM users ORDER BY id')]
         for user in users:
             user['expected'] = _account_stamp(actor, user)
@@ -1828,6 +1831,14 @@ def _receipt_actor(c, user):
     _begin_snapshot(c)
     current = _trade_actor(c, user)
     _check_session(c, user, lock=False)
+    return current
+
+
+def _read_actor(c, user):
+    current = _receipt_actor(c, user)
+    if user.get('csv_export') or user.get('file_export'):
+        _check_export(current, '')
+    current['job_epoch'] = user['job_epoch']
     return current
 
 
@@ -2496,20 +2507,28 @@ def _porder_add(kind, req, user):
         c.commit()
     return result
 
+def _porder_reader(c, user, kind):
+    current = _read_actor(c, user)
+    if not current['rights'].get(order_flow.source_key(kind), {}).get('read'):
+        raise HTTPException(403, '没有该单据的查询权限')
+    return current
+
+
 def _porder_list(kind, token):
     user = auth(token)
     table, _ = order_flow.tables(kind)
-    scope, args = partners.customer_filter(user, 'customer') if kind != 'purchase' else ('1=1', ())
     with closing(db()) as c:
+        current = _porder_reader(c, user, kind)
+        scope, args = partners.customer_filter(current, 'customer') if kind != 'purchase' else ('1=1', ())
         return [dict(r) for r in c.execute(f'SELECT * FROM {table} WHERE {scope} ORDER BY makedate DESC,num DESC', args)]
 
 def _porder_detail(kind, num, token):
     user = auth(token)
     table, itable = order_flow.tables(kind)
     with closing(db()) as c:
-        _begin_snapshot(c)
+        current = _porder_reader(c, user, kind)
         head = c.execute(f'SELECT * FROM {table} WHERE num=?', (num,)).fetchone()
-        if not head or (kind != 'purchase' and not partners.can_contact(c, user, head['customer'])):
+        if not head or (kind != 'purchase' and not partners.can_contact(c, current, head['customer'])):
             raise HTTPException(404, '不存在')
         items = [dict(r) for r in c.execute(f'SELECT * FROM {itable} WHERE num=? ORDER BY id', (num,))]
     return {'head': dict(head), 'items': items}
@@ -3091,12 +3110,9 @@ def _stock_actor(c, user, key, action):
 
 def _stock_reader(c, user, key=None, action='read'):
     # 共用查询和原单详情按库中实际类型另行授权，确认值沿用同一快照核实的账套。
-    current = _receipt_actor(c, user)
-    if user.get('csv_export') or user.get('file_export'):
-        _check_export(current, '')
+    current = _read_actor(c, user)
     if key is not None:
         _require_stock_document(current, key, action)
-    current['job_epoch'] = user['job_epoch']
     return current
 
 
@@ -3739,14 +3755,11 @@ def _customer_item_rows(c, user, key, *, review, customer='', item_id=None):
 
 
 def _customer_items(user, key, customer, review, pid):
-    partners.check_menu(user, key)
     with closing(db()) as c:
-        if review:
-            _begin_snapshot(c)
-            _check_job_epoch(c, user['job_epoch'])
-            if pid is not None:
-                return _customer_pair(c, user, key, customer, pid)
-        return _customer_item_rows(c, user, key, review=review, customer=customer)
+        current = _partner_reader(c, user, key)
+        if review and pid is not None:
+            return _customer_pair(c, current, key, customer, pid)
+        return _customer_item_rows(c, current, key, review=review, customer=customer)
 
 
 def _save_customer_item(user, key, req, request):
@@ -3808,9 +3821,9 @@ def custprice_del(cid: _CustomerItemId, token: str = '', request: Request = None
 @app.get('/api/custprice/get')
 def custprice_get(customer: str, pid: _CustomerItemId, token: str = ''):
     user = auth(token)
-    partners.check_menu(user, 'custprice')
-    where, args = partners.customer_filter(user, 'customer')
     with closing(db()) as c:
+        current = _partner_reader(c, user, 'custprice')
+        where, args = partners.customer_filter(current, 'customer')
         row = c.execute(f'SELECT price FROM customer_prices WHERE customer=? AND pid=? AND {where}',
                         (customer, pid, *args)).fetchone()
     return {'price': row['price'] if row else None}
@@ -5076,14 +5089,12 @@ class CustAuthReq(BaseModel):
 
 @app.get('/api/custauth')
 def custauth_list(username: str = '', token: str = ''):
-    auth(token)
-    c = db()
-    if username:
-        rows = [dict(r) for r in c.execute('SELECT * FROM customer_auth WHERE username=? ORDER BY customer', (username,))]
-    else:
-        rows = [dict(r) for r in c.execute('SELECT * FROM customer_auth ORDER BY username, customer')]
-    c.close()
-    return rows
+    actor = _account_admin(token)
+    with closing(db()) as c:
+        _admin_reader(c, actor)
+        if username:
+            return [dict(r) for r in c.execute('SELECT * FROM customer_auth WHERE username=? ORDER BY customer', (username,))]
+        return [dict(r) for r in c.execute('SELECT * FROM customer_auth ORDER BY username, customer')]
 
 @app.post('/api/custauth')
 def custauth_set(req: CustAuthReq, token: str = ''):

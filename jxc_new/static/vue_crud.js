@@ -80,16 +80,16 @@
 <div class="vcrud-wrap">
   <div class="vcrud-toolbar list-head">
     <span class="vcrud-title">{{ cfg.title }}</span>
-    <span class="list-count">共 {{ filtered.length }} 条</span>
+    <span v-if="!loadError" class="list-count">共 {{ filtered.length }} 条</span>
     <div class="list-tools">
       <el-input v-model="kw" :prefix-icon="icons.Search" placeholder="搜索关键字" clearable style="width:240px"/>
       <el-button :icon="icons.Refresh" aria-label="刷新" title="刷新" @click="load"/>
-      <el-button v-if="canAdd" type="primary" :icon="icons.Plus" @click="openAdd">新增</el-button>
+      <el-button v-if="canAdd" type="primary" :icon="icons.Plus" :disabled="!available" @click="openAdd">新增</el-button>
     </div>
   </div>
   <div class="vcrud-table" v-loading="loading">
     <el-table ref="listTable" :data="pageRows" @sort-change="sortList" stripe size="small" height="100%" highlight-current-row @current-change="r => current = r">
-      <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>暂无符合条件的记录</div></template>
+      <template #empty><div class="list-empty" :role="loadError?'alert':null"><el-icon><Warning v-if="loadError"/><FolderOpened v-else/></el-icon>{{loadError || '暂无符合条件的记录'}}</div></template>
       <el-table-column v-for="c in cfg.columns" :key="c.key" :prop="c.key" :label="c.label" :width="c.width" :min-width="c.minWidth" :align="c.align || 'left'">
         <template #default="s">
           <el-tag v-if="c.tag && s.row[c.key]" type="info" size="small">停用</el-tag>
@@ -106,7 +106,7 @@
     </el-table>
   </div>
   ${JXC_LIST_FOOT}
-  <el-dialog v-model="dlg" :title="form.id ? '修改' + cfg.title : '新增' + cfg.title" :width="cfg.fields.length>6?'930px':'620px'" class="vcrud-dlg" destroy-on-close>
+  <el-dialog v-if="available" v-model="dlg" :title="form.id ? '修改' + cfg.title : '新增' + cfg.title" :width="cfg.fields.length>6?'930px':'620px'" class="vcrud-dlg" destroy-on-close>
     <el-form ref="fref" :model="form" :rules="rules" label-width="92px" scroll-to-error>
       <template v-for="section in fieldGroups" :key="section.name">
       <h3 v-if="section.name">{{section.name}}</h3>
@@ -133,6 +133,7 @@
   function mountCrudVue(kind, bar, grid) {
     var cfg = CFG[kind];
     const partner = ['customers','suppliers'].includes(kind);
+    let request = 0;
     if (!cfg) return false;
     bar.innerHTML = '';
     grid.innerHTML = '<div id="vue-crud-app" style="height:100%"></div>';
@@ -145,7 +146,7 @@
           if (f.required) rules[f.key] = [{ required: true, message: f.label + '必填', trigger: 'blur' }];
         });
         return { icons: Vue.markRaw(ElementPlusIconsVue), cfg: cfg, rows: [], kw: '', current: null, loading: false,
-          canAdd: kind !== 'customers' || !ME?.restricted_customers, dlg: false, form: {}, original: {}, saving:false, rules: rules };
+          available: !partner, loadError: '', canAdd: kind !== 'customers' || !ME?.restricted_customers, dlg: false, form: {}, original: {}, saving:false, rules: rules };
       },
       watch: { kw() { this.pageNo = 1; } },
       computed: {
@@ -177,10 +178,35 @@
           return f.label;
         },
         async load() {
+          const id = ++request;
           this.loading = true;
-          try { this.rows = Vue.markRaw(await apiGet(cfg.api)); }
-          catch (e) { ElementPlus.ElMessage.error('加载失败: ' + e.message); }
-          this.loading = false;
+          this.loadError = '';
+          if (partner) {
+            this.available = false;
+            this.rows = [];
+            this.current = null;
+            ElementPlus.ElMessageBox.close();
+          }
+          try {
+            const [rows, user] = await Promise.all([apiGet(cfg.api), kind==='customers' ? apiGet('/api/current_user') : null]);
+            if (id !== request) return;
+            if (partner) {
+              this.canAdd = !user?.restricted_customers;
+              // 同一条档案仍有权限时保留未保存的输入，不能将草稿交给另一条记录。
+              if (this.dlg && !(this.form.id ? rows.some(r=>r.id===this.form.id && r.name===this.original.name) : this.canAdd)) {
+                this.dlg = false;
+                this.form = {};
+                this.original = {};
+                ElementPlus.ElMessage.warning('资料已变化或不在当前权限范围内');
+              }
+              this.available = true;
+            }
+            this.rows = Vue.markRaw(rows);
+          } catch (e) {
+            if (id !== request) return;
+            if (partner) this.loadError = '加载失败: ' + e.message;
+            else ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          } finally { if (id === request) this.loading = false; }
         },
         emptyForm() {
           var f = { id: 0 };
@@ -190,10 +216,10 @@
         openAdd() { this.form = this.emptyForm(); this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
         openEdit(r) { this.form = Object.assign(this.emptyForm(), r); this.original = {...this.form}; this.dlg = true; this.$nextTick(function () { this.$refs.fref && this.$refs.fref.clearValidate(); }.bind(this)); },
         async save() {
-          if (this.saving) return;
+          if (this.saving || !this.available) return;
           var self = this;
           await this.$refs.fref.validate(async function (ok) {
-            if (!ok || self.saving) return;
+            if (!ok || self.saving || !self.available) return;
             self.saving = true;
             var body = {};
             try {
@@ -217,6 +243,7 @@
         async delRow(r) {
           try {
             await ElementPlus.ElMessageBox.confirm('确定删除「' + r.name + '」?', '提示', { type: 'warning' });
+            if (partner && !this.rows.includes(r)) return;
             await api(cfg.api + '/' + r.id, 'DELETE');
             ElementPlus.ElMessage.success('已删除');
             this.current = null;
@@ -224,7 +251,13 @@
           } catch (e) { if (e !== 'cancel') ElementPlus.ElMessage.error('删除失败: ' + (e.message || e)); }
         }
       },
-      mounted: function () { this.load(); }
+      mounted() {
+        if (partner) document.addEventListener('jxc-pane-show',this.load);
+        this.load();
+      },
+      beforeUnmount() {
+        if (partner) document.removeEventListener('jxc-pane-show',this.load);
+      }
     });
     app.config.globalProperties.$decimal = jxcUI;
     app.use(ElementPlus);

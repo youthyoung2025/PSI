@@ -103,27 +103,39 @@ function customerItemEditor(key) {
   return {
     price, field, label, display, title: price ? '客户协议价' : '客户料号维护',
     customer:'', pid:null, draft:'', viewCust:'', customers:[], products:[], rows:[], pair:null,
-    request:0, loading:false, selecting:false, saving:false, notice:'',
-    get locked() { return this.saving || this.loading || !!this.notice; },
+    request:0, loading:false, selecting:false, saving:false, masked:false, notice:'',
+    get locked() { return this.masked || this.saving || this.loading || !!this.notice; },
     get ready() {
       return !this.locked && !this.selecting && !!this.draft.trim() && !!this.pair?.expected &&
         this.pair.customer === this.customer && this.pair.pid === this.pid;
     },
     get current() {
-      if (!this.pair) return '';
+      if (this.masked || !this.pair) return '';
       return this.pair.id == null ? '尚未设置' : '当前' + label + '：' + display(this.pair[field]);
     },
+    resume() {
+      this.masked = true;
+      this.rows = [];
+      // 切回页面不能替代操作员核对冲突或丢失的保存回执。
+      if (this.saving || this.notice) {
+        this.notice ||= '请刷新后核对'+label+'。';
+        return;
+      }
+      return this.load('resume');
+    },
     async load(mode='refresh') {
-      if (this.saving || (mode!=='refresh' && this.locked)) return;
+      const refresh = mode==='refresh' || mode==='resume';
+      if (this.saving || (!refresh && this.locked)) return;
+      const expected = mode==='resume' && this.draft && this.pair?.expected;
       const request = ++this.request;
       this.notice = '';
       this.selecting = mode==='select';
       this.loading = !this.selecting;
       if (this.selecting) this.draft = '';
-      if (mode!=='filter') this.pair = null;
+      if (mode!=='filter' && mode!=='resume') this.pair = null;
       if (!this.selecting) this.rows = [];
       try {
-        if (mode==='refresh') {
+        if (refresh) {
           const [customers, products] = await Promise.all([apiGet('/api/customers?for_bill=1'), apiGet('/api/products?for_bill=1')]);
           if (request!==this.request) return;
           this.customers = Object.freeze(customers.map(c=>({value:c.name,label:c.name})));
@@ -132,6 +144,7 @@ function customerItemEditor(key) {
           if (!this.customers.some(c=>c.value===this.customer)) this.customer = '';
           if (!this.customers.some(c=>c.value===this.viewCust)) this.viewCust = '';
           if (!this.products.some(p=>p.value===this.pid)) this.pid = null;
+          if (!this.customer || !this.pid) this.draft = '';
         }
         const {customer, pid, viewCust} = this;
         const [rows, pair] = await Promise.all([
@@ -143,6 +156,7 @@ function customerItemEditor(key) {
           throw new Error('列表未确认，请刷新后核对');
         }
         if (customer && pid) {
+          if (expected && expected!==pair?.expected) throw new Error(label+'已变化，请刷新后核对');
           const product = this.products.find(p=>p.value===pid);
           if (!pair?.expected || pair.customer!==customer || pair.pid!==pid || !product ||
               product.code!==pair.code || product.name!==pair.name) throw new Error('客户或商品已变化，请刷新后核对');
@@ -153,6 +167,7 @@ function customerItemEditor(key) {
         }
         this.rows = Object.freeze(rows);
         this.pair = pair && Object.freeze(pair);
+        if (refresh) this.masked = false;
       } catch (e) {
         if (request!==this.request) return;
         this.pair = null;
@@ -174,6 +189,7 @@ function customerItemEditor(key) {
           const note = row ? '确认删除'+label+' '+before+'？' : label+'从 '+before+' 改为 '+display(value)+'？';
           if (!await ask(title+note, row ? '确认删除' : '确认保存')) return;
         }
+        if (this.masked) return;
         const body = row ? null : {customer:original.customer,pid:original.pid,[field]:value};
         const result = await api(row ? base+'/'+row.id : base, row ? 'DELETE' : 'POST',body,original.expected);
         if (result?.ok!==1) throw Object.assign(new Error(),{uncertain:true});

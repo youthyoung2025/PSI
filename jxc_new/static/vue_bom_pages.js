@@ -39,7 +39,7 @@
     <span class="vcfg-title">{{ editor.title }}</span>
     <span class="vcfg-sub" role="status">{{ editor.current }}</span>
   </div>
-  <div class="vcfg-form">
+  <div class="vcfg-form" v-if="!editor.masked">
     <span class="vcfg-label">客户</span>
     <el-select-v2 v-model="editor.customer" filterable clearable placeholder="选择客户" style="width:200px"
       :disabled="editor.locked" @change="editor.load('select')" :options="editor.customers"/>
@@ -54,6 +54,9 @@
     <span class="vcfg-label" style="margin-left:auto">查看客户</span>
     <el-select-v2 v-model="editor.viewCust" clearable placeholder="全部" style="width:170px" filterable
       :disabled="editor.locked || editor.selecting" @change="pageNo=1; editor.load('filter')" :options="editor.customers"/>
+  </div>
+  <div class="vcfg-form" v-else>
+    <el-button :icon="Refresh" :disabled="editor.saving || editor.loading" @click="editor.load()">刷新</el-button>
   </div>
   <el-alert v-if="editor.notice" :title="editor.notice" type="warning" :closable="false" show-icon/>
   <div class="vcfg-table" v-loading="editor.loading">
@@ -174,6 +177,10 @@
       data() { return { editor:customerItemEditor(key) }; },
       computed: { rows() { return this.editor.rows; } },
       methods: {
+        resume() {
+          if (this.editor.saving) ElementPlus.ElMessageBox.close();
+          this.editor.resume();
+        },
         async change(row) {
           const ask = (note, action)=>ElementPlus.ElMessageBox.confirm(note, this.editor.title, {
             type:'warning', confirmButtonText:action, cancelButtonText:'取消'
@@ -183,7 +190,11 @@
           } catch (e) { ElementPlus.ElMessage.error(e.message); }
         }
       },
-      mounted() { this.editor.load(); }
+      mounted() {
+        document.addEventListener('jxc-pane-show',this.resume);
+        this.editor.load();
+      },
+      beforeUnmount() { document.removeEventListener('jxc-pane-show',this.resume); }
     });
     app.use(ElementPlus);
     if (window.ElementPlusIconsVue) Object.keys(ElementPlusIconsVue).forEach(function (k) { app.component(k, ElementPlusIconsVue[k]); });

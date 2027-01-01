@@ -312,6 +312,16 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--partner-reads')) {
+      await partnerReads();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--partner-drafts')) {
+      await partnerDrafts();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--order-receipt')) {
       await orderReceipts();
       assert.deepEqual(errors,[]);
@@ -2254,6 +2264,12 @@ async function main() {
         await save.evaluate(b=>b.click());
         assert.equal(writes.length,2);
         assert.equal(await value(),draft);
+        await page.evaluate(()=>nav('products'));
+        await page.evaluate(k=>nav(k),key);
+        await pane.locator('.el-alert').filter({hasText:'结果未确认'}).waitFor();
+        assert.equal(await save.count(),0);
+        assert.equal(await row.count(),0);
+        assert.equal(writes.length,2);
         await refresh.click();
         await current(price?'0.00':'B');
         assert.equal(await input.inputValue(),String(draft));
@@ -3399,6 +3415,208 @@ async function main() {
       assert.equal(await stock(),before);
       await page.close();
       console.log('Verified write-only sale and sales-only return, print and query');
+    }
+    async function partnerDrafts() {
+      const username='party-review', names=['东区','西区'], mdate=await pc.evaluate(()=>jxcUI.today());
+      const contact=i=>api('custauth',{username,customers:[names[i]]});
+      const docs=[];
+      await api('users',{username,password});
+      for (const customer of names) {
+        await api('customers',{name:customer,person:'原联系人'});
+        await api('partno',{customer,pid,partno:customer+'物料'});
+        await api('custprice',{customer,pid,price:customer===names[0]?8:9});
+        docs.push((await api('quote',{customer,mdate,wid:1,items:[{pid,qty:1,price:12}]})).num);
+      }
+      await contact(0);
+      const page=await login(username), stale=[];
+      const show=key=>page.evaluate(key=>nav(key),key);
+      const away=()=>show('products');
+      const row=(key,text)=>frame(page,key).locator('.el-table__row').filter({hasText:text}).first();
+      const openDraft=async key=>{
+        const f=frame(page,key), form=f.getByRole('dialog');
+        await show(key);
+        await row(key,key==='customers'?names[0]:'试用供应商').getByRole('button',{name:'修改'}).click();
+        const person=form.locator('.el-form-item').filter({hasText:'联系人'}).locator('input');
+        await person.fill('修改未保存');
+        await away();
+        await show(key);
+        await person.waitFor();
+        assert.equal(await person.inputValue(),'修改未保存');
+        return form;
+      };
+      try {
+        for (const key of ['custprice','partno']) {
+          await show(key);
+          const f=frame(page,key), form=f.locator('.vcfg-form');
+          const pick=async(label,text)=>{
+            await form.getByText(label,{exact:true}).click();
+            await f.locator('.el-select-dropdown:visible').getByText(text).click();
+          };
+          await row(key,names[0]).waitFor();
+          await pick('选择客户',names[0]);
+          await pick('选择商品',/RM-001 绝缘套管/);
+          const input=form.locator('.el-input__inner').last();
+          await input.fill('15');
+          await away();
+          await show(key);
+          await form.locator('button:enabled').filter({hasText:'保存'}).waitFor();
+          assert.equal(await input.inputValue(),'15');
+          await away();
+          await api(key,{customer:names[0],pid,[key==='custprice'?'price':'partno']:key==='custprice'?11:'已修改'});
+          await show(key);
+          await f.getByRole('alert').filter({hasText:'已变化'}).waitFor();
+          assert.equal(await form.getByRole('button',{name:'保存'}).count(),0);
+          await form.getByRole('button',{name:'刷新'}).click();
+          await form.locator('button:enabled').filter({hasText:'保存'}).waitFor();
+          assert.equal(await input.inputValue(),'15');
+          await away();
+          await contact(1);
+          await show(key);
+          await row(key,names[1]).waitFor({timeout:3500}).catch(()=>{});
+          await shot(page,'changed-'+key);
+          if (await row(key,names[0]).count() || (await form.innerText()).includes(names[0])) stale.push(key);
+          else {
+            assert.equal(await row(key,names[1]).count(),1);
+            assert.equal(await input.inputValue(),'');
+            assert.ok(await form.getByRole('button',{name:'保存'}).isDisabled());
+          }
+          await contact(0);
+        }
+        const customer=await openDraft('customers');
+        await customer.getByRole('button',{name:'取消'}).click();
+        const supplier=await openDraft('suppliers');
+        await away();
+        const owner=(await api('users')).find(r=>r.username===username);
+        await api(`users/${owner.id}/perms`,{perms:{'menu:suppliers':false}},'PUT',owner.expected);
+        await show('suppliers');
+        await frame(page,'suppliers').getByText(/加载失败/).waitFor({timeout:3500}).catch(()=>{});
+        if (await supplier.isVisible() || await row('suppliers','试用供应商').count()) stale.push('suppliers');
+        else assert.equal(errors.pop(),'/api/suppliers 403');
+        await shot(page,'supplier-denied');
+        assert.deepEqual(stale,[]);
+        await api(`users/${owner.id}/perms`,{perms:{}},'PUT');
+        await away();
+        await show('suppliers');
+        await supplier.getByRole('button',{name:'取消'}).waitFor();
+        assert.equal(await supplier.locator('.el-form-item').filter({hasText:'联系人'}).locator('input').inputValue(),'修改未保存');
+        await shot(page,'supplier-restored');
+        assert.equal((await api('customers')).find(c=>c.name===names[0]).person,'原联系人');
+
+        for (const key of ['q_xs_quote','customers']) {
+          const detail=key==='q_xs_quote', values=detail?docs:names;
+          const f=frame(page,key), route=url+'/api/'+(detail?'quote/'+docs[0]:'customers');
+          await show(key);
+          await row(key,values[0]).waitFor();
+          let ready,release;
+          const captured=new Promise(resolve=>ready=resolve), hold=new Promise(resolve=>release=resolve);
+          await page.route(route,async r=>{
+            const response=await r.fetch();
+            ready(await response.json());
+            await hold;
+            await r.fulfill({response});
+          },{times:1});
+          try {
+            const button=detail?row(key,values[0]).getByRole('button',{name:'查看'}):f.getByRole('button',{name:'刷新'});
+            await Promise.all([page.waitForRequest(route),button.click()]);
+            const older=await captured;
+            assert.equal(detail?older.head.num:older[0].name,values[0]);
+            await away();
+            await contact(1);
+            await show(key);
+            await row(key,values[1]).waitFor();
+            const late=page.waitForResponse(route);
+            release();
+            await (await late).finished();
+            await shot(page,'late-'+key);
+            assert.equal(await row(key,values[0]).count(),0);
+            assert.equal(await row(key,values[1]).count(),1);
+            assert.equal(await f.getByRole('dialog').count(),0);
+            await contact(0);
+          } finally { release(); }
+        }
+        console.log('Verified partner drafts, reassignment, denied access, restoration and late responses');
+      } finally { await page.close(); }
+    }
+    async function partnerReads() {
+      const username='order-reader', names=['客户甲','客户乙'], orders=[], before=await stock();
+      const mdate=await pc.evaluate(()=>jxcUI.today());
+      const contact=index=>api('custauth',{username,customers:[names[index]]});
+      const grant=async perms=>{
+        const operator=(await api('users')).find(r=>r.username===username);
+        await api(`users/${operator.id}/perms`,{perms},'PUT',operator.expected);
+      };
+      await api('users',{username,password});
+      const body={wid:1,mdate,items:[{pid,qty:2,price:12}]};
+      for (const customer of names) {
+        await api('customers',{name:customer});
+        orders.push({customers:customer,q_xs_order:(await api('porder/sale',{...body,partner:customer})).num,
+          q_xs_quote:(await api('quote',{...body,customer})).num});
+      }
+      const purchase=(await api('porder/purchase',{...body,partner:'试用供应商'})).num;
+      await contact(0);
+      const page=await login(username), stale=[], previews=[];
+      const show=key=>page.evaluate(key=>nav(key),key);
+      const row=(key,text)=>frame(page,key).locator('.el-table__row').filter({hasText:text}).first();
+      const query=frame(page,'q_cg_order');
+      try {
+        for (const key of Object.keys(orders[0])) {
+          await show(key);
+          if (key==='q_xs_order') {
+            const f=frame(page,key);
+            await f.locator('.filter-party').click();
+            await f.locator('.el-popper:visible').getByText(names[0],{exact:true}).click();
+            await f.locator('.filter-party').getByText(names[0],{exact:true}).waitFor();
+            await show('products');
+            await show(key);
+            await f.locator('.filter-party').getByText(names[0],{exact:true}).waitFor();
+          }
+          await row(key,orders[0][key]).getByRole('button',{name:key==='customers'?'修改':'查看'}).click();
+          await frame(page,key).getByRole('dialog').waitFor();
+          if (key==='q_xs_order') await frame(page,key).getByRole('dialog').getByText('自定义单号').waitFor();
+        }
+        await show('q_cg_order');
+        await row('q_cg_order',purchase).waitFor();
+        await grant({'menu:q_cg_order':false});
+        page.on('popup',popup=>previews.push(popup));
+        const outcome=Promise.race([query.getByText(/加载失败/).waitFor(),page.waitForEvent('popup')]);
+        await query.getByRole('button',{name:'打印',exact:true}).click();
+        await outcome;
+        if (previews.length) {
+          const preview=previews[0];
+          await preview.getByText(purchase,{exact:true}).waitFor();
+          await shot(preview,'purchase-preview-before');
+          stale.push('purchase preview');
+          await preview.close();
+        } else {
+          assert.equal(errors.pop(),'/api/porder/purchase 403');
+          assert.equal(await row('q_cg_order',purchase).count(),0);
+          assert.ok(await query.getByRole('button',{name:'打印',exact:true}).isDisabled());
+          assert.ok(await query.getByRole('button',{name:'导出',exact:true}).isDisabled());
+          await query.getByRole('alert').filter({hasText:'加载失败'}).waitFor();
+          await shot(page,'purchase-denied');
+        }
+        await contact(1);
+        for (const key of Object.keys(orders[0])) {
+          await show(key);
+          const f=frame(page,key);
+          await row(key,orders[1][key]).waitFor({timeout:3500}).catch(()=>{});
+          await shot(page,'reassigned-'+key);
+          if (await row(key,orders[0][key]).count() || await f.getByRole('dialog').isVisible()) stale.push(key);
+          else assert.equal(await row(key,orders[1][key]).count(),1);
+          if (key==='q_xs_order') assert.ok(!(await f.locator('.filter-party').innerText()).includes(names[0]));
+        }
+        assert.deepEqual(stale,[]);
+        await grant({});
+        await show('q_cg_order');
+        await row('q_cg_order',purchase).waitFor();
+        const popup=page.waitForEvent('popup');
+        await query.getByRole('button',{name:'打印',exact:true}).click();
+        const restored=await popup;
+        await restored.getByText(purchase,{exact:true}).waitFor();
+        await restored.close();
+        assert.equal(await stock(),before);
+        console.log('Verified partner reassignment, order details and purchase print permissions');
+      } finally { await page.close(); }
     }
     async function salesScope() {
       const username='regional', customers=['华东客户','华南客户'];

@@ -99,6 +99,7 @@ function customerItemPage(bar, grid, key) {
   const options = items => items.map(r=>`<option value="${esc(r.value)}">${esc(r.label)}</option>`).join('');
   function render() {
     if (!list.isConnected) return;
+    grid.querySelector('.vcfg-form').style.display = editor.masked ? 'none' : '';
     customer.innerHTML = '<option value="">选择客户</option>'+options(editor.customers);
     product.innerHTML = '<option value="">选择商品</option>'+options(editor.products);
     filter.innerHTML = '<option value="">全部</option>'+options(editor.customers);
@@ -136,5 +137,8 @@ function customerItemPage(bar, grid, key) {
   input.oninput = ()=>{ editor.draft = input.value; save.disabled = !editor.ready; };
   save.onclick = ()=>run(editor.change(null, text=>confirm(text)));
   refresh.onclick = ()=>run(editor.load());
+  document.addEventListener('jxc-pane-show',()=>{
+    if (list.isConnected) run(editor.resume());
+  });
   return run(editor.load());
 }
