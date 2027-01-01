@@ -2,7 +2,7 @@
 from contextlib import closing
 
 import pytest
-from conftest import count_body
+from conftest import count_body, misc_headers
 from test_inventory_sync import DAY, balances, bill, count_state, item, post
 from test_issue_guard import concurrent
 from test_mobile_web import mobile
@@ -82,7 +82,8 @@ def test_mixed_count_retry_keeps_original_quantities_and_value(app, method, qty)
         stale = client.post(PATH, headers=phone, json=dict(body, request_id='count-2'))
         assert stale.status_code == 409 and stale.headers['X-JXC-Conflict'] == 'count-version'
         assert count_state(server) == state
-    client.delete('/api/mobile/document/check/' + num, headers=phone).raise_for_status()
+    path = '/api/mobile/document/check/' + num
+    client.delete(path, headers=misc_headers(client, path, phone)).raise_for_status()
     assert balances(app) == before
     assert counts(server) == (0, 0, 0, 0, 0, 0)
     state = count_state(server)

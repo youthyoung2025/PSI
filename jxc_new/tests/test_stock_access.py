@@ -246,6 +246,117 @@ def _seed_stock(client, key):
     return num, ("/api/miscq" if key in ("check", "transfer") else path) + "/" + num
 
 
+@pytest.mark.parametrize("key", ["transfer", "check"])
+@pytest.mark.parametrize("action", ["delete", "audit"])
+def test_posted_stock_stale_mobile_confirmation_after_review_cycle(clerk, key, action):
+    client, server, _, phone, _ = clerk
+    num, desktop = _seed_stock(client, key)
+    path = f"/api/mobile/document/{key}/{num}"
+    old = client.get(path, headers=phone).json()["head"]
+    stale = {**phone, "X-JXC-Expected": old["expected"]}
+    posted = snapshot(server)
+    for status in (APPROVE, REOPEN):
+        client.post(desktop + "/audit", headers=misc_headers(client, desktop), json=status).raise_for_status()
+    before = snapshot(server)
+    assert before["stock"] == posted["stock"] and before["stock_moves"] == posted["stock_moves"]
+    result = (client.delete(path, headers=stale) if action == "delete" else
+              client.post(path + "/audit", json=APPROVE, headers=stale))
+    assert result.status_code == 409 and result.headers.get("X-JXC-Conflict") == "misc-version", result.text
+    assert before == snapshot(server)
+    current = client.get(path, headers=phone).json()
+    assert current["head"]["expected"] != old["expected"]
+    assert [r["action"] for r in current["logs"]] == ["审核", "反审核"]
+    assert current["head"]["actions"] == ["audit", "delete"]
+    fresh = misc_headers(client, path, phone)
+    if action == "delete":
+        client.delete(path, headers=fresh).raise_for_status()
+        assert client.get(path, headers=phone).status_code == 404
+        assert snapshot(server)["stock"][0]["qty"] == 10
+    else:
+        result = client.post(path + "/audit", json=APPROVE, headers=fresh).json()
+        approved = client.get(path, headers=phone).json()["head"]
+        assert approved["expected"] == result["expected"] != current["head"]["expected"]
+        assert approved["actions"] == ["reverse"]
+        after = snapshot(server)
+        assert client.post(path + "/audit", json=APPROVE, headers=fresh).json()["unchanged"]
+        assert after == snapshot(server) and after["stock"] == posted["stock"]
+
+
+@pytest.mark.parametrize("key", ["transfer", "check"])
+@pytest.mark.parametrize("case", ["missing", "other_user", "cycle", "period", "unposted"])
+def test_posted_stock_confirmation_bound_to_operator_period_and_round(clerk, key, case):
+    client, server, web, phone, deny = clerk
+    num, desktop = _seed_stock(client, key)
+    path = f"/api/mobile/document/{key}/{num}"
+
+    def cycle():
+        for status in (APPROVE, REOPEN):
+            client.post(desktop + "/audit", json=status).raise_for_status()
+
+    if case == "cycle":
+        cycle()
+    old = misc_headers(client, desktop, web)["X-JXC-Expected"]
+    assert old == client.get(path, headers=phone).json()["head"]["expected"]
+    if case == "missing":
+        old = ""
+    elif case == "other_user":
+        old = misc_headers(client, desktop)["X-JXC-Expected"]
+    elif case == "cycle":
+        cycle()  # Same status and same final reviewer as before.
+    elif case == "period":
+        client.post("/api/month_close/" + DAY[:7]).raise_for_status()
+        assert "expected" not in client.get(path, headers=phone).json()["head"]
+        client.post("/api/period_reopen/" + DAY[:7]).raise_for_status()
+    else:
+        with closing(server.db()) as c:
+            c.execute("UPDATE misc_stock SET stock_applied=0 WHERE num=?", (num,))
+            c.commit()
+        assert client.get(path, headers=phone).json()["head"]["actions"] == []
+    before = snapshot(server)
+    for url, headers in [(path, phone)] + ([(desktop, web)] if old else []):
+        confirmation = {**headers, "X-JXC-Expected": old} if old else headers
+        assert client.post(url + "/audit", json=APPROVE, headers=confirmation).status_code == 409
+        assert client.delete(url, headers=confirmation).status_code == 409
+        assert snapshot(server) == before
+    deny("menu:" + key)
+    head = client.get(path, headers=phone).json()["head"]
+    assert not head["actions"] and "expected" not in head
+
+
+def test_count_without_differences_can_be_reviewed_and_removed(clerk):
+    client, server, web, phone, _ = clerk
+    body = count_body(client, dict(BODY, items=[dict(pid=1, qty=10)]))
+    num = client.post("/api/check", json=body).json()["num"]
+    path, desktop = "/api/mobile/document/check/" + num, "/api/miscq/" + num
+    assert client.get(path, headers=phone).json()["items"] == []
+    client.post(path + "/audit", json=APPROVE, headers=misc_headers(client, path, phone)).raise_for_status()
+    client.post(desktop + "/audit", json=REOPEN, headers=misc_headers(client, desktop, web)).raise_for_status()
+    assert client.delete(path, headers=misc_headers(client, path, phone)).json()["num"] == num
+    state = snapshot(server)
+    assert state["stock"][0]["qty"] == 10 and not state["stock_moves"] and not state["misc_stock"]
+
+
+@pytest.mark.parametrize("key", ["check", "transfer"])
+def test_stock_desktop_requires_version_and_legacy_only_accepts_omitted_header(clerk, key):
+    client, server, web, _, _ = clerk
+    num, url = _seed_stock(client, key)
+    before = snapshot(server)
+    expected = misc_headers(client, url, web)["X-JXC-Expected"]
+    for extra in ({"X-JXC-Client": "desktop-web"}, {"X-JXC-Expected": ""}, {"X-JXC-Expected": "invalid"}):
+        for response in (client.post(url + "/audit", json=APPROVE, headers={**web, **extra}),
+                         client.delete(url, headers={**web, **extra})):
+            assert response.status_code == 409 and response.headers["X-JXC-Conflict"] == "misc-version"
+            assert snapshot(server) == before
+    headers = {**web, "X-JXC-Client": "desktop-web", "X-JXC-Expected": expected}
+    reviewed = client.post(url + "/audit", json=APPROVE, headers=headers).raise_for_status().json()
+    assert reviewed["num"] == num and reviewed["audit"] == "已审核"
+    assert client.post(url + "/audit", json=REOPEN, headers=headers).status_code == 409
+    headers["X-JXC-Expected"] = reviewed["expected"]
+    client.post(url + "/audit", json=REOPEN, headers=headers).raise_for_status()
+    assert client.delete(url, headers=headers).status_code == 409
+    assert client.delete(url, headers=web).raise_for_status().json()["num"] == num
+
+
 @pytest.mark.parametrize("key,action", [
     ("check", "audit"), ("transfer", "audit"), ("check", "reverse"), ("transfer", "reverse"),
     ("check", "delete"), ("transfer", "delete"), ("baoyi", "edit"), ("baosun", "delete"),

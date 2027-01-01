@@ -419,7 +419,9 @@ function mountQueryVue(key, bar, grid) {
         try {
           const result=remove ? await api(path,'DELETE',null,expected) :
             await api(path+'/audit','POST',{status},expected);
-          if (result?.ok!==1) throw new Error('操作结果未确认，请重新查单');
+          if (result?.ok!==1 || ('num' in result && result.num!==num) ||
+              (this.misc && !remove && result.unchanged!==true && !stockAuditMatches(result,num,expected,status,false)))
+            throw Object.assign(new Error('操作结果未确认，请重新查单'),{uncertain:true});
           entryForms.documentChanged(base,num,remove?'delete':'audit');
           if (result.unchanged) ElementPlus.ElMessage.warning('单据状态已变化，未重复操作');
           else entryForms.success((remove?'已删除 ':action==='audit'?'已审核 ':'已反审 ')+num);

@@ -12,7 +12,13 @@ import 'package:material_ui/material_ui.dart';
 class _Misc {
   _Misc(this.doc);
   final Doc doc;
-  String get number => '${doc.key == 'misc_in' ? 'QTR' : 'QTC'}20261215001';
+  String get number =>
+      '${switch (doc.key) {
+        'transfer' => 'DB',
+        'check' => 'PD',
+        'misc_in' => 'QTR',
+        _ => 'QTC',
+      }}20261215001';
   String get path => '/api/${doc.detailPath}/$number';
   bool read = true, write = true, visible = true, audited = false;
   final logs = <Data>[];
@@ -28,19 +34,21 @@ class _Misc {
   );
   Data get head => {
     'num': number,
-    'btype': doc.label,
+    'btype': doc.label.replaceFirst('库存', ''),
+    'wid': 1,
+    if (doc.key == 'transfer') ...{'wid_from': 1, 'wid_to': 2},
     'partner': '装配车间',
     'warehouse': '总仓库',
     'mdate': '2026-12-15',
     'total': 25,
     'audit': audited ? '已审核' : '待审核',
     if (logs.isNotEmpty) 'auditor': '库存员',
-    'stock_applied': audited ? 1 : 0,
+    'stock_applied': audited || !doc.reviewedMisc ? 1 : 0,
     'actions': !write
         ? []
         : audited
         ? ['reverse']
-        : ['edit', 'audit', 'delete'],
+        : [if (doc.reviewedMisc) 'edit', 'audit', 'delete'],
     if (write) 'expected': version,
   };
   Data get detail => {
@@ -66,11 +74,12 @@ class _Misc {
         'rights': {
           doc.key: {'read': read, 'write': write},
         },
-        'delete_impact': {doc.key: '未过账。'},
+        'warehouses': {'1': '总仓库', '2': '新调入仓'},
+        'delete_impact': {doc.key: doc.reviewedMisc ? '未过账。' : '回冲库存。'},
       });
     }
     reads++;
-    if (route == '/api/${doc.path}') {
+    if (route == '/api/${doc.query.split('?').first}') {
       return delayed ?? reply([if (visible) head]);
     }
     if (route == path) {
@@ -95,7 +104,10 @@ class _Misc {
       MaterialApp(
         home: list
             ? Records(api, doc, pending: pending)
-            : Detail(api, doc, head),
+            : Detail(api, doc, {
+                ...head,
+                if (doc.key == 'transfer') 'wname_to': '旧调入仓',
+              }),
       ),
     );
     await t.pumpAndSettle();
@@ -123,7 +135,7 @@ Future<void> resume(WidgetTester t, {bool settle = true}) async {
 }
 
 void main() {
-  for (final key in ['misc_in', 'misc_out']) {
+  for (final key in ['misc_in', 'misc_out', 'transfer', 'check']) {
     final d = docs[key]!, label = d.label;
     testWidgets('$label列表撤权、切换账号和迟到的查询不显示旧单，恢复时保留搜索', (t) async {
       final a = _Misc(d);
@@ -196,7 +208,14 @@ void main() {
       a.version = 'c' * 64;
       await resume(t);
       await tap(t, '确认审核');
-      a.sending = Future.value(a.reply({'ok': 1, 'expected': 'd' * 64}));
+      a.sending = Future.value(
+        a.reply({
+          'ok': 1,
+          'expected': 'd' * 64,
+          'num': a.number,
+          'audit': '已审核',
+        }),
+      );
       a.audited = true;
       await tap(t, '确认');
       expect(a.writes.single.url.path, '${a.path}/audit');
@@ -244,7 +263,7 @@ void main() {
       }
       expect(a.writes, isEmpty);
     });
-    testWidgets('$label其它单明细、空明细和迟到的旧详情不放开审核', (t) async {
+    testWidgets('$label其它单明细、缺明细和迟到的旧详情不放开审核', (t) async {
       final a = _Misc(d);
       await a.open(t);
       final first = rows(a.detail['items']).first;
@@ -255,7 +274,8 @@ void main() {
         ],
         [first, {}],
         [first, null],
-        [],
+        if (key != 'check') [],
+        null,
       ]) {
         a.replacement = {'items': bad};
         await t.tap(find.byTooltip('刷新'));
@@ -325,7 +345,7 @@ void main() {
         expect(find.text('装配车间'), findsOneWidget);
       });
     }
-    test('$label删除回执可不带单号，但不能指向另一张单', () async {
+    test('$label删除回执核对单号，仅旧出入库可省略', () async {
       final a = _Misc(d);
       addTearDown(a.api.close);
       await a.api.refresh();
@@ -335,8 +355,16 @@ void main() {
         a.api.action(d, detail, 'delete'),
         throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
       );
-      a.sending = Future.value(a.reply({'ok': 1}));
-      expect(await a.api.action(d, detail, 'delete'), {'ok': 1});
+      if (!d.reviewedMisc) {
+        a.sending = Future.value(a.reply({'ok': 1}));
+        await expectLater(
+          a.api.action(d, detail, 'delete'),
+          throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+        );
+      }
+      final valid = {'ok': 1, if (!d.reviewedMisc) 'num': a.number};
+      a.sending = Future.value(a.reply(valid));
+      expect(await a.api.action(d, detail, 'delete'), valid);
     });
     test('$label审核回包缺少新版本或与原单不符不能报成功', () async {
       final a = _Misc(d);
@@ -359,5 +387,47 @@ void main() {
       }
       expect(a.writes, hasLength(6));
     });
+    if (!d.reviewedMisc) {
+      testWidgets('$label旧服务只读，仓库名以最新资料为准，盘点允许无差异', (t) async {
+        final a = _Misc(d);
+        final old = a.head
+          ..remove('actions')
+          ..remove('expected');
+        a.replacement = {'head': old, if (key == 'check') 'items': []};
+        await a.open(t);
+        expect(find.textContaining('升级服务器'), findsOneWidget);
+        expect(find.text('确认审核'), findsNothing);
+        expect(find.text('删除单据'), findsNothing);
+        a.replacement = {if (key == 'check') 'items': []};
+        await resume(t);
+        expect(find.text('确认审核'), findsOneWidget);
+        if (key == 'check') {
+          expect(find.text('无差异明细'), findsOneWidget);
+        } else {
+          expect(find.text('新调入仓'), findsOneWidget);
+          expect(find.text('旧调入仓'), findsNothing);
+          expect(find.text('仓库'), findsNothing);
+        }
+        a.replacement = {
+          'head': {...a.head, if (key == 'transfer') 'wid_to': 1 else 'wid': 0},
+        };
+        await resume(t);
+        expect(find.textContaining('不匹配'), findsOneWidget);
+        expect(find.text('确认审核'), findsNothing);
+        for (final problem in [
+          {'stock_applied': 0},
+          {'audit': '已审核'},
+          {'actions': []},
+        ]) {
+          a.replacement = {
+            'head': {...a.head, ...problem},
+          };
+          await resume(t);
+          expect(find.text('确认审核'), findsNothing);
+          expect(find.text('删除单据'), findsNothing);
+        }
+        expect(a.writes, isEmpty);
+      });
+    }
   }
 }

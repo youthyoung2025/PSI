@@ -406,7 +406,7 @@ def test_shared_review_count_matches_open_documents_only(trade, key, query):
         headers = phone
         if key in ("sale", "purchase"):
             body = client.get(base + "/" + num, headers=phone).json()["review"] or body
-        elif key in ("misc_in", "misc_out"):
+        elif key in ("misc_in", "misc_out", "check", "transfer"):
             from conftest import misc_headers
             headers = misc_headers(client, base + "/" + num, phone)
         return client.post(base + "/" + num + "/audit", json=body, headers=headers)

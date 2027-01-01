@@ -123,7 +123,7 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
     await push(context, next);
     if (!mounted) return;
     if (next is Editor &&
-        (d.type == 'bill' || d.reviewedMisc) &&
+        (d.type == 'bill' || d.stockReview) &&
         !api.can(d.key)) {
       // The editor may still save after list access was revoked.
       final leave =
@@ -565,7 +565,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     if (route == null || !route.isActive) return;
     if (busy && !confirming) {
       // Do not issue a read ahead of a submitted review or deletion.
-      if ((d.type == 'bill' || d.reviewedMisc) && route.isCurrent) {
+      if ((d.type == 'bill' || d.stockReview) && route.isCurrent) {
         setState(() => loading = true);
       }
       return;
@@ -675,6 +675,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
         'prod_in' => '审核只增加成品库存，原料由生产领料单扣减。',
         'prod_out' => '审核后将从领料仓库扣减本单材料。',
         'misc_in' || 'misc_out' => '审核后立即更新库存。',
+        'transfer' || 'check' => '保存时已更新库存，审核只变更状态。',
         _ => d.type == 'bill' ? '按现有审批流程处理，不重复记账。' : '请确认已核对单据。',
       },
     };
@@ -759,6 +760,16 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     final r = head;
     String warehouse(dynamic id) =>
         id == null ? '' : first([api.user['warehouses']?[s(id)], '仓库 $id']);
+    String transferWarehouse(String side) {
+      final id = r['wid_$side'];
+      return first([
+        if (id != null) api.user['warehouses']?[s(id)],
+        r['wname_$side'],
+        if (widget.row['wid_$side'] == id) widget.row['wname_$side'],
+        warehouse(id),
+      ]);
+    }
+
     final value = d.funds
         ? r['amount']
         : r['total'] != null
@@ -786,13 +797,16 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
                 r['actions'] is List &&
                 r['actions'].isNotEmpty)
               const Text('生产单操作需升级服务器后再核对。', style: small),
-            if (d.reviewedMisc &&
+            if (d.stockReview &&
                 missingVersion &&
                 api.can(d.key, 'write') &&
                 state == '待审核' &&
                 r['period_closed'] != true &&
                 r['actions'] is! List)
-              const Text('出入库单操作需升级服务器后再核对。', style: small),
+              Text(
+                '${d.postedInventory ? d.label : '出入库单'}操作需升级服务器后再核对。',
+                style: small,
+              ),
             if (d.priced || d.funds)
               Text(
                 money(value),
@@ -818,26 +832,14 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
             info('联系人', r['person']),
             info('电话', first([r['mobile'], r['phone']])),
             info('地址', r['address']),
-            info(
-              '仓库',
-              first([r['warehouse'], r['wid_name'], warehouse(r['wid'])]),
-            ),
-            info(
-              '调出仓库',
-              first([
-                r['wname_from'],
-                widget.row['wname_from'],
-                warehouse(r['wid_from']),
-              ]),
-            ),
-            info(
-              '调入仓库',
-              first([
-                r['wname_to'],
-                widget.row['wname_to'],
-                warehouse(r['wid_to']),
-              ]),
-            ),
+            if (d.key == 'transfer') ...[
+              info('调出仓库', transferWarehouse('from')),
+              info('调入仓库', transferWarehouse('to')),
+            ] else
+              info(
+                '仓库',
+                first([r['warehouse'], r['wid_name'], warehouse(r['wid'])]),
+              ),
             if (d.type == 'stock' || d.type == 'moves') ...[
               info('数量', join([qty(r['qty']), r['unit']])),
               info('单价', money(r['price'])),
@@ -858,7 +860,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
             info('类别', first([r['category'], r['sort']])),
             info('经办人', r['keyman']),
             info('制单人', r['operator']),
-            if (!d.reviewedMisc || r['audit'] == '已审核')
+            if (!d.stockReview || r['audit'] == '已审核')
               info('审核人', r['auditor'])
             else if (r['audit'] == '待审核' &&
                 rows(data['logs']).lastOrNull?['action'] == '反审核')
@@ -935,7 +937,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
         d.key == 'check' ? '盘点差异' : '商品明细',
         Text('${items.length} 项', style: small),
       ),
-      if (items.isEmpty) empty('无明细'),
+      if (items.isEmpty) empty(d.key == 'check' ? '无差异明细' : '无明细'),
       for (final x in items)
         detailLine(
           'items',

@@ -73,7 +73,14 @@ class Doc {
   bool get funds =>
       const {'bank', 'prepaid', 'invoice', 'expense'}.contains(type);
   bool get reviewedMisc => key == 'misc_in' || key == 'misc_out';
-  bool get versionedInventory => type == 'production' || reviewedMisc;
+  bool get postedInventory => key == 'transfer' || key == 'check';
+  bool get stockReview => reviewedMisc || postedInventory;
+  bool get versionedInventory => type == 'production' || stockReview;
+  String get stockType => switch (key) {
+    'transfer' => '调拨',
+    'check' => '盘点',
+    _ => label,
+  };
   String get miscLabel => switch (key) {
     'misc_in' => '来源单位',
     'misc_out' => '发往单位',
@@ -358,6 +365,11 @@ class Draft {
     }
     if (wid != null && !rows(next['warehouses']).any((w) => w['id'] == wid)) {
       throw const Problem('原仓库已不可用，草稿已隐藏。');
+    }
+    if (doc.key == 'transfer' &&
+        fields['wid_to'] != null &&
+        !rows(next['warehouses']).any((w) => w['id'] == fields['wid_to'])) {
+      throw const Problem('原调入仓库已不可用，草稿已隐藏。');
     }
     if (production) {
       final dept = fields['dept'], plan = s(fields['plan_num']);

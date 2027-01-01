@@ -3311,10 +3311,10 @@ def _misc_version(c, user, num):
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def _check_misc_version(c, user, num, expected):
+def _check_misc_version(c, user, num, expected, kind='出入库'):
     if not expected or expected != _misc_version(c, user, num):
-        detail = ('出入库单已变更，本次操作未执行，请重新核对原单' if expected else
-                  '出入库操作需要核对原单，请刷新页面或升级客户端')
+        detail = (f'{kind}单已变更，本次操作未执行，请重新核对原单' if expected else
+                  f'{kind}操作需要核对原单，请刷新页面或升级客户端')
         raise HTTPException(409, detail, headers={'X-JXC-Conflict': 'misc-version'})
 
 
@@ -6742,14 +6742,15 @@ def _stock_detail(user, num, expected=None):
         public_head = period_read.record(head)
         public_head.pop('transfer_state', None)
         result = {'head': public_head, 'items': items}
-        if head['btype'] in ('其它入库', '其它出库'):
+        posted_on_save = head['btype'] in ('调拨', '盘点')
+        if posted_on_save or head['btype'] in ('其它入库', '其它出库'):
             result['logs'] = [dict(r) for r in c.execute(
-                'SELECT action,username,ts FROM approval_logs WHERE billnum=? AND btype=? ORDER BY id',
+                'SELECT billnum,btype,action,username,ts FROM approval_logs WHERE billnum=? AND btype=? ORDER BY id',
                 (num, head['btype']))]
             actions = []
             if not public_head['period_closed'] and user['rights'][_MISC_KEYS[head['btype']]]['write']:
-                if head['audit'] == '待审核' and head['stock_applied'] == 0:
-                    actions = ['edit', 'audit', 'delete']
+                if head['audit'] == '待审核' and head['stock_applied'] == int(posted_on_save):
+                    actions = ['audit', 'delete'] if posted_on_save else ['edit', 'audit', 'delete']
                 elif head['audit'] == '已审核' and head['stock_applied'] == 1:
                     actions = ['reverse']
             public_head['actions'] = actions
@@ -6761,9 +6762,25 @@ class MiscqAuditReq(BaseModel):
     status: str
     auditor: str = ''
 
+
+def _miscq_expected(request):
+    # 只有完全未传确认头的旧集成可以沿用旧接口，过期网页和显式空值不能绕过核对。
+    values = request.headers.getlist('X-JXC-Expected')
+    if not values and request.headers.get('X-JXC-Client') not in ('desktop-web', 'mobile-web'):
+        return None
+    return values[0] if len(values) == 1 else ''
+
+
 @app.post('/api/miscq/{num}/audit')
-def miscq_audit(num: str, req: MiscqAuditReq, token: str = '', expected: str = _BILL_EXPECTED):
-    return _audit_miscq(auth(token), num, req.status, expected)
+def miscq_audit(num: str, req: MiscqAuditReq, request: Request, token: str = ''):
+    return _audit_miscq(auth(token), num, req.status, _miscq_expected(request))
+
+
+def _check_posted_stock(c, user, head, expected, mobile_key):
+    if head['stock_applied'] != 1 or head['audit'] not in ('待审核', '已审核'):
+        raise HTTPException(409, '库存状态异常，请核对原单')
+    if mobile_key or expected is not None:
+        _check_misc_version(c, user, head['num'], expected, head['btype'])
 
 
 def _audit_miscq(user, num, status, expected, mobile_key=None):
@@ -6780,11 +6797,14 @@ def _audit_miscq(user, num, status, expected, mobile_key=None):
             _open_periods(c, head['mdate'])
         user = _stock_actor(c, user, _MISC_KEYS[head['btype']], 'change')
         if head['audit'] == status:
-            return {'ok': 1}
+            return {'ok': 1, 'num': num, 'unchanged': True}
+        _check_posted_stock(c, user, head, expected, mobile_key)
         c.execute('UPDATE misc_stock SET audit=?,auditor=? WHERE num=?',
                   (status, user['realname'] or user['username'], num))
+        _log_approval(c, num, head['btype'], '审核' if status == '已审核' else '反审核', user['username'])
+        version = _misc_version(c, user, num)
         c.commit()
-    return {'ok': 1}
+    return {'ok': 1, 'num': num, 'audit': status, 'expected': version}
 
 
 
@@ -6807,11 +6827,11 @@ def _reverse_check(c, head, moves):
 
 
 @app.delete('/api/miscq/{num}')
-def miscq_del(num: str, token: str = ''):
-    return _delete_miscq(auth(token), num)
+def miscq_del(num: str, request: Request, token: str = ''):
+    return _delete_miscq(auth(token), num, _miscq_expected(request))
 
 
-def _delete_miscq(user, num, mobile_key=None):
+def _delete_miscq(user, num, expected, mobile_key=None):
     with DB_LOCK, closing(db()) as c:
         head = _locked_row(c, 'SELECT * FROM misc_stock WHERE num=?', (num,))
         if not head:
@@ -6824,7 +6844,8 @@ def _delete_miscq(user, num, mobile_key=None):
         if head['btype'] not in ('盘点', '调拨'):
             raise HTTPException(409, '请从对应的出入库查询页面撤销单据')
         _open_periods(c, head['mdate'])
-        _stock_actor(c, user, _MISC_KEYS[head['btype']], 'change')
+        user = _stock_actor(c, user, _MISC_KEYS[head['btype']], 'change')
+        _check_posted_stock(c, user, head, expected, mobile_key)
         cur = c.cursor()
         if head['btype'] == '盘点' or num.startswith('PD'):
             moves = c.execute('SELECT btype,pid,wid,qty,direction FROM stock_moves WHERE billnum=?', (num,)).fetchall()
@@ -6835,7 +6856,7 @@ def _delete_miscq(user, num, mobile_key=None):
         cur.execute('DELETE FROM misc_stock_items WHERE num=?', (num,))
         cur.execute('DELETE FROM misc_stock WHERE num=?', (num,))
         c.commit()
-    return {'ok': 1}
+    return {'ok': 1, 'num': num}
 
 
 
@@ -8847,7 +8868,7 @@ def web_document_delete(key: str, num: str, expected: str = _BILL_EXPECTED):
     if key in ('misc_in', 'misc_out'):
         return misc_del(key, num, expected=expected)
     if key in ('transfer', 'check'):
-        return _delete_miscq(user, num, key)
+        return _delete_miscq(user, num, expected, key)
     if key in ('income', 'expense'):
         return _delete_income_expense(user, num, key)
     if key in ('c_prepaid', 's_prepaid'):

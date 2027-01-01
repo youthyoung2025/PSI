@@ -11,7 +11,7 @@ from test_mobile_web import mobile
 from test_production_permissions import account
 from test_production_plan import plan_for
 from test_workflows import change_headers
-from conftest import count_body, production_headers, production_review
+from conftest import count_body, misc_headers, production_headers, production_review
 
 PATH = '/api/production/out_batch'
 DAY = date.today().isoformat()
@@ -194,7 +194,8 @@ def test_transfer_with_insufficient_stock_and_funds_type(app):
     with closing(server.db()) as c:
         c.execute('UPDATE stock SET qty=1 WHERE wid=2 AND pid=1')
         c.commit()
-    assert client.delete('/api/mobile/document/transfer/' + num, headers=phone).status_code == 400
+    path = '/api/mobile/document/transfer/' + num
+    assert client.delete(path, headers=misc_headers(client, path, phone)).status_code == 400
     with closing(server.db()) as c:
         assert c.execute('SELECT COUNT(*) FROM stock_moves WHERE billnum=?', (num,)).fetchone()[0] == 2
     num = client.post('/api/income_expense', json=dict(ietype='收入', mdate=DAY, amount=2, account='现金账户')).json()['num']
@@ -230,8 +231,7 @@ def test_delete_pending_documents(app, key, path, extra):
         phone = change_headers(client, url, 'delete', phone)
     if key == 'prod_in':
         phone = production_headers(client, url, phone)
-    if key in ('misc_in', 'misc_out'):
-        from conftest import misc_headers
+    if key in ('misc_in', 'misc_out', 'check', 'transfer'):
         phone = misc_headers(client, url, phone)
     result = client.delete(url, headers=phone)
     assert result.is_success, result.text

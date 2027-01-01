@@ -27,6 +27,21 @@ bool _matchesTrail(Object? entries, String number, String type) =>
               (!r.containsKey('btype') || r['btype'] == type),
         );
 
+bool _matchesWarehouses(Doc d, Data head, Data row) {
+  final transfer = d.key == 'transfer';
+  for (final key in [
+    'wid',
+    if (transfer) ...['wid_from', 'wid_to'],
+  ]) {
+    final id = head[key];
+    if (id is! int || id <= 0 || row[key] != null && row[key] != id) {
+      return false;
+    }
+  }
+  return !transfer ||
+      (head['wid'] == head['wid_from'] && head['wid'] != head['wid_to']);
+}
+
 bool _matchesTrade(Data result, Data body, String id, String kind) {
   final number = result['num'];
   final prefix = kind == 'sale' ? 'XS' : 'CG';
@@ -188,9 +203,7 @@ bool _matchesTransfer(Data result, Data body, String id) {
   if (number is! String || !RegExp(r'^DB\d{11,}$').hasMatch(number)) {
     return false;
   }
-  if (!result.containsKey('request_id') &&
-      !result.containsKey('kind') &&
-      !result.containsKey('replayed')) {
+  if (result.length == 1) {
     return true; // Older servers only returned the number on creation.
   }
   final saved = result['items'];
@@ -201,7 +214,8 @@ bool _matchesTransfer(Data result, Data body, String id) {
       result['wid_from'] != body['wid_from'] ||
       result['wid_to'] != body['wid_to'] ||
       result['memo'] != (body['memo'] ?? '') ||
-      !const {'待审核', '已审核'}.contains(result['audit']) ||
+      (result['audit'] != '待审核' &&
+          !(result['replayed'] == true && result['audit'] == '已审核')) ||
       saved is! List ||
       saved.length != items.length) {
     return false;
@@ -406,13 +420,13 @@ abstract class Api {
     if (!can(d.key) || (d.review && head['period_closed'] == true)) {
       return false;
     }
-    if (d.reviewedMisc) {
+    if (d.stockReview) {
       final actions = head['actions'];
       return can(d.key, 'write') &&
-          head['btype'] == d.label &&
+          head['btype'] == d.stockType &&
           head['audit'] == '待审核' &&
           d.state(head) == '待审核' &&
-          head['stock_applied'] == 0 &&
+          head['stock_applied'] == (d.postedInventory ? 1 : 0) &&
           inventoryVersion(head) != null &&
           const {'audit', 'delete'}.contains(action) &&
           actions is List &&
@@ -521,7 +535,7 @@ abstract class Api {
     if (mine && (!production || !productionViews)) {
       throw const Problem('当前服务端不支持本人待审查询');
     }
-    if (pending && d.reviewedMisc && !canProcess(d)) return [];
+    if (pending && d.stockReview && !canProcess(d)) return [];
     final out = rows(
       await get(d.query, {
         if (pending && d.review) 'pending': '1',
@@ -580,11 +594,11 @@ abstract class Api {
       if (d.type == 'order' || d.versionedInventory || d.type == 'bill') {
         final number = row['num'], head = out['head'];
         // Older servers may supply approval history without any product rows.
-        final items = out['items'] ?? const [];
+        final items = out['items'] ?? (legacyBill ? const [] : null);
         final production = d.type == 'production';
         // Old read-only inventory details may omit the number on each line.
         final legacyMisc =
-            d.reviewedMisc &&
+            d.stockReview &&
             head is Data &&
             head['actions'] == null &&
             head['expected'] == null;
@@ -592,12 +606,12 @@ abstract class Api {
             number.trim().isEmpty ||
             head is! Data ||
             head['num'] != number ||
-            (d.reviewedMisc && head['btype'] != d.label) ||
+            (d.stockReview && head['btype'] != d.stockType) ||
             (production &&
                 head.containsKey('ptype') &&
                 head['ptype'] != d.label) ||
             items is! List ||
-            (items.isEmpty && !legacyBill) ||
+            (items.isEmpty && !legacyBill && d.key != 'check') ||
             items.any(
               (line) =>
                   line is! Data ||
@@ -606,7 +620,10 @@ abstract class Api {
             )) {
           throw const Problem('原单明细不匹配，请重新查询');
         }
-        if (d.reviewedMisc && !_matchesTrail(out['logs'], number, d.label)) {
+        if (d.postedInventory && !_matchesWarehouses(d, head, row)) {
+          throw const Problem('原单仓库不匹配，请重新查询');
+        }
+        if (d.stockReview && !_matchesTrail(out['logs'], number, d.stockType)) {
           throw const Problem('原单流转记录不匹配，请重新查询');
         }
       }
@@ -770,11 +787,12 @@ abstract class Api {
     final updated = inventoryVersion(result);
     if (updated == null ||
         updated == expected ||
-        (result.containsKey('num') &&
+        ((d.postedInventory || result.containsKey('num')) &&
             result['num'] != Uri.decodeComponent(id)) ||
         (result.containsKey('unchanged') && result['unchanged'] != false) ||
         (result.containsKey('status') && result['status'] != '已审核') ||
-        (result.containsKey('audit') && result['audit'] != '已审核') ||
+        ((d.postedInventory || result.containsKey('audit')) &&
+            result['audit'] != '已审核') ||
         (result.containsKey('stock_applied') && result['stock_applied'] != 1)) {
       throw const Problem('审核结果未确认，请返回查单。', uncertain: true);
     }
@@ -827,7 +845,7 @@ abstract class Api {
         if (d.versionedInventory && !canAct(d, detail['head'], action)) {
           throw const Problem('当前账号没有此单据的操作权限');
         }
-        if (d.reviewedMisc) return _auditMisc(d, id, expected!);
+        if (d.stockReview) return _auditMisc(d, id, expected!);
         return post('${d.detailPath}/$id/audit', {
           'status': action == 'audit' ? '已审核' : '待审核',
         }, expected: expected);
@@ -1061,8 +1079,11 @@ class ServerApi extends Api {
   @override
   Future<Data> delete(String path, {String? expected}) async {
     final result = await _send('DELETE', path, {}, null, expected: expected);
+    final posted =
+        path.startsWith('mobile/document/transfer/') ||
+        path.startsWith('mobile/document/check/');
     if (result['ok'] != 1 ||
-        (result.containsKey('num') &&
+        ((posted || result.containsKey('num')) &&
             result['num'] != Uri.decodeComponent(path.split('/').last))) {
       throw const Problem('删除结果未确认，请返回查单。', uncertain: true);
     }

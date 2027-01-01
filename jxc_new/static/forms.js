@@ -242,7 +242,9 @@ const entryForms = (() => {
     const {prefix, title, query, path, rule, audit, hint, onStockChange} = options;
     const page = window.__JXC_CUR_PG;
     const returned = query==='q_xs_ret' || query==='q_cg_ret';
-    const versioned = path==='/api/production/' || ['q_qt_in','q_qt_out'].includes(query);
+    const reviewedMisc = ['q_qt_in','q_qt_out'].includes(query);
+    const versioned = path==='/api/production/' || reviewedMisc;
+    const posted = path==='/api/miscq/';
     let canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
     function postOrder(key,body) {
@@ -372,7 +374,7 @@ const entryForms = (() => {
       sync();
       try { await fn(); }
       catch (e) {
-        if (versioned && e.stale) expire();
+        if ((versioned || posted) && e.stale) expire();
         if (e.uncertain && (options.funds || options.postedMisc || returned || versioned || ['ck','tr','mp','po','qo'].includes(prefix))) {
           uncertain = true;
           state = '待核对';
@@ -400,7 +402,7 @@ const entryForms = (() => {
       periodClosed = closed;
       if (!keepChanges) dirty = false;
       if (periodClosed || (!canQuery && number)) actions = [];
-      else if (rule || versioned || allowed) actions = allowed || [];
+      else if (rule || versioned || posted || allowed) actions = allowed || [];
       else if (!audit) actions = options.editable ? ['edit'] : [];
       else actions = status==='待审核' ? ['edit','audit'] : status==='已审核' ? ['reverse'] : [];
       if (options.createOnly) actions = actions.filter(a=>a!=='edit');
@@ -415,10 +417,15 @@ const entryForms = (() => {
       return !stale && state!=='载入失败';
     }
     async function refresh(number,fromQuery = true) {
-      if (rule?.read || (versioned && canQuery) || fromQuery) {
+      if (rule?.read || ((versioned || posted) && canQuery) || fromQuery) {
         try {
-          const {head,items} = await apiGet(path + encodeURIComponent(number));
+          const detail = await apiGet(path + encodeURIComponent(number));
           if (!active() || stale) return;
+          const {head,items} = detail;
+          if (posted) {
+            checkMiscDetail(detail,prefix==='ck'?'盘点':'调拨',number);
+            if (!fromQuery && (head.audit!==state || expected && expected!==head.expected)) return expire();
+          }
           // A later read may already describe another edit. Never pair it with our old lines.
           if (versioned) {
             if (head.num!==number || head.audit!==state || !Array.isArray(items) || !items.length ||
@@ -426,7 +433,7 @@ const entryForms = (() => {
                 (head.actions?.length && (!expected || expected!==head.expected))) return expire();
             if (expected && expected===head.expected) options.onReadback(head,items);
           }
-          setDocument(number,head.audit,head.actions,true,head.period_closed,head.expected);
+          setDocument(number,head.audit,posted?postedStockActions(head):head.actions,true,head.period_closed,head.expected);
         } catch (e) {
           if (!active() || stale) return;
           setDocument(number,'载入失败',[],true);
@@ -439,18 +446,20 @@ const entryForms = (() => {
       }
     }
     function changeAudit(next) {
-      if (periodClosed) return;
+      if (periodClosed || (posted && !actions.includes(next==='已审核'?'audit':'reverse'))) return;
       return run(async () => {
         let result;
         try { result = await api(path + encodeURIComponent(num) + '/audit','POST',{status:next},expected); }
         catch (e) {
           if (e.message.includes('已结账')) {
-            if (versioned) expire('已结账，请重新查询');
+            if (versioned || posted) expire('已结账，请重新查询');
             else refreshPending = true;
           }
           throw e;
         }
         if (!active()) return;
+        if ((posted || reviewedMisc) && !stockAuditMatches(result,num,expected,next,posted))
+          return expire(result?.unchanged?'状态已变化，请重新查询':'审核结果未确认，请重新查询');
         if (versioned && (result?.ok!==1 || result.unchanged)) return expire('状态已变化，请重新查询');
         if (await saved(num,next,'audit',result?.expected) && active()) success(next==='已审核' ? '已审核' : '已反审');
       });
@@ -512,22 +521,27 @@ const entryForms = (() => {
       else history.back();
     };
     const approve = $('list_audit'), reverse = $('list_unaudit');
+    const posted = path==='/api/miscq/';
     let selected, busy = false;
     function select(row) {
       selected = row;
       const locked = busy || !row || row.period_closed;
-      remove.disabled = locked || (['/api/income_expense/','/api/fundbill/','/api/miscq/'].includes(path) && row.audit!=='待审核');
-      if (approve) approve.disabled = locked || (row.audit || '待审核')!=='待审核';
-      if (reverse) reverse.disabled = locked || row.audit!=='已审核';
+      const denied = action => locked || (posted && !postedStockActions(row).includes(action));
+      remove.disabled = denied('delete') || (['/api/income_expense/','/api/fundbill/'].includes(path) && row.audit!=='待审核');
+      if (approve) approve.disabled = denied('audit') || (row.audit || '待审核')!=='待审核';
+      if (reverse) reverse.disabled = denied('reverse') || row.audit!=='已审核';
     }
     select(null);
     async function submit(next) {
       if (busy || !selected || selected.period_closed) return;
-      const num = selected.num;
+      const num = selected.num, expected = posted ? selected.expected : undefined;
+      if (posted && !postedStockActions(selected).includes(next==='已审核'?'audit':'reverse')) return;
       busy = true;
       select(selected);
       try {
-        await api(path+encodeURIComponent(num)+'/audit','POST',{status:next});
+        const result=await api(path+encodeURIComponent(num)+'/audit','POST',{status:next},expected);
+        if (posted && !stockAuditMatches(result,num,expected,next,true))
+          throw new Error(result?.unchanged?'单据状态已变化，未重复操作':'审核结果未确认，请重新查单');
         documentChanged(path,num,'audit');
         if (!group.isConnected) return;
         select(null);
@@ -535,7 +549,8 @@ const entryForms = (() => {
         success(next==='已审核' ? '已审核' : '已反审');
       } catch (e) {
         alert(e.message);
-        if (e.message.includes('已结账') && group.isConnected) {
+        if (posted) documentChanged(path,num,'edit');
+        if ((posted || e.message.includes('已结账')) && group.isConnected) {
           select(null);
           await $('grid').refreshQuery();
         }

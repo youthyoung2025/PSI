@@ -100,13 +100,6 @@ const lineTotal = x => {
   try { return jxcAmount.line(...[x.qty,x.price,x.discont ?? 100].map(jxcAmount.check)) }
   catch { return NaN }
 }
-function miscAuditMatches(result,confirmation) {
-  return typeof result.expected==='string' && /^[a-f0-9]{64}$/.test(result.expected) &&
-    result.expected!==confirmation.expected && (!('num' in result) || result.num===confirmation.num) &&
-    (!('unchanged' in result) || result.unchanged===false) &&
-    (!('audit' in result) || result.audit==='已审核') && (!('status' in result) || result.status==='已审核') &&
-    (!('stock_applied' in result) || result.stock_applied===1)
-}
 function tradeApproval(data,key,num,tasks) {
   const btype=key==='sale'?'销售单':'采购单'
   const record=r=>r && typeof r==='object' && !Array.isArray(r)
@@ -210,7 +203,7 @@ function buildBody(d,f,opts) {
   const wh = opts.warehouses.find(w => w.id === f.wid)
   required(wh,'请选择仓库')
   if (d.key === 'transfer') {
-    required(f.wid_to && f.wid_to !== f.wid,'请选择不同的调入仓库')
+    required(f.wid_to && f.wid_to !== f.wid && opts.warehouses.some(w=>w.id===f.wid_to),'请选择不同的调入仓库')
     Object.assign(body,{wid_from:f.wid,wid_to:f.wid_to})
   } else body.wid = f.wid
   if (d.key === 'prod_out') {

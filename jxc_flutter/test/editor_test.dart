@@ -67,7 +67,7 @@ class _Fixture {
           {'id': 1, 'name': '一号仓'},
           {'id': 2, 'name': '二号仓'},
         ],
-        if (!doc.reviewedMisc)
+        if (doc.party.isNotEmpty)
           'partners': [
             for (final name in partners) {'name': name},
           ],
@@ -99,8 +99,11 @@ class _Fixture {
       });
     }
     if (req.method == 'GET' &&
-        (doc.type == 'bill' || doc.reviewedMisc) &&
-        path == '/api/${doc.path}') {
+        (doc.type == 'bill' ||
+            doc.reviewedMisc ||
+            doc.key == 'check' ||
+            doc.key == 'transfer') &&
+        path == '/api/${doc.query.split('?').first}') {
       listReads++;
       return read ? reply([]) : http.Response('{}', 403);
     }
@@ -228,6 +231,65 @@ void main() {
     expect(find.textContaining(reason), findsOneWidget);
   }
 
+  for (final key in ['transfer', 'check']) {
+    final doc = docs[key]!, count = key == 'check';
+    testWidgets('${doc.label}停仓撤权后保留原草稿，盘点保留零和原版本，断线不重复保存', (t) async {
+      final app = _Fixture(key);
+      app.goods.first.addAll({'available': 30, 'count_version': 'a' * 64});
+      await app.open(t, seed: {'memo': '复核库存', if (!count) 'wid_to': 2});
+      await pick(t, '添加商品', '型材');
+      final name = count ? '实盘数量' : '数量';
+      await enter(t, name, count ? '0' : '2', line: 0);
+      await tap(t, '保存单据');
+      app.write = false;
+      await blocked(t, '没有新建权限');
+      app.write = true;
+      app.options = Future.value(
+        http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'warehouses': [
+                if (!count) {'id': 1, 'name': '一号仓'},
+              ],
+            }),
+          ),
+          200,
+        ),
+      );
+      await blocked(t, count ? '原仓库已不可用' : '原调入仓库已不可用');
+      app.options = null;
+      app.stock = false;
+      app.goods.first['count_version'] = 'b' * 64;
+      await tap(t, '重新加载');
+      expect(value(t, name, line: 0), count ? '0' : '2');
+      expect(value(t, '备注'), '复核库存');
+      expect(find.textContaining('库存 30'), findsNothing);
+      expect(selected(t, '型材'), isTrue);
+      if (!count) expect(find.text('二号仓'), findsOneWidget);
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      final body = app.posts.single;
+      if (count) {
+        expect(body['items'].single['count_version'], 'a' * 64);
+        expect(body['items'].single['qty'], 0);
+      } else {
+        expect(body['wid_from'], 1);
+        expect(body['wid_to'], 2);
+      }
+      resume(t);
+      resume(t);
+      await t.pump();
+      expect(find.text('型材'), findsNothing);
+      app.response.complete(http.Response('{}', 504));
+      await t.pumpAndSettle();
+      resume(t);
+      await t.pumpAndSettle();
+      expect(find.textContaining('提交结果未确认'), findsOneWidget);
+      expect(find.text('保存单据'), findsNothing);
+      expect(app.receipts, 1);
+      expect(app.posts, hasLength(1));
+    });
+  }
   for (final key in ['misc_in', 'misc_out']) {
     final doc = docs[key]!;
     final number = key == 'misc_in' ? 'QTR20270101001' : 'QTC20270101001';

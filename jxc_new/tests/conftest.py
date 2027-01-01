@@ -39,11 +39,11 @@ def production_review(client, num, status='已审核', headers=None):
 
 
 def misc_headers(client, url, headers=None):
-    """Only the two pending stock document types require a reviewed detail."""
+    """Confirm a stock document using the version seen by the acting user."""
     response = client.get(url.removesuffix('/audit'), headers=headers)
     response.raise_for_status()
     head = response.json()['head']
-    if head['btype'] not in ('其它入库', '其它出库') or head['period_closed']:
+    if head['btype'] not in ('其它入库', '其它出库', '调拨', '盘点') or head['period_closed']:
         return headers or {}
     return {**(headers or {}), 'X-JXC-Expected': head['expected']}
 

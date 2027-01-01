@@ -56,6 +56,9 @@ void main() {
         if (req.method == 'POST') {
           ids.add(jsonDecode(utf8.decode(req.bodyBytes))['request_id']);
           if (ids.length == 2) return http.Response('{"num":"DB1"}', 200);
+          if (ids.length == 3) {
+            return http.Response('{"num":"$number","wid_to":9}', 200);
+          }
           if (ids.length == changes.length + 4) {
             return http.Response('{"num":"$number"}', 200);
           }

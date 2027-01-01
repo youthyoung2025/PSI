@@ -42,10 +42,10 @@ function countMatches(result, body, id) {
 // Older servers only return a number. Never accept this as a lookup result.
 function transferMatches(result, body, id) {
   if (typeof result?.num !== 'string' || !/^DB\d{11,}$/.test(result.num)) return false;
-  if (!('request_id' in result) && !('kind' in result) && !('replayed' in result)) return true;
+  if (Object.keys(result).length === 1) return true;
   return result.request_id === id && result.kind === 'transfer' &&
     result.mdate === body.mdate && result.wid_from === body.wid_from && result.wid_to === body.wid_to &&
-    result.memo === (body.memo || '') && ['待审核', '已审核'].includes(result.audit) &&
+    result.memo === (body.memo || '') && (result.audit === '待审核' || result.replayed === true && result.audit === '已审核') &&
     Array.isArray(result.items) && result.items.length === body.items.length &&
     result.items.every((row, i) => {
       const input = body.items[i];
@@ -65,15 +65,38 @@ function documentTrailMatches(rows, num, btype) {
     (!('billnum' in row) || row.billnum === num) && (!('btype' in row) || row.btype === btype));
 }
 
-function checkMiscDetail(data, label, num) {
+function checkMiscDetail(data, label, num, row) {
   const head = data?.head;
   // Legacy read-only details may omit line numbers. Actionable rows must all match.
   if (typeof num !== 'string' || !num.trim() || head?.num !== num || head.btype !== label ||
-      !Array.isArray(data.items) || !data.items.length || data.items.some(line =>
+      !Array.isArray(data.items) || (!data.items.length && label !== '盘点') || data.items.some(line =>
         !line || typeof line !== 'object' || Array.isArray(line) ||
         (head.actions != null || head.expected != null || 'num' in line) && line.num !== num))
     throw new Error('原单明细不匹配，请重新查询');
+  if (label === '调拨' || label === '盘点') {
+    const fields = label === '调拨' ? ['wid', 'wid_from', 'wid_to'] : ['wid'];
+    if (fields.some(k => !Number.isSafeInteger(head[k]) || head[k] <= 0 || (row?.[k] != null && row[k] !== head[k])) ||
+        (label === '调拨' && (head.wid !== head.wid_from || head.wid_from === head.wid_to)))
+      throw new Error('原单仓库不匹配，请重新查询');
+  }
   if (!documentTrailMatches(data.logs, num, label)) throw new Error('原单流转记录不匹配，请重新查询');
+}
+
+// Older reviewed receipts omit num and audit. Posted-on-save documents always identify both.
+function stockAuditMatches(result, num, expected, status, posted) {
+  return result?.ok === 1 && (result.num === num || !posted && !('num' in result)) &&
+    (result.audit === status || !posted && !('audit' in result)) &&
+    (!('status' in result) || result.status === status) &&
+    (!('stock_applied' in result) || result.stock_applied === Number(posted || status === '已审核')) &&
+    (!('unchanged' in result) || result.unchanged === false) &&
+    typeof result.expected === 'string' && /^[a-f0-9]{64}$/.test(result.expected) && result.expected !== expected;
+}
+
+function postedStockActions(head) {
+  if (head.period_closed || head.stock_applied !== 1 || !Array.isArray(head.actions) ||
+      typeof head.expected !== 'string' || !/^[a-f0-9]{64}$/.test(head.expected)) return [];
+  const allowed = head.audit === '待审核' ? ['audit', 'delete'] : head.audit === '已审核' ? ['reverse'] : [];
+  return allowed.filter(action => head.actions.includes(action));
 }
 
 function miscAuditLabel(head, logs) {

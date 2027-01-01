@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2995">
-  <script defer src="/static/amounts.js?v=2995"></script>
-  <script defer src="/static/stock_receipts.js?v=2995"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2995"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2995"></script>
-  <script defer src="/static/mobile/business.js?v=2995"></script>
-  <script defer src="/static/mobile/app.js?v=2995"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2996">
+  <script defer src="/static/amounts.js?v=2996"></script>
+  <script defer src="/static/stock_receipts.js?v=2996"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2996"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2996"></script>
+  <script defer src="/static/mobile/business.js?v=2996"></script>
+  <script defer src="/static/mobile/app.js?v=2996"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -173,7 +173,7 @@
                 <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required :disabled="lockedDraft || d.key==='check' && f.items.length>0" @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
                   <option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id">{{w.name}}</option>
                 </select></label>
-                <label v-if="d.key==='transfer'">调入仓库<select v-model="f.wid_to" required><option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id" :disabled="w.id===f.wid">{{w.name}}</option></select></label>
+                <label v-if="d.key==='transfer'">调入仓库<select v-model="f.wid_to" :disabled="lockedDraft" required><option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id" :disabled="w.id===f.wid">{{w.name}}</option></select></label>
                 <label v-if="opts.plans" style="grid-column:1/-1;min-width:0">材料领用计划
                   <select v-model="f.plan_num" :disabled="lockedDraft" style="width:100%;max-width:100%">
                     <option value="">{{d.key==='prod_in'?'有 BOM 的成品必选':'未关联计划'}}</option>
@@ -220,7 +220,7 @@
               </article>
               <button ref="add" type="button" class="sub full" :disabled="lockedDraft" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
             </section>
-            <section class="panel form" v-if="d.key!=='transfer'">
+            <section class="panel form">
               <details v-if="d.type==='bill'" :open="route.feesOpen" @toggle="route.feesOpen=$event.target.open"><summary>运费、杂费和优惠</summary>
                 <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="text" inputmode="decimal" :readonly="lockedDraft"></label></div>
               </details>
@@ -241,11 +241,11 @@
             <div class="line"><b>{{head.num || head.name}}</b><span v-if="state" class="status" :class="{done:state.startsWith('已')}">{{state}}</span></div>
             <small v-if="head.period_closed">已结账 · 原单只读</small>
             <p v-if="uncertain && d.type==='order'" class="warning" role="alert">转单结果未确认，请先核对来源单及出入库记录。</p>
-            <p v-if="uncertain && (d.type==='production' || reviewedMisc)" class="warning" role="alert">提交结果未知，请返回列表核对原单及库存流水。</p>
+            <p v-if="uncertain && (d.type==='production' || stockReview)" class="warning" role="alert">提交结果未知，请返回列表核对原单及库存流水。</p>
             <p v-else-if="uncertain && d.type==='bill'" class="warning" role="alert">提交结果未知，请返回列表核对原单和流转记录，避免重复提交。</p>
             <p v-else-if="reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
             <p v-else-if="d.type==='production' && head.actions?.length && !inventoryVersion" class="warning" role="alert">生产单操作需升级服务器后再核对。</p>
-            <p v-else-if="reviewedMisc && !head.period_closed && can(d.key,'write') && state==='待审核' && !inventoryVersion && !Array.isArray(head.actions)" class="warning" role="alert">出入库单操作需升级服务器后再核对。</p>
+            <p v-else-if="stockReview && !head.period_closed && can(d.key,'write') && state==='待审核' && !inventoryVersion && !Array.isArray(head.actions)" class="warning" role="alert">{{postedInventory?d.label:'出入库单'}}操作需升级服务器后再核对。</p>
             <p v-else-if="d.type==='bill' && !head.period_closed && detail.review===undefined && can(d.key,'write') && ['待审核','审批中'].includes(state)" class="warning" role="alert">购销审核和撤回需升级服务器后操作。</p>
             <h2 class="balance" v-if="d.priced || d.funds">{{money(d.funds?head.amount:head.total!=null?amount(head):sumRows(detail.items))}}</h2>
             <h2 v-if="['stock','moves'].includes(d.type)" class="balance">{{qty(head.qty)}} {{head.unit}}</h2>
