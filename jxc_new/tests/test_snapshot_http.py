@@ -4,6 +4,37 @@ import sqlite3
 
 import pytest
 
+from test_workflows import MONTH, order, post, trade
+
+
+def test_sale_number_cache_cannot_replace_an_open_read_snapshot(trade, monkeypatch):
+    client, server = trade
+    if server.dbcompat._PG:
+        pytest.skip("SQLite only")
+    num = post(client, "sale", **order("sale"))["num"]
+    monkeypatch.setenv("JXC_SQLITE_REUSE", "1")
+    monkeypatch.setenv("JXC_SNAPSHOT_REUSE", "1")
+    url = "/api/sale?for_bill=1&pending=1"
+    get = server._snapshots.get
+
+    def close_before_lookup(*args, **kwargs):
+        monkeypatch.setattr(server._snapshots, "get", get)
+        with closing(sqlite3.connect(server.dbcompat.SQLITE_PATH)) as other:
+            other.execute("INSERT INTO periods(period,status) VALUES(?,'已结账')", (MONTH,))
+            other.commit()
+        return get(*args, **kwargs)
+
+    try:
+        assert client.get(url).json() == [{"num": num}]
+        monkeypatch.setattr(server._snapshots, "get", close_before_lookup)
+        assert client.get(url).json() == [{"num": num}]
+        assert client.get(url).json() == []
+        assert client.get(url).json() == []
+        assert server._snapshots.snapshot()["hits_total"] > 0
+        assert client.get("/api/sale?for_bill=1").json() == [{"num": num}]
+    finally:
+        server.dbcompat.close_sqlite_pool()
+
 
 def test_catalog_and_stock_cache_see_external_commits_and_revocation(app, monkeypatch):
     cl, server = app

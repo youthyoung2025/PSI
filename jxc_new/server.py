@@ -351,7 +351,7 @@ async def _token_mw(request, call_next):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
-                                      '/api/mobile/document/', '/api/mobile/options/'))
+                                      '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path in ('/api/products', '/api/warehouses') and 'review' in request.query_params:
@@ -366,7 +366,8 @@ async def _token_mw(request, call_next):
             with_epoch = True
         if path in ('/api/check/options', '/api/check/receipt', '/api/miscq', '/api/export/miscq',
                     '/api/production_permissions', '/api/productions', '/api/production_pending',
-                    '/api/approvals/pending', '/api/mobile/queue', '/api/mobile/workspace',
+                    '/api/sale', '/api/purchase', '/api/export/sale', '/api/export/purchase',
+                    '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/bank/receipt', '/api/invoices/receipt',
@@ -660,11 +661,9 @@ def _rows_api(path):
             # stock lists and summary reports may share committed snapshots.
             if path == '/api/products' and kwargs.get('review'):
                 return fn(*args, **kwargs)  # 编辑确认值绑定操作员和账套，不能共用分页缓存。
-            if path in ('/api/products', '/api/sale') and not (kwargs.get('for_bill') or kwargs.get('page')):
+            if path == '/api/products' and not (kwargs.get('for_bill') or kwargs.get('page')):
                 return fn(*args, **kwargs)
-            # Only administrators always see the full sales number list.
             allowed = (path in _public_rows or
-                       (path == '/api/sale' and (_ctx_user.get() or {}).get('is_admin')) or
                        (path == '/api/report2/{rtype}' and kwargs.get('rtype') in ('shoufacun', 'inout_summary')))
             if (not allowed or dbcompat._PG or args or not _ctx_user.get() or _ctx_web_user.get()
                     or os.getenv('JXC_SNAPSHOT_REUSE', '1') != '1' or os.getenv('JXC_SQLITE_REUSE') != '1'
@@ -1107,26 +1106,16 @@ class SaleReq(TradeRequest):
     deal_type: str = '现结'; contact: str = ''; mobile: str = ''
     pay_account: str = ''; freight: Number = 0; misc_fee: Number = 0; discount: Number = 0
 
-@_rows_api('/api/sale')
+@app.get('/api/sale')
 def sale_list(token: str = '', for_bill: bool = False, pending: bool = False):
-    user = auth(token)
-    scope, args = partners.customer_filter(user, 'customer')
-    if pending and not user['rights'].get('sale', {}).get('write'):
-        return []
-    fields = 'num' if for_bill else 'doc.*, ' + period_read.column()
-    review = ' AND ' + period_read.pending() if pending else ''
-    with closing(db()) as c:
-        result = c.execute(f"SELECT {fields} FROM sale_orders doc WHERE num NOT LIKE 'CT%' AND {scope}{review} "
-                           "ORDER BY makedate DESC, num DESC", args)
-        rows = [dict(r) if for_bill else period_read.record(r) for r in result]
-    return JSONResponse(rows) if for_bill else rows
+    return _trade_list(auth(token), 'sale', for_bill=for_bill, pending=pending)
 
 @app.get('/api/sale/{num}')
 def sale_detail(num: str, token: str = ''):
     user = auth(token)
-    scope, args = partners.customer_filter(user, 'customer')
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _review_reader(c, user, 'sale')
+        scope, args = partners.customer_filter(user, 'customer')
         head = c.execute(f"SELECT doc.*, {period_read.column()} FROM sale_orders doc "
                          f"WHERE num=? AND num NOT LIKE 'CT%' AND {scope}", (num, *args)).fetchone()
         if not head:
@@ -1165,43 +1154,73 @@ def _sale_return_scope(user):
 
 @app.get('/api/purchase')
 def purchase_list(token: str = '', numfilter: str = '', kw: str = '', for_bill: bool = False, pending: bool = False):
-    user = auth(token)
-    if pending and (numfilter in ('CT', 'XT') or not user['rights'].get('purchase', {}).get('write')):
-        return []
+    key = mobile_access.trade_query_key('/api/purchase', {'numfilter': numfilter})
+    return _trade_list(auth(token), key, kw=kw, for_bill=for_bill, pending=pending)
+
+
+def _trade_list(user, key, *, kw='', for_bill=False, pending=False, export=False):
+    with closing(db()) as c:
+        # 仅电脑管理员的销售单号可以共享。先记下提交版本，在同一快照复核身份后才允许命中。
+        reuse = (key == 'sale' and for_bill and user['is_admin'] and not _ctx_web_user.get()
+                 and os.getenv('JXC_SNAPSHOT_REUSE', '1') == '1')
+        revision = dbcompat.local_revision() if reuse else None
+        current = _review_reader(c, user, key)
+        if export:
+            _check_export(current, '')
+        if pending and (key not in ('sale', 'purchase') or not current['rights'][key]['write']):
+            return []
+        if revision is not None and current['is_admin']:
+            body = _snapshots.get(('/api/sale', date.today(), pending),
+                                  lambda: JSONResponse(_trade_rows(c, current, key, kw, for_bill, pending)).body,
+                                  required_revision=revision)
+            return Response(body, media_type='application/json')
+        rows = _trade_rows(c, current, key, kw, for_bill, pending)
+    return JSONResponse(rows) if for_bill else rows
+
+
+def _trade_rows(c, user, key, kw, for_bill, pending):
     fields = 'num' if for_bill else 'doc.*, ' + period_read.column()
-    sql = f"SELECT {fields} FROM purchase_orders doc WHERE num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
     args = []
-    if numfilter == 'CT':
+    if key == 'sale':
+        scope, values = partners.customer_filter(user, 'customer')
+        sql = f"SELECT {fields} FROM sale_orders doc WHERE num NOT LIKE 'CT%' AND {scope}"
+        args.extend(values)
+    elif key == 'purchase':
+        sql = f"SELECT {fields} FROM purchase_orders doc WHERE num NOT LIKE 'XT%' AND num NOT LIKE 'PD%'"
+    elif key == 'purchase_return':
         sql = f"SELECT {fields} FROM trade_purchases doc WHERE num LIKE 'CT%'"
-    elif numfilter == 'XT':
+    elif key == 'sale_return':
         scope, values = _sale_return_scope(user)
         sql = f"SELECT {fields} FROM purchase_orders doc WHERE num LIKE 'XT%' AND {scope}"
         args.extend(values)
+    else:
+        raise HTTPException(400, '未知购销单据类型')
     if kw:
         sql += ' AND (num LIKE ? OR supplier LIKE ? OR memo LIKE ?)'
         args += ['%' + kw + '%'] * 3
     if pending:
         sql += ' AND ' + period_read.pending()
-    with closing(db()) as c:
-        result = c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)
-        rows = [dict(r) if for_bill else period_read.record(r) for r in result]
+    result = c.execute(sql + ' ORDER BY makedate DESC, num DESC', args)
     if for_bill:
-        return JSONResponse(rows)
-    for row in rows:
-        if numfilter == 'CT':
+        return [dict(r) for r in result]
+    rows = [period_read.record(r) for r in result]
+    if key == 'purchase_return':
+        for row in rows:
             row['total'] = -row['total']
-        elif numfilter == 'XT':
+    elif key == 'sale_return':
+        for row in rows:
             row['supplier'] = (row['supplier'] or '').removeprefix('销售退货:')
     return rows
 
 @app.get('/api/purchase/{num}')
 def purchase_detail(num: str, token: str = ''):
     user = auth(token)
-    is_ct = num.startswith('CT')
-    scope, args = _sale_return_scope(user) if num.startswith('XT') else ('1=1', ())
+    key = mobile_access.trade_query_key('/api/purchase/' + num, {})
+    is_ct = key == 'purchase_return'
     table = 'trade_purchases' if is_ct else 'purchase_orders'
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _review_reader(c, user, key)
+        scope, args = _sale_return_scope(user) if key == 'sale_return' else ('1=1', ())
         head = c.execute(f'SELECT doc.*, {period_read.column()} FROM {table} doc WHERE num=? AND {scope}',
                          (num, *args)).fetchone()
         if not head:
@@ -1211,7 +1230,7 @@ def purchase_detail(num: str, token: str = ''):
         approval = _bill_review(c, user, '采购单', head, items)
     if is_ct:
         head['total'] = -head['total']
-    elif num.startswith('XT'):
+    elif key == 'sale_return':
         head['supplier'] = (head['supplier'] or '').removeprefix('销售退货:')
     return {'head': head, 'items': items, **approval}
 
@@ -1341,7 +1360,7 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
     elif table == 'suppliers':
         rows = make_crud('suppliers')(token); fn = '供应商资料.xlsx'
     elif table in ('sale', 'purchase'):
-        rows = sale_list(token) if table == 'sale' else purchase_list(token)
+        rows = _trade_list(user, table, export=True)
         for row in rows:
             row.pop('period_closed', None)
         fn = '销售出库.xlsx' if table == 'sale' else '采购入库.xlsx'
@@ -6956,7 +6975,7 @@ def approval_logs(num: str, token: str = ''):
 
 def _approval_history(user, num, table, sort):
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _review_reader(c, user)
         rows = [dict(r) for r in c.execute(f'SELECT * FROM {table} WHERE billnum=? ORDER BY {sort}', (num,))]
         if any(not _bill_readable(user, row['btype']) for row in rows):
             raise HTTPException(403, '没有该单据的查询权限')
@@ -7398,10 +7417,16 @@ def _can_review(account, row):
     return assigned == account['username'] if assigned else bool(account['is_admin'])
 
 
-def _pending_reviewer(c, user):
+def _review_reader(c, user, key=None):
     _begin_snapshot(c)
     account = _reviewer(c, user)
     _check_session(c, user, lock=False)
+    if user.get('csv_export'):
+        _check_export(account, '')
+    # 共用审批历史按实际单据类型核对；采购详情的空键是盘点，普通购销权限不可读取。
+    if key is not None and not account['is_admin'] and not account['rights'].get(key, {}).get('read'):
+        raise HTTPException(403, '当前账号没有此操作权限' if _ctx_web_user.get() else '没有该单据的查询权限')
+    account['job_epoch'] = user['job_epoch']
     return account
 
 
@@ -7409,7 +7434,7 @@ def _pending_reviewer(c, user):
 def approvals_pending(token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        return _pending_approvals(c, _pending_reviewer(c, user))
+        return _pending_approvals(c, _review_reader(c, user))
 
 
 def _pending_approvals(c, account):
@@ -8536,7 +8561,7 @@ def web_workspace():
     warehouses = {}
     # 菜单、客户范围、审批任务和仓库必须来自同一个读取快照。
     with closing(db()) as c:
-        user = _pending_reviewer(c, user)
+        user = _review_reader(c, user)
         rights = user['rights']
         if 'customers' in rights and partners.restricted(c, user):
             rights['customers']['write'] = False

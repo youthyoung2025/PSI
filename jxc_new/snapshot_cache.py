@@ -25,9 +25,14 @@ class SnapshotCache:
         with self._lock:
             return dict(self._stats, entries=len(self._items), bytes=self._size, building=len(self._building))
 
-    def get(self, key, build):
+    def get(self, key, build, *, required_revision=None):
         while True:
             before = self._revision()
+            # 调用方已开只读事务。若期间发生提交，不能读取新缓存，也不能把旧结果存入新版本。
+            if required_revision is not None and before != required_revision:
+                with self._lock:
+                    self._stats['bypass_total'] += 1
+                return build()
             # data_version 只在同一条观察连接上可比较，键必须保留连接标识和版本。
             token = (before, key)
             with self._lock:

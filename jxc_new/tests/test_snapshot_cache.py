@@ -79,6 +79,35 @@ def test_concurrent_same_key_and_independent_reads(mode):
     assert cache.snapshot()['building'] == 0
 
 
+def test_waiting_reader_keeps_its_snapshot_without_repopulating_new_revision():
+    version = [1]
+    cache = SnapshotCache(lambda: version[0])
+    entered, release = Event(), Event()
+
+    def slow():
+        entered.set()
+        assert release.wait(5)
+        return b'old'
+
+    with ThreadPoolExecutor(2) as pool:
+        leader = pool.submit(cache.get, 'sales', slow, required_revision=1)
+        assert entered.wait(5)
+        reader = pool.submit(cache.get, 'sales', lambda: b'old', required_revision=1)
+        try:
+            deadline = monotonic() + 5
+            while not cache.snapshot()['joined_total']:
+                assert monotonic() < deadline
+                sleep(0.001)
+            version[0] = 2
+        finally:
+            release.set()
+        assert leader.result(5) == reader.result(5) == b'old'
+    assert cache.snapshot()['entries'] == 0
+    assert cache.get('sales', lambda: b'new', required_revision=2) == b'new'
+    assert cache.get('sales', lambda: b'old', required_revision=1) == b'old'
+    assert cache.get('sales', lambda: b'bad', required_revision=2) == b'new'
+
+
 def test_lru_and_size_limits():
     cache = SnapshotCache(lambda: 1)
     for key in range(32):
