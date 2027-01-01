@@ -155,7 +155,7 @@ const app = createApp({
         ['仓库',d.key!=='transfer' && (r.warehouse || r.wid_name || this.user?.warehouses?.[r.wid] || (r.wid && `仓库 ${r.wid}`))],
         ['调出仓',r.wname_from],['调入仓',r.wname_to],['部门',r.dept],['领料人',r.receiver],
         ['资金账户',r.account],['转入账户',r.account_to],['收付方式',r.way],
-        ['发票号码',r.invoicenum],['关联单号',r.billnum],['类别',r.category || r.sort],['经办人',r.keyman],
+        ['发票号码',r.invoicenum],['关联单号',r.billnum],['类别',r.category || r.sort],[d.key==='transfer'?'经手人':'经办人',r.keyman],
         ['制单人',r.operator],[auditor,auditor && r.auditor],
         ['运费',r.freight?money(r.freight):''],['杂费',r.misc_fee?money(r.misc_fee):''],
         ['优惠',r.discount?money(r.discount):''],['随单收付',r.paid?money(r.paid):''],['备注',r.memo || (!this.directMisc && reason) || r.memo1]
@@ -310,6 +310,8 @@ const app = createApp({
         throw new Error('原仓库已不可用，草稿已隐藏。')
       if(key==='transfer' && f.wid_to && !opts.warehouses.some(w=>w?.id===f.wid_to))
         throw new Error('原调入仓库已不可用，草稿已隐藏。')
+      if(key==='transfer' && f.keyman && opts.transfer_keyman!==true)
+        throw new Error('当前服务不支持调拨经手人，草稿已保留。')
       if((type==='production' || key==='scrt') && f.plan_num){
         const current=opts.plans.find(p=>p?.num===f.plan_num)
         const previous=this.opts.plans?.find(p=>p?.num===f.plan_num)
@@ -406,7 +408,8 @@ const app = createApp({
           }
           this.f=d.type==='master'?{name:'',memo:'',price_in:0,price_sale:0}:{
             mdate:user.today,partner:'',wid:opts.warehouses?.length===1?opts.warehouses[0].id:'',wid_to:'',
-            plan_num:'',dept:'',keyman:user.realname||user.username,receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
+            plan_num:'',dept:'',keyman:key==='transfer' && opts.transfer_keyman!==true?'':user.realname||user.username,
+            receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
             way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
           }
           if (d.funds && this.f.amount !== '') this.f.amount=jxcAmount.fmt(jxcAmount.check(this.f.amount))
@@ -554,6 +557,7 @@ const app = createApp({
         const summary=[f.partner || f.name || dept, f.plan_num, f.receiver, f.account, f.account_to && '转入 '+f.account_to,
           f.invoicenum, f.billnum,
           this.opts.warehouses?.find(w=>w.id===f.wid)?.name, f.wid_to && '调入 '+this.opts.warehouses?.find(w=>w.id===f.wid_to)?.name,
+          d.key==='transfer' && body.keyman && '经手人：'+body.keyman,
           f.items?.length && `${f.items.length} 项`,d.priced?money(this.total):d.funds?money(f.amount):''].filter(Boolean)
         let text=messages[d.key] || messages[d.type]
         if(['misc_in','misc_out'].includes(d.key))text='保存为待审核，审核时变更库存。'
@@ -712,7 +716,8 @@ const app = createApp({
         const num=this.stockReview || this.directMisc || ['invoice','production','bill'].includes(d.type)?result.num:result.billnum || result.num
         if(!reviewing)this.flash(message+(num?' · '+num:''))
         if(a==='save' || a==='convert'){
-          if(this.can(dest) && num)this.show(dest,{num},true)
+          const row=dest==='transfer'?{num,keyman:m.body.keyman,wid_from:m.body.wid_from,wid_to:m.body.wid_to}:{num}
+          if(this.can(dest) && num)this.show(dest,row,true)
           else if(this.can(dest))this.go({view:'list',key:dest},true)
           else this.previous()
         }else this.load()

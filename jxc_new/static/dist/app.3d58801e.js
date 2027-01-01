@@ -5104,11 +5104,12 @@ async function transferPage(bar, grid) {
     const items = pageDocumentLines(TRS.items).map(({pid, qty, memo}) => ({pid, qty, memo}));
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await tools.postTransfer({ mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
-        wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman').value, memo: $('tr_memo').value, items });
+      const body = { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
+        wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman').value.trim(), memo: $('tr_memo').value, items };
+      const r = await tools.postTransfer(body);
       if (!tools.active()) return;
       $('tr_num').value = r.num;
-      if (!await tools.saved(r.num,r.audit)) return;
+      if (!await tools.saved(r.num,r.audit,'edit',undefined,body)) return;
       entryForms.success((r.replayed ? '已核实原单 ' : '调拨完成 ') + r.num);
     });
   };
@@ -5462,11 +5463,13 @@ async function miscqPage(bname, bar, grid) {
   let filterHtml = '<div style="display:flex;gap:6px;align-items:center;background:#f4f6f9;padding:7px;font-size:13px;flex-wrap:wrap;margin-bottom:6px">';
   if (cfg.masterFilter === 'transfer') {
     filterHtml += '<label>调出仓库</label><select id="mq_wf">' + whOpts + '</select><label>调入仓库</label><select id="mq_wt">' + whOpts + '</select>';
+    filterHtml += '<input type="search" id="mq_kw" aria-label="调拨关键词" placeholder="单号、经手人或备注">' +
+      '<span id="mq_exact" hidden>完整单号 · 不限日期</span>';
   } else {
     filterHtml += '<label>仓库</label><select id="mq_w">' + whOpts + '</select>';
   }
-  filterHtml += '<select id="mq_days" aria-label="日期范围"></select>' +
-    '<label>日期</label><input id="mq_d1" type="date" style="width:134px"> 至 <input id="mq_d2" type="date" style="width:134px">' +
+  filterHtml += '<span id="mq_dates" style="display:contents"><select id="mq_days" aria-label="日期范围"></select>' +
+    '<label>日期</label><input id="mq_d1" type="date" style="width:134px"> 至 <input id="mq_d2" type="date" style="width:134px"></span>' +
     '<label>审核</label><select id="mq_audit"><option value="">全部</option><option>待审核</option><option>已审核</option></select>' +
     '<button class="btn" id="mq_go">查询(Q)</button></div>';
 
@@ -5476,7 +5479,24 @@ async function miscqPage(bname, bar, grid) {
   $('mq_go').onclick = loadMQ;
   $('mq_audit').onchange = loadMQ;
   jxcUI.inventoryDates('mq',loadMQ);
-  if ($('mq_wf')) { $('mq_wf').onchange = loadMQ; $('mq_wt').onchange = loadMQ; }
+  if ($('mq_wf')) {
+    $('mq_wf').onchange = loadMQ;
+    $('mq_wt').onchange = loadMQ;
+    const keyword = $('mq_kw');
+    keyword.oninput = () => {
+      const exact = isTransferNumber(keyword.value.trim());
+      $('mq_exact').hidden = !exact;
+      $('mq_dates').style.display = exact ? 'none' : 'contents';
+      if (!keyword.value) return loadMQ();
+      clearResults('筛选条件已变更');
+    };
+    keyword.onkeydown = event => {
+      if (event.key==='Enter' && !event.isComposing) {
+        event.preventDefault();
+        loadMQ();
+      }
+    };
+  }
   if ($('mq_w')) $('mq_w').onchange = loadMQ;
   $('mq_del').onclick = async function() {
     if (this.disabled || deleting || !current || current.period_closed) return;
@@ -5512,21 +5532,32 @@ async function miscqPage(bname, bar, grid) {
   }
   await loadMQ();
 
+  function isTransferNumber(text) { return /^DB\d{11,}$/i.test(text); }
   function filters() {
     const fields = {d1:$('mq_d1').value, d2:$('mq_d2').value, audit:$('mq_audit').value};
-    if (cfg.masterFilter === 'transfer') return {...fields, wfrom:$('mq_wf').value, wto:$('mq_wt').value};
+    if (cfg.masterFilter === 'transfer') {
+      const kw = $('mq_kw').value.trim();
+      const exact = isTransferNumber(kw);
+      if (exact) fields.d1 = fields.d2 = '';
+      return {...fields, wfrom:$('mq_wf').value, wto:$('mq_wt').value, kw:exact ? kw.toUpperCase() : kw};
+    }
     return {...fields, wid:$('mq_w').value};
   }
-  async function loadMQ() {
-    const id = ++revision, body = $('mq_master'), previous = current?.num, query = filters();
+  function clearResults(message) {
+    ++revision;
     ++detailRevision;
     current = applied = null;
     syncExport();
     controls.select(null);
-    body.replaceChildren();
-    status(cfg.title + ': 正在查询');
+    $('mq_master').replaceChildren();
+    status(cfg.title + ': ' + message);
     $('mq_dethead').textContent='明细';
     $('mq_detail').replaceChildren();
+  }
+  async function loadMQ() {
+    const body = $('mq_master'), previous = current?.num, query = filters();
+    clearResults('正在查询');
+    const id = revision;
     let rows;
     try {
       if (query.d1 && query.d2 && query.d1 > query.d2) throw new Error('开始日期不能晚于结束日期');

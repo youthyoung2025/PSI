@@ -41,11 +41,17 @@ function countMatches(result, body, id) {
 
 // Older servers only return a number. Never accept this as a lookup result.
 function transferMatches(result, body, id) {
-  if (typeof result?.num !== 'string' || !/^DB\d{11,}$/.test(result.num)) return false;
-  if (Object.keys(result).length === 1) return true;
+  if (typeof result?.num !== 'string' || !/^DB\d{11,}$/.test(result.num) || 'billnum' in result) return false;
+  if (Object.keys(result).length === 1) return !body.keyman;
   return result.request_id === id && result.kind === 'transfer' &&
+    (result.audit === '待审核' || result.replayed === true && result.audit === '已审核') &&
+    transferContentMatches(result, body);
+}
+
+function transferContentMatches(result, body) {
+  return (result.keyman ?? '') === (body.keyman ?? '') &&
     result.mdate === body.mdate && result.wid_from === body.wid_from && result.wid_to === body.wid_to &&
-    result.memo === (body.memo || '') && (result.audit === '待审核' || result.replayed === true && result.audit === '已审核') &&
+    result.memo === (body.memo || '') &&
     Array.isArray(result.items) && result.items.length === body.items.length &&
     result.items.every((row, i) => {
       const input = body.items[i];
@@ -81,6 +87,8 @@ function checkMiscDetail(data, label, num, row) {
     throw new Error('原单计划或过账状态不匹配，请重新查询');
   if (direct && !miscTotalMatches(head, data, true))
     throw new Error('原单数量或金额不匹配，请重新查询');
+  if (label === '调拨' && row && 'keyman' in row && (row.keyman ?? '') !== (head.keyman ?? ''))
+    throw new Error('原单经手人不匹配，请重新查询');
   if (direct || label === '调拨' || label === '盘点') {
     const fields = label === '调拨' ? ['wid', 'wid_from', 'wid_to'] : ['wid'];
     if (fields.some(k => !Number.isSafeInteger(head[k]) || head[k] <= 0 || (row?.[k] != null && row[k] !== head[k])) ||

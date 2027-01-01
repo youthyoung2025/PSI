@@ -7,6 +7,75 @@ import 'package:jxc_mobile/api.dart';
 import 'package:jxc_mobile/business.dart';
 
 void main() {
+  test('调拨有经手人时单号不能代替回执，错名、漏名或多单号不确认，无权查单不回读', () async {
+    const body = {
+      'wid_from': 1,
+      'wid_to': 2,
+      'mdate': '2027-01-01',
+      'memo': '',
+      'keyman': '二仓小林',
+      'items': [
+        {'pid': 7, 'qty': 1, 'memo': ''},
+      ],
+    };
+    const number = 'DB20270101001';
+    final calls = <String>[];
+    late Data reply;
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        calls.add(req.method);
+        if (req.method == 'POST') {
+          final data = jsonDecode(utf8.decode(req.bodyBytes));
+          expect(data['keyman'], body['keyman']);
+          reply['request_id'] = data['request_id'];
+          return http.Response('{"num":"$number"}', 200);
+        }
+        expect(req.url.queryParameters['request_id'], reply['request_id']);
+        return http.Response.bytes(utf8.encode(jsonEncode(reply)), 200);
+      }),
+    );
+    addTearDown(api.close);
+    final rights = {'read': true, 'write': true};
+    api.user = {
+      'rights': {'transfer': rights},
+    };
+    for (final change in <Data>[
+      {},
+      {'keyman': null},
+      {'keyman': '他人'},
+      {'billnum': 'DB20270101002'},
+      {'keyman': ''},
+    ]) {
+      calls.clear();
+      reply = {
+        ...body,
+        'num': number,
+        'audit': '待审核',
+        'kind': 'transfer',
+        'replayed': true,
+        ...change,
+      };
+      if (change.isEmpty) {
+        expect((await api.post('transfer', body))['num'], number);
+      } else {
+        await expectLater(
+          api.post('transfer', body),
+          throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+        );
+      }
+      expect(calls, ['POST', 'GET']);
+    }
+    rights['read'] = false;
+    calls.clear();
+    await expectLater(
+      api.post('transfer', body),
+      throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+    );
+    expect(calls, ['POST']);
+  });
+
   test('调拨丢失响应核实仓库方向、商品、数量和备注，不再发第二次调拨', () async {
     const body = {
       'wid_from': 1,

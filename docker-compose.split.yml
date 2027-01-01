@@ -40,8 +40,8 @@ services:
     build:
       context: .
       dockerfile: jxc_new/Dockerfile
-      args: {VERSION: "${APP_VERSION:-2.9.97}"}
-    image: jxc-api:${APP_VERSION:-2.9.97}
+      args: {VERSION: "${APP_VERSION:-2.9.98}"}
+    image: jxc-api:${APP_VERSION:-2.9.98}
     restart: unless-stopped
     depends_on:
       db: {condition: service_healthy}
@@ -72,7 +72,7 @@ services:
     build:
       context: .
       dockerfile: jxc_new/Dockerfile.web
-    image: jxc-web:${APP_VERSION:-2.9.97}
+    image: jxc-web:${APP_VERSION:-2.9.98}
     restart: unless-stopped
     depends_on:
       api: {condition: service_healthy}
@@ -80,7 +80,7 @@ services:
     networks: [jxcnet]
 
   worker:
-    image: jxc-api:${APP_VERSION:-2.9.97}
+    image: jxc-api:${APP_VERSION:-2.9.98}
     restart: unless-stopped
     depends_on:
       api: {condition: service_healthy}
@@ -94,7 +94,7 @@ services:
     networks: [jxcnet]
 
   scheduler:
-    image: jxc-api:${APP_VERSION:-2.9.97}
+    image: jxc-api:${APP_VERSION:-2.9.98}
     restart: unless-stopped
     depends_on:
       api: {condition: service_healthy}

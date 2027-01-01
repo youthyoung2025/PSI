@@ -148,7 +148,7 @@ function rowText(d,r) {
   if (d.type==='invoice') sub.push(r.invoicenum,r.billnum)
   let value = ''
   if (d.key === 'prod_out') sub.push(r.receiver, r.warehouse)
-  if (d.type === 'transfer') sub.push(r.wname_from + ' → ' + r.wname_to)
+  if (d.type === 'transfer') sub.push(r.wname_from + ' → ' + r.wname_to, r.keyman && '经手人：' + r.keyman)
   if (d.type === 'summary') return [name,`发生 ${money(r.payable)} · 已${d.key==='c_sum'?'收':'付'} ${money(r.paid)}`,money(r.owed)]
   if (['moves','stock'].includes(d.type)) {
     sub.push(r.warehouse, r.spec, r.btype)
@@ -204,6 +204,10 @@ function buildBody(d,f,opts) {
   required(wh,'请选择仓库')
   if (d.key === 'transfer') {
     required(f.wid_to && f.wid_to !== f.wid && opts.warehouses.some(w=>w.id===f.wid_to),'请选择不同的调入仓库')
+    if (opts.transfer_keyman !== true) {
+      required(!f.keyman,'当前服务不支持调拨经手人')
+      delete body.keyman
+    }
     Object.assign(body,{wid_from:f.wid,wid_to:f.wid_to})
   } else body.wid = f.wid
   if (d.key === 'prod_out') {

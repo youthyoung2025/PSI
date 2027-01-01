@@ -1866,13 +1866,14 @@ class TransferItem(BaseModel):
     memo: str = ''
 class TransferReq(TradeRequest):
     mdate: StockDay; wid_from: StockId; wid_to: StockId; memo: str = ''; items: list[TransferItem]
+    keyman: str = ''
 
 
 def _transfer_receipt(c, user, request_id, digest=None):
     num, operator, revision = _saved_stock_request(c, user, 'transfer', request_id, digest, '调拨')
     result, actual = transfer_cost.receipt(c, num, operator, request_id)
     if revision != actual:
-        raise HTTPException(409, '调拨明细或库存流水已变更，请先核对原单')
+        raise HTTPException(409, '调拨单或库存流水已变更，请先核对原单')
     return dict(result, replayed=True)
 
 
@@ -1892,6 +1893,9 @@ def transfer_add(req: TransferReq, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         if req.request_id:
             payload = req.model_dump(exclude={'request_id'})
+            # 旧版未记录经手人。无姓名的请求仍可重放，但不能用重试为历史单据补名。
+            if not req.keyman:
+                payload.pop('keyman')
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
             if not _claim_stock_request(c, user, 'transfer', req.request_id, digest):
                 return _transfer_receipt(c, user, req.request_id, digest)
@@ -4387,11 +4391,11 @@ def _report_rows(c, rtype, d1, d2, user):
     elif rtype == 'diaobo':
         title = '调拨报表'
         rows = dated("""SELECT m.billnum AS num, m.mdate, m.pid, COALESCE(src.name,'') AS from_warehouse,
-                       COALESCE(dst.name,'') AS to_warehouse, m.qty, m.operator
+                       COALESCE(dst.name,'') AS to_warehouse, m.qty, m.operator, ms.keyman
                        FROM stock_moves m LEFT JOIN misc_stock ms ON ms.num=m.billnum
                        LEFT JOIN warehouses src ON src.id=ms.wid_from LEFT JOIN warehouses dst ON dst.id=m.wid
                        WHERE m.btype='库存调拨' AND m.direction>0 ORDER BY m.mdate DESC,m.id DESC""", 'm.mdate')
-        cols = ['单号', '日期', '商品ID', '调出仓库', '调入仓库', '数量', '操作员']
+        cols = ['单号', '日期', '商品ID', '调出仓库', '调入仓库', '数量', '操作员', '经手人']
     elif rtype == 'pandian':
         title = '盘点报表'
         rows = dated("""SELECT o.num, o.mdate, COALESCE(w.name,'') AS warehouse, o.total, o.operator
@@ -6747,7 +6751,15 @@ def _miscq_rows(c, user, bname, d1, d2, wfrom, wto, wid, audit, kw, pending=Fals
     if wto: conds.append('ms.wid_to=?'); args.append(wto)
     if wid: conds.append('ms.wid=?'); args.append(wid)
     if audit: conds.append("COALESCE(ms.audit,'待审核')=?"); args.append(audit)
-    if kw: conds.append('(ms.num LIKE ? OR ms.reason LIKE ? OR ms.custom_num LIKE ?)'); args += ['%' + kw + '%'] * 3
+    if bname == '调拨' and re.fullmatch(r'DB[0-9]{11,}', kw.upper()):
+        conds.append('ms.num=?')
+        args.append(kw.upper())
+    elif kw:
+        fields = ['ms.num', 'ms.reason', 'ms.custom_num']
+        if bname == '调拨':
+            fields.append('ms.keyman')
+        conds.append('(' + ' OR '.join(f'{column} LIKE ?' for column in fields) + ')')
+        args += ['%' + kw + '%'] * len(fields)
     return [period_read.record(r) for r in c.execute(
         'SELECT ms.num, ms.mdate, ms.btype, ms.reason, ms.keyman, ms.operator, ms.total, '
         f"{period_read.column('ms')}, "
@@ -8813,6 +8825,8 @@ def web_options(key: str):
             return [dict(r) for r in c.execute(sql)]
         if key in mobile_access.LINES:
             result['warehouses'] = choices('SELECT id,name FROM warehouses WHERE COALESCE(stop,0)=0 ORDER BY id')
+            if key == 'transfer':
+                result['transfer_keyman'] = True
             if key in ('prod_in', 'prod_out', 'scrt'):
                 result['plans'] = plans.choices(c)
             if key in ('prod_out', 'prod_in'):

@@ -39,7 +39,11 @@ class _Misc {
     'num': number,
     'btype': doc.label.replaceFirst('库存', ''),
     'wid': 1,
-    if (doc.key == 'transfer') ...{'wid_from': 1, 'wid_to': 2},
+    if (doc.key == 'transfer') ...{
+      'wid_from': 1,
+      'wid_to': 2,
+      'keyman': '二仓小林',
+    },
     'partner': '装配车间',
     if (!doc.review) 'reason': '装配车间',
     if (doc.key == 'scrt') 'plan_num': 'JH001',
@@ -140,6 +144,28 @@ Future<void> resume(WidgetTester t, {bool settle = true}) async {
 }
 
 void main() {
+  testWidgets('调拨经手人可搜索，列表与原单不一致时不开放审核和删除', (t) async {
+    final a = _Misc(docs['transfer']!);
+    await a.open(t, list: true);
+    await t.enterText(find.byType(TextField), '小林');
+    await t.pumpAndSettle();
+    expect(find.textContaining('经手人：二仓小林'), findsOneWidget);
+    await tap(t, '装配车间');
+    expect(find.text('经手人'), findsOneWidget);
+    expect(find.text('二仓小林'), findsOneWidget);
+    expect(find.text('确认审核'), findsOneWidget);
+    for (final name in ['他人', null]) {
+      a.replacement = {
+        'head': {...a.head, 'keyman': name},
+      };
+      await resume(t);
+      expect(find.textContaining('经手人不匹配'), findsOneWidget);
+      expect(find.text('确认审核'), findsNothing);
+      expect(find.text('删除单据'), findsNothing);
+    }
+    expect(a.writes, isEmpty);
+  });
+
   for (final key in [
     'misc_in',
     'misc_out',

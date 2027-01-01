@@ -189,11 +189,12 @@ async function transferPage(bar, grid) {
     const items = pageDocumentLines(TRS.items).map(({pid, qty, memo}) => ({pid, qty, memo}));
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await tools.postTransfer({ mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
-        wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman').value, memo: $('tr_memo').value, items });
+      const body = { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
+        wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman').value.trim(), memo: $('tr_memo').value, items };
+      const r = await tools.postTransfer(body);
       if (!tools.active()) return;
       $('tr_num').value = r.num;
-      if (!await tools.saved(r.num,r.audit)) return;
+      if (!await tools.saved(r.num,r.audit,'edit',undefined,body)) return;
       entryForms.success((r.replayed ? '已核实原单 ' : '调拨完成 ') + r.num);
     });
   };

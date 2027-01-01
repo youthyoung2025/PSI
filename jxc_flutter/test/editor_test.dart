@@ -21,6 +21,7 @@ class _Fixture {
   bool write = true;
   bool read = true;
   bool stock = true;
+  bool transferKeyman = true;
   String user = 'tester';
   Data? detail;
   Data? tradeReceipt;
@@ -63,6 +64,7 @@ class _Fixture {
     if (path == '/api/mobile/options/${doc.key}') {
       if (options != null) return options!;
       return reply({
+        if (doc.key == 'transfer' && transferKeyman) 'transfer_keyman': true,
         'warehouses': [
           {'id': 1, 'name': '一号仓'},
           {'id': 2, 'name': '二号仓'},
@@ -232,16 +234,47 @@ void main() {
     expect(find.textContaining(reason), findsOneWidget);
   }
 
+  for (final supported in [true, false]) {
+    testWidgets('调拨不填经手人，旧服务不发送隐藏姓名，支持经手人=$supported', (t) async {
+      final app = _Fixture('transfer')..transferKeyman = supported;
+      await app.open(t, seed: {'wid_to': 2});
+      if (supported) {
+        expect(value(t, '经手人'), 'tester');
+        await enter(t, '经手人', '');
+      } else {
+        expect(field('经手人'), findsNothing);
+      }
+      await pick(t, '添加商品', '型材');
+      await tap(t, '保存单据');
+      expect(find.textContaining('经手人：'), findsNothing);
+      await tap(t, '确认保存');
+      expect(app.posts.single.containsKey('keyman'), supported);
+      expect(app.posts.single['keyman'] ?? '', '');
+      app.response.complete(http.Response('{}', 504));
+      await t.pumpAndSettle();
+      expect(app.posts, hasLength(1));
+    });
+  }
+
   for (final key in ['transfer', 'check']) {
     final doc = docs[key]!, count = key == 'check';
     testWidgets('${doc.label}停仓撤权后保留原草稿，盘点保留零和原版本，断线不重复保存', (t) async {
       final app = _Fixture(key);
       app.goods.first.addAll({'available': 30, 'count_version': 'a' * 64});
       await app.open(t, seed: {'memo': '复核库存', if (!count) 'wid_to': 2});
+      if (!count) await enter(t, '经手人', '二仓小林');
       await pick(t, '添加商品', '型材');
       final name = count ? '实盘数量' : '数量';
       await enter(t, name, count ? '0' : '2', line: 0);
       await tap(t, '保存单据');
+      if (!count) {
+        expect(find.textContaining('经手人：二仓小林'), findsOneWidget);
+        app.transferKeyman = false;
+        await blocked(t, '不支持调拨经手人');
+        app.transferKeyman = true;
+        await tap(t, '重新加载');
+        expect(value(t, '经手人'), '二仓小林');
+      }
       app.write = false;
       await blocked(t, '没有新建权限');
       app.write = true;
@@ -276,6 +309,7 @@ void main() {
       } else {
         expect(body['wid_from'], 1);
         expect(body['wid_to'], 2);
+        expect(body['keyman'], '二仓小林');
       }
       resume(t);
       resume(t);

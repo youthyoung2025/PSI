@@ -319,7 +319,10 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
       'summary' =>
         '发生 ${money(r['payable'])} · 已${d.party == 'customer' ? '收' : '付'} ${money(r['paid'])}',
       'invoice' => join([r['invoicenum'], r['billnum'], r['memo']]),
-      'transfer' => join([r['wname_from'], r['wname_to']], ' → '),
+      'transfer' => join([
+        join([r['wname_from'], r['wname_to']], ' → '),
+        if (s(r['keyman']).isNotEmpty) '经手人：${r['keyman']}',
+      ]),
       'stock' || 'moves' => join([r['warehouse'], r['spec'], r['btype']]),
       'master' => join([
         r['spec'],
@@ -863,7 +866,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
             info('发票号码', r['invoicenum']),
             info('关联单号', r['billnum']),
             info('类别', first([r['category'], r['sort']])),
-            info('经办人', r['keyman']),
+            info(d.key == 'transfer' ? '经手人' : '经办人', r['keyman']),
             info('制单人', r['operator']),
             if (!d.stockReview || r['audit'] == '已审核')
               info('审核人', r['auditor'])

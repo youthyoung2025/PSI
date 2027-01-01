@@ -153,16 +153,18 @@ const entryForms = (() => {
     }
   }
 
-  async function printDocument(title, path, num, returned, expected) {
+  async function printDocument(title, path, num, returned, expected, transfer) {
     const preview = window.open('', '_blank');
     if (!preview) return alert('请允许本页打开打印窗口');
     try {
-      const {head,items} = await apiGet(path + encodeURIComponent(num));
+      const detail = await apiGet(path + encodeURIComponent(num));
+      const {head,items} = detail;
+      if (transfer) checkTransferReadback(detail,num,transfer);
       if (expected && expected!==head.expected) throw new Error('原单已变更，请重新核对');
       const warehouse = id => WAREHOUSES.find(w=>w.id===id)?.name || id;
       const subtitle = [num, head.mdate, returned ? '已退货' : head.audit, head.wid_name || warehouse(head.wid),
         warehouse(head.wid_to), head.dept, head.receiver, head.customer || head.supplier || head.partner || head.reason,
-        head.plan_num, head.keyman, head.memo].filter(Boolean).join(' · ');
+        head.plan_num, transfer && head.keyman ? '经手人：'+head.keyman : head.keyman, head.memo].filter(Boolean).join(' · ');
       if (!items.length && head.btype==='盘点') {
         return await printGrid({preview,title,subtitle,cols:[['detail','盘点结果']],rows:[{detail:'无库存差异'}],
           showCount:false,tpl:{showTotal:false}});
@@ -175,6 +177,13 @@ const entryForms = (() => {
       preview.close();
       ElementPlus.ElMessage.error('打印失败，' + e.message);
     }
+  }
+
+  function checkTransferReadback(detail,num,body) {
+    checkMiscDetail(detail,'调拨',num);
+    const {head,items} = detail;
+    if (!transferContentMatches({...head,memo:head.reason,items},body))
+      throw new Error('调拨单内容不匹配，请重新查询');
   }
 
   async function postVerified(path, body, canRead, lookup, matches, warning, validNumber = () => true, field = 'num') {
@@ -246,6 +255,7 @@ const entryForms = (() => {
     const direct = options.directMisc;
     const versioned = path==='/api/production/' || reviewedMisc || !!direct;
     const posted = path==='/api/miscq/';
+    let submittedTransfer;
     let canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
     function postOrder(key,body) {
@@ -413,6 +423,7 @@ const entryForms = (() => {
     async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit', version, submitted) {
       if (num) documentChanged(path,number,change);
       if (stale) return false;
+      if (prefix==='tr' && submitted) submittedTransfer = submitted;
       setDocument(number,status,undefined,change==='audit',false,version);
       await refresh(number,false,submitted);
       return !stale && state!=='载入失败';
@@ -424,7 +435,8 @@ const entryForms = (() => {
           if (!active() || stale) return;
           const {head,items} = detail;
           if (posted) {
-            checkMiscDetail(detail,prefix==='ck'?'盘点':'调拨',number);
+            if (submittedTransfer) checkTransferReadback(detail,number,submittedTransfer);
+            else checkMiscDetail(detail,prefix==='ck'?'盘点':'调拨',number);
             if (!fromQuery && (head.audit!==state || expected && expected!==head.expected)) return expire();
           }
           // A later read may already describe another edit. Never pair it with our old lines.
@@ -472,7 +484,7 @@ const entryForms = (() => {
         if (await saved(num,next,'audit',result?.expected) && active()) success(next==='已审核' ? '已审核' : '已反审');
       });
     }
-    if (print) print.onclick = () => printDocument(title,path,num,returned,expected);
+    if (print) print.onclick = () => printDocument(title,path,num,returned,expected,submittedTransfer);
     if (reset) reset.onclick = () => {
       if (uncertain && !confirm('上次提交结果未确认。已核对原单或流水，仍要重置吗？')) return;
       if (warehouses.length) WAREHOUSES = [];

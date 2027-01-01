@@ -332,7 +332,8 @@ class Draft {
       fields.addAll({
         'mdate': user['today'],
         'memo': '',
-        'keyman': first([user['realname'], user['username']]),
+        if (doc.key != 'transfer' || options['transfer_keyman'] == true)
+          'keyman': first([user['realname'], user['username']]),
         if (wh.length == 1) 'wid': wh.first['id'],
         if (doc.type == 'production' &&
             user['production']?[doc.key]?['scope'] == 'department' &&
@@ -374,6 +375,11 @@ class Draft {
         fields['wid_to'] != null &&
         !rows(next['warehouses']).any((w) => w['id'] == fields['wid_to'])) {
       throw const Problem('原调入仓库已不可用，草稿已隐藏。');
+    }
+    if (doc.key == 'transfer' &&
+        next['transfer_keyman'] != true &&
+        s(fields['keyman']).isNotEmpty) {
+      throw const Problem('当前服务不支持调拨经手人，草稿已保留。');
     }
     final plan = s(fields['plan_num']);
     if (usePlan && plan.isNotEmpty) {
@@ -553,6 +559,12 @@ class Draft {
     }
     if (lookup('warehouses', 'wid').isEmpty) throw const Problem('请选择仓库');
     if (d.key == 'transfer') {
+      if (options['transfer_keyman'] != true) {
+        if (s(f['keyman']).isNotEmpty) {
+          throw const Problem('当前服务不支持调拨经手人');
+        }
+        body.remove('keyman');
+      }
       if (lookup('warehouses', 'wid_to').isEmpty || f['wid_to'] == f['wid']) {
         throw const Problem('请选择不同的调入仓库');
       }

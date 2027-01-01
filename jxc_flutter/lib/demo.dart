@@ -76,6 +76,7 @@ class DemoApi extends Api {
   Future<void> refresh() async {}
   @override
   Future<Data> options(Doc d) async => {
+    if (d.key == 'transfer') 'transfer_keyman': true,
     if (d.type == 'production' || d.key == 'scrt')
       'plans': [
         {

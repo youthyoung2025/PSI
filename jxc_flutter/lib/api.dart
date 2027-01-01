@@ -212,7 +212,10 @@ bool _matchesCount(Data result, Data body, String id) {
 
 bool _matchesTransfer(Data result, Data body, String id) {
   final number = result['num'];
-  if (number is! String || !RegExp(r'^DB\d{11,}$').hasMatch(number)) {
+  if (number is! String ||
+      !RegExp(r'^DB\d{11,}$').hasMatch(number) ||
+      result.containsKey('billnum') ||
+      (result['keyman'] ?? '') != (body['keyman'] ?? '')) {
     return false;
   }
   if (result.length == 1) {
@@ -640,6 +643,11 @@ abstract class Api {
         if ((d.postedInventory || d.directMisc) &&
             !_matchesWarehouses(d, head, row)) {
           throw const Problem('原单仓库不匹配，请重新查询');
+        }
+        if (d.key == 'transfer' &&
+            row.containsKey('keyman') &&
+            (row['keyman'] ?? '') != (head['keyman'] ?? '')) {
+          throw const Problem('原单经手人不匹配，请重新查询');
         }
         if (d.directMisc &&
             (head['audit'] != '已审核' ||

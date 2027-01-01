@@ -167,6 +167,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       f['plan_num'],
       if (d.type == 'invoice') ...[f['invoicenum'], f['billnum']],
       if (f['wid_to'] != null) '调入 ${form.lookup('warehouses', 'wid_to')}',
+      if (d.key == 'transfer' && s(body['keyman']).isNotEmpty)
+        '经手人：${body['keyman']}',
       if (d.lines) '${form.items.length} 项',
       if (d.priced) money(form.value),
       if (d.funds) money(f['amount']),
@@ -547,6 +549,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
                 ),
         if ({'order', 'bill', 'production', 'misc'}.contains(d.type))
           field('keyman', '经办人'),
+        if (d.key == 'transfer' && form.options['transfer_keyman'] == true)
+          field('keyman', '经手人'),
       ],
       if (d.funds) ...[
         if (d.type == 'invoice') ...[
@@ -723,7 +727,14 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   );
   @override
   Widget build(BuildContext context) => savedNum != null
-      ? Detail(api, d, {'num': savedNum})
+      ? Detail(api, d, {
+          'num': savedNum,
+          if (d.key == 'transfer') ...{
+            'keyman': s(f['keyman']),
+            'wid_from': f['wid'],
+            'wid_to': f['wid_to'],
+          },
+        })
       : PopScope(
           canPop: !busy && (!dirty || uncertain),
           onPopInvokedWithResult: (popped, _) async {

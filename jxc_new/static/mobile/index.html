@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2997">
-  <script defer src="/static/amounts.js?v=2997"></script>
-  <script defer src="/static/stock_receipts.js?v=2997"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2997"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2997"></script>
-  <script defer src="/static/mobile/business.js?v=2997"></script>
-  <script defer src="/static/mobile/app.js?v=2997"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2998">
+  <script defer src="/static/amounts.js?v=2998"></script>
+  <script defer src="/static/stock_receipts.js?v=2998"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2998"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2998"></script>
+  <script defer src="/static/mobile/business.js?v=2998"></script>
+  <script defer src="/static/mobile/app.js?v=2998"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -190,6 +190,7 @@
                   <input v-else v-model.trim="f.receiver" :disabled="!f.dept || lockedDraft" required :placeholder="f.dept?'请输入姓名':'请先选择部门'">
                 </label>
                 <label v-if="['order','bill','production','misc'].includes(d.type)">经办人<input v-model.trim="f.keyman" :readonly="lockedDraft"></label>
+                <label v-if="d.key==='transfer' && opts.transfer_keyman===true">经手人<input v-model.trim="f.keyman" :readonly="lockedDraft"></label>
               </template>
               <template v-if="d.funds">
                 <label v-if="opts.accounts">{{d.key==='zhuanzhang'?'转出账户':'资金账户'}}<select required v-model="f.account">

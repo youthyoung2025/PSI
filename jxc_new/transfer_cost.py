@@ -195,7 +195,7 @@ def _signature(c, num, before, method):
 
 def receipt(c, num, operator, request_id):
     # 回执只绑定本单不变的记录。撤销签名还依赖当前余额，后续正常出入库会使它失效。
-    head = c.execute("SELECT num,btype,mdate,wid,wid_from,wid_to,reason,total,operator,transfer_state,audit "
+    head = c.execute("SELECT num,btype,mdate,wid,wid_from,wid_to,reason,total,operator,transfer_state,audit,keyman "
                      "FROM misc_stock WHERE num=?", (num,)).fetchone()
     if (not head or head["btype"] != "调拨" or head["operator"] != operator or not head["transfer_state"]
             or head["audit"] not in ("待审核", "已审核")):
@@ -207,10 +207,15 @@ def receipt(c, num, operator, request_id):
         raise HTTPException(409, "调拨明细或库存流水不完整，请先核对原单")
     fields = dict(head)
     audit = fields.pop("audit")
+    # 旧调拨单的经手人为 NULL，其回执和凭据中没有这个字段。
+    if fields["keyman"] is None:
+        fields.pop("keyman")
     revision = hashlib.sha256(json.dumps([fields, lines, moves], sort_keys=True).encode()).hexdigest()
     result = dict(kind="transfer", request_id=request_id, num=num, audit=audit, mdate=head["mdate"],
                   wid_from=head["wid_from"], wid_to=head["wid_to"], memo=head["reason"],
                   items=[dict(pid=r["pid"], qty=r["qty"], memo=r["memo"]) for r in lines])
+    if "keyman" in fields:
+        result["keyman"] = fields["keyman"]
     return result, revision
 
 
@@ -234,8 +239,9 @@ def post(c, num, req, method, operator):
     for (pid, wid), s in stock.items():
         c.execute("UPDATE stock SET qty=?,price=?,cost=?,cost_amount=? WHERE pid=? AND wid=?",
                   (s["qty"], s["price"], s["cost"], s["cost_amount"], pid, wid))
-    c.execute("INSERT INTO misc_stock(num,mdate,btype,wid,wid_from,wid_to,reason,total,operator,audit) "
-              "VALUES(?,?,'调拨',?,?,?,?,?,?,'待审核')", (num, req.mdate, src, src, dst, req.memo, total, operator))
+    c.execute("INSERT INTO misc_stock(num,mdate,btype,wid,wid_from,wid_to,reason,total,operator,keyman,audit) "
+              "VALUES(?,?,'调拨',?,?,?,?,?,?,?,'待审核')",
+              (num, req.mdate, src, src, dst, req.memo, total, operator, req.keyman or None))
     state = dict(before=before, signature=_signature(c, num, before, method))
     c.execute("UPDATE misc_stock SET transfer_state=? WHERE num=?", (json.dumps(state), num))
 
