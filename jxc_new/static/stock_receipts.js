@@ -1,3 +1,24 @@
+const orderReceiptNumbers = {purchase_order:/^CGD\d{11,}$/,sale_order:/^XSD\d{11,}$/,quote:/^BJ\d{11,}$/};
+
+function orderMatches(result, key, body, id) {
+  if (typeof result?.num !== 'string' || !orderReceiptNumbers[key]?.test(result.num) || 'billnum' in result) return false;
+  try {
+    const totals = body.items.map(row => jxcAmount.line(row.qty, row.price));
+    if (result.total !== jxcAmount.moneySumArray(totals)) return false;
+  } catch {
+    return false;
+  }
+  if (Object.keys(result).length === 2) return true; // Legacy direct response: num and total.
+  const party = key === 'quote' ? 'customer' : 'partner';
+  return result.request_id === id && result.kind === key && result.mdate === body.mdate &&
+    result.wid === body.wid && result[party] === body[party] && result.keyman === (body.keyman || '') &&
+    result.memo === (body.memo || '') && Array.isArray(result.items) && result.items.length === body.items.length &&
+    result.items.every((row,i) => {
+      const input = body.items[i];
+      return row?.pid === input.pid && row.qty === input.qty && row.price === input.price;
+    });
+}
+
 function countMatches(result, body, id) {
   if (typeof result?.num !== 'string' || !/^PD\d{11,}$/.test(result.num)) return false;
   if (Object.keys(result).length === 1) return true; // Legacy direct response only.

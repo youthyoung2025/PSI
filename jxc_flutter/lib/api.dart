@@ -11,6 +11,53 @@ String issueRequestId() {
   return base64Url.encode(List.generate(16, (_) => random.nextInt(256)));
 }
 
+const _orderSources = {
+  'porder/purchase': (key: 'purchase_order', prefix: 'CGD'),
+  'porder/sale': (key: 'sale_order', prefix: 'XSD'),
+  'quote': (key: 'quote', prefix: 'BJ'),
+};
+
+bool _matchesOrder(
+  Data result,
+  Data body,
+  String id,
+  String key,
+  String prefix,
+) {
+  final number = result['num'];
+  final items = rows(body['items']);
+  if (number is! String ||
+      !RegExp('^$prefix[0-9]{11,}\$').hasMatch(number) ||
+      result.containsKey('billnum') ||
+      result['total'] != linesTotal(items)) {
+    return false;
+  }
+  if (result.length == 2) return true; // Legacy direct response: num and total.
+  final party = key == 'quote' ? 'customer' : 'partner';
+  final saved = result['items'];
+  if (result['request_id'] != id ||
+      result['kind'] != key ||
+      result['mdate'] != body['mdate'] ||
+      result['wid'] != body['wid'] ||
+      result[party] != body[party] ||
+      result['memo'] != (body['memo'] ?? '') ||
+      result['keyman'] != (body['keyman'] ?? '') ||
+      saved is! List ||
+      saved.length != items.length) {
+    return false;
+  }
+  for (final (i, input) in items.indexed) {
+    final row = saved[i];
+    if (row is! Data ||
+        row['pid'] != input['pid'] ||
+        row['qty'] != input['qty'] ||
+        row['price'] != input['price']) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const _miscPrefixes = {
   'misc/misc_in': 'QTR',
   'misc/misc_out': 'QTC',
@@ -744,11 +791,13 @@ class ServerApi extends Api {
     final invoice = path == 'invoices';
     final returned = path == 'purchase_return' || path == 'sale_return';
     final incoming = path == 'production/in_batch';
+    final order = _orderSources[path];
     final miscPrefix = _miscPrefixes[path];
     if (!funds &&
         !invoice &&
         !returned &&
         !incoming &&
+        order == null &&
         miscPrefix == null &&
         path != 'check' &&
         path != 'transfer' &&
@@ -771,7 +820,7 @@ class ServerApi extends Api {
         ? 'prod_in'
         : miscPrefix != null
         ? path.split('/').last
-        : path;
+        : order?.key ?? path;
     if (key == null) throw const Problem('未知财务单据类型');
     final expectedTotal = returned ? linesTotal(rows(body['items'])) : null;
     final prefix = path == 'sale_return' ? 'XT' : 'CT';
@@ -786,6 +835,13 @@ class ServerApi extends Api {
       'production/in_batch' => _matchesProductionIn(result, body, id, can(key)),
       'transfer' => _matchesTransfer(result, body, id),
       'check' => _matchesCount(result, body, id),
+      _ when order != null => _matchesOrder(
+        result,
+        body,
+        id,
+        key,
+        order.prefix,
+      ),
       _ when miscPrefix != null => _matchesMisc(
         result,
         body,
@@ -812,7 +868,7 @@ class ServerApi extends Api {
           'production/in_batch' => 'production/in-receipt',
           'transfer' || 'check' => '$path/receipt',
           'invoices' => 'invoices/receipt',
-          _ when miscPrefix != null => '$path/receipt',
+          _ when miscPrefix != null || order != null => '$path/receipt',
           _ => funds ? 'bank/receipt' : 'trade-receipt/$path',
         };
         final receipt = await get(lookup, {

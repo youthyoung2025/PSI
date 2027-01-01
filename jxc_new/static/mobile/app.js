@@ -20,7 +20,13 @@ const app = createApp({
   computed:{
     view(){return this.route.view},
     lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
-    verified(){return this.view==='detail' && this.note==='已核实原单 · '+this.head.num},
+    lockedOrder(){return this.view==='form' && this.d.type==='order' && this.uncertain},
+    detailNotice(){
+      if(this.view!=='detail' || !this.head.num)return ''
+      if(this.note==='已核实原单 · '+this.head.num)return '已核实原单'
+      if(this.d.type==='order' && this.note==='已保存 · '+this.head.num)return '已保存'
+      return ''
+    },
     saleBatchGroups(){
       const products = new Map()
       for(const m of this.detail?.batch_moves || []){
@@ -476,6 +482,7 @@ const app = createApp({
         if(incoming)return productionInMatches(r,body,body.request_id,this.can(d.key))
         if(d.key==='check')return countMatches(r,body,body.request_id)
         if(transfer)return transferMatches(r,body,body.request_id)
+        if(d.type==='order')return orderMatches(r,d.key,body,body.request_id)
         if(d.type==='misc')return miscMatches(r,d.key,body,body.request_id)
         return typeof r?.num==='string' && r.num.trim() &&
           (!invoice || (d.key==='c_inv'?/^KP\d{11,}$/:/^GP\d{11,}$/).test(r.num))
@@ -488,7 +495,7 @@ const app = createApp({
       }catch(e){
         if(!this.uncertain || !this.can(d.key) || !this.can(d.key,'write'))throw e
         const path=incoming?'production/in-receipt?':transfer || d.key==='check'?`${d.key}/receipt?`:
-          d.type==='misc'?`${d.path}/receipt?`:
+          d.type==='misc' || d.type==='order'?`${d.path}/receipt?`:
           invoice?`invoices/receipt?itype=${encodeURIComponent(d.kind)}&`:
           d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
         const receipt=await this.api(path+'request_id='+body.request_id).catch(()=>null)
@@ -579,7 +586,7 @@ const app = createApp({
           if(!this.uncertain)this.load(e.message)
           return
         }
-        if(a!=='convert' || !this.uncertain)this.flash(e.message)
+        if(!this.uncertain || (a!=='convert' && !this.lockedOrder))this.flash(e.message)
         if(a!=='save' && this.token && !this.uncertain)this.load()
       }finally{this.busy=false}
     }

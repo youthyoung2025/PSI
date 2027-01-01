@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2973">
-  <script defer src="/static/amounts.js?v=2973"></script>
-  <script defer src="/static/stock_receipts.js?v=2973"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2973"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2973"></script>
-  <script defer src="/static/mobile/business.js?v=2973"></script>
-  <script defer src="/static/mobile/app.js?v=2973"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2974">
+  <script defer src="/static/amounts.js?v=2974"></script>
+  <script defer src="/static/stock_receipts.js?v=2974"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2974"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2974"></script>
+  <script defer src="/static/mobile/business.js?v=2974"></script>
+  <script defer src="/static/mobile/app.js?v=2974"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -36,7 +36,8 @@
       <button v-if="route.key" class="tool" aria-label="返回" @click="back"><ico name="ArrowLeft"></ico></button>
       <div v-else class="logo small"><ico name="Box"></ico></div>
       <h1>{{title}}<span v-if="view==='home'">工作台</span></h1>
-      <span v-if="verified" class="status done" role="status">已核实原单</span>
+      <span v-if="detailNotice" class="status done" role="status">{{detailNotice}}</span>
+      <span v-else-if="lockedOrder && !busy" class="status" role="status">待核对</span>
       <time v-if="view==='home' && user">{{user.today}}</time>
       <button v-if="view!=='form'" class="tool" aria-label="刷新" @click="load" :disabled="loading || busy"><ico name="Refresh"></ico></button>
       <button v-if="view==='list' && can(d.key,'write')" class="primary compact" @click="form(d.key)"><ico name="Plus"></ico>新建</button>
@@ -162,10 +163,10 @@
               <template v-else><label>联系人<input v-model.trim="f.person"></label><label>手机<input v-model.trim="f.mobile" type="tel"></label><label>地址<input v-model.trim="f.address"></label></template>
             </section>
             <section class="panel form doc-fields" v-else>
-              <label>业务日期<input type="date" v-model="f.mdate" :readonly="lockedInvoice" required></label>
-              <label v-if="d.party" class="party">{{d.partnerLabel}}<button type="button" class="choice" :disabled="lockedInvoice" :aria-label="f.partner || '请选择'+d.partnerLabel" @click="choose('partners')"><span>{{f.partner || '请选择'+d.partnerLabel}}</span><ico name="ArrowRight"></ico></button></label>
+              <label>业务日期<input type="date" v-model="f.mdate" :readonly="lockedInvoice || lockedOrder" required></label>
+              <label v-if="d.party" class="party">{{d.partnerLabel}}<button type="button" class="choice" :disabled="lockedInvoice || lockedOrder" :aria-label="f.partner || '请选择'+d.partnerLabel" @click="choose('partners')"><span>{{f.partner || '请选择'+d.partnerLabel}}</span><ico name="ArrowRight"></ico></button></label>
               <template v-if="d.lines">
-                <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required :disabled="d.key==='check' && f.items.length>0" @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
+                <label>{{d.key==='transfer'?'调出仓库':'仓库'}}<select v-model="f.wid" required :disabled="lockedOrder || d.key==='check' && f.items.length>0" @change="f.items.forEach(x=>{x.available=null;x.batchno=''})">
                   <option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id">{{w.name}}</option>
                 </select></label>
                 <label v-if="d.key==='transfer'">调入仓库<select v-model="f.wid_to" required><option value="">请选择仓库</option><option v-for="w in opts.warehouses" :value="w.id" :disabled="w.id===f.wid">{{w.name}}</option></select></label>
@@ -184,7 +185,7 @@
                     <option v-for="s in receivers">{{s.name}}</option></select>
                   <input v-else v-model.trim="f.receiver" :disabled="!f.dept" required :placeholder="f.dept?'请输入姓名':'请先选择部门'">
                 </label>
-                <label v-if="['order','bill','production','misc'].includes(d.type)">经办人<input v-model.trim="f.keyman"></label>
+                <label v-if="['order','bill','production','misc'].includes(d.type)">经办人<input v-model.trim="f.keyman" :readonly="lockedOrder"></label>
               </template>
               <template v-if="d.funds">
                 <label v-if="opts.accounts">{{d.key==='zhuanzhang'?'转出账户':'资金账户'}}<select required v-model="f.account">
@@ -205,21 +206,21 @@
               <article v-for="(x,i) in f.items" :key="lineKey(x)" class="item" v-bind="lineProps(x)">
                 <div class="line"><span class="item-no">{{i+1}}</span><div class="item-name"><b>{{x.pname}}</b><small>{{x.pcode}} {{x.spec}} {{x.unit}} <span v-if="x.available!=null"> · 库存 {{qty(x.available)}}</span></small></div>
                   <strong v-if="d.priced" class="item-amount">{{money(lineTotal(x))}}</strong>
-                  <button class="tool danger" type="button" aria-label="删除明细" @focusin.stop @click.stop="removeLine(i)"><ico name="Delete"></ico></button>
+                  <button class="tool danger" type="button" aria-label="删除明细" :disabled="lockedOrder" @focusin.stop @click.stop="removeLine(i)"><ico name="Delete"></ico></button>
                 </div>
-                <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="text" inputmode="decimal" v-model="x.qty" required></label>
-                  <label v-if="d.priced">单价<input type="text" inputmode="decimal" v-model="x.price" :readonly="d.key==='prod_out'" required></label>
+                <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="text" inputmode="decimal" v-model="x.qty" :readonly="lockedOrder" required></label>
+                  <label v-if="d.priced">单价<input type="text" inputmode="decimal" v-model="x.price" :readonly="lockedOrder || d.key==='prod_out'" required></label>
                   <label v-if="d.key==='sale'">折扣 %<input type="text" inputmode="decimal" v-model="x.discont" required></label></div>
                 <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" :placeholder="d.key==='sale'?'留空自动分配':'留空自动生成'"></label>
                   <label v-if="!['order','production','check'].includes(d.type)">行备注<input v-model.trim="x.memo"></label></div>
               </article>
-              <button ref="add" type="button" class="sub full" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
+              <button ref="add" type="button" class="sub full" :disabled="lockedOrder" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
             </section>
             <section class="panel form" v-if="d.key!=='transfer'">
               <details v-if="d.type==='bill'"><summary>运费、杂费和优惠</summary>
                 <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="text" inputmode="decimal"></label></div>
               </details>
-              <label>{{reviewedMisc?d.partnerLabel:d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" :readonly="lockedInvoice" rows="2" placeholder="选填"></textarea></label>
+              <label>{{reviewedMisc?d.partnerLabel:d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" :readonly="lockedInvoice || lockedOrder" rows="2" placeholder="选填"></textarea></label>
             </section>
             <div class="bar">
               <div v-if="d.lines" class="doc-total" aria-live="polite">
@@ -296,7 +297,8 @@
             <button class="full" v-if="limit<detail.rows.length" @click="limit+=40">加载更多</button>
           </section>
         </template>
-        <p v-if="uncertain && !(view==='detail' && ['order','bill'].includes(d.type))" class="warning">提交结果未知，请先查询单据再操作。</p>
+        <p v-if="lockedOrder && !can(d.key)" class="warning" role="alert">提交结果未知，请联系有查询权限的同事核对。</p>
+        <p v-else-if="uncertain && !(view==='detail' && ['order','bill'].includes(d.type))" class="warning" role="alert">提交结果未知，请先查询单据再操作。</p>
       </template>
     </main>
     <nav v-if="!route.key && user"><button v-for="[k,label,icon] in tabs" :aria-label="label" :aria-current="k===view?'page':null" :class="{active:k===view}" @click="tab(k)">
@@ -320,7 +322,7 @@
       </template>
     </section>
   </div>
-  <div class="toast" role="status" v-if="note && !verified">{{note}}</div>
+  <div class="toast" role="status" v-if="note && !detailNotice">{{note}}</div>
 </div>
 </body>
 </html>

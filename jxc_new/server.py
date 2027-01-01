@@ -350,7 +350,7 @@ async def _token_mw(request, call_next):
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
-                                      '/api/sale/', '/api/purchase/', '/api/approve/',
+                                      '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
@@ -367,6 +367,7 @@ async def _token_mw(request, call_next):
             with_epoch = True
         if path in ('/api/check/options', '/api/check/receipt', '/api/mobile/options/check/products',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
+                    '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -1777,14 +1778,19 @@ def _receipt_actor(c, user):
 def _saved_stock_request(c, user, kind, request_id, digest, label):
     current = _receipt_actor(c, user)
     _require_stock_document(current, kind, 'change')
+    num, revision = _saved_request(c, current, kind, request_id, digest, label, '原单及库存流水')
+    return num, current['username'], revision
+
+
+def _saved_request(c, current, kind, request_id, digest, label, hint):
     saved = c.execute('SELECT billnum,payload_hash FROM trade_requests WHERE user_id=? AND kind=? AND request_id=?',
                       (current['id'], kind, request_id)).fetchone()
     if not saved:
-        raise HTTPException(404, f'未找到{label}回执，请核对原单及库存流水')
+        raise HTTPException(404, f'未找到{label}回执，请核对{hint}')
     original, _, revision = saved['payload_hash'].partition(':')
     if digest is not None and digest != original:
         raise HTTPException(409, f'{label}请求编号已使用，提交内容不同，请先核对原单')
-    return saved['billnum'], current['username'], revision
+    return saved['billnum'], revision
 
 
 # ---------- 调拨单 ----------
@@ -2353,12 +2359,28 @@ def changepassword(req: PwdReq, token: str = ''):
 # ---------- 订单通用 ----------
 class POrderItem(BaseModel):
     pid: StockId; qty: Number; price: Number
-class OrderBase(BaseModel):
+class OrderBase(TradeRequest):
     mdate: str; wid: StockId; keyman: str = ''; memo: str = ''; items: list[POrderItem]
 class POrderReq(OrderBase):
     partner: str
 class QuoteReq(OrderBase):
     customer: str
+
+
+def _porder_receipt(c, user, kind, request_id, digest=None):
+    current = _receipt_actor(c, user)
+    order_flow.require(current, kind, read=True)
+    num, revision = _saved_request(c, current, order_flow.source_key(kind), request_id, digest, '订单或报价', '原单')
+    result, actual = order_flow.creation(c, current, kind, num, request_id)
+    if revision != actual:
+        raise HTTPException(409, '订单或报价内容已变更，请核对原单')
+    return dict(result, replayed=True)
+
+
+def _lookup_order_creation(kind, request_id, token):
+    user = auth(token)
+    with closing(db()) as c:
+        return _porder_receipt(c, user, kind, request_id)
 
 
 def _porder_add(kind, req, user):
@@ -2371,6 +2393,12 @@ def _porder_add(kind, req, user):
                             not math.isfinite(i.price) or i.price < 0 for i in req.items):
         raise HTTPException(400, '请检查订单数量和价格')
     with DB_LOCK, closing(db()) as c:
+        if req.request_id:
+            key = order_flow.source_key(kind)
+            payload = req.model_dump(exclude={'request_id'})
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            if not _claim_stock_request(c, user, key, req.request_id, digest):
+                return _porder_receipt(c, user, kind, req.request_id, digest)
         actor = _trade_actor(c, user, lock=True)
         order_flow.require(actor, kind)
         partners.entry(c, actor, partner_col + 's', partner, required=user.get('registered_partners', False))
@@ -2385,8 +2413,12 @@ def _porder_add(kind, req, user):
         c.executemany(f'INSERT INTO {itable}(num,pid,pcode,pname,qty,price,total) VALUES(?,?,?,?,?,?,?)',
                       [(num, it.pid, products[it.pid]['code'], products[it.pid]['name'], it.qty, it.price, amount)
                        for it, amount in zip(req.items, amounts, strict=True)])
+        result = {'num': num, 'total': total}
+        if req.request_id:
+            result, revision = order_flow.creation(c, actor, kind, num, req.request_id)
+            _store_stock_request(c, actor, key, req.request_id, num, digest + ':' + revision)
         c.commit()
-    return {'num': num, 'total': total}
+    return result
 
 def _porder_list(kind, token):
     user = auth(token)
@@ -2430,6 +2462,9 @@ def _porder_del(kind, num, token):
 @app.get('/api/porder/purchase')
 def porder_purchase_list(token: str = ''):
     return _porder_list('purchase', token)
+@app.get('/api/porder/purchase/receipt')
+def porder_purchase_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    return _lookup_order_creation('purchase', request_id, token)
 @app.get('/api/porder/purchase/{num}')
 def porder_purchase_detail(num: str, token: str = ''):
     return _porder_detail('purchase', num, token)
@@ -2444,6 +2479,9 @@ def porder_purchase_del(num: str, token: str = ''):
 @app.get('/api/porder/sale')
 def porder_sale_list(token: str = ''):
     return _porder_list('sale', token)
+@app.get('/api/porder/sale/receipt')
+def porder_sale_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    return _lookup_order_creation('sale', request_id, token)
 @app.get('/api/porder/sale/{num}')
 def porder_sale_detail(num: str, token: str = ''):
     return _porder_detail('sale', num, token)
@@ -2464,8 +2502,7 @@ def order_receipt(kind: Literal['purchase', 'sale', 'quote'],
                   request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        return order_flow.receipt(c, _trade_actor(c, user), kind, request_id)
+        return order_flow.receipt(c, _receipt_actor(c, user), kind, request_id)
 
 
 def _restore_order(c, kind, num):
@@ -3522,6 +3559,10 @@ def _ensure_batch2():
 @app.get('/api/quote')
 def quote_list(token: str = ''):
     return _porder_list('quote', token)
+
+@app.get('/api/quote/receipt')
+def quote_creation_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    return _lookup_order_creation('quote', request_id, token)
 
 @app.get('/api/quote/{num}')
 def quote_detail(num: str, token: str = ''):

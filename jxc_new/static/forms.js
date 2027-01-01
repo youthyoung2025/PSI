@@ -245,6 +245,12 @@ const entryForms = (() => {
     const versioned = path==='/api/production/' || ['q_qt_in','q_qt_out'].includes(query);
     const canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
+    function postOrder(key,body) {
+      const endpoint = path.slice(0,-1);
+      return postVerified(endpoint,body,canQuery,endpoint+'/receipt?request_id=',
+        r=>r.kind===key,title+'保存结果未确认，'+(canQuery?'请先核对原单。':'请联系有查询权限的同事核对。'),
+        (_,r,id)=>orderMatches(r,key,body,id));
+    }
     function postMisc(key,body) {
       const endpoint = '/api/misc/'+key;
       return postVerified(endpoint,body,canQuery,endpoint+'/receipt?request_id=',
@@ -353,7 +359,7 @@ const entryForms = (() => {
       try { await fn(); }
       catch (e) {
         if (versioned && e.stale) expire();
-        if (e.uncertain && (options.funds || options.postedMisc || returned || versioned || ['ck','tr','mp'].includes(prefix))) {
+        if (e.uncertain && (options.funds || options.postedMisc || returned || versioned || ['ck','tr','mp','po','qo'].includes(prefix))) {
           uncertain = true;
           state = '待核对';
           if (!versioned) save.querySelector('span').textContent = '待核对';
@@ -460,7 +466,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, postCount, postPlan, postMisc, bindWarehouses,
+    return {run, saved, setDocument, active, postOrder, postReturn, postProductionIn, postTransfer, postCount, postPlan, postMisc, bindWarehouses,
       get expected() { return expected; }};
   }
 

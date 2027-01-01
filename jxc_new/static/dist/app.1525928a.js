@@ -3972,13 +3972,13 @@ async function porderPage(kind, a, b, c) {
     const items = pageDocumentLines(PO_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/porder/' + kind, 'POST', { mdate: $('be_mdate').value, partner: $('be_partner').value,
+      const r = await tools.postOrder(kind+'_order', { mdate: $('be_mdate').value, partner: $('be_partner').value,
       wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('be_memo').value,
       items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; }) });
       if (!tools.active()) return;
       $('po_num').value = r.num;
       await tools.saved(r.num);
-      entryForms.success('已保存 ' + r.num);
+      entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
     });
   };
   status(isSale ? '销售订单 · 销售订单查询可转销售出库' : '采购订单 · 采购订单查询可转采购入库');
@@ -4445,12 +4445,12 @@ async function beQuotePage(bar, grid) {
     const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/quote', 'POST', { mdate: $('be_mdate').value, customer: customer.value,
+      const r = await tools.postOrder('quote', { mdate: $('be_mdate').value, customer: customer.value,
         wid: parseInt($('be_wid').value), keyman: $('be_keyman').value, memo: $('qo_memo').value, items });
       if (!tools.active()) return;
       $('qo_num').value = r.num;
       await tools.saved(r.num);
-      entryForms.success('已保存 ' + r.num);
+      entryForms.success((r.replayed?'已核实原单 ':'已保存 ') + r.num);
     });
   };
   status('销售报价单 · 销售报价查询可转销售出库');

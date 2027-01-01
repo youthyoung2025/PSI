@@ -28,10 +28,36 @@ def validate_date(value):
     return value
 
 
+def source_key(kind):
+    return 'quote' if kind == 'quote' else kind + '_order'
+
+
 def require(user, kind, *, convert=False, read=False):
-    partners.check_document(user, 'quote' if kind == 'quote' else kind + '_order', read=convert or read)
+    partners.check_document(user, source_key(kind), read=convert or read)
     if convert:
         partners.check_document(user, 'purchase' if kind == 'purchase' else 'sale', read=read)
+
+
+def creation(c, user, kind, num, request_id):
+    # 转单和撤销只改变状态。新建回执核对来源单本身，不带出下游单据或当前状态。
+    table, detail = tables(kind)
+    field = 'supplier' if kind == 'purchase' else 'customer'
+    head = c.execute(f'SELECT num,mdate,{field},wid,keyman,total,memo,operator,makedate FROM {table} '
+                     'WHERE num=? AND operator=?', (num, user['username'])).fetchone()
+    if not head:
+        raise HTTPException(409, '原订单或报价已删除或制单人已变更，请核对原单')
+    if kind != 'purchase':
+        partners.check_contact(c, user, head[field])
+    lines = [dict(r) for r in c.execute(f'SELECT id,pid,pcode,pname,qty,price,total,sort FROM {detail} '
+                                        'WHERE num=? ORDER BY id', (num,))]
+    if not lines:
+        raise HTTPException(409, '订单或报价明细不完整，请核对原单')
+    revision = hashlib.sha256(json.dumps([dict(head), lines], sort_keys=True).encode()).hexdigest()
+    result = dict(kind=source_key(kind), request_id=request_id, num=num, mdate=head['mdate'], wid=head['wid'],
+                  keyman=head['keyman'], total=head['total'], memo=head['memo'],
+                  items=[dict(pid=r['pid'], qty=r['qty'], price=r['price']) for r in lines])
+    result['customer' if kind == 'quote' else 'partner'] = head[field]
+    return result, revision
 
 
 def items(c, kind, head):

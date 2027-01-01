@@ -300,6 +300,16 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--order-receipt')) {
+      await orderReceipts();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--order-conversion')) {
+      await orderConversions();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--bom-tree')) {
       await bomTreeReview();
       assert.deepEqual(errors,[]);
@@ -4142,6 +4152,114 @@ async function main() {
         await page.unroute(target,discard);
       }
     }
+    async function orderReceipts() {
+      const username='order-writer', ids=new Set();
+      await api('users',{username,password,realname:'订单制单员'});
+      const user=(await api('users')).find(u=>u.username===username);
+      await api(`users/${user.id}/perms`,{perms:{'menu:q_xs_order':false}},'PUT',user.expected);
+      const cases=[['purchase','recover'],['sale','recover'],['quote','recover'],['purchase','legacy'],
+        ['sale','no-query'],['quote','mismatch'],['sale','bad-response']];
+      for (const mobile of [false,true]) for (const [kind,mode] of cases) {
+        const limited=mode==='no-query', purchase=kind==='purchase', quote=kind==='quote';
+        const key=quote?'quote':kind+'_order', endpoint=quote?'quote':'porder/'+kind;
+        const label=quote?'销售报价':purchase?'采购订单':'销售订单', prefix=quote?'qo':'po';
+        const party=purchase?'试用供应商':'试用客户', before=await stock();
+        const name=limited?username:'admin', page=mobile?await mobileLogin(name):await login(name);
+        const requests=[];
+        let form,submit,save,saved;
+        try {
+          if (mobile) {
+            await page.locator('.group').getByRole('button',{name:label,exact:true}).click();
+            if (!limited) await page.getByRole('button',{name:'新建'}).click();
+            await page.locator('.party .choice').click();
+            await page.locator('.choices button').filter({hasText:party}).click();
+            await page.locator('.doc-fields select').first().selectOption('1');
+            await page.getByRole('button',{name:'添加商品'}).click();
+            await page.locator('.choices button').filter({hasText:'RM-001'}).click();
+            await page.getByLabel('单价').fill('9');
+            save=page.getByRole('button',{name:'确认保存'});
+            await save.click();
+            submit=page.getByRole('dialog').getByRole('button',{name:'确认',exact:true});
+          } else {
+            form=await open(key,page);
+            await form.locator(quote?'#qo_cust':'#be_partner').selectOption(party);
+            await add(form);
+            submit=save=form.locator(`#${prefix}_save`);
+          }
+          await page.route(new RegExp(`/api/${endpoint}(?:$|/receipt\\?)`),async route=>{
+            const req=route.request(), response=await route.fetch(), data=await response.json();
+            requests.push(req.method());
+            assert.equal(response.status(),200);
+            if (req.method()==='POST') {
+              const body=req.postDataJSON();
+              assert.match(body.request_id,/^[a-f0-9]{32}$/);
+              assert.ok(!ids.has(body.request_id));
+              ids.add(body.request_id);
+              assert.equal(data.request_id,body.request_id);
+              assert.equal(data.kind,key);
+              assert.equal(data[quote?'customer':'partner'],party);
+              assert.deepEqual(data.items,[{pid,qty:1,price:mobile?9:quote?0:purchase?10:12}]);
+              saved=data;
+              if (mode==='legacy') return route.fulfill({json:{num:data.num,total:data.total}});
+              if (mode==='bad-response') return route.fulfill({json:{...data,billnum:'XS20261231001'}});
+              return route.abort('connectionreset');
+            }
+            assert.equal(new URL(req.url()).searchParams.get('request_id'),saved.request_id);
+            assert.deepEqual(data,{...saved,replayed:true});
+            if (mode==='mismatch') data.items[0].pid+=1;
+            await route.fulfill({json:data});
+          });
+          await submit.click();
+          if (limited || mode==='mismatch') {
+            if (mobile) {
+              await page.locator('header [role=status]').filter({hasText:'待核对'}).waitFor();
+              const warning=page.getByRole('alert').filter({hasText:'提交结果未知'});
+              await warning.waitFor();
+              assert.match(await warning.innerText(),limited?/联系有查询权限的同事/:/先查询单据/);
+              assert.equal(await page.locator('.toast').count(),0);
+              assert.equal(await page.locator('.document :is(input,textarea):read-write,.document :is(button,select):enabled').count(),0);
+              assert.equal(await page.getByLabel('单价').inputValue(),'9');
+            } else {
+              await form.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
+              assert.match(errors.pop(),limited?/联系有查询权限的同事/:/核对原单/);
+              assert.equal(await btn(form,'单据查询').count(),limited?0:1);
+              assert.equal(await form.locator(`#${prefix}_num`).inputValue(),'');
+            }
+            assert.ok(await save.isDisabled());
+            await save.evaluate(b=>b.click());
+          } else {
+            const message=mode==='legacy'?'已保存':'已核实原单';
+            if (mobile) {
+              await page.locator('header [role=status]').filter({hasText:message}).waitFor();
+              await page.locator('main .panel b').filter({hasText:saved.num}).first().waitFor();
+              assert.equal(await page.locator('.toast').count(),0);
+            } else {
+              await form.locator('.entry-feedback').filter({hasText:message}).waitFor();
+              await state(form,'已保存','打印');
+              assert.equal(await form.locator(`#${prefix}_num`).inputValue(),saved.num);
+              assert.ok(await save.isDisabled());
+            }
+          }
+          assert.deepEqual(requests,limited || mode==='legacy'?['POST']:['POST','GET']);
+          const rows=await api(endpoint);
+          assert.deepEqual(rows.map(r=>r.num),[saved.num]);
+          assert.equal(rows[0].status,quote?'待下单':purchase?'待入库':'待出库');
+          assert.equal(await stock(),before);
+          await shot(page,`source-${mobile?'mobile':'desktop'}-${kind}-${mode}`);
+          await api(endpoint+'/'+saved.num,null,'DELETE');
+          console.log('Verified order creation',kind,mobile?'mobile':'desktop',mode);
+        } catch (e) {
+          await shot(page,'source-check-failure');
+          throw e;
+        } finally { await page.close(); }
+      }
+    }
+    async function orderConversions() {
+      for (const kind of ['purchase','sale','quote']) await checkConversion(kind);
+      await checkConversion('quote',true);
+      await checkConversion('sale',false,true);
+      await checkConversion('quote',true,true);
+    }
     async function checkConversion(kind,mobile=false,mismatch=false) {
       const purchase=kind==='purchase', quote=kind==='quote';
       const key=quote?'quote':kind+'_order', path=quote?'quote':'porder/'+kind;
@@ -5196,10 +5314,7 @@ async function main() {
       await invoiceMobile('purchase');
       await wrongMobileInvoice();
       await mobileInvoiceSummary();
-      for (const kind of ['purchase','sale','quote']) await checkConversion(kind);
-      await checkConversion('quote',true);
-      await checkConversion('sale',false,true);
-      await checkConversion('quote',true,true);
+      await orderConversions();
       await salesScope();
       await periodEditor();
       await closedQueue();

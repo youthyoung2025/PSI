@@ -100,7 +100,7 @@ def order_allowed(pages, method, path):
     key, action, target = ORDER_PATHS[base]
     source = pages.get(key, {})
     if method == 'GET':
-        return source.get('read', False)
+        return source.get('read', False) and (suffix != 'receipt' or source.get('write', False))
     if method == 'POST' and not suffix:
         return source.get('write', False)
     if not (source.get('read') and source.get('write')):

@@ -18,6 +18,128 @@ void main() {
     final detail = {
       'head': <String, dynamic>{'num': source, 'total': 0.125},
     };
+    test('${d.label}新建断线仅查一次本人原单，按行核实且不要求转单权限', () async {
+      final party = key == 'quote' ? 'customer' : 'partner';
+      final items = <Data>[
+        {'pid': 1, 'qty': 0.1, 'price': 0.2},
+        {'pid': 2, 'qty': 2, 'price': 4},
+      ];
+      final Data body = {
+        'mdate': day,
+        'wid': 1,
+        'keyman': 'A',
+        'memo': 'first',
+        party: 'P',
+        'items': items,
+      };
+      final legacy = {'num': source, 'total': 8.02};
+      final changes = <Data>[
+        {},
+        {'request_id': 'different'},
+        {'replayed': false},
+        {'num': number},
+        {'billnum': number},
+        {'kind': d.target},
+        {'total': 8},
+        {'mdate': '2026-12-30'},
+        {'wid': 2},
+        {party: 'other'},
+        {'keyman': 'B'},
+        {'memo': ''},
+        {'items': items.reversed.toList()},
+        {
+          'items': [items.first, null],
+        },
+        {
+          'items': [
+            items.first,
+            {...items.last, 'pid': 3},
+          ],
+        },
+        {
+          'items': [
+            items.first,
+            {...items.last, 'qty': 4, 'price': 2},
+          ],
+        },
+        {
+          'items': [
+            items.first,
+            {...items.last, 'price': 1},
+          ],
+        },
+      ];
+      final attempts = <String>[];
+      final ids = <String>[];
+      final rights = {'read': true, 'write': true};
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          attempts.add(req.method);
+          if (req.method == 'POST') {
+            expect(req.url.path, '/api/${d.path}');
+            final data = jsonDecode(utf8.decode(req.bodyBytes));
+            ids.add(data['request_id']);
+            expect(data, {...body, 'request_id': ids.last});
+            if (ids.length == 1) return http.Response(jsonEncode(legacy), 200);
+            if (ids.length == 2) {
+              return http.Response(
+                jsonEncode({...data, ...legacy, 'kind': key}),
+                200,
+              );
+            }
+            if (ids.length == 3) {
+              return http.Response('{"num":"$source","total":9}', 200);
+            }
+            if (ids.length == changes.length + 3) {
+              return http.Response('{}', 409);
+            }
+            return http.Response('gateway timeout', 504);
+          }
+          expect(req.url.path, '/api/${d.path}/receipt');
+          expect(req.url.queryParameters, {'request_id': ids.last});
+          return http.Response(
+            jsonEncode({
+              ...body,
+              ...legacy,
+              'kind': key,
+              'request_id': ids.last,
+              'replayed': true,
+              ...changes[ids.length - 3],
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      api.user = {
+        'rights': {key: rights},
+      };
+      final conflict = changes.length + 3;
+      for (var i = 1; i <= conflict + 2; i++) {
+        attempts.clear();
+        rights['read'] = i != conflict + 1;
+        rights['write'] = i != conflict + 2;
+        final result = api.post(d.path, body);
+        if (i <= 3) {
+          final saved = await result;
+          expect(saved['num'], source);
+          expect(saved['replayed'] == true, i == 3);
+        } else {
+          await expectLater(
+            result,
+            throwsA(
+              isA<Problem>().having((e) => e.uncertain, '结果未确认', i != conflict),
+            ),
+          );
+        }
+        expect(attempts, ['POST', if (i >= 3 && i < conflict) 'GET']);
+      }
+      expect(ids.toSet(), hasLength(ids.length));
+      expect(ids, everyElement(matches(RegExp(r'^[A-Za-z0-9_-]{22}$'))));
+    });
+
     test('${d.label}只把正确的出入库单作为结果，断线仅查一次', () async {
       final changes = <Data>[
         {},
