@@ -7,6 +7,7 @@ from threading import Barrier, Event
 import pytest
 
 from conftest import adjustment_headers, count_body, misc_headers
+from test_inventory_sync import bill, item
 from test_production_permissions import account
 
 
@@ -214,7 +215,7 @@ def test_repeat_audit_preserves_first_auditor(clerk, key):
 
 
 def _before_write(server, monkeypatch, change, *, document=False):
-    """Commit an independent account change after authentication, before the first write lock."""
+    """Commit a change after authentication, before the handler or at the document lock."""
     name = "_locked_row" if document else "_token_get"
     original = getattr(server, name)
 
@@ -338,33 +339,113 @@ def test_inventory_alias_reverse_rechecks_query(clerk, monkeypatch, key, query):
     assert snapshot(server) == before
 
 
-@pytest.mark.parametrize("case,code", [
-    ("stopped", 401), ("replaced", 403), ("expired", 401), ("logout", 401), ("restore", 409),
-])
-def test_waiting_inventory_request_cannot_change_identity_or_book(clerk, monkeypatch, case, code):
-    client, server, _, phone, _ = clerk
-    num, _ = _seed_stock(client, "misc_out")
-    phone = misc_headers(client, f"/api/mobile/document/misc_out/{num}", phone)
-    before = snapshot(server)
+IDENTITY_CHANGES = [("stopped", 401), ("replaced", 403), ("expired", 401), ("logout", 401), ("restore", 409)]
+STOCK_PREVIEWS = {
+    "desktop": "/api/check/options?wid=1",
+    "mobile": "/api/mobile/options/check/products?wid=1",
+    "adjust": "/api/stock/adjust?pid=2&wid=1",
+}
 
+
+def _interrupt_clerk(server, monkeypatch, headers, case, *, document=False):
     def change(c):
         if case == "stopped":
             c.execute("UPDATE users SET stop=1 WHERE username='stock-clerk'")
         elif case == "replaced":
             c.execute("DELETE FROM users WHERE username='stock-clerk'")
             c.execute("INSERT INTO users(username) VALUES ('stock-clerk')")
-        elif case == "expired":
-            c.execute("UPDATE auth_tokens SET expires_at='2001-01-01 00:00:00' WHERE username='stock-clerk'")
-        elif case == "logout":
-            c.execute("DELETE FROM auth_tokens WHERE token=?",
-                      (server.credentials.token_key(phone["Authorization"].removeprefix("Bearer ")),))
+        elif case in ("expired", "logout"):
+            token = server.credentials.token_key(headers["Authorization"].removeprefix("Bearer "))
+            sql = ("UPDATE auth_tokens SET expires_at='2001-01-01 00:00:00' WHERE token=?"
+                   if case == "expired" else "DELETE FROM auth_tokens WHERE token=?")
+            assert c.execute(sql, (token,)).rowcount == 1
         else:
-            c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,))
+            assert c.execute("UPDATE settings SET value='restored' WHERE key=?", (server._backup_tasks.JOB_EPOCH_KEY,)).rowcount == 1
 
-    _before_write(server, monkeypatch, change, document=True)
+    _before_write(server, monkeypatch, change, document=document)
+
+
+@pytest.mark.parametrize("case,code", IDENTITY_CHANGES)
+def test_waiting_inventory_request_cannot_change_identity_or_book(clerk, monkeypatch, case, code):
+    client, server, _, phone, _ = clerk
+    num, _ = _seed_stock(client, "misc_out")
+    phone = misc_headers(client, f"/api/mobile/document/misc_out/{num}", phone)
+    before = snapshot(server)
+    _interrupt_clerk(server, monkeypatch, phone, case, document=True)
     result = client.post(f"/api/mobile/document/misc_out/{num}/audit", headers=phone, json=APPROVE)
     assert result.status_code == code, result.text
     assert snapshot(server) == before
+
+
+@pytest.mark.parametrize("target", STOCK_PREVIEWS)
+@pytest.mark.parametrize("case,code", IDENTITY_CHANGES)
+def test_stock_preview_rechecks_identity_and_book(clerk, monkeypatch, target, case, code):
+    client, server, web, phone, _ = clerk
+    bill(client, "purchase", item(8))
+    url = STOCK_PREVIEWS[target]
+    headers = phone if target == "mobile" else web
+    before = snapshot(server)
+    original = client.get(url, headers=headers).json()
+    if target == "adjust":
+        assert (original["qty"], original["cost"], original["amount"]) == (8, 5, 40)
+        assert original["expected"]
+    else:
+        assert {r["id"]: r["available"] for r in original} == {1: 10, 2: 8}
+    _interrupt_clerk(server, monkeypatch, headers, case)
+    result = client.get(url, headers=headers)
+    assert snapshot(server) == before
+    assert result.status_code == code, result.text
+    assert set(result.json()) == {"detail"}
+    if case in ("logout", "expired"):
+        # A second session can still count, but the phone can never adjust stock directly.
+        other = client.get(STOCK_PREVIEWS["desktop" if target == "mobile" else "mobile"],
+                           headers=web if target == "mobile" else phone)
+        assert {r["id"]: r["available"] for r in other.json()} == {1: 10, 2: 8}
+        if target == "adjust":
+            assert client.get(url, headers=phone).status_code == 403
+
+
+@pytest.mark.parametrize("target,permission", [
+    ("desktop", "menu:check"), ("mobile", "menu:check"), ("desktop", "products"), ("mobile", "products"),
+    ("desktop", "stock"), ("mobile", "stock"), ("adjust", "stock"), ("adjust", "menu:stock"),
+])
+def test_stock_preview_rechecks_permission_before_reading(clerk, monkeypatch, target, permission):
+    client, server, web, phone, _ = clerk
+    bill(client, "purchase", item(8))
+    url = STOCK_PREVIEWS[target]
+    headers = phone if target == "mobile" else web
+    before = snapshot(server)
+    client.get(url, headers=headers).raise_for_status()
+    _before_write(server, monkeypatch, _revoke(permission))
+    result = client.get(url, headers=headers)
+    assert snapshot(server) == before
+    assert result.status_code == 403 and set(result.json()) == {"detail"}, result.text
+
+
+@pytest.mark.parametrize("target", ["desktop", "mobile"])
+def test_stock_preview_switches_to_blind_count_when_only_stock_read_is_revoked(clerk, monkeypatch, target):
+    client, server, web, phone, deny = clerk
+    headers = phone if target == "mobile" else web
+    url = STOCK_PREVIEWS[target]
+    old = count_body(client, BODY, web)
+    before = snapshot(server)
+    _before_write(server, monkeypatch, _revoke("menu:stock"))
+    rows = client.get(url, headers=headers).json()
+    assert snapshot(server) == before
+    assert {r["id"]: r["available"] for r in rows} == {1: None, 2: None}
+    assert rows == client.get(url, headers=headers).json()
+    assert all("last_move" not in r and r["price"] == 0 for r in rows)
+    new_version = next(r["count_version"] for r in rows if r["id"] == 1)
+    assert new_version != old["items"][0]["count_version"]
+    stale = client.post("/api/check", headers=headers, json=old)
+    assert stale.status_code == 409 and stale.headers["X-JXC-Conflict"] == "count-version"
+    assert snapshot(server) == before
+    current = dict(BODY, items=[dict(pid=1, qty=7, count_version=new_version)], request_id="blind")
+    saved = client.post("/api/check", headers=headers, json=current).json()
+    assert saved["items"] == [dict(pid=1, qty=7)]
+    assert snapshot(server)["stock"][0]["qty"] == 7
+    deny()
+    assert {r["id"]: r["available"] for r in client.get(url, headers=headers).json()}[1] == 7
 
 
 @pytest.mark.parametrize("key", ["misc_in", "transfer"])

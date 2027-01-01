@@ -670,8 +670,11 @@ async function main() {
               assert.ok(await save.isDisabled());
             }
           } else {
-            if (mobile) await page.locator('.warning').filter({hasText:'提交结果未知'}).waitFor();
-            else {
+            if (mobile) {
+              // The warning can appear while the receipt lookup is still in flight.
+              await page.getByRole('dialog').waitFor({state:'hidden'});
+              await page.locator('.warning').filter({hasText:'提交结果未知'}).waitFor();
+            } else {
               await form.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
               assert.match(errors.pop(),/盘点保存结果未确认/);
               if (!limited) assert.ok(await btn(form,'审核').isDisabled());

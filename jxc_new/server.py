@@ -1612,7 +1612,18 @@ def _count_choices(user, wid, kw=None):
     _require_stock_document(user, 'check', 'create')
     if not 0 < wid <= 2**63-1:
         raise HTTPException(400, '请选择有效的盘点仓库')
-    visible = user['rights'].get('stock', {}).get('read')
+    with closing(db()) as c:
+        user = _stock_preview_actor(c, user, 'check', 'create')
+        visible = user['rights'].get('stock', {}).get('read')
+        rows = _count_rows(c, wid, kw, visible)
+    for row in rows:
+        row['count_version'] = _count_version(user, wid, row['id'], row['available'], row.pop('last_move'))
+        if not visible:
+            row['available'] = None
+    return rows
+
+
+def _count_rows(c, wid, kw, visible):
     mobile = kw is not None
     sql = '''SELECT p.id,p.code,p.name,p.spec,p.unit,p.barcode,0 AS price,
                     w.name AS warehouse,COALESCE(s.qty,0) AS available,
@@ -1633,13 +1644,7 @@ def _count_choices(user, wid, kw=None):
         args += [kw, kw]
     else:
         sql += ' ORDER BY p.code,p.id'
-    with closing(db()) as c:
-        rows = [dict(row) for row in c.execute(sql, args)]
-    for row in rows:
-        row['count_version'] = _count_version(user, wid, row['id'], row['available'], row.pop('last_move'))
-        if not visible:
-            row['available'] = None
-    return rows
+    return [dict(row) for row in c.execute(sql, args)]
 
 
 @app.get('/api/check/options')
@@ -2996,6 +3001,14 @@ def _inventory_actor(c, user):
 def _stock_actor(c, user, key, action):
     current = _inventory_actor(c, user)
     _require_stock_document(current, key, action)
+    return current
+
+
+def _stock_preview_actor(c, user, key, action):
+    # 盘点和调整的确认值使用同一只读快照中核实的账套、账号权限和库存。
+    current = _receipt_actor(c, user)
+    _require_stock_document(current, key, action)
+    current['job_epoch'] = user['job_epoch']
     return current
 
 
@@ -6412,8 +6425,7 @@ def _adjustment_view(c, user, pid, wid, method):
 def adjustment_view(pid: int = Query(gt=0, le=2**63-1), wid: int = Query(gt=0, le=2**63-1), token: str = ''):
     user = _adjustment_user(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        _check_job_epoch(c, user['job_epoch'])
+        user = _stock_preview_actor(c, user, 'stock', 'read')
         return _adjustment_view(c, user, pid, wid, cost_method_get(c))
 
 
