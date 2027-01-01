@@ -35,7 +35,7 @@ def _collect(kind, params):
     """返回 (title, cols, rows)"""
     import server
     user = _export_account(kind, params)
-    previous = server._ctx_user.set(dict(user, file_export=True))
+    previous = server._ctx_user.set(dict(user, file_export=True, job_scope=params['scope']))
     web = server._ctx_web_user.set(None)
     try:
         return _collect_rows(server, kind, params, params.get('d1', ''), params.get('d2', ''))

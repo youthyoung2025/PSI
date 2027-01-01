@@ -1,4 +1,6 @@
 """Exercise job submission, permission changes, late execution and safe retries."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
 import json
@@ -6,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 
 import openpyxl
@@ -264,33 +267,39 @@ def test_same_tick_sync_exports_keep_each_makers_document(queue, monkeypatch):
     tasks = server._backup_tasks
     monkeypatch.setattr(server, "_rq_queue", lambda: None)
     monkeypatch.setattr(tasks, "time", SimpleNamespace(time_ns=lambda: 123456789))
+    # 模拟两个进程各放行一次大导出，避免单进程限流让第二个请求等在屏障外。
+    monkeypatch.setattr(server.app.state.gate, "large", asyncio.Semaphore(2))
     numbers = []
     for headers, receiver in ((first, "first"), (second, "second")):
         doc = client.post("/api/production/out_batch", headers=headers, json=body(receiver))
         doc.raise_for_status()
         numbers.append(doc.json()["num"])
 
-    # 两次生成都先完成，模拟第一个请求尚未把文件移入本人下载目录。
+    # 两个独立登录都生成完文件后，才允许各自把文件移入本人下载目录。
     generate = tasks.export_excel
-    other = server._web_account("other-maker")
     kind = "report2:production_out"
-    pending = {}
+    ready = Barrier(2)
 
     def overlap(report, params):
         result = generate(report, params)
-        pending.update(generate(report, dict(params, requested_by=other["username"], user_id=other["id"],
-                                             scope=server._export_scope(other, report))))
+        ready.wait(timeout=15)
         return result
 
     monkeypatch.setattr(tasks, "export_excel", overlap)
-    response = client.post("/api/jobs/export", headers=first, json=dict(kind=kind))
-    response.raise_for_status()
-    url = "/api/jobs/" + response.json()["job_id"] + "/download"
-    assert client.get(url, headers=second).status_code == 404
-    file = client.get(url, headers=first)
-    file.raise_for_status()
-    for source, number in ((BytesIO(file.content), numbers[0]), (pending["file"], numbers[1])):
-        with closing(openpyxl.load_workbook(source, read_only=True)) as book:
+
+    def download_path(headers):
+        response = client.post("/api/jobs/export", headers=headers, json=dict(kind=kind))
+        response.raise_for_status()
+        return "/api/jobs/" + response.json()["job_id"] + "/download"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(pool.map(download_path, (first, second)))
+    assert paths[0] != paths[1]
+    for url, number, owner, other in zip(paths, numbers, (first, second), (second, first), strict=True):
+        assert client.get(url, headers=other).status_code == 404
+        file = client.get(url, headers=owner)
+        file.raise_for_status()
+        with closing(openpyxl.load_workbook(BytesIO(file.content), read_only=True)) as book:
             header, row = book.active.values
             assert row[header.index("单号")] == number
 

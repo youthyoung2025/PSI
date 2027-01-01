@@ -7385,7 +7385,7 @@ function mountReportVue(kind, bar, grid) {
         if (!this.rows || !this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         let tpl = {};
         try { tpl = await api('/api/report_tpl/report:' + this.apiKind) || {}; } catch (e) {}
-        if (['sale_order','sale_quote','sale_out'].includes(this.apiKind) && !await jxcCheckPrintRows(this,this.cols)) return;
+        if (!await jxcCheckPrintRows(this,this.cols)) return;
         printGrid({ title: this.title, subtitle: '从 ' + this.d1 + ' 至 ' + this.d2, cols: this.cols, rows: this.orderedRows, numeric: (l) => this.isNum(l), tpl: tpl });
       }
     },
@@ -7687,7 +7687,7 @@ function mountQueryVue(key, bar, grid) {
         const cols = this.cfg.cols.map(c => [c[0], c[1], c[2]]);
         let tpl = {};
         try { tpl = await api('/api/report_tpl/query:' + this.cfgKey) || {}; } catch (e) {}
-        if (this.customerQuery && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
+        if ((this.customerQuery || this.production) && !await jxcCheckPrintRows(this,cols.map(c=>c[0]))) return;
         const rows = this.orderedRows;
         printGrid({ title: this.cfg.title, subtitle: this.acrossDates ? '不限日期' : '从 ' + (this.d1||'') + ' 至 ' + (this.d2||''), cols: cols, rows: rows.map(r=>r.freight===undefined ? r : {...r,total:perNum(r,'total',cfg)}), tpl: tpl });
       },

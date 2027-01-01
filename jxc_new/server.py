@@ -352,7 +352,7 @@ async def _token_mw(request, call_next):
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
                                       '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/',
-                                      '/api/finance/', '/api/bank/', '/api/export/'))
+                                      '/api/finance/', '/api/bank/', '/api/export/', '/api/report/', '/api/report2/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path in ('/api/products', '/api/warehouses') and 'review' in request.query_params:
@@ -373,6 +373,7 @@ async def _token_mw(request, call_next):
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/bankflow', '/api/invoices', '/api/invoices/receipt', '/api/fundbill',
                     '/api/income_expense', '/api/income_expense_q',
+                    '/api/dashboard', '/api/dashboard2', '/api/customers_credit',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -647,9 +648,7 @@ _PRODUCT_ORDER = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, 
 
 _snapshots = SnapshotCache()
 _snapshots.MAX_BYTES = plan(os.environ, detect()).cache_mib * 1024 * 1024
-_public_rows = frozenset(('/api/stock', '/api/stock2', '/api/products',
-                          '/api/report/profit', '/api/report/inventory_summary',
-                          '/api/report/sales_summary', '/api/report/product_rank'))
+_public_rows = frozenset(('/api/stock', '/api/stock2', '/api/products'))
 
 
 def _rows_api(path):
@@ -661,25 +660,18 @@ def _rows_api(path):
                 value = fn(*args, **kwargs)
                 return value if isinstance(value, Response) else JSONResponse(value)
 
-            # Direct calls keep their original return types. Desktop pagination,
-            # stock lists and summary reports may share committed snapshots.
+            # Reports handle reuse inside their authorized read transaction.
             if path == '/api/products' and kwargs.get('review'):
                 return fn(*args, **kwargs)  # 编辑确认值绑定操作员和账套，不能共用分页缓存。
             if path == '/api/products' and not (kwargs.get('for_bill') or kwargs.get('page')):
                 return fn(*args, **kwargs)
-            allowed = (path in _public_rows or
-                       (path == '/api/report2/{rtype}' and kwargs.get('rtype') in ('shoufacun', 'inout_summary')))
-            if (not allowed or dbcompat._PG or args or not _ctx_user.get() or _ctx_web_user.get()
+            if (path not in _public_rows or dbcompat._PG or args or not _ctx_user.get() or _ctx_web_user.get()
                     or os.getenv('JXC_SNAPSHOT_REUSE', '1') != '1' or os.getenv('JXC_SQLITE_REUSE') != '1'
                     or any(isinstance(v, str) and len(v) > 256 for v in kwargs.values())):
                 return render()
             user = auth(kwargs.get('token', ''))
             if path in ('/api/stock', '/api/stock2'):
                 _require_stock_document(user, 'stock')
-            elif path == '/api/report2/{rtype}':
-                _require_report2(user, kwargs['rtype'])
-            elif path.startswith('/api/report/'):
-                _require_report_menu(user, _LEGACY_REPORTS[path.rsplit('/', 1)[1]])
             key = (path, date.today(), tuple(sorted((k, v) for k, v in kwargs.items() if k != 'token')))
             body = _snapshots.get(key, lambda: render().body)
             return Response(body, media_type='application/json')
@@ -2271,8 +2263,7 @@ def users_perms(uid: int, req: PermsReq, token: str = '', request: Request = Non
         c.commit()
     return {'ok': 1}
 
-_LEGACY_REPORTS = {'sales_summary': 'r_sales', 'product_rank': 'r_rank', 'profit': 'r_profit',
-                   'customer_account': 'r_customer', 'inventory_summary': 'r_inventory'}
+_SHARED_REPORTS = {'r_sales', 'r_rank', 'r_profit', 'r_inventory', 'report2:shoufacun', 'report2:inout_summary'}
 
 
 def _require_report_menu(user, menu):
@@ -2280,45 +2271,74 @@ def _require_report_menu(user, menu):
         raise HTTPException(403, '没有该报表的查看权限')
 
 
+def _report_reader(c, user, kind):
+    current = _receipt_actor(c, user)
+    if 'job_scope' in user:
+        # 即使生成文件前后权限相同，取数这一刻的客户或部门也必须和提交任务时一致。
+        if kind == 'customers_credit' or kind.removeprefix('report2:') in _CUSTOMER_REPORTS:
+            current['job_contacts'] = _read_contacts(c, current)
+        if _export_scope(current, kind) != user['job_scope']:
+            raise HTTPException(403, '报表权限已变更，请重新导出')
+        return current
+    if user.get('csv_export') or user.get('file_export'):
+        _check_export(current, '')
+    if kind.startswith('report2:'):
+        _require_report2(current, kind.removeprefix('report2:'))
+    elif kind == 'customers_credit':
+        _require_biz(current, 'customers')
+    else:
+        _require_report_menu(current, kind)
+    return current
+
+
+def _report_result(token, kind, d1, d2, load):
+    user = auth(token)
+    reuse = (kind in _SHARED_REPORTS and user['is_admin'] and _ctx_user.get() and not _ctx_web_user.get()
+             and not user.get('file_export') and os.getenv('JXC_SNAPSHOT_REUSE', '1') == '1'
+             and max(len(d1), len(d2)) <= 256)
+    with closing(db()) as c:
+        revision = dbcompat.local_revision() if reuse else None
+        current = _report_reader(c, user, kind)
+        if kind.startswith('report2:') and d1 and d2 and d1 > d2:
+            raise HTTPException(400, '开始日期不能晚于结束日期')
+        if revision is not None and current['is_admin']:
+            key = ('report', kind, date.today(), d1, d2)
+            body = _snapshots.get(key, lambda: JSONResponse(load(c, current)).body, required_revision=revision)
+            return Response(body, media_type='application/json')
+        return load(c, current)
+
+
 @_rows_api('/api/report/sales_summary')
 def report_sales(token: str = '', d1: str = '', d2: str = ''):
-    _require_report_menu(auth(token), 'r_sales')
-    c = db()
     sql = """SELECT mdate, COUNT(*) AS bills, jxc_sum(total) AS amount, jxc_sum(paid) AS paid,
              jxc_sum(jxc_sub(jxc_sub(jxc_add(jxc_add(total,COALESCE(freight,0)),COALESCE(misc_fee,0)),COALESCE(discount,0)),paid)) AS owe
              FROM trade_sales WHERE 1=1"""
     args = []
     if d1: sql += ' AND mdate>=?'; args.append(d1)
     if d2: sql += ' AND mdate<=?'; args.append(d2)
-    rows = [dict(r) for r in c.execute(sql + ' GROUP BY mdate ORDER BY mdate DESC', args)]
-    c.close()
-    return rows
+    sql += ' GROUP BY mdate ORDER BY mdate DESC'
+    return _report_result(token, 'r_sales', d1, d2, lambda c, _: [dict(r) for r in c.execute(sql, args)])
 
 @_rows_api('/api/report/product_rank')
 def report_rank(token: str = '', d1: str = '', d2: str = ''):
-    _require_report_menu(auth(token), 'r_rank')
-    c = db()
     sql = "SELECT si.pcode, si.pname, jxc_sum(si.qty) AS qty, jxc_sum(si.total) AS amount FROM trade_sale_items si JOIN trade_sales so ON si.num=so.num WHERE 1=1"
     args = []
     if d1: sql += ' AND so.mdate>=?'; args.append(d1)
     if d2: sql += ' AND so.mdate<=?'; args.append(d2)
-    rows = [dict(r) for r in c.execute(sql + ' GROUP BY si.pcode, si.pname ORDER BY amount DESC', args)]
-    c.close()
-    return rows
+    sql += ' GROUP BY si.pcode, si.pname ORDER BY amount DESC'
+    return _report_result(token, 'r_rank', d1, d2, lambda c, _: [dict(r) for r in c.execute(sql, args)])
 
 @_rows_api('/api/report/profit')
 def report_profit(token: str = '', d1: str = '', d2: str = ''):
-    _require_report_menu(auth(token), 'r_profit')
-    with closing(db()) as c:
-        return profit_reports.detail(c, d1, d2)
+    return _report_result(token, 'r_profit', d1, d2, lambda c, _: profit_reports.detail(c, d1, d2))
 
 
 @_rows_api('/api/report/customer_account')
 def report_customer(token: str = '', customer: str = ''):
     user = auth(token)
-    _require_report_menu(user, 'r_customer')
-    funds.require_report(user, 'customer', 'flow')
     with closing(db()) as c:
+        user = _report_reader(c, user, 'r_customer')
+        funds.require_report(user, 'customer', 'flow')
         rows, opening = trade_ledger.window(c, 'customer', customer)
         for r in rows:
             r['customer'] = r['partner']
@@ -2327,9 +2347,7 @@ def report_customer(token: str = '', customer: str = ''):
 
 @_rows_api('/api/report/inventory_summary')
 def report_inventory(token: str = ''):
-    _require_report_menu(auth(token), 'r_inventory')
-    with closing(db()) as c:
-        return inventory_reports.summary(c, cost_method_get(c))
+    return _report_result(token, 'r_inventory', '', '', lambda c, _: inventory_reports.summary(c, cost_method_get(c)))
 
 
 # ==================== 第四阶段: 订单流/生产/MRP/改密码 ====================
@@ -2732,6 +2750,8 @@ def current_user(token: str = ''):
 def _production_reader(c, user, key=None):
     # 生产查询依赖库存模块，不要求产品库存菜单。原单确认值沿用已复核的账套标识。
     current = _receipt_actor(c, user)
+    if user.get('csv_export'):
+        _check_export(current, '')
     if _ctx_web_user.get() and not current['production'].get(key, {}).get('read'):
         raise HTTPException(403, '当前账号没有此操作权限')
     if not current['is_admin'] and current['perms'].get('stock') is False:
@@ -4226,13 +4246,8 @@ def _production_report_key(user, rtype):
 
 @_rows_api('/api/report2/{rtype}')
 def report2(rtype: str, token: str = '', d1: str = '', d2: str = ''):
-    user = auth(token)
-    _require_report2(user, rtype)
-    if d1 and d2 and d1 > d2:
-        raise HTTPException(400, '开始日期不能晚于结束日期')
-    with closing(db()) as c:
-        _begin_snapshot(c)
-        return _report_rows(c, rtype, d1, d2, user)
+    return _report_result(token, 'report2:' + rtype, d1, d2,
+                          lambda c, user: _report_rows(c, rtype, d1, d2, user))
 
 
 def _report_rows(c, rtype, d1, d2, user):
@@ -4348,9 +4363,8 @@ def _recent_sales(c, user):
 @app.get('/api/dashboard')
 def dashboard(token: str = ''):
     user = auth(token)
-    _require_report_menu(user, 'dashboard')
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _report_reader(c, user, 'dashboard')
         today = datetime.now().strftime('%Y-%m-%d')
         month = today[:8] + '01'
         d = {}
@@ -5105,35 +5119,42 @@ _dashboard_cache = None
 
 @app.get('/api/dashboard2')
 def dashboard2(token: str = ''):
-    _require_report_menu(auth(token), 'dashboard')
+    user = auth(token)
+    _require_report_menu(user, 'dashboard')
     if not dbcompat._PG:
         if os.getenv('JXC_SQLITE_REUSE') != '1' or os.getenv('JXC_DASHBOARD_REUSE', '1') == '0':
-            return _dashboard_snapshot()
+            return _dashboard_snapshot(user)
         # 限于所有获准用户共享的经营汇总。每次都先鉴权，其他业务表单不使用它。
         global _dashboard_cache
         with _dashboard_lock:
             today = date.today()
             revision = dbcompat.local_revision()
-            if revision is not None and _dashboard_cache and _dashboard_cache[:2] == (today, revision):
-                return deepcopy(_dashboard_cache[2])
-            result = _dashboard_snapshot()
+            key = (today, revision, user['job_epoch'])
+            if revision is not None and _dashboard_cache and _dashboard_cache[0] == key:
+                with closing(db()) as c:
+                    _report_reader(c, user, 'dashboard')
+                    if revision == dbcompat.local_revision():
+                        return deepcopy(_dashboard_cache[1])
+            result = _dashboard_snapshot(user)
             # 在读取过程中有提交时，只将一致性快照返回给当前读者，不发布给后续请求。
             if revision is not None and today == date.today() and revision == dbcompat.local_revision():
-                _dashboard_cache = (today, revision, deepcopy(result))
+                _dashboard_cache = (key, deepcopy(result))
             return result
     generation = RX.cache_generation()
-    _ck = f'dashboard2:v3:{date.today().isoformat()}:{generation}' if generation else None
+    _ck = f'dashboard2:v4:{user["job_epoch"]}:{date.today().isoformat()}:{generation}' if generation else None
     _hit = RX.cache_get(_ck)
     if _hit is not None:
+        with closing(db()) as c:
+            _report_reader(c, user, 'dashboard')
         return _hit
-    data = _dashboard_snapshot()
+    data = _dashboard_snapshot(user)
     RX.cache_set(_ck, data, int(os.environ.get('JXC_CACHE_TTL', '60')))
     return data
 
 
-def _dashboard_snapshot():
+def _dashboard_snapshot(user):
     with closing(db()) as c:
-        _begin_snapshot(c)
+        _report_reader(c, user, 'dashboard')
         today = datetime.now().strftime('%Y-%m-%d')
         month = today[:7]
         d = {}
@@ -6970,8 +6991,8 @@ def credit_mode_set(req: CreditModeReq, token: str = '', request: Request = None
 @app.get('/api/customers_credit')
 def customers_credit(token: str = ''):
     user = auth(token)
-    _require_biz(user, 'customers')
     with closing(db()) as c:
+        user = _report_reader(c, user, 'customers_credit')
         rows = _customer_choices(c, user, 'id,name,COALESCE(money,0) AS receivable,'
                                  'COALESCE(credit_limit,0) AS credit_limit', order='receivable DESC,id')
     for r in rows:
@@ -8313,6 +8334,9 @@ def _export_scope(user, kind, ftype='supplier'):
     else:
         key = _production_report_key(user, kind.split(':')[1])
         policy = user['production'][key] if key else None
+        if key and policy['scope'] == 'all':
+            # 全部门授权仍会隐藏制单人或部门混杂的旧单，只有管理员可见。
+            policy = dict(policy, is_admin=bool(user['is_admin']))
     scope = json.dumps([user['id'], user['username'], kind, policy], sort_keys=True)
     return hashlib.sha256(scope.encode()).hexdigest()
 

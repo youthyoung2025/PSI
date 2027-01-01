@@ -92,7 +92,7 @@ function mountReportVue(kind, bar, grid) {
         if (!this.rows || !this.rows.length) { ElementPlus.ElMessage.warning('无数据'); return; }
         let tpl = {};
         try { tpl = await api('/api/report_tpl/report:' + this.apiKind) || {}; } catch (e) {}
-        if (['sale_order','sale_quote','sale_out'].includes(this.apiKind) && !await jxcCheckPrintRows(this,this.cols)) return;
+        if (!await jxcCheckPrintRows(this,this.cols)) return;
         printGrid({ title: this.title, subtitle: '从 ' + this.d1 + ' 至 ' + this.d2, cols: this.cols, rows: this.orderedRows, numeric: (l) => this.isNum(l), tpl: tpl });
       }
     },

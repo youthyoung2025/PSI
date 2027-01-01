@@ -426,6 +426,12 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--report-scope')) {
+      await productionPrintScope();
+      await verifyReportExport();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--finance-read')) {
       await financePicker();
       await mobileBankReply('客户收款','bank/bill','收款单',1);
@@ -3328,6 +3334,85 @@ async function main() {
       }
       console.log('Verified inventory changes, stale reviews, drafts, review cycles and deletion on desktop and mobile');
     }
+    async function productionPrintScope() {
+      const username='production-report-reader';
+      await api('users',{username,password,realname:'生产报表员'});
+      const departments=[];
+      for (const name of ['报表甲组','报表乙组']) {
+        await api('departments',{name});
+        departments.push((await api('departments')).find(d=>d.name===name));
+      }
+      const grant=async (index,allowed=true)=>{
+        const user=(await api('users')).find(r=>r.username===username);
+        const rule={scope:'department',department:departments[index].id,create:false};
+        const perms={production:{prod_out:rule,prod_in:rule},export:allowed};
+        await api(`users/${user.id}/perms`,{perms},'PUT',user.expected);
+      };
+      await grant(0);
+      const page=await login(username);
+      const stale=[];
+      try {
+        const mdate=await page.evaluate(()=>jxcUI.today());
+        for (const type of ['out','in']) {
+          const numbers=[];
+          for (const group of departments) {
+            const doc=await api(`production/${type}_batch`,{wid:1,mdate,dept:String(group.id),receiver:'领料员',
+              items:[{pid,qty:2,price:10}]});
+            numbers.push(doc.num);
+          }
+          for (const key of ['q_prod_'+type,'r2_production_'+type]) {
+            await grant(0);
+            await page.evaluate(pg=>nav(pg),key);
+            const f=frame(page,key);
+            const row=i=>f.locator('.el-table__row').filter({hasText:numbers[i]}).first();
+            await row(0).waitFor();
+            assert.equal(await row(1).count(),0);
+            const print=f.getByRole('button',{name:'打印',exact:true});
+            await grant(1);
+            const changed=Promise.race([
+              page.waitForEvent('popup'),
+              f.getByText(/单据列表已变化/).first().waitFor().then(()=>null)
+            ]);
+            await print.click();
+            const unexpected=await changed;
+            if (unexpected) {
+              await unexpected.getByText(numbers[0],{exact:true}).waitFor();
+              stale.push(key);
+              await unexpected.close();
+              continue;
+            }
+            await row(1).waitFor();
+            assert.equal(await row(0).count(),0);
+            await shot(page,'print-updated-'+key);
+            const [popup]=await Promise.all([page.waitForEvent('popup'),print.click()]);
+            await popup.getByText(numbers[1],{exact:true}).waitFor();
+            assert.ok(!(await popup.locator('body').innerText()).includes(numbers[0]));
+            await popup.close();
+            const csv=f.getByRole('button',{name:'导出',exact:true});
+            const [download]=await Promise.all([page.waitForEvent('download'),csv.click()]);
+            const text=fs.readFileSync(await download.path(),'utf8');
+            assert.ok(text.includes(numbers[1]) && !text.includes(numbers[0]));
+            await grant(1,false);
+            const path=key.startsWith('q_')?'/api/productions':'/api/report2/production_'+type;
+            const denied=page.waitForResponse(r=>new URL(r.url()).pathname===path && r.url().includes('csv_export=1'));
+            const files=[];
+            const capture=d=>files.push(d.suggestedFilename());
+            page.on('download',capture);
+            await csv.click();
+            assert.equal((await denied).status(),403);
+            await f.getByText(/没有导出权限/).first().waitFor();
+            assert.equal(errors.pop(),path+' 403');
+            await row(1).waitFor({state:'detached'});
+            page.off('download',capture);
+            assert.deepEqual(files,[]);
+          }
+        }
+        assert.deepEqual(stale,[],'Print opened with a document from the previous department: '+stale.join(', '));
+        console.log('Verified production lists and reports recheck department before print and export');
+      } finally {
+        await page.close();
+      }
+    }
     async function productionVersion() {
       const username='production-reviewer';
       await api('users',{username,password,realname:'生产复核员'});
@@ -5413,6 +5498,7 @@ async function main() {
       await productionVersion();
       await miscVersion();
       await inventoryDates();
+      await productionPrintScope();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');
