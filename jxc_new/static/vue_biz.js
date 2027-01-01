@@ -73,7 +73,7 @@ const __VUE_BIZ_TPL = `
             <el-table-column prop="name" label="名称" min-width="120"/>
             <el-table-column prop="qty_remain" label="剩余" width="80" align="right" :formatter="$decimal.column"/>
             <el-table-column prop="unit_cost" label="单价" width="90" align="right" :formatter="$decimal.column"/>
-            <el-table-column prop="mdate" label="批次日期" width="105"/>
+            <el-table-column prop="mdate" label="批次日期" width="120"/>
           </biz-list>
         </el-col>
       </el-row>
@@ -130,9 +130,9 @@ const __VUE_BIZ_TPL = `
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
         <span>仅看有剩余</span><el-switch v-model="batchOnlyRemain" @change="loadBatches"/>
         <el-button :icon="Refresh" @click="loadBatches">刷新</el-button>
-        <span class="vb-tip">共 {{batches.length}} 批</span>
+        <span v-if="!batchError && !batchLoading" class="vb-tip">{{batches.length===500 ? '最近 500 批' : '共 '+batches.length+' 批'}}</span>
       </div>
-      <biz-list :rows="batches" max-height="440" :empty-text="batchError ? '待核对' : '暂无批次'">
+      <biz-list :rows="batches" max-height="440" :empty-text="batchLoading ? '正在查询' : batchError ? '待核对' : '暂无批次'">
         <el-table-column prop="batchno" label="批次号" width="200"/>
         <el-table-column prop="code" label="编码" width="100"/>
         <el-table-column prop="name" label="名称" min-width="140"/>
@@ -140,7 +140,7 @@ const __VUE_BIZ_TPL = `
         <el-table-column prop="qty_in" label="入库量" width="90" align="right" :formatter="$decimal.column"/>
         <el-table-column prop="qty_remain" label="剩余量" width="90" align="right"><template #default="s"><span :style="{color: s.row.qty_remain>0?'#2fa353':'#909399'}">{{s.row.qty_remain}}</span></template></el-table-column>
         <el-table-column prop="price" label="单价" width="90" align="right"><template #default="s">{{$decimal.money(s.row.price)}}</template></el-table-column>
-        <el-table-column prop="mdate" label="批次日期" width="105"/>
+        <el-table-column prop="mdate" label="批次日期" width="120"/>
         <el-table-column prop="billnum" label="来源单号" width="150"/>
       </biz-list>
     </el-tab-pane>
@@ -287,19 +287,28 @@ function mountBizCenter(bar, grid) {
     data() { return { tab: 'pending', pending: [], flowType: '销售单', flowLevels: [], flowOriginal:null, flowSaving:false,
       pendingLoading:true, pendingError:'', approving:false,
       modes: {cost:modeState(), credit:modeState()}, valuation: { rows: [] }, layers: [], credit: [], batchError:'',
-      prods: [], batches: [], batchOnlyRemain: false, bomPid:null, bomQty:'1', bomTree:null, bomLoading:false, bomError:'', bomView:'summary',
+      prods: [], batches: [], batchOnlyRemain: false, batchLoading:false,
+      bomPid:null, bomQty:'1', bomTree:null, bomLoading:false, bomError:'', bomView:'summary',
       tierOptions:[], tierPid:null, tierQty:'1', tierPrice:'', tierReview:null, tierNotice:'', tierLoading:false, tierSaving:'',
       glPeriod: jxcUI.today().slice(0,7), gl: null, glSaving: '', glLoading: false, glError: '', glNotice: '',
       snPid: null, snWid:null, snWarehouses:[], snList:'', serials:[],
-      snExpected:'', snNotice:'', snLoading:false, snSaving:'' }; },
+      snExpected:'', snNotice:'', snUnconfirmed:false, snLoading:false, snSaving:'' }; },
     methods: {
       tabChanged(name) {
         if (name==='gl') this.loadGl();
         if (name==='pending') this.loadPending();
-        if (name==='serial' && !this.snList.trim()) this.loadSerials(true);
         if (name==='tier' && !tierRequest) this.loadTiers(true);
+        this.reviewStockTab(name);
+      },
+      reviewStockTab(name) {
+        if (name==='cost' && this.canCost) this.loadMode('cost');
+        if (name==='batch') this.loadBatches();
+        if (name==='serial') this.loadSerials(true,true);
+        if (name==='bom' && this.bomPid && (this.bomTree || this.bomLoading || this.bomError)) this.loadBom();
       },
       refreshTab() {
+        if (this.tab==='cost') return this.loadMode('cost');
+        if (this.tab==='batch') return this.loadBatches();
         if (this.tab==='bom') return this.loadBom();
         if (this.tab==='gl') return this.loadGl();
         if (this.tab==='serial') return this.loadSerials(true);
@@ -322,7 +331,6 @@ function mountBizCenter(bar, grid) {
       },
       async loadAll() {
         const requests = [this.loadPending(), this.loadFlow()];
-        if (this.canCost) requests.push(this.loadMode('cost'), this.loadBatches());
         if (this.canCredit) requests.push(this.loadMode('credit'));
         await Promise.all(requests);
       },
@@ -397,11 +405,13 @@ function mountBizCenter(bar, grid) {
       async saveMode(kind, value) {
         const state = this.modes[kind], cost = kind === 'cost';
         if (!state.expected || state.saving || state.value === value) return;
+        const expected = state.expected;
         state.saving = true;
+        if (cost) { state.expected = ''; this.valuation = {rows:[]}; this.layers = []; }
         let notice = '';
         try {
           const body = cost ? {method:value} : {mode:value};
-          const result = await api(cost ? '/api/cost_method' : '/api/credit_mode','POST',{...body,expected:state.expected});
+          const result = await api(cost ? '/api/cost_method' : '/api/credit_mode','POST',{...body,expected});
           if (result?.ok !== 1) throw new Error('未收到有效回执');
           ElementPlus.ElMessage.success(cost ? '计价方式已更新' : '信用模式已更新');
         } catch (e) {
@@ -491,12 +501,16 @@ function mountBizCenter(bar, grid) {
         const id = ++batchRequest;
         this.batches = [];
         this.batchError = '';
+        this.batchLoading = this.canCost;
         if (!this.canCost) return;
         try {
           const rows = await api('/api/batches?only_remain=' + (this.batchOnlyRemain?1:0));
+          if (!Array.isArray(rows)) throw new Error('返回数据不完整');
           if (id === batchRequest) this.batches = rows;
         } catch (e) {
           if (id === batchRequest) this.batchError = '批次台账查询失败：' + e.message;
+        } finally {
+          if (id === batchRequest) this.batchLoading = false;
         }
       },
       clearBom() {
@@ -506,7 +520,7 @@ function mountBizCenter(bar, grid) {
         this.bomLoading=false;
       },
       async loadBom() {
-        if (!this.canBom || this.bomLoading) return;
+        if (!this.canBom) return;
         this.clearBom();
         const id=bomRequest;
         if (!this.bomPid) { this.bomError='请选择成品'; return; }
@@ -585,9 +599,10 @@ function mountBizCenter(bar, grid) {
           }
         }
       },
-      async loadSerials(refresh=false) {
+      async loadSerials(refresh=false,returning=false) {
         if (!this.canSerial || this.snSaving) return;
-        const id = ++serialRequest;
+        const id = ++serialRequest, prior = this.snExpected;
+        const draft = returning && !!this.snList.trim();
         this.snLoading = true;
         this.snExpected = this.snNotice = '';
         this.serials = [];
@@ -612,6 +627,13 @@ function mountBizCenter(bar, grid) {
           const rows = review ? result.rows : result;
           if (!Array.isArray(rows) || (review && !result.expected)) throw new Error('返回数据不完整');
           this.serials = rows;
+          // 自动回查不能把旧草稿绑定到新商品、仓库、账号或账套，也不能代替人工确认丢失的回执。
+          if (draft && this.snList.trim() && (this.snUnconfirmed || prior!==result.expected)) {
+            this.snNotice = this.snUnconfirmed ? '处理结果未确认，请刷新并核对序列号台账。' :
+              '草稿已保留，请刷新后核对产品、仓库和序列号。';
+            return;
+          }
+          this.snUnconfirmed = false;
           this.snExpected = review ? result.expected : '';
         } catch(e) {
           if (id === serialRequest) this.snNotice = '序列号查询失败：' + e.message;
@@ -626,6 +648,7 @@ function mountBizCenter(bar, grid) {
         if (!sns.length || new Set(sns).size !== sns.length) return ElementPlus.ElMessage.warning('序列号不能为空或重复');
         const data = {pid:this.snPid, wid:this.snWid, sns, expected:this.snExpected};
         this.snSaving = action;
+        this.serials = [];
         this.snExpected = this.snNotice = '';
         try {
           const result = await api('/api/serials/'+action,'POST',data);
@@ -633,8 +656,8 @@ function mountBizCenter(bar, grid) {
           ElementPlus.ElMessage.success((action==='in' ? '已登记 ' : '已核销 ') + sns.length + ' 个序列号');
           this.snList = '';
         } catch(e) {
-          this.serials = [];
-          this.snNotice = e instanceof TypeError || e instanceof SyntaxError || e.message === '未收到有效回执'
+          this.snUnconfirmed = e instanceof TypeError || e instanceof SyntaxError || e.message === '未收到有效回执';
+          this.snNotice = this.snUnconfirmed
             ? '处理结果未确认，请刷新并核对序列号台账。' : e.message + '，请刷新后核对。';
           return;
         } finally {
@@ -664,6 +687,7 @@ function mountBizCenter(bar, grid) {
   app.config.globalProperties.$decimal = jxcUI;
   app.use(ElementPlus);
   const vm = app.mount('#vue-biz-app');
+  if (window.frameElement) document.addEventListener('jxc-pane-show',()=>vm.reviewStockTab(vm.tab));
   window.__BIZ_VM = vm;
   status('业务增强中心 (审批/成本/信用)');
 }

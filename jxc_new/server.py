@@ -353,7 +353,8 @@ async def _token_mw(request, call_next):
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
                                       '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/',
                                       '/api/finance/', '/api/bank/', '/api/export/', '/api/report/', '/api/report2/'))
-        if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/misc/', '/api/miscq/')):
+        if path.startswith(('/api/mrp', '/api/bom/', '/api/bom_tree/', '/api/batch_moves/',
+                            '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path.startswith('/api/product_img/') or (path == '/api/warehouses' and 'review' in request.query_params):
             with_epoch = True
@@ -375,8 +376,9 @@ async def _token_mw(request, call_next):
                     '/api/bankflow', '/api/invoices', '/api/invoices/receipt', '/api/fundbill',
                     '/api/income_expense', '/api/income_expense_q',
                     '/api/dashboard', '/api/dashboard2', '/api/customers_credit',
-                    '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
-                    '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
+                    '/api/users', '/api/matplan', '/api/credit_mode', '/api/price_tiers',
+                    '/api/cost_method', '/api/cost/valuation', '/api/cost/layers', '/api/batches',
+                    '/api/serials', '/api/serials/summary', '/api/serials/in', '/api/serials/out',
                     '/api/custprice', '/api/partno') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
@@ -7071,10 +7073,17 @@ def _require_biz_stock(user):
     _require_stock_document(user, 'stock')
 
 
+def _biz_stock_reader(c, user):
+    current = _stock_reader(c, user)
+    _require_biz_stock(current)
+    return current
+
+
 @app.get('/api/cost_method')
 def api_cost_method_get(token: str = ''):
-    _require_biz_stock(auth(token))
+    user = auth(token)
     with closing(db()) as c:
+        _biz_stock_reader(c, user)
         return {'method': cost_method_get(c)}
 
 class CostMethodReq(_ModeChange):
@@ -7373,21 +7382,19 @@ def _cost_layers(c, user, pid=0, wid=0):
 @app.get('/api/cost/layers')
 def cost_layers(pid: int = 0, wid: int = 0, token: str = ''):
     user = auth(token)
-    _require_biz_stock(user)
     with closing(db()) as c:
-        return _cost_layers(c, user, pid, wid)
+        return _cost_layers(c, _biz_stock_reader(c, user), pid, wid)
 
 @app.get('/api/cost/valuation')
 def cost_valuation(token: str = '', review: bool = False):
     user = auth(token)
-    _require_biz_stock(user)
     with closing(db()) as c:
-        if review:
-            _begin_snapshot(c)
+        current = _biz_stock_reader(c, user)
+        # 公司实存统一估值，只有可追溯到生产原单的成本层按操作员范围过滤。
         result = transfer_cost.valuation(c, cost_method_get(c))
         if review:
-            result['layers'] = _cost_layers(c, user)
-            result['expected'] = _mode_stamp(user, 'cost_method', result['method'])
+            result['layers'] = _cost_layers(c, current)
+            result['expected'] = _mode_stamp(current, 'cost_method', result['method'])
         return result
 
 
@@ -7683,26 +7690,24 @@ def batch_out(cur, c, pid, wid, qty, billnum):
 @app.get('/api/batches')
 def batch_list(pid: int = 0, wid: int = 0, only_remain: int = 0, token: str = ''):
     user = auth(token)
-    _require_biz_stock(user)
-    scope, args = access.movement_condition(user, 'b')
-    c = db()
-    conds = [scope]
-    if pid: conds.append('b.pid=?'); args.append(pid)
-    if wid: conds.append('b.wid=?'); args.append(wid)
-    if only_remain: conds.append('b.qty_remain>0')
-    rows = [dict(r) for r in c.execute(
-        'SELECT b.*, p.code, p.name, w.name AS warehouse FROM inv_batches b '
-        'JOIN products p ON b.pid=p.id JOIN warehouses w ON b.wid=w.id WHERE ' + ' AND '.join(conds) +
-        ' ORDER BY b.id DESC LIMIT 500', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        current = _biz_stock_reader(c, user)
+        scope, args = access.movement_condition(current, 'b')
+        conds = [scope]
+        if pid: conds.append('b.pid=?'); args.append(pid)
+        if wid: conds.append('b.wid=?'); args.append(wid)
+        if only_remain: conds.append('b.qty_remain>0')
+        return [dict(r) for r in c.execute(
+            'SELECT b.*, p.code, p.name, w.name AS warehouse FROM inv_batches b '
+            'JOIN products p ON b.pid=p.id JOIN warehouses w ON b.wid=w.id WHERE ' + ' AND '.join(conds) +
+            ' ORDER BY b.id DESC LIMIT 500', args)]
 
 @app.get('/api/batch_moves/{billnum}')
 def batch_moves_of(billnum: str, token: str = ''):
     user = auth(token)
-    _require_biz_stock(user)
-    scope, args = access.movement_condition(user)
     with closing(db()) as c:
+        current = _biz_stock_reader(c, user)
+        scope, args = access.movement_condition(current)
         return [dict(r) for r in c.execute('SELECT sm.* FROM batch_moves sm WHERE sm.billnum=? AND '
                                            + scope + ' ORDER BY sm.id', [billnum, *args])]
 
@@ -7724,10 +7729,8 @@ def _ensure_bomcols():
 def bom_tree(pid: int, qty: Number = 1, depth: int = 6, token: str = ''):
     """多级 BOM 展开 + 齐套(缺口)分析"""
     user = auth(token)
-    _require_bom_query(user)
-    _require_biz_stock(user)
     with closing(db()) as c:
-        _begin_snapshot(c)
+        _require_bom_query(_biz_stock_reader(c, user))
         return inventory_reports.bom_tree(c, pid, qty, depth)
 
 @app.get('/api/bom_version/{pid}')
@@ -8112,16 +8115,16 @@ def serial_out(req: SerialReq, token: str = '', request: Request = None):
 @app.get('/api/serials')
 def serial_list(pid: int = 0, status: str = '', kw: str = '', token: str = '', wid: int = 0, review: bool = False):
     user = auth(token)
-    _serial_access(user)
     conds, args = ['1=1'], []
     if pid: conds.append('s.pid=?'); args.append(pid)
     if wid: conds.append('s.wid=?'); args.append(wid)
     if status: conds.append('s.status=?'); args.append(status)
     if kw: conds.append('(s.sn LIKE ? OR p.code LIKE ? OR p.name LIKE ?)'); args += ['%' + kw + '%'] * 3
     with closing(db()) as c:
+        current = _stock_reader(c, user)
+        _serial_access(current)
         if review:
-            _begin_snapshot(c)
-            expected = _serial_stamp(c, user, pid, wid)
+            expected = _serial_stamp(c, current, pid, wid)
         rows = [dict(r) for r in c.execute(
             'SELECT s.*, p.code, p.name, w.name AS warehouse FROM serials s JOIN products p ON s.pid=p.id '
             'LEFT JOIN warehouses w ON s.wid=w.id WHERE ' + ' AND '.join(conds) +
@@ -8130,14 +8133,13 @@ def serial_list(pid: int = 0, status: str = '', kw: str = '', token: str = '', w
 
 @app.get('/api/serials/summary')
 def serial_summary(token: str = ''):
-    _serial_access(auth(token))
-    c = db()
-    rows = [dict(r) for r in c.execute(
-        "SELECT p.code, p.name, jxc_sum(CASE WHEN s.status='在库' THEN 1 ELSE 0 END) AS in_stock, "
-        "jxc_sum(CASE WHEN s.status='已出' THEN 1 ELSE 0 END) AS out_stock, COUNT(*) AS total "
-        "FROM serials s JOIN products p ON s.pid=p.id GROUP BY p.code, p.name ORDER BY p.code")]
-    c.close()
-    return rows
+    user = auth(token)
+    with closing(db()) as c:
+        _serial_access(_stock_reader(c, user))
+        return [dict(r) for r in c.execute(
+            "SELECT p.code, p.name, jxc_sum(CASE WHEN s.status='在库' THEN 1 ELSE 0 END) AS in_stock, "
+            "jxc_sum(CASE WHEN s.status='已出' THEN 1 ELSE 0 END) AS out_stock, COUNT(*) AS total "
+            "FROM serials s JOIN products p ON s.pid=p.id GROUP BY p.code, p.name ORDER BY p.code")]
 
 
 

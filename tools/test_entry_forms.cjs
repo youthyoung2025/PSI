@@ -350,12 +350,22 @@ async function main() {
       return;
     }
     if (process.argv.includes('--serial-scope')) {
-      await serialRegistry();
+      await serialRegistry(true);
       assert.deepEqual(errors,[]);
       return;
     }
     if (process.argv.includes('--business-modes')) {
       await businessModes();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--business-stock')) {
+      await businessStock();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--batch-scope')) {
+      await batchScope();
       assert.deepEqual(errors,[]);
       return;
     }
@@ -2396,9 +2406,13 @@ async function main() {
         await page.close();
       }
     }
-    async function serialRegistry() {
+    async function serialRegistry(afterBom=false) {
       const before=await stock();
       const main='Z-MAIN', entries=['A-SECOND','B-SECOND'];
+      if (afterBom) {
+        const assembly=(await api('products',{code:'FG-056',name:'装配样品',pym:'ZPYP',sort:'成品',unit:'件'})).id;
+        await api('bom',{pid:assembly,mid:pid,qty:2});
+      }
       await api('serials/in',{pid,wid:1,sns:[main]});
       const page=await login('admin'), center=frame(page,'bizcenter'), pane=center.locator('#pane-serial');
       const input=pane.getByPlaceholder('序列号',{exact:true});
@@ -2413,11 +2427,20 @@ async function main() {
       const pause=new Promise(resolve=>release=resolve);
       try {
         await page.evaluate(()=>nav('bizcenter'));
+        if (afterBom) {
+          await center.getByRole('tab',{name:'BOM树/齐套'}).click();
+          const bom=center.locator('#pane-bom');
+          await bom.getByText('选择产品',{exact:true}).click();
+          await center.getByText('FG-056 装配样品',{exact:true}).click();
+          await bom.getByRole('button',{name:'齐套分析'}).click();
+          await bom.locator('.el-table__row').filter({hasText:'RM-001'}).waitFor();
+        }
         await center.getByRole('tab',{name:'序列号'}).click();
         await row(main).getByText('总仓库',{exact:true}).waitFor();
         assert.ok(await add.isDisabled() && await issue.isDisabled());
         await pane.getByText('选择产品',{exact:true}).click();
-        await center.getByText('RM-001 绝缘套管',{exact:true}).click();
+        await shot(page,'serial-after-bom');
+        await center.locator('.el-select-dropdown:visible').getByText('RM-001 绝缘套管',{exact:true}).click();
         await pane.getByText('选择仓库',{exact:true}).click();
         await center.getByRole('option',{name:'备用仓库',exact:true}).click();
         await input.fill(entries.join(','));
@@ -2453,6 +2476,13 @@ async function main() {
         assert.equal(await input.inputValue(),entries.join('，'));
         assert.ok(await issue.isDisabled());
         await issue.evaluate(b=>b.click());
+        await center.getByRole('tab',{name:'审批待办'}).click();
+        await center.getByRole('tab',{name:'序列号'}).click();
+        await row(entries[0]).getByText('已出',{exact:true}).waitFor();
+        await pane.locator('.el-alert').filter({hasText:'处理结果未确认'}).waitFor();
+        assert.equal(await input.inputValue(),entries.join('，'));
+        assert.ok(await add.isDisabled() && await issue.isDisabled());
+        await shot(page,'serial-lost-reply');
         await refresh();
         for (const sn of entries) await row(sn).getByText('已出',{exact:true}).waitFor();
         assert.equal((await api('serials?wid=1')).find(r=>r.sn===main).status,'在库');
@@ -2465,6 +2495,158 @@ async function main() {
         release();
         await page.close();
       }
+    }
+    async function batchScope() {
+      const username='batch-reader', numbers=[], groups=[];
+      await api('users',{username,password});
+      const mdate=await pc.evaluate(()=>jxcUI.today());
+      for (const name of ['批次甲组','批次乙组']) {
+        await api('departments',{name});
+        const group=(await api('departments')).find(d=>d.name===name);
+        groups.push(group.id);
+        const doc=await api('production/in_batch',{wid:1,mdate,dept:String(group.id),items:[{pid,qty:2,price:10}]});
+        await api('production/'+doc.num+'/audit',{status:'已审核'},'POST',doc.expected);
+        numbers.push(doc.num);
+      }
+      const grant=async index=>{
+        const operator=(await api('users')).find(r=>r.username===username);
+        const perms={production:{prod_in:{scope:'department',department:groups[index],create:false}}};
+        await api(`users/${operator.id}/perms`,{perms},'PUT',operator.expected);
+      };
+      await grant(0);
+      const page=await login(username), f=frame(page,'bizcenter'), batch=f.locator('#pane-batch');
+      const row=i=>batch.locator('.el-table__row').filter({hasText:numbers[i]});
+      const route=url+'/api/batches?only_remain=0';
+      let release,ready;
+      const hold=new Promise(resolve=>release=resolve), captured=new Promise(resolve=>ready=resolve);
+      try {
+        await page.evaluate(()=>nav('bizcenter'));
+        await f.getByRole('tab',{name:'批次台账'}).click();
+        await row(0).waitFor();
+        assert.equal(await row(1).count(),0);
+        await page.route(route,async r=>{
+          const response=await r.fetch();
+          ready(await response.json());
+          await hold;
+          await r.fulfill({response});
+        },{times:1});
+        await Promise.all([page.waitForRequest(route),batch.getByRole('button',{name:'刷新'}).click()]);
+        assert.ok((await captured).some(r=>r.billnum===numbers[0]));
+        assert.equal(await row(0).count(),0);
+        await page.evaluate(()=>nav('products'));
+        await grant(1);
+        await page.evaluate(()=>nav('bizcenter'));
+        await row(1).waitFor();
+        const late=page.waitForResponse(route);
+        release();
+        await (await late).finished();
+        await batch.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+        assert.equal(await row(0).count(),0);
+        assert.equal(await row(1).count(),1);
+        const dateCell=row(1).getByText(mdate,{exact:true});
+        assert.ok(await dateCell.evaluate(el=>el.scrollHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))));
+        await shot(page,'batch-department');
+        await f.getByRole('tab',{name:'成本核算'}).click();
+        await f.locator('#pane-cost .vb-amt').filter({hasText:'1040'}).waitFor();
+        console.log('Verified delayed old-department batches cannot replace current rows or change company value');
+      } finally {
+        release();
+        await page.close();
+      }
+    }
+    async function businessStock() {
+      const username='stock-center-reader', draft='SN-DRAFT-09', sn='SN-STOCK-01';
+      await api('users',{username,password});
+      const grant=async enabled=>{
+        const operator=(await api('users')).find(r=>r.username===username);
+        await api(`users/${operator.id}/perms`,{perms:{'menu:stock':enabled}},'PUT',operator.expected);
+      };
+      const product=(await api('products',{code:'FG-055',name:'装配单元',pym:'ZPDY',sort:'成品',unit:'件'})).id;
+      await api('bom',{pid:product,mid:pid,qty:3});
+      await api('serials/in',{pid,wid:1,sns:[sn]});
+      const page=await login(username), f=frame(page,'bizcenter');
+      const tab=name=>f.getByRole('tab',{name,exact:true}).click();
+      const pane=key=>f.locator('#pane-'+key);
+      const serial=pane('serial'), batch=pane('batch'), bom=pane('bom'), cost=pane('cost');
+      const input=serial.getByPlaceholder('序列号',{exact:true});
+      const add=serial.getByRole('button',{name:'入库登记'});
+      const row=(parent,text)=>parent.locator('.el-table__row').filter({hasText:text}).first();
+      const stale=[], writes=[];
+      page.on('request',r=>{
+        if (r.method()==='POST' && /\/api\/(serials\/|cost_method)/.test(r.url())) writes.push(r.method());
+      });
+      try {
+        await page.evaluate(()=>nav('bizcenter'));
+        await tab('成本核算');
+        await cost.locator('.vb-amt').filter({hasText:'1000'}).waitFor();
+        await tab('批次台账');
+        await row(batch,'RM-001').waitFor();
+        await batch.locator('.el-switch__core').click();
+        await row(batch,'RM-001').waitFor();
+        await tab('序列号');
+        await row(serial,sn).waitFor();
+        await serial.getByText('选择产品',{exact:true}).click();
+        await f.getByText('RM-001 绝缘套管',{exact:true}).click();
+        await serial.getByText('选择仓库',{exact:true}).click();
+        await f.getByRole('option',{name:'总仓库',exact:true}).click();
+        await input.fill(draft);
+        await serial.locator('button:enabled').filter({hasText:'入库登记'}).waitFor();
+        await tab('BOM树/齐套');
+        await bom.getByText('选择产品',{exact:true}).click();
+        await f.locator('.el-select-dropdown:visible').getByText('FG-055 装配单元',{exact:true}).click();
+        await bom.getByRole('textbox',{name:'计划数量'}).fill('2');
+        await bom.getByRole('button',{name:'齐套分析'}).click();
+        await row(bom,'RM-001').waitFor();
+        await tab('审批待办');
+        await grant(false);
+        for (const [name,key,route] of [['成本核算','cost','cost/valuation'],['批次台账','batch','batches'],
+              ['BOM树/齐套','bom','bom_tree/'+product],['序列号','serial','serials']]) {
+          await tab(name);
+          const view=pane(key);
+          await view.waitFor();
+          await shot(page,'revoked-'+key);
+          if (await view.locator('.el-table__row').count()) {
+            stale.push(key);
+            continue;
+          }
+          await view.locator('.el-alert').waitFor();
+          assert.equal(errors.pop(),'/api/'+route+' 403');
+          assert.equal(await view.locator('.el-table__row').count(),0);
+          if (key==='cost') {
+            assert.equal(await cost.locator('.vb-amt').textContent(),'待核对');
+            assert.equal(await cost.locator('.el-radio-button input:enabled').count(),0);
+          }
+        }
+        assert.deepEqual(stale,[]);
+        assert.equal(await input.inputValue(),draft);
+        assert.ok(await add.isDisabled() && await serial.getByRole('button',{name:'出库核销'}).isDisabled());
+        await grant(true);
+        await tab('批次台账');
+        await row(batch,'RM-001').waitFor();
+        assert.equal(await batch.getByRole('switch').getAttribute('aria-checked'),'true');
+        await tab('成本核算');
+        await cost.locator('.vb-amt').filter({hasText:'1000'}).waitFor();
+        await tab('BOM树/齐套');
+        await row(bom,'RM-001').getByText('6',{exact:true}).first().waitFor();
+        await tab('序列号');
+        await row(serial,sn).waitFor();
+        assert.equal(await input.inputValue(),draft);
+        assert.ok(await add.isDisabled());
+        await serial.locator('.el-alert').filter({hasText:'草稿已保留'}).waitFor();
+        await shot(page,'restored-serial');
+        await f.locator('.vp-toolbar').getByRole('button',{name:'刷新'}).click();
+        await serial.locator('button:enabled').filter({hasText:'入库登记'}).waitFor();
+        await page.evaluate(()=>nav('products'));
+        await grant(false);
+        await page.evaluate(()=>nav('bizcenter'));
+        await serial.locator('.el-alert').filter({hasText:'序列号查询失败'}).waitFor();
+        assert.equal(errors.pop(),'/api/serials 403');
+        assert.equal(await serial.locator('.el-table__row').count(),0);
+        assert.equal(await input.inputValue(),draft);
+        assert.ok(await add.isDisabled());
+        assert.deepEqual(writes,[]);
+        console.log('Verified stock tabs after revocation and restoration with an unsaved serial draft');
+      } finally { await page.close(); }
     }
     async function businessModes() {
       const username='credit-reader';
