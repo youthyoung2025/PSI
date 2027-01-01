@@ -19,8 +19,8 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
-    recheckRecords(){return ['order','production'].includes(this.d.type)},
-    recheckDraft(){return this.view==='form' && (this.recheckRecords || this.d.type==='bill')},
+    recheckRecords(){return ['order','production','bill'].includes(this.d.type)},
+    recheckDraft(){return this.view==='form' && this.recheckRecords},
     lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
     lockedDraft(){return this.recheckDraft && this.uncertain},
     detailNotice(){
@@ -69,7 +69,7 @@ const app = createApp({
     receivers(){return (this.opts.staff || []).filter(s=>s.dept_id===this.f.dept)},
     statusList(){
       const states=new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))
-      if(this.d.type==='order' && this.filters.status)states.add(this.filters.status)
+      if(['order','bill'].includes(this.d.type) && this.filters.status)states.add(this.filters.status)
       return [...states]
     },
     warehouseList(){return [...new Set(this.rows.map(r=>r.warehouse).filter(Boolean))]},
@@ -329,7 +329,7 @@ const app = createApp({
       if(!keepDraft){
         this.currentLines={};this.f={};this.opts={}
         this.uncertain=view==='detail' && (d.type==='order' && route.checkConversion===true ||
-          d.type==='production' && route.checkProduction===true)
+          ['bill','production'].includes(d.type) && route.checkReview===true)
       }
       this.error='';this.loading=true;this.detail=null;this.rows=[]
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
@@ -337,7 +337,7 @@ const app = createApp({
       try{
         const user=await this.api('mobile/workspace')
         if(seq!==this.tick)return
-        if(this.recheckRecords || recheckForm){
+        if(this.recheckRecords){
           const owner=route.recordOwner ?? this.user?.username
           if(typeof user?.username!=='string' || !user.username.trim() || (owner && owner!==user.username))
             throw new Error('登录账号已变化，请返回后重新进入')
@@ -429,9 +429,7 @@ const app = createApp({
                 const [steps,logs]=await Promise.all([this.api('approvals/'+id),this.api('approval/logs/'+id)])
                 data.logs=logs;data.steps=steps
               }
-              const current=data.steps?.find(s=>s.status!=='已审批')
-              data.step=data.head.audit==='审批中' && current?.status==='待审批' &&
-                user.tasks.find(t=>t.num===row.num && t.key===key && current.id===t.id && current.level===t.level)
+              data.step=tradeApproval(data,key,row.num,user.tasks)
             }
           }else if(d.funds){
             data.head=(await this.api(d.query)).find(r=>r.num===row.num)
@@ -440,7 +438,7 @@ const app = createApp({
           if(seq===this.tick)this.detail=data
         }
       }catch(e){
-        if(seq===this.tick)this.error=route.checkProduction || (keepDraft && this.uncertain)?
+        if(seq===this.tick)this.error=route.checkReview || (keepDraft && this.uncertain)?
           `提交结果未知，请返回列表核对原单及库存流水。${e.message}`:e.message
       }
       finally{
@@ -554,13 +552,14 @@ const app = createApp({
       const text={
         convert:`按 ${this.user.today} 整单转换，金额 ${money(r.total)}，立即${this.target==='sale'?'扣减库存并记应收':'增加库存并记应付'}。`,
         recall:'当前审批步骤将失效，单据恢复待审核，库存和往来不变。',
+        approve:'确认已核对单据并同意本级审批。',
         reverse:d.key==='prod_out'?'反审核将退回本单领用的原料，单据恢复待审核。':'反审核将撤销本单的库存变动，单据恢复待审核。',
         delete:this.user.delete_impact?.[d.key]+' 删除后不可恢复。',
         audit:d.key==='prod_in'?'审核只增加成品库存，原料由生产领料单扣减。':
           d.key==='prod_out'?'审核后将从领料仓库扣减本单材料。':
           ['misc_in','misc_out'].includes(d.key)?'审核后立即更新库存。':d.type==='bill'?'按现有审批流程处理，不重复记账。':'确认已核对单据。'
       }[action]
-      const body=d.type==='bill' && ['audit','recall'].includes(action)?{...this.billReview}:null
+      const body=action==='approve'?this.detail.step:d.type==='bill' && ['audit','recall'].includes(action)?{...this.billReview}:null
       const expected=action==='delete' && d.type==='bill'?this.billDelete:this.inventoryVersion
       this.modal={title:action==='delete'?'删除'+d.label+'单据？':label,summary:[r.num,partner(r)||r.dept,r.receiver].filter(Boolean).join(' · '),text,action,body,expected,num:r.num}
     },
@@ -627,6 +626,7 @@ const app = createApp({
       this.busy=true
       try{
         let result, dest=d.key, message='操作成功'
+        if(reviewing && d.type==='bill' && m.num!==this.head.num)throw new Error('请刷新原单后重新核对')
         if((d.type==='production' || this.reviewedMisc) && (a!=='save' || this.route.edit) && (!m.expected ||
           m.expected!==this.inventoryVersion || m.num!==(this.route.edit || this.head.num)))throw new Error('请刷新原单后重新核对')
         if(a==='save'){
@@ -666,8 +666,13 @@ const app = createApp({
           result=await this.convertOrder(d,this.head,dest)
           message=result.replayed?'已核实原单':'已生成'+docs[dest].label
         }else if(a==='approve'){
-          const {id:stepId,btype,level}=this.detail.step
-          result=await this.api('approve/'+id,'POST',{id:stepId,btype,level})
+          if(!m.body || m.body!==this.detail.step)throw new Error('审批步骤已变更，请刷新原单后重新核对')
+          const remaining=this.detail.steps.filter(step=>step.status!=='已审批').length-1
+          result=await this.api('approve/'+id,'POST',m.body)
+          if(result?.ok!==1 || result.remain!==remaining || result.audit!==(remaining ? null : '已审核')){
+            this.uncertain=true
+            throw new Error('审批结果未确认，请核对原单')
+          }
           message=result.remain?'已通过，等待下一步审批':'已审核'
         }else if(['audit','recall','reverse'].includes(a)){
           const base=d.type==='bill'?d.path:'mobile/document/'+d.key
@@ -700,10 +705,10 @@ const app = createApp({
           this.reviewNotice=e.message
         }
         if(reviewing && this.token){
-          if(this.uncertain && d.type==='production'){
+          if(this.uncertain && ['production','bill'].includes(d.type)){
             // Reading the current state cannot prove who committed the last change.
-            this.route.checkProduction=true
-            this.load()
+            this.route.checkReview=true
+            if(d.type==='production' || this.loading)this.load()
           }else if(!this.uncertain)this.load(e.message)
           return
         }
@@ -734,11 +739,15 @@ const app = createApp({
           this.route.refreshAfterSave=true
           this.close()
           this.loading=true
+        }else if(this.view==='detail' && this.d.type==='bill'){
+          // Wait for the one in-flight write. Its completion reloads or leaves this page.
+          this.close()
+          this.loading=true
         }
         return
       }
       if(this.recheckDraft || this.recheckRecords && this.view==='list')return this.refresh()
-      if(this.view==='detail' && (this.modal?.action==='convert' || this.d.type==='production'))this.close()
+      if(this.view==='detail' && this.recheckRecords)this.close()
       if(['tasks','home','detail'].includes(this.view) && !this.modal)this.load()
     })
   }

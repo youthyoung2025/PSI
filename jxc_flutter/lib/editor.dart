@@ -25,7 +25,6 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   String error = '';
   String? savedNum;
   String? draftOwner;
-  bool get recheckDraft => d.type == 'bill' || _recheckRecords(d);
   bool get waitForSave => d.type == 'production' || d.type == 'bill';
   bool sending = false;
   bool feesOpen = false;
@@ -46,7 +45,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    if (recheckDraft) WidgetsBinding.instance.addObserver(this);
+    if (_recheckRecords(d)) WidgetsBinding.instance.addObserver(this);
     load();
   }
 
@@ -118,7 +117,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         form = Draft(d, opts, api.user, widget.seed);
         if (existing != null) form.loadProduction(existing);
       }
-      if (recheckDraft) {
+      if (_recheckRecords(d)) {
         form.refreshOptions(
           opts,
           showStock: api.can('stock'),

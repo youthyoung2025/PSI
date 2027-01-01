@@ -1,7 +1,7 @@
 part of 'main.dart';
 
 bool _recheckRecords(Doc doc) =>
-    doc.type == 'order' || doc.type == 'production';
+    doc.type == 'order' || doc.type == 'production' || doc.type == 'bill';
 
 String _recordAccount(Api api, String previous) {
   final current = s(api.user['username']);
@@ -558,11 +558,14 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed || (busy && !confirming)) {
-      return;
-    }
+    if (state != AppLifecycleState.resumed) return;
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
+    if (busy && !confirming) {
+      // Do not issue a read ahead of a submitted review or deletion.
+      if (d.type == 'bill' && route.isCurrent) setState(() => loading = true);
+      return;
+    }
     if (confirming && !route.isCurrent) Navigator.pop(context);
     if (route.isCurrent) load();
   }
@@ -627,6 +630,11 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
           if (d.type == 'bill' && state == '已审核' && api.can(d.summary))
             'balance': '查看往来',
         };
+  Future<void> openRelated(Widget next) async {
+    await push(context, next);
+    if (mounted) await load();
+  }
+
   Future<void> act(String key, String title) async {
     if (loading || busy || uncertain || !actions.containsKey(key)) return;
     if (key == 'edit') {
@@ -636,8 +644,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     }
     if (key == 'balance') {
       final sum = docs[d.summary]!;
-      await push(
-        context,
+      await openRelated(
         api.can(d.summary, 'statement') && partner(head).isNotEmpty
             ? Statement(api, sum, partner(head))
             : Records(api, sum, keyword: partner(head)),
@@ -734,8 +741,12 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     } finally {
       if (mounted && !deleted) {
         setState(() => busy = false);
-        // A fresh production read updates the status but cannot confirm our write.
-        if (!uncertain || d.type == 'production') await load();
+        // A read after resuming updates the status but cannot confirm our write.
+        if (!uncertain ||
+            d.type == 'production' ||
+            (d.type == 'bill' && loading)) {
+          await load();
+        }
       }
     }
   }
@@ -863,10 +874,9 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
               TextButton.icon(
                 icon: const Icon(Icons.receipt_long_outlined),
                 label: const Text('登记发票'),
-                onPressed: busy
+                onPressed: busy || uncertain
                     ? null
-                    : () => push(
-                        context,
+                    : () => openRelated(
                         Editor(
                           api,
                           docs[d.invoice]!,

@@ -564,8 +564,11 @@ abstract class Api {
     final id = Uri.encodeComponent(s(row['num']));
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
-      if (d.type == 'order' || d.type == 'production') {
-        final number = row['num'], head = out['head'], items = out['items'];
+      final legacyBill = d.type == 'bill' && !out.containsKey('review');
+      if (d.type == 'order' || d.type == 'production' || d.type == 'bill') {
+        final number = row['num'], head = out['head'];
+        // Older servers may supply approval history without any product rows.
+        final items = out['items'] ?? const [];
         final production = d.type == 'production';
         if (number is! String ||
             number.trim().isEmpty ||
@@ -575,7 +578,7 @@ abstract class Api {
                 head.containsKey('ptype') &&
                 head['ptype'] != d.label) ||
             items is! List ||
-            items.isEmpty ||
+            (items.isEmpty && !legacyBill) ||
             items.any(
               (line) =>
                   line is! Data ||
@@ -592,27 +595,11 @@ abstract class Api {
         throw const Problem('原单明细不匹配，请重新查询');
       }
       if (d.type == 'bill') {
-        if (out['head']?['num'] != row['num']) {
-          throw const Problem('原单不匹配，请重新查询');
-        }
-        if (!out.containsKey('review')) {
+        if (legacyBill) {
           out['steps'] = await get('approvals/$id');
           out['logs'] = await get('approval/logs/$id');
         }
-        final current = rows(out['steps'])
-            .where((a) => a['status'] != '已审批')
-            .firstOrNull;
-        out['step'] = tasks
-            .where(
-              (t) =>
-                  t['key'] == d.key &&
-                  t['num'] == row['num'] &&
-                  out['head']['audit'] == '审批中' &&
-                  current?['status'] == '待审批' &&
-                  current?['id'] == t['id'] &&
-                  current?['level'] == t['level'],
-            )
-            .firstOrNull;
+        out['step'] = _tradeApproval(d, out);
       }
       return out;
     }
@@ -694,6 +681,69 @@ abstract class Api {
     throw unknown;
   }
 
+  Data? _tradeApproval(Doc d, Data detail) {
+    final head = detail['head'], number = head['num'];
+    final type = d.key == 'sale' ? '销售单' : '采购单';
+    for (final field in ['steps', 'logs']) {
+      final entries = detail[field];
+      if (entries == null) continue;
+      if (entries is! List ||
+          entries.any(
+            (r) =>
+                r is! Data ||
+                (r.containsKey('billnum') && r['billnum'] != number) ||
+                (r.containsKey('btype') && r['btype'] != type),
+          )) {
+        throw const Problem('原单审批记录不匹配，请重新查询');
+      }
+    }
+    if (!can(d.key) ||
+        head['audit'] != '审批中' ||
+        head['period_closed'] == true ||
+        rows(detail['items']).isEmpty) {
+      return null;
+    }
+    final current = rows(detail['steps'])
+        .where((r) => r['status'] != '已审批')
+        .firstOrNull;
+    if (current == null ||
+        current['status'] != '待审批' ||
+        current['billnum'] != number ||
+        current['btype'] != type ||
+        current['id'] is! int ||
+        current['id'] < 1 ||
+        current['level'] is! int ||
+        current['level'] < 1) {
+      return null;
+    }
+    final assigned = tasks.any(
+      (t) =>
+          t['key'] == d.key &&
+          t['num'] == number &&
+          t['billnum'] == number &&
+          t['btype'] == type &&
+          t['status'] == '待审批' &&
+          t['id'] == current['id'] &&
+          t['level'] == current['level'],
+    );
+    return assigned ? current : null;
+  }
+
+  Future<Data> _approve(String id, Data step, Rows steps) async {
+    final remaining = steps.where((s) => s['status'] != '已审批').length - 1;
+    final result = await post('approve/$id', {
+      for (final k in ['id', 'btype', 'level']) k: step[k],
+    });
+    if (result['ok'] != 1 ||
+        result['remain'] is! int ||
+        result['remain'] != remaining ||
+        !result.containsKey('audit') ||
+        result['audit'] != (remaining == 0 ? '已审核' : null)) {
+      throw const Problem('审批结果未确认，请核对原单', uncertain: true);
+    }
+    return result;
+  }
+
   Future<Data> _reviewBill(Doc d, String id, Data body) async {
     final result = await post('${d.detailPath}/$id/audit', {
       for (final k in ['status', 'action', 'expected']) k: body[k],
@@ -731,10 +781,13 @@ abstract class Api {
       case 'convert':
         return _convert(d, detail['head']);
       case 'approve':
-        if (step == null) throw const Problem('没有可处理的审批');
-        return post('approve/$id', {
-          for (final k in ['id', 'btype', 'level']) k: step[k],
-        });
+        if (demo) throw const Problem('示例模式不提交单据');
+        if (d.type != 'bill' ||
+            step == null ||
+            !identical(step, _tradeApproval(d, detail))) {
+          throw const Problem('审批步骤已失效，请重新查询');
+        }
+        return _approve(id, step, rows(detail['steps']));
       case 'audit':
       case 'reverse':
       case 'recall':

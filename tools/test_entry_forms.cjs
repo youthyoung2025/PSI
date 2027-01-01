@@ -344,6 +344,12 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    const tradeCheck=process.argv.find(a=>/^--mobile-trade-(lists|review|steps|identity|uncertain|deletion|reply)$/.test(a));
+    if (tradeCheck) {
+      await mobileTradeRecords(tradeCheck);
+      assert.deepEqual(errors,[]);
+      return;
+    }
     const billCheck=process.argv.find(a=>/^--mobile-bill-(drafts|save|receipt|mismatch|write)$/.test(a));
     if (billCheck) {
       await mobileBillDrafts(billCheck);
@@ -6215,6 +6221,249 @@ async function main() {
         await shot(page,'order-drafts-failure');
         throw e;
       } finally { await page.close(); }
+    }
+    async function mobileTradeRecords(mode) {
+      const username='trade-checker';
+      await api('users',{username,password,realname:'购销复核员'});
+      await api('customers',{name:'其他客户'});
+      const party='试用客户', other='其他客户';
+      const assign=(name,expected)=>api('custauth',{username,customers:[name],expected});
+      await assign(party,[]);
+      const grant=async (perms={})=>{
+        const entry=(await api('users')).find(r=>r.username===username);
+        await api('users/'+entry.id+'/perms',{perms},'PUT',entry.expected);
+      };
+      for(const key of ['sale','purchase']){
+        const sale=key==='sale', label=sale?'销售出库':'采购入库', type=sale?'销售单':'采购单';
+        const contact=sale?party:'试用供应商', query='menu:'+queries[key];
+        const levels=mode==='--mobile-trade-steps' || mode==='--mobile-trade-reply';
+        const admin=mode==='--mobile-trade-review';
+        await grant(levels?{['menu:'+key]:false}:{});
+        if(levels || admin)await api('approval_flow/'+encodeURIComponent(type),{levels:levels?
+          [{level:1,approver:username},{level:2,approver:'admin'}]:[{level:1,approver:'admin'}]});
+        const initial=await stock();
+        const balance=async()=>(await api(sale?'customers':'suppliers')).find(r=>r.name===contact).money;
+        const prior=await balance();
+        const {num}=await api(key,{mdate:'2026-12-08',wid:1,[sale?'customer':'supplier']:contact,
+          items:[{pid,qty:2,price:12,memo:'原单第一行'},{pid,qty:1,price:10,memo:'原单第二行'}]});
+        const path=key+'/'+num, endpoint=url+'/api/'+path, workspace=url+'/api/mobile/workspace';
+        const doc=()=>api(path), transition=async()=>api(path+'/audit',(await doc()).review);
+        const checkLedger=async(deleted=false)=>{
+          assert.equal(await stock(),initial+(deleted?0:sale?-3:3));
+          assert.equal(await balance(),prior+(deleted?0:34));
+        };
+        if(levels)assert.equal((await transition()).status,'审批中');
+        const page=await mobileLogin(admin?'admin':username), writes=[];
+        const button=name=>page.getByRole('button',{name,exact:true}), bar=page.locator('.actionbar');
+        const action=name=>bar.getByRole('button',{name,exact:true}), modal=page.getByRole('dialog');
+        const confirm=modal.getByRole('button',{name:'确认',exact:true}), alert=page.getByRole('alert');
+        const record=page.locator('.rows .record').filter({hasText:num});
+        const panel=page.locator('main .panel').first(), status=panel.locator('.status').first();
+        const show=async state=>{
+          await status.filter({hasText:state}).waitFor();
+          assert.equal(await panel.locator('b').first().innerText(),num);
+          assert.equal(await action('反审核').count(),0);
+        };
+        const resume=async()=>{
+          await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+          assert.equal(await modal.count(),0,'旧购销确认仍存在');
+        };
+        const hidden=async reason=>{
+          await resume();
+          await alert.filter({hasText:reason}).waitFor();
+          assert.equal(await bar.count(),0);
+          assert.equal(await page.locator('.panel,.rows .record').count(),0);
+          assert.equal(await button('新建').count(),0);
+        };
+        const viewOnly=async()=>{
+          await alert.filter({hasText:/提交结果未知|结果未确认/}).waitFor();
+          assert.equal(await page.locator('.actionbar button:enabled,.panel button:enabled').count(),0);
+          assert.equal(await page.locator('.toast').count(),0);
+        };
+        const staleUser=()=>page.route(workspace,async r=>{
+          const data=await (await r.fetch()).json();
+          await r.fulfill({json:{...data,username:'new-user'}});
+        },{times:1});
+        try{
+          await page.setViewportSize({width:320,height:740});
+          await page.locator('.group').getByRole('button',{name:label,exact:true}).tap();
+          await record.waitFor();
+          page.on('request',r=>{if(r.method()!=='GET')writes.push([r.method(),new URL(r.url()).pathname]);});
+          if(mode==='--mobile-trade-lists'){
+            const search=page.getByLabel('搜索',{exact:true}), state=page.getByLabel('状态',{exact:true});
+            await search.fill(num.toLowerCase());
+            await state.selectOption('待审核');
+            await grant({[query]:false});
+            await hidden(/权限/);
+            await shot(page,'revoked-'+key);
+            await grant();
+            await button('重试').tap();
+            await record.waitFor();
+            assert.equal(await search.inputValue(),num.toLowerCase());
+            assert.equal(await state.inputValue(),'待审核');
+            await staleUser();
+            await hidden(/账号已变化/);
+            await button('重试').tap();
+            await record.waitFor();
+            if(sale){
+              await assign(other,[party]);
+              await resume();
+              await page.getByText('共 0 条',{exact:true}).waitFor();
+              assert.equal(await record.count(),0);
+              assert.equal(await state.inputValue(),'待审核');
+              await assign(party,[other]);
+              await resume();
+              await record.waitFor();
+            }
+            await record.tap();
+            await show('待审核');
+            await button('返回').tap();
+            await record.waitFor();
+            assert.equal(await record.getAttribute('aria-current'),'true');
+            await transition();
+            await resume();
+            await page.getByText('共 0 条',{exact:true}).waitFor();
+            assert.equal(await state.inputValue(),'待审核');
+            await state.selectOption('');
+            await record.filter({hasText:'已审核'}).waitFor();
+            assert.equal(await search.inputValue(),num.toLowerCase());
+            assert.deepEqual(writes,[]);
+          }else{
+            await record.tap();
+            await show(levels?'审批中':'待审核');
+            const approve='第 1 级审批通过';
+            if(mode==='--mobile-trade-review'){
+              await action('删除单据').tap();
+              await transition();
+              await resume();
+              await show('审批中');
+              await action('撤回审批').tap();
+              const step=(await api('approvals/pending')).find(r=>r.billnum===num);
+              assert.equal((await api('approve/'+num,step)).audit,'已审核');
+              await resume();
+              await show('已审核');
+              assert.equal(await action('撤回审批').count(),0);
+              assert.deepEqual(writes,[]);
+              assert.equal((await transition()).status,'待审核');
+              await resume();
+              await action('提交审核').tap();
+              await confirm.tap();
+              await show('审批中');
+              await action('撤回审批').tap();
+              await confirm.tap();
+              await show('待审核');
+              assert.equal(writes.length,2);
+              assert.deepEqual((await doc()).logs.map(r=>r.action),['提交审批','审批通过 L1','反审','提交审批','撤回审批']);
+            }else if(levels){
+              assert.equal(await action('撤回审批').count(),0);
+              await action(approve).tap();
+              const old=(await doc()).steps[0];
+              if(mode==='--mobile-trade-steps'){
+                await transition();
+                await transition();
+                await resume();
+                await show('审批中');
+                const fresh=(await doc()).steps[0];
+                assert.notEqual(fresh.id,old.id);
+                await action(approve).tap();
+                const [req]=await Promise.all([page.waitForRequest(url+'/api/approve/'+num),confirm.tap()]);
+                assert.deepEqual(req.postDataJSON(),{id:fresh.id,btype:type,level:1});
+                await page.getByText('已审批',{exact:true}).waitFor();
+                assert.equal(await action(approve).count(),0);
+                const step=(await api('approvals/pending')).find(r=>r.billnum===num);
+                assert.equal(step.level,2);
+                assert.equal((await api('approve/'+num,step)).audit,'已审核');
+                await resume();
+                await show('已审核');
+              }else{
+                // Even a well-formed final reply cannot close a two-step flow at level one.
+                await page.route(url+'/api/approve/'+num,r=>r.fulfill({json:{ok:1,remain:0,audit:sale?'已审核':null}}),{times:1});
+                await confirm.tap();
+                await viewOnly();
+                await resume();
+                await viewOnly();
+                assert.equal((await doc()).steps[0].status,'待审批');
+              }
+              assert.equal(writes.length,1);
+            }else if(mode==='--mobile-trade-identity'){
+              await action('提交审核').tap();
+              await grant({['menu:'+key]:false});
+              await resume();
+              await show('待审核');
+              assert.equal(await action('提交审核').count(),0);
+              assert.equal(await action('删除单据').count(),0);
+              await grant();
+              await staleUser();
+              await hidden(/账号已变化/);
+              await button('重试').tap();
+              await show('待审核');
+              if(sale){
+                await assign(other,[party]);
+                await hidden(/不存在|权限/);
+                await assign(party,[other]);
+                await button('重试').tap();
+                await show('待审核');
+              }
+              for(const field of ['items','steps','logs']){
+                await page.route(endpoint,async r=>{
+                  const data=await (await r.fetch()).json();
+                  data[field]=[{...(data[field][0]||{}),[field==='items'?'num':'billnum']:num+'1'}];
+                  await r.fulfill({json:data});
+                },{times:1});
+                await hidden(/不匹配/);
+                await button('重试').tap();
+                await show('待审核');
+              }
+              assert.deepEqual(writes,[]);
+            }else{
+              const deleted=mode==='--mobile-trade-deletion';
+              const target=deleted?url+'/api/mobile/document/'+path:endpoint+'/audit';
+              await action(deleted?'删除单据':'提交审核').tap();
+              let commit, release;
+              const done=new Promise(r=>commit=r), hold=new Promise(r=>release=r);
+              await page.route(target,async route=>{
+                const response=await route.fetch();
+                commit(response.status());
+                await hold;
+                await route.abort('connectionreset');
+              },{times:1});
+              try{
+                await (deleted?button('确认删除'):confirm).tap();
+                assert.equal(await done,200);
+                await resume();
+                await resume();
+                assert.equal(await panel.count(),0,'在途切回未隐藏旧单');
+              }finally{release();}
+              await viewOnly();
+              if(!deleted)await show('已审核');
+              await resume();
+              await viewOnly();
+              await grant({[query]:false});
+              await hidden(/结果未知.*权限|结果未确认.*权限/);
+              await grant();
+              await button('重试').tap();
+              await viewOnly();
+              if(deleted){
+                assert.equal(await panel.count(),0);
+                assert.ok(!(await api(key)).some(r=>r.num===num));
+              }else{
+                await transition();
+                await button('刷新').tap();
+                await show('待审核');
+                await viewOnly();
+                assert.deepEqual((await doc()).logs.map(r=>r.action),['已审核','反审']);
+              }
+              assert.deepEqual(writes,[[deleted?'DELETE':'POST',new URL(target).pathname]]);
+            }
+          }
+          await shot(page,mode.slice(2)+'-'+key);
+          await checkLedger(mode==='--mobile-trade-deletion');
+          console.log('Verified',mode,key);
+        }catch(e){
+          await shot(page,'trade-failure-'+key);
+          throw e;
+        }finally{await page.close();}
+      }
     }
     async function mobileBillDrafts(mode) {
       const username='trade-phone';

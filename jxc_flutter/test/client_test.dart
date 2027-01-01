@@ -654,7 +654,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.25'), findsOneWidget);
+    expect(find.text('0.3.26'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -916,6 +916,8 @@ void main() {
       'id': 21,
       'level': 2,
       'num': num,
+      'billnum': num,
+      'btype': '销售单',
       'key': d.key,
       'status': '待审批',
     };
@@ -942,6 +944,9 @@ void main() {
           '/api/sale' => [head],
           '/api/sale/$num' => {
             'head': head,
+            'items': [
+              {'num': num, 'qty': 1, 'price': 10},
+            ],
             'review': closed
                 ? null
                 : {'action': 'recall', 'status': '待审核', 'expected': 'a' * 64},
@@ -1058,7 +1063,9 @@ void main() {
             'head': {'num': num, 'audit': '待审核', 'total': reads * 10},
             'review': submit,
             if (reads > 1) 'changes': {'delete': (reads == 2 ? 'd' : 'e') * 64},
-            'items': [],
+            'items': [
+              {'num': num, 'qty': reads, 'price': 10},
+            ],
             'logs': [],
             'steps': [],
           });
@@ -1182,7 +1189,9 @@ void main() {
                 'review': posts > 0 ? {...recall, 'action': 'reverse'} : recall,
                 'steps': [],
                 'logs': [],
-                'items': [],
+                'items': [
+                  {'num': num, 'qty': 1, 'price': 10},
+                ],
               }),
             ),
             200,
@@ -1202,8 +1211,17 @@ void main() {
       expect(reads, 2);
     });
   }
-  testWidgets('旧服务端保留审批历史，不按制单人猜测撤回权限', (t) async {
+  testWidgets('旧服务端保留审批历史，不按制单人猜测撤回权限，缺明细不开放审批', (t) async {
+    size(t, 390, 900);
     const num = 'XS20261229003';
+    const step = {
+      'id': 23,
+      'level': 1,
+      'status': '待审批',
+      'btype': '销售单',
+      'billnum': num,
+    };
+    Data lines = {};
     final api = ServerApi(
       'https://example.org',
       () {},
@@ -1215,13 +1233,15 @@ void main() {
             'rights': {
               'sale': {'read': true, 'write': true},
             },
+            'tasks': [
+              {...step, 'num': num, 'key': 'sale'},
+            ],
           },
           '/api/sale/$num' => {
             'head': {'num': num, 'audit': '审批中', 'operator': 'maker'},
+            ...lines,
           },
-          '/api/approvals/$num' => [
-            {'level': 1, 'status': '待审批'},
-          ],
+          '/api/approvals/$num' => [step],
           '/api/approval/logs/$num' => [],
           _ => throw StateError(req.url.toString()),
         };
@@ -1235,7 +1255,31 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('撤回审批'), findsNothing);
     expect(find.textContaining('升级服务器'), findsOneWidget);
+    expect(find.text('第 1 级审批通过'), findsNothing);
     expect(find.text('待审批'), findsOneWidget);
+    lines = {'items': []};
+    await t.tap(find.byTooltip('刷新'));
+    await t.pumpAndSettle();
+    expect(find.text('待审批'), findsOneWidget);
+    expect(find.text('第 1 级审批通过'), findsNothing);
+    lines = {
+      'items': [
+        {'num': 'XS20261229004', 'qty': 1, 'price': 10},
+      ],
+    };
+    await t.tap(find.byTooltip('刷新'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('不匹配'), findsOneWidget);
+    expect(find.text('第 1 级审批通过'), findsNothing);
+    lines = {
+      'items': [
+        {'num': num, 'qty': 1, 'price': 10},
+      ],
+    };
+    await t.tap(find.byTooltip('刷新'));
+    await t.pumpAndSettle();
+    expect(find.text('第 1 级审批通过'), findsOneWidget);
+    expect(find.text('撤回审批'), findsNothing);
   });
 
   testWidgets('窄屏菜单筛选、分组开关、取消修改和审批保留', (t) async {

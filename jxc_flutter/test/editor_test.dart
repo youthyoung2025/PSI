@@ -454,7 +454,10 @@ void main() {
               'audit': '待审核',
               'total': gross,
             },
-            'items': posted['items'],
+            'items': [
+              for (final item in posted['items'])
+                {...item as Data, 'num': number},
+            ],
             'review': null,
           };
           resume(t);

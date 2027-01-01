@@ -100,6 +100,24 @@ const lineTotal = x => {
   try { return jxcAmount.line(...[x.qty,x.price,x.discont ?? 100].map(jxcAmount.check)) }
   catch { return NaN }
 }
+function tradeApproval(data,key,num,tasks) {
+  const btype=key==='sale'?'销售单':'采购单'
+  const record=r=>r && typeof r==='object' && !Array.isArray(r)
+  // Never combine lines or approval history from different documents.
+  const trail=rows=>Array.isArray(rows) && rows.every(r=>record(r) &&
+    (!('billnum' in r) || r.billnum===num) && (!('btype' in r) || r.btype===btype))
+  if(typeof num!=='string' || !num.trim() || data.head?.num!==num ||
+      !Array.isArray(data.items) || !data.items.length ||
+      data.items.some(r=>!record(r) || r.num!==num) || !trail(data.steps ?? []) || !trail(data.logs ?? []))
+    throw new Error('原单明细或审批记录不匹配，请重新查询')
+  const step=data.steps?.find(r=>r.status!=='已审批')
+  if(data.head.audit!=='审批中' || data.head.period_closed || step?.status!=='待审批' ||
+      !Number.isInteger(step.id) || step.id<1 || !Number.isInteger(step.level) || step.level<1 ||
+      step.billnum!==num || step.btype!==btype || !Array.isArray(tasks))return null
+  const {id,level}=step
+  return tasks.some(t=>t?.key===key && t.num===num && t.billnum===num && t.btype===btype &&
+    t.status==='待审批' && t.id===id && t.level===level) ? {id,btype,level} : null
+}
 function tradeMatches(result,key,body) {
   if (typeof result?.num !== 'string' ||
       !(key === 'sale' ? /^XS\d{11,}$/ : /^CG\d{11,}$/).test(result.num) ||
