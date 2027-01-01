@@ -366,7 +366,8 @@ async def _token_mw(request, call_next):
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
         if path in ('/api/check/options', '/api/check/receipt',
-                    '/api/production_pending', '/api/approvals/pending', '/api/mobile/queue', '/api/mobile/workspace',
+                    '/api/production_permissions', '/api/productions', '/api/production_pending',
+                    '/api/approvals/pending', '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/bank/receipt', '/api/invoices/receipt',
@@ -2702,16 +2703,29 @@ def current_user(token: str = ''):
     return result
 
 
+def _production_reader(c, user, key=None):
+    # 生产查询依赖库存模块，不要求产品库存菜单。原单确认值沿用已复核的账套标识。
+    current = _receipt_actor(c, user)
+    if _ctx_web_user.get() and not current['production'].get(key, {}).get('read'):
+        raise HTTPException(403, '当前账号没有此操作权限')
+    if not current['is_admin'] and current['perms'].get('stock') is False:
+        raise HTTPException(403, '没有该模块权限: stock')
+    current['job_epoch'] = user['job_epoch']
+    return current
+
+
 @app.get('/api/production_permissions')
 def production_permissions(token: str = ''):
-    return auth(token)['production']
+    user = auth(token)
+    with closing(db()) as c:
+        return _production_reader(c, user)['production']
 
 
 @app.get('/api/production_pending')
 def production_pending(token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        return access.pending_counts(c, _receipt_actor(c, user))
+        return access.pending_counts(c, _production_reader(c, user))
 
 
 @app.get('/api/productions')
@@ -2719,36 +2733,36 @@ def productions_list(token: str = '', d1: str = '', d2: str = '', ptype: str = '
                      mine: bool = False, num: str = '', awaiting: bool = False):
     user = auth(token)
     key = access.KEYS.get(ptype)
-    if ptype and (not key or not user['production'][key]['read']):
-        raise HTTPException(403, '没有该生产单据的查询权限')
-    scope, args = access.condition(user, key, pending, mine)
-    conds = [scope]
-    if awaiting:
-        conds.append("pr.audit='待审核'")
-    if num.strip():
-        conds.append('pr.num=?')
-        args.append(num.strip().upper())
-    elif not (pending or mine or awaiting):
-        if d1: conds.append('substr(pr.mdate,1,10)>=?'); args.append(d1)
-        if d2: conds.append('substr(pr.mdate,1,10)<=?'); args.append(d2)
-    # The two worklists must include all lines of every document in their counts.
-    limit = '' if pending or mine or awaiting or num.strip() else ' LIMIT 5000'
-    c = db()
-    rows = [period_read.record(r) for r in c.execute(
-        'SELECT pr.*, p.code AS pcode, p.name AS pname, w.name AS warehouse, '
-        f"{period_read.column('pr')}, "
-        'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
-        'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id'
-        + ' WHERE ' + ' AND '.join(conds) +
-        ' ORDER BY pr.makedate DESC, pr.num DESC, pr.id' + limit, args)]
-    dept_map = {int(r['id']): r['name'] for r in c.execute('SELECT id,name FROM departments')}
+    with closing(db()) as c:
+        user = _production_reader(c, user, key)
+        if ptype and (not key or not user['production'][key]['read']):
+            raise HTTPException(403, '没有该生产单据的查询权限')
+        scope, args = access.condition(user, key, pending, mine)
+        conds = [scope]
+        if awaiting:
+            conds.append("pr.audit='待审核'")
+        if num.strip():
+            conds.append('pr.num=?')
+            args.append(num.strip().upper())
+        elif not (pending or mine or awaiting):
+            if d1: conds.append('substr(pr.mdate,1,10)>=?'); args.append(d1)
+            if d2: conds.append('substr(pr.mdate,1,10)<=?'); args.append(d2)
+        # The two worklists must include all lines of every document in their counts.
+        limit = '' if pending or mine or awaiting or num.strip() else ' LIMIT 5000'
+        rows = [period_read.record(r) for r in c.execute(
+            'SELECT pr.*, p.code AS pcode, p.name AS pname, w.name AS warehouse, '
+            f"{period_read.column('pr')}, "
+            'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
+            'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id'
+            + ' WHERE ' + ' AND '.join(conds) +
+            ' ORDER BY pr.makedate DESC, pr.num DESC, pr.id' + limit, args)]
+        dept_map = {int(r['id']): r['name'] for r in c.execute('SELECT id,name FROM departments')}
     for r in rows:
         r['actions'] = access.actions(user, r)
         r.pop('receipt_moves_hash', None)
         dv = r.get('dept')
         if dv is not None and str(dv).strip().isdigit() and int(dv) in dept_map:
             r['dept'] = dept_map[int(dv)]
-    c.close()
     return rows
 
 # ---------- MRP 运算 ----------
@@ -6075,35 +6089,28 @@ def production_get(num: str, token: str = ''):
 
 
 def _get_production(user, num, mobile_key=None):
-    c = db()
-    _begin_snapshot(c)
-    rows = [period_read.record(r) for r in c.execute(
-        'SELECT pr.*, p.code AS pcode, p.name AS pname, p.unit AS unit, p.spec AS spec, w.name AS wid_name, '
-        f"{period_read.column('pr')}, "
-        'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
-        'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id '
-        'WHERE pr.num=? ORDER BY pr.id', (num,))]
-    if not rows:
-        c.close(); raise HTTPException(404, '生产单不存在')
-    try:
+    with closing(db()) as c:
+        user = _production_reader(c, user, mobile_key)
+        rows = [period_read.record(r) for r in c.execute(
+            'SELECT pr.*, p.code AS pcode, p.name AS pname, p.unit AS unit, p.spec AS spec, w.name AS wid_name, '
+            f"{period_read.column('pr')}, "
+            'EXISTS(SELECT 1 FROM material_requisitions mr WHERE mr.production_num=pr.num) AS mobile_posted '
+            'FROM productions pr LEFT JOIN products p ON pr.pid=p.id LEFT JOIN warehouses w ON pr.wid=w.id '
+            'WHERE pr.num=? ORDER BY pr.id', (num,))]
+        if not rows:
+            raise HTTPException(404, '生产单不存在')
         access.require(user, rows, 'read', mobile_key)
-    except HTTPException:
-        c.close()
-        raise
-    r0 = rows[0]
-    dept = r0.get('dept')
-    if dept and str(dept).isdigit():
-        drow = c.execute('SELECT name FROM departments WHERE id=?', (int(dept),)).fetchone()
-        if drow: dept = drow['name']
-    logs = [dict(r) for r in c.execute(
-        'SELECT action,from_status,to_status,username,realname,memo,created_at FROM production_audit_logs WHERE num=? ORDER BY id', (num,))]
-    unposted = (all(r['audit'] == '待审核' and r['stock_applied'] == 0 and not r['mobile_posted']
-                    and not r['receipt_moves_hash'] for r in rows)
-                and not c.execute('SELECT 1 FROM stock_moves WHERE billnum=? LIMIT 1', (num,)).fetchone())
-    try:
+        r0 = rows[0]
+        dept = r0.get('dept')
+        if dept and str(dept).isdigit():
+            drow = c.execute('SELECT name FROM departments WHERE id=?', (int(dept),)).fetchone()
+            if drow: dept = drow['name']
+        logs = [dict(r) for r in c.execute(
+            'SELECT action,from_status,to_status,username,realname,memo,created_at FROM production_audit_logs WHERE num=? ORDER BY id', (num,))]
+        unposted = (all(r['audit'] == '待审核' and r['stock_applied'] == 0 and not r['mobile_posted']
+                        and not r['receipt_moves_hash'] for r in rows)
+                    and not c.execute('SELECT 1 FROM stock_moves WHERE billnum=? LIMIT 1', (num,)).fetchone())
         expected = _production_version(c, user, num)
-    finally:
-        c.close()
     head = {k: r0.get(k) for k in ['num', 'mdate', 'ptype', 'wid', 'wid_name', 'receiver', 'keyman', 'memo', 'audit', 'auditor', 'operator', 'makedate']}
     head['dept'] = dept or ''
     head['mobile_posted'] = bool(r0['mobile_posted'])
