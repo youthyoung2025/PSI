@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2992">
-  <script defer src="/static/amounts.js?v=2992"></script>
-  <script defer src="/static/stock_receipts.js?v=2992"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2992"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2992"></script>
-  <script defer src="/static/mobile/business.js?v=2992"></script>
-  <script defer src="/static/mobile/app.js?v=2992"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2993">
+  <script defer src="/static/amounts.js?v=2993"></script>
+  <script defer src="/static/stock_receipts.js?v=2993"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2993"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2993"></script>
+  <script defer src="/static/mobile/business.js?v=2993"></script>
+  <script defer src="/static/mobile/app.js?v=2993"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -214,15 +214,15 @@
                 </div>
                 <div class="pair"><label>{{d.key==='check'?'实盘数量':'数量'}}<input type="text" inputmode="decimal" v-model="x.qty" :readonly="lockedDraft" required></label>
                   <label v-if="d.priced">单价<input type="text" inputmode="decimal" v-model="x.price" :readonly="lockedDraft || d.key==='prod_out'" required></label>
-                  <label v-if="d.key==='sale'">折扣 %<input type="text" inputmode="decimal" v-model="x.discont" required></label></div>
-                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" :placeholder="d.key==='sale'?'留空自动分配':'留空自动生成'"></label>
-                  <label v-if="!['order','production','check'].includes(d.type)">行备注<input v-model.trim="x.memo"></label></div>
+                  <label v-if="d.key==='sale'">折扣 %<input type="text" inputmode="decimal" v-model="x.discont" :readonly="lockedDraft" required></label></div>
+                <div class="pair"><label v-if="d.type==='bill'">批号<input v-model.trim="x.batchno" :readonly="lockedDraft" :placeholder="d.key==='sale'?'留空自动分配':'留空自动生成'"></label>
+                  <label v-if="!['order','production','check'].includes(d.type)">行备注<input v-model.trim="x.memo" :readonly="lockedDraft"></label></div>
               </article>
               <button ref="add" type="button" class="sub full" :disabled="lockedDraft" @click="choose('products')"><ico name="Plus"></ico>添加商品</button>
             </section>
             <section class="panel form" v-if="d.key!=='transfer'">
-              <details v-if="d.type==='bill'"><summary>运费、杂费和优惠</summary>
-                <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="text" inputmode="decimal"></label></div>
+              <details v-if="d.type==='bill'" :open="route.feesOpen" @toggle="route.feesOpen=$event.target.open"><summary>运费、杂费和优惠</summary>
+                <div class="pair"><label v-for="(name,k) in {freight:'运费',misc_fee:'杂费',discount:'优惠'}">{{name}}<input v-model="f[k]" type="text" inputmode="decimal" :readonly="lockedDraft"></label></div>
               </details>
               <label>{{reviewedMisc?d.partnerLabel:d.type==='misc'?'业务原因':'备注'}}<textarea v-model.trim="f.memo" :readonly="lockedInvoice || lockedDraft" rows="2" placeholder="选填"></textarea></label>
             </section>

@@ -17,6 +17,21 @@ const _orderSources = {
   'quote': (key: 'quote', prefix: 'BJ'),
 };
 
+bool _matchesTrade(Data result, Data body, String id, String kind) {
+  final number = result['num'];
+  final prefix = kind == 'sale' ? 'XS' : 'CG';
+  // The server returns the discounted lines, before freight, fees and discount.
+  return number is String &&
+      RegExp('^$prefix[0-9]{11,}\$').hasMatch(number) &&
+      (!result.containsKey('kind') || result['kind'] == kind) &&
+      (!result.containsKey('request_id') || result['request_id'] == id) &&
+      (!result.containsKey('billnum') || result['billnum'] == number) &&
+      (!result.containsKey('audit') ||
+          const {'待审核', '审批中', '已审核'}.contains(result['audit'])) &&
+      result['total'] is num &&
+      result['total'] == linesTotal(rows(body['items']));
+}
+
 bool _matchesOrder(
   Data result,
   Data body,
@@ -877,6 +892,7 @@ class ServerApi extends Api {
                 .hasMatch(number));
     final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
     bool validResult(Data result) => switch (path) {
+      'sale' || 'purchase' => _matchesTrade(result, body, id, path),
       'production/in_batch' => _matchesProductionIn(result, body, id, can(key)),
       'transfer' => _matchesTransfer(result, body, id),
       'check' => _matchesCount(result, body, id),

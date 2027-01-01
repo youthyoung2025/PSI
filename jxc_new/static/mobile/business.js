@@ -100,6 +100,16 @@ const lineTotal = x => {
   try { return jxcAmount.line(...[x.qty,x.price,x.discont ?? 100].map(jxcAmount.check)) }
   catch { return NaN }
 }
+function tradeMatches(result,key,body) {
+  if (typeof result?.num !== 'string' ||
+      !(key === 'sale' ? /^XS\d{11,}$/ : /^CG\d{11,}$/).test(result.num) ||
+      ('kind' in result && result.kind !== key) ||
+      ('request_id' in result && result.request_id !== body.request_id) ||
+      ('billnum' in result && result.billnum !== result.num) ||
+      ('audit' in result && !['待审核','审批中','已审核'].includes(result.audit))) return false
+  // The posting response is the sum of discounted lines, before document fees.
+  return Number.isFinite(result.total) && result.total === jxcAmount.moneySumArray(body.items.map(lineTotal))
+}
 function sumRows(rows, key) {
   try {
     return jxcAmount.sumText(rows.map(row => key ? jxcAmount.check(row[key]) : lineTotal(row)))

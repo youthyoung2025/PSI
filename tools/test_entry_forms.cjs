@@ -344,6 +344,12 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    const billCheck=process.argv.find(a=>/^--mobile-bill-(drafts|save|receipt|mismatch|write)$/.test(a));
+    if (billCheck) {
+      await mobileBillDrafts(billCheck);
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--mobile-order-drafts')) {
       await mobileOrderDrafts();
       assert.deepEqual(errors,[]);
@@ -6209,6 +6215,237 @@ async function main() {
         await shot(page,'order-drafts-failure');
         throw e;
       } finally { await page.close(); }
+    }
+    async function mobileBillDrafts(mode) {
+      const username='trade-phone';
+      await api('users',{username,password,realname:'购销制单员'});
+      await api('customers',{name:'第二客户'});
+      const supplier=(await api('suppliers')).find(r=>r.name==='试用供应商');
+      const contact=(from,to)=>api('custauth',{username,customers:[to],expected:from?[from]:[]});
+      await contact('','试用客户');
+      const grant=async (perms={})=>{
+        const user=(await api('users')).find(r=>r.username===username);
+        await api('users/'+user.id+'/perms',{perms},'PUT',user.expected);
+      };
+      await api('purchase',{mdate:'2026-12-20',wid:1,supplier:supplier.name,
+        items:['sale-1','sale-2'].map(batchno=>({pid,qty:5,price:6,batchno}))});
+      for (const key of ['sale','purchase']) {
+        await grant();
+        const sale=key==='sale', label=sale?'销售出库':'采购入库', party=sale?'试用客户':supplier.name;
+        const gross=sale?38.4:45.5, net=sale?39.4:46.5;
+        const before=await stock(), balance=async()=>(await api(sale?'customers':'suppliers')).find(r=>r.name===party).money;
+        const debt=await balance(), writes=[], lookups=[];
+        const page=await mobileLogin(username);
+        const form=page.locator('form.document'), modal=page.getByRole('dialog');
+        const button=name=>page.getByRole('button',{name,exact:true});
+        const save=button('确认保存'), confirm=button('确认');
+        const lines=form.locator('article.item'), charges=form.locator('details');
+        const field=(i,name)=>lines.nth(i).getByLabel(name,{exact:true});
+        const fees=[['运费','1.2'],['杂费','0.3'],['优惠','0.5']];
+        const opts=url+'/api/mobile/options/'+key, target=url+'/api/'+key;
+        const receipt=url+'/api/trade-receipt/'+key+'?*';
+        const resume=async()=>{
+          await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+          assert.equal(await modal.count(),0,'Stale bill dialog: '+key);
+        };
+        const hidden=async pattern=>{
+          await resume();
+          await page.getByRole('alert').filter({hasText:pattern}).waitFor();
+          assert.equal(await form.count(),0);
+          assert.equal(await save.count(),0);
+        };
+        const check=async(locked=false)=>{
+          await form.waitFor();
+          assert.equal(await form.locator('.party .choice').innerText(),party);
+          assert.equal(await form.locator('.doc-fields select').inputValue(),'1');
+          assert.equal(await form.locator('textarea').inputValue(),'整单备注');
+          assert.equal(await lines.count(),2);
+          assert.equal(await lines.nth(0).getAttribute('aria-current'),null);
+          assert.equal(await lines.nth(1).getAttribute('aria-current'),'true');
+          for (const i of [0,1]) {
+            assert.equal(await field(i,'数量').inputValue(),i?'3':'2');
+            assert.equal(await field(i,'单价').inputValue(),i?'8.5':'10');
+            if (sale) assert.equal(await field(i,'折扣 %').inputValue(),i?'80':'90');
+            assert.equal(await field(i,'批号').inputValue(),key+'-'+(i+1));
+            assert.equal(await field(i,'行备注').inputValue(),'批次备注'+i);
+          }
+          for (const [name,value] of fees) assert.equal(await charges.getByLabel(name,{exact:true}).inputValue(),value);
+          assert.ok(await charges.evaluate(e=>e.open),'费用展开状态丢失');
+          assert.equal(await form.locator('.doc-total strong').innerText(),'¥'+net.toFixed(2));
+          assert.equal(await save.isDisabled(),locked);
+          if (locked) {
+            await page.getByRole('alert').filter({hasText:'结果未知'}).waitFor();
+            assert.equal(await form.locator('input:read-write,textarea:read-write,select:enabled,button:enabled').count(),0);
+          }
+        };
+        const retry=async(locked=false)=>{await button('重试').tap();await check(locked);};
+        try {
+          await page.setViewportSize({width:320,height:740});
+          await page.locator('.group').getByRole('button',{name:label,exact:true}).tap();
+          await button('新建').tap();
+          await form.locator('.party .choice').tap();
+          await modal.locator('.choices button').filter({hasText:party}).tap();
+          await form.locator('.doc-fields select').selectOption('1');
+          for (const i of [0,1]) {
+            await button('添加商品').tap();
+            await modal.locator('.choices button').filter({hasText:'RM-001'}).tap();
+            await field(i,'数量').fill(i?'3':'2');
+            await field(i,'单价').fill(i?'8.5':'10');
+            if (sale) await field(i,'折扣 %').fill(i?'80':'90');
+            await field(i,'批号').fill(key+'-'+(i+1));
+            await field(i,'行备注').fill('批次备注'+i);
+          }
+          await charges.locator('summary').tap();
+          for (const [name,value] of fees) await charges.getByLabel(name,{exact:true}).fill(value);
+          await form.locator('textarea').fill('整单备注');
+          await check();
+          assert.match(await lines.first().innerText(),/库存/);
+          page.on('request',r=>{
+            if (r.method()!=='GET') writes.push(r.postDataJSON());
+            if (r.url().startsWith(url+'/api/trade-receipt/')) lookups.push(new URL(r.url()).searchParams.get('request_id'));
+          });
+          await save.tap();
+          await modal.waitFor();
+          if (mode==='--mobile-bill-drafts') {
+            await grant({['menu:'+key]:false});
+            await hidden(/权限/);
+            await shot(page,'bill-denied-'+key);
+            await grant();
+            await retry();
+            const change=stop=>sale?contact(stop?party:'第二客户',stop?'第二客户':party):
+              api('suppliers/'+supplier.id,{name:party,stop:stop?1:0},'PUT');
+            await form.locator('.party .choice').tap();
+            await modal.waitFor();
+            await change(true);
+            await hidden(sale?/客户/:/供应商/);
+            await change(false);
+            await retry();
+            await api('warehouses/1',{name:'总仓库',stop:1},'PUT');
+            await hidden(/仓库/);
+            await api('warehouses/1',{name:'总仓库',stop:0},'PUT');
+            await retry();
+            await page.route(url+'/api/mobile/workspace',async route=>{
+              const data=await (await route.fetch()).json();
+              await route.fulfill({json:{...data,username:'someone-else'}});
+            },{times:1});
+            await hidden(/账号已变化/);
+            await retry();
+            await button('添加商品').tap();
+            await modal.locator('.choices button').first().waitFor();
+            await page.route(opts,r=>r.abort('connectionreset'),{times:1});
+            await hidden(/连接失败/);
+            await grant({'menu:stock':false,['menu:'+queries[key]]:false});
+            await retry();
+            assert.doesNotMatch((await lines.allInnerTexts()).join(''),/库存/);
+            await field(1,'批号').scrollIntoViewIfNeeded();
+            await shot(page,'bill-restored-'+key);
+            assert.deepEqual(writes,[]);
+            assert.equal(await stock(),before);
+            assert.equal(await balance(),debt);
+          } else if (mode==='--mobile-bill-write') {
+            await grant({['menu:'+queries[key]]:false});
+            await resume();
+            await check();
+            await save.tap();
+            const [response]=await Promise.all([page.waitForResponse(r=>r.url()===target && r.request().method()==='POST'),confirm.tap()]);
+            const result=await response.json();
+            assert.equal(response.status(),200,JSON.stringify(result));
+            assert.equal(result.total,gross);
+            await page.locator('.toast').filter({hasText:result.num}).waitFor();
+            await page.locator('nav,main [role=alert]').first().waitFor();
+            assert.equal(await page.locator('main [role=alert]').count(),0,'保存成功不应回到无查询权的列表');
+            await page.locator('nav').waitFor();
+            await shot(page,'bill-write-'+key);
+            assert.equal(writes.length,1);
+            assert.deepEqual(lookups,[]);
+            assert.equal(await stock(),before+(sale?-5:5));
+            assert.equal(await balance(),debt+net);
+          } else if (mode==='--mobile-bill-save') {
+            let release;
+            const hold=new Promise(resolve=>release=resolve);
+            await page.route(target,async route=>{
+              await hold;
+              await route.fulfill({status:422,json:{detail:'未保存，请检查批号'}});
+            },{times:1});
+            try {
+              await Promise.all([page.waitForRequest(target),confirm.tap()]);
+              await resume();
+              assert.equal(await form.count(),0);
+              release();
+              await check();
+              assert.match(await page.locator('header .form-note').innerText(),/检查批号/);
+            } finally { release(); }
+            await grant({['menu:'+queries[key]]:false});
+            await resume();
+            await check();
+            await page.route(target,r=>r.abort('connectionreset'),{times:1});
+            await save.tap();
+            await confirm.tap();
+            await check(true);
+            await grant({['menu:'+key]:false});
+            await hidden(/结果未知.*权限/);
+            await grant();
+            await retry(true);
+            await shot(page,'bill-unconfirmed-'+key);
+            assert.equal(writes.length,2);
+            assert.notEqual(writes[0].request_id,writes[1].request_id);
+            assert.deepEqual(lookups,[]);
+            assert.equal(await stock(),before);
+            assert.equal(await balance(),debt);
+          } else {
+            const mismatch=mode==='--mobile-bill-mismatch';
+            let commit, release;
+            const submitted=new Promise(resolve=>commit=resolve), hold=new Promise(resolve=>release=resolve);
+            await page.route(target,async route=>{
+              const response=await route.fetch(), result=await response.json();
+              commit({status:response.status(),result});
+              await hold;
+              if (mismatch) await route.fulfill({json:{...result,num:(sale?'CG':'XS')+result.num.slice(2)}});
+              else await route.abort('connectionreset');
+            },{times:1});
+            if (mismatch) await page.route(receipt,async route=>{
+              const original=await (await route.fetch()).json();
+              await route.fulfill({json:{...original,total:net}});
+            },{times:1});
+            try {
+              await confirm.tap();
+              const {status,result}=await submitted;
+              assert.equal(status,200,JSON.stringify(result));
+              assert.equal(result.total,gross);
+              if (!mismatch) {
+                await resume();
+                await resume();
+                assert.equal(await form.count(),0);
+              }
+              release();
+              if (mismatch) {
+                await page.locator('main [role=alert],main .panel .status').first().waitFor();
+                assert.equal(await form.count(),1,'错单号或错金额不得离开草稿');
+                await check(true);
+                await resume();
+                await check(true);
+              } else {
+                await page.locator('main .panel b').filter({hasText:result.num}).first().waitFor();
+                await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
+              }
+              await shot(page,'bill-'+(mismatch?'mismatch-':'recovered-')+key);
+              assert.equal(writes.length,1);
+              assert.deepEqual(lookups,[writes[0].request_id]);
+              const saved=await api(key+'/'+result.num);
+              assert.deepEqual(saved.items.map(r=>[r.qty,r.price,r.batchno,r.memo]),[
+                [2,10,key+'-1','批次备注0'],[3,8.5,key+'-2','批次备注1']]);
+              if (sale) assert.deepEqual(saved.items.map(r=>r.discont),[90,80]);
+              assert.equal(saved.head.total,gross);
+              assert.equal(await stock(),before+(sale?-5:5));
+              assert.equal(await balance(),debt+net);
+            } finally { release(); }
+          }
+          console.log('Verified',mode,key);
+        } catch (e) {
+          await shot(page,'bill-failure-'+key);
+          throw e;
+        } finally {await page.close();}
+      }
     }
     async function mobileOrderDrafts() {
       await api('customers',{name:'新客户'});

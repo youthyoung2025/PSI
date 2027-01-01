@@ -322,7 +322,68 @@ void main() {
     expect(calls, 1);
   });
   for (final kind in ['purchase', 'sale']) {
+    test('$kind 只许新建时按明细小计核实保存，异常回包不发起查询', () async {
+      final number = kind == 'sale' ? 'XS20270101001' : 'CG20270101001';
+      final body = <String, dynamic>{
+        'items': <Data>[
+          {
+            'pid': 1,
+            'qty': 2,
+            'price': 5,
+            'discont': kind == 'sale' ? 90 : 100,
+          },
+        ],
+        'freight': 1,
+      };
+      final total = kind == 'sale' ? 9 : 10;
+      final replies = <Data>[
+        {},
+        {'num': 'XS1'},
+        {'num': kind == 'sale' ? 'CG20270101001' : 'XS20270101001'},
+        {'total': total + 1},
+        {'total': '$total'},
+        {'kind': 'other'},
+        {'audit': 'other'},
+        {'billnum': 'other'},
+        {'request_id': 'other'},
+      ];
+      var calls = 0;
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          expect(req.method, 'POST');
+          expect(req.url.path, '/api/$kind');
+          final correction = replies[calls++];
+          return http.Response(
+            jsonEncode({'num': number, 'total': total, ...correction}),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      api.user = {
+        'rights': {
+          kind: {'read': false, 'write': true},
+        },
+      };
+      expect((await api.post(kind, body))['num'], number);
+      for (var i = 1; i < replies.length; i++) {
+        await expectLater(
+          api.post(kind, body),
+          throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+        );
+      }
+      expect(calls, replies.length);
+    });
+
     test('$kind 保存断线后只查自己的回执，不重发，不接受错号或未查到', () async {
+      final number = kind == 'sale' ? 'XS20270101001' : 'CG20270101001';
+      final body = <String, dynamic>{
+        'items': <Data>[
+          {'pid': 1, 'qty': 2, 'price': 5},
+        ],
+      };
       final ids = <String>[];
       final calls = <String>[];
       final api = ServerApi(
@@ -343,7 +404,8 @@ void main() {
           return http.Response(
             jsonEncode({
               'request_id': ids.length == 1 ? ids.last : 'other',
-              'num': 'saved',
+              'num': number,
+              'total': 10,
               'replayed': true,
             }),
             200,
@@ -356,10 +418,10 @@ void main() {
           kind: {'read': true, 'write': true},
         },
       };
-      expect((await api.post(kind, {}))['num'], 'saved');
+      expect((await api.post(kind, body))['num'], number);
       for (var i = 0; i < 2; i++) {
         await expectLater(
-          api.post(kind, {}),
+          api.post(kind, body),
           throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
         );
       }
@@ -592,7 +654,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.24'), findsOneWidget);
+    expect(find.text('0.3.25'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');

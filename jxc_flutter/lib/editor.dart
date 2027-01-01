@@ -25,7 +25,10 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   String error = '';
   String? savedNum;
   String? draftOwner;
+  bool get recheckDraft => d.type == 'bill' || _recheckRecords(d);
+  bool get waitForSave => d.type == 'production' || d.type == 'bill';
   bool sending = false;
+  bool feesOpen = false;
   int loadId = 0;
   bool loading = true,
       busy = false,
@@ -43,7 +46,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    if (_recheckRecords(d)) WidgetsBinding.instance.addObserver(this);
+    if (recheckDraft) WidgetsBinding.instance.addObserver(this);
     load();
   }
 
@@ -65,7 +68,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     }
     FocusScope.of(context).unfocus();
     // A request already left the device. Wait for its result before reading again.
-    if (sending && d.type == 'production') {
+    if (sending && waitForSave) {
       loadId++;
       setState(() => loading = true);
       return;
@@ -115,7 +118,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         form = Draft(d, opts, api.user, widget.seed);
         if (existing != null) form.loadProduction(existing);
       }
-      if (_recheckRecords(d)) {
+      if (recheckDraft) {
         form.refreshOptions(
           opts,
           showStock: api.can('stock'),
@@ -251,7 +254,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           uncertain = e is Problem && e.uncertain;
           stale = e is Problem && e.stale;
         });
-        if (opened != loadId && d.type == 'production') {
+        if (opened != loadId && waitForSave) {
           final retry = loadId + 1;
           await load();
           if (retry != loadId) return;
@@ -663,53 +666,58 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         ),
       ),
   ]);
-  Widget content() => AbsorbPointer(
-    absorbing: locked,
-    child: SingleChildScrollView(
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          header(),
-          if (d.lines) ...[
-            section('商品明细', Text('${form.items.length} 项', style: small)),
-            for (final x in form.items) ...[item(x), const Divider()],
+  Widget content() => SingleChildScrollView(
+    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+    child: AbsorbPointer(
+      absorbing: locked,
+      child: ExcludeFocus(
+        excluding: locked,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            header(),
+            if (d.lines) ...[
+              section('商品明细', Text('${form.items.length} 项', style: small)),
+              for (final x in form.items) ...[item(x), const Divider()],
+              Padding(
+                padding: edge.copyWith(top: 12),
+                child: OutlinedButton.icon(
+                  key: addKey,
+                  onPressed: add,
+                  icon: const Icon(Icons.add),
+                  label: const Text('添加商品'),
+                ),
+              ),
+            ],
+            gap,
+            if (d.type == 'bill')
+              Material(
+                color: Colors.white,
+                child: ExpansionTile(
+                  initiallyExpanded: feesOpen,
+                  onExpansionChanged: (open) => feesOpen = open,
+                  title: const Text('运费、杂费和优惠'),
+                  children: [
+                    group([
+                      pair(
+                        field('freight', '运费', number: true),
+                        field('misc_fee', '杂费', number: true),
+                      ),
+                      field('discount', '优惠', number: true),
+                    ]),
+                  ],
+                ),
+              ),
+            group([
+              field('memo', d.type == 'misc' ? d.miscLabel : '备注', hint: '选填'),
+            ]),
             Padding(
-              padding: edge.copyWith(top: 12),
-              child: OutlinedButton.icon(
-                key: addKey,
-                onPressed: add,
-                icon: const Icon(Icons.add),
-                label: const Text('添加商品'),
-              ),
+              padding: const EdgeInsets.all(18),
+              child: Text(d.impact, style: small),
             ),
+            const SizedBox(height: 16),
           ],
-          gap,
-          if (d.type == 'bill')
-            Material(
-              color: Colors.white,
-              child: ExpansionTile(
-                title: const Text('运费、杂费和优惠'),
-                children: [
-                  group([
-                    pair(
-                      field('freight', '运费', number: true),
-                      field('misc_fee', '杂费', number: true),
-                    ),
-                    field('discount', '优惠', number: true),
-                  ]),
-                ],
-              ),
-            ),
-          group([
-            field('memo', d.type == 'misc' ? d.miscLabel : '备注', hint: '选填'),
-          ]),
-          Padding(
-            padding: const EdgeInsets.all(18),
-            child: Text(d.impact, style: small),
-          ),
-          const SizedBox(height: 16),
-        ],
+        ),
       ),
     ),
   );

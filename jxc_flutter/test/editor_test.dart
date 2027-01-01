@@ -23,7 +23,9 @@ class _Fixture {
   bool stock = true;
   String user = 'tester';
   Data? detail;
+  Data? tradeReceipt;
   int detailReads = 0;
+  int listReads = 0;
   final productionOptions = <String, dynamic>{
     'departments': [
       {'id': 3, 'name': '装配车间'},
@@ -84,6 +86,23 @@ class _Fixture {
       receipts++;
       return http.Response('{}', 404);
     }
+    if (path == '/api/trade-receipt/${doc.key}') {
+      receipts++;
+      expect(req.method, 'GET');
+      expect(req.url.queryParameters['request_id'], posts.single['request_id']);
+      if (tradeReceipt == null) return http.Response('{}', 404);
+      return reply({
+        'request_id': posts.single['request_id'],
+        'replayed': true,
+        ...tradeReceipt!,
+      });
+    }
+    if (req.method == 'GET' &&
+        doc.type == 'bill' &&
+        path == '/api/${doc.path}') {
+      listReads++;
+      return read ? reply([]) : http.Response('{}', 403);
+    }
     if (path == '/api/mobile/options/${doc.key}/products') {
       queries.add(req.url.queryParameters);
       if (search != null) return search!;
@@ -141,8 +160,13 @@ Finder field(String label) => find.byWidgetPredicate(
   (w) => w is TextField && w.decoration?.labelText == label,
 );
 
-String value(WidgetTester t, String label) =>
-    t.widget<TextField>(field(label)).controller!.text;
+String value(WidgetTester t, String label, {int? line}) {
+  final target = field(label);
+  return t
+      .widget<TextField>(line == null ? target : target.at(line))
+      .controller!
+      .text;
+}
 
 bool selected(WidgetTester t, String product) => t
     .widgetList<Semantics>(
@@ -166,9 +190,15 @@ Future<void> pick(WidgetTester t, String label, String name) async {
   await t.pumpAndSettle();
 }
 
-Future<void> enter(WidgetTester t, String label, String text) async {
-  await t.ensureVisible(field(label));
-  await t.enterText(field(label), text);
+Future<void> enter(
+  WidgetTester t,
+  String label,
+  String text, {
+  int? line,
+}) async {
+  final target = line == null ? field(label) : field(label).at(line);
+  await t.ensureVisible(target);
+  await t.enterText(target, text);
   await t.pumpAndSettle();
 }
 
@@ -186,6 +216,270 @@ void resume(WidgetTester t) {
 }
 
 void main() {
+  for (final key in ['sale', 'purchase']) {
+    final doc = docs[key]!, sale = key == 'sale';
+    final number = sale ? 'XS20270101001' : 'CG20270101001';
+    final wrong = sale ? 'CG20270101001' : 'XS20270101001';
+    final gross = sale ? 38.4 : 45.5;
+
+    Future<_Fixture> draft(WidgetTester t) async {
+      final app = _Fixture(key);
+      app.goods.first['available'] = 33;
+      await app.open(t, seed: {'partner': '甲单位', 'memo': '整单备注'});
+      for (var i = 0; i < 2; i++) {
+        await pick(t, '添加商品', '型材');
+        await enter(t, '数量', i == 0 ? '2' : '3', line: i);
+        await enter(t, '单价', i == 0 ? '10' : '8.5', line: i);
+        if (sale) await enter(t, '折扣 %', i == 0 ? '90' : '80', line: i);
+        await enter(t, '批号', 'B$i', line: i);
+        await enter(t, '行备注', '批次备注$i', line: i);
+      }
+      await tap(t, '运费、杂费和优惠');
+      await enter(t, '运费', '1.2');
+      await enter(t, '杂费', '0.3');
+      await enter(t, '优惠', '0.5');
+      return app;
+    }
+
+    void intact(WidgetTester t, {bool locked = false}) {
+      expect(find.byType(Picker), findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('甲单位'), findsOneWidget);
+      expect(find.text('一号仓'), findsOneWidget);
+      expect(find.text('型材'), findsNWidgets(2));
+      for (var i = 0; i < 2; i++) {
+        expect(value(t, '数量', line: i), i == 0 ? '2' : '3');
+        expect(value(t, '单价', line: i), i == 0 ? '10' : '8.5');
+        if (sale) expect(value(t, '折扣 %', line: i), i == 0 ? '90' : '80');
+        expect(value(t, '批号', line: i), 'B$i');
+        expect(value(t, '行备注', line: i), '批次备注$i');
+        final ancestors = find.ancestor(
+          of: field('批号').at(i),
+          matching: find.byType(Semantics),
+        );
+        expect(
+          t
+              .widgetList<Semantics>(ancestors)
+              .any((w) => w.properties.selected == true),
+          i == 1,
+        );
+      }
+      expect(value(t, '运费'), '1.2');
+      expect(value(t, '杂费'), '0.3');
+      expect(value(t, '优惠'), '0.5');
+      expect(value(t, '备注'), '整单备注');
+      expect(find.text('保存单据'), locked ? findsNothing : findsOneWidget);
+      if (!locked) expect(find.text(money(gross + 1)), findsOneWidget);
+    }
+
+    Future<void> blocked(WidgetTester t, String reason) async {
+      resume(t);
+      await t.pumpAndSettle();
+      expect(find.byType(Picker), findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('型材'), findsNothing);
+      expect(find.text('甲单位'), findsNothing);
+      expect(find.text('保存单据'), findsNothing);
+      expect(find.textContaining(reason), findsOneWidget);
+    }
+
+    testWidgets('购销草稿${doc.label}撤销新建、换账号、单位与仓库停用后恢复同品两行', (t) async {
+      final app = await draft(t);
+      intact(t);
+      await tap(t, '保存单据');
+      app.write = false;
+      await blocked(t, '没有新建权限');
+      app.write = true;
+      app.user = 'other';
+      await blocked(t, '账号已变化');
+      app.user = 'tester';
+      await tap(t, '重新加载');
+      intact(t);
+      await tap(t, doc.partyLabel);
+      app.partners.remove('甲单位');
+      await blocked(t, '原${doc.partyLabel}已不可用');
+      app.partners.add('甲单位');
+      app.options = Future.value(
+        http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'warehouses': [],
+              'partners': [
+                {'name': '甲单位'},
+              ],
+            }),
+          ),
+          200,
+        ),
+      );
+      await blocked(t, '原仓库已不可用');
+      app.options = null;
+      app.stock = app.read = false;
+      await tap(t, '重新加载');
+      intact(t);
+      expect(find.textContaining('库存 33'), findsNothing);
+      expect(app.posts, isEmpty);
+    });
+
+    testWidgets('购销草稿${doc.label}切回关闭选品和切仓确认，晚到的名单不替换新草稿', (t) async {
+      final app = await draft(t);
+      await tap(t, '添加商品');
+      final delayed = Completer<http.Response>();
+      app.options = delayed.future;
+      resume(t);
+      await t.pump();
+      expect(find.text('甲单位'), findsNothing);
+      app.options = null;
+      resume(t);
+      await t.pumpAndSettle();
+      delayed.complete(http.Response('{}', 403));
+      await t.pumpAndSettle();
+      intact(t);
+      await pick(t, '仓库', '二号仓');
+      expect(find.text('切换仓库'), findsOneWidget);
+      resume(t);
+      await t.pumpAndSettle();
+      intact(t);
+      expect(app.posts, isEmpty);
+    });
+
+    testWidgets('购销草稿${doc.label}只许新建时断线不查询不重提，恢复权限仍待核对', (t) async {
+      final app = await draft(t);
+      app.read = false;
+      resume(t);
+      await t.pumpAndSettle();
+      intact(t);
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      resume(t);
+      await t.pump();
+      expect(find.text('型材'), findsNothing);
+      app.response.complete(http.Response('{}', 504));
+      await t.pumpAndSettle();
+      intact(t, locked: true);
+      app.write = false;
+      await blocked(t, '提交结果未确认');
+      app.read = app.write = true;
+      await tap(t, '重新加载');
+      intact(t, locked: true);
+      final first = field('批号').first;
+      final before = t.getTopLeft(first).dy;
+      await t.drag(
+        find.byType(SingleChildScrollView).first,
+        const Offset(0, -260),
+      );
+      await t.pumpAndSettle();
+      expect(t.getTopLeft(first).dy, lessThan(before));
+      await t.ensureVisible(first);
+      await t.pumpAndSettle();
+      await t.tapAt(t.getCenter(first));
+      await t.pumpAndSettle();
+      expect(t.testTextInput.isVisible, isFalse);
+      expect(Focus.of(t.element(first)).canRequestFocus, isFalse);
+      intact(t, locked: true);
+      expect(app.receipts, 0);
+      expect(app.posts, hasLength(1));
+    });
+
+    testWidgets('购销草稿${doc.label}撤销查询后保存成功不返回无权访问的列表', (t) async {
+      final app = _Fixture(key);
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient(app.handle),
+      );
+      addTearDown(api.close);
+      await api.refresh();
+      await t.pumpWidget(const MaterialApp(home: Scaffold(body: Text('工作台'))));
+      push(t.element(find.text('工作台')), Records(api, doc));
+      await t.pumpAndSettle();
+      await tap(t, '新建');
+      await pick(t, doc.partyLabel, '甲单位');
+      await pick(t, '仓库', '一号仓');
+      await pick(t, '添加商品', '型材');
+      app.read = false;
+      resume(t);
+      await t.pumpAndSettle();
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      app.response.complete(
+        http.Response(jsonEncode({'num': number, 'total': 12}), 200),
+      );
+      await t.pumpAndSettle();
+      expect(app.posts, hasLength(1));
+      expect(app.receipts, 0);
+      expect(app.listReads, 1);
+      expect(find.text('工作台'), findsOneWidget);
+      expect(find.textContaining(number), findsOneWidget);
+    });
+
+    testWidgets('购销草稿${doc.label}切回明确未保存后可继续填写，不能沿用旧确认', (t) async {
+      final app = await draft(t);
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      resume(t);
+      await t.pump();
+      expect(find.text('型材'), findsNothing);
+      app.response.complete(http.Response('{"detail":"rejected"}', 422));
+      await t.pumpAndSettle();
+      intact(t);
+      expect(find.text('rejected'), findsOneWidget);
+      expect(app.posts, hasLength(1));
+      expect(app.receipts, 0);
+    });
+
+    for (final mismatch in [true, false]) {
+      testWidgets(
+        '购销草稿${doc.label}在途切回${mismatch ? '错单号和含运杂费的错误回执保持只读' : '按商品小计核实原单'}',
+        (t) async {
+          final app = await draft(t);
+          await tap(t, '保存单据');
+          await tap(t, '确认保存');
+          final posted = app.posts.single;
+          expect(posted[doc.party], '甲单位');
+          expect(posted['items'].map((r) => r['batchno']), ['B0', 'B1']);
+          expect(posted['items'].map((r) => r['memo']), ['批次备注0', '批次备注1']);
+          expect(posted['freight'], 1.2);
+          expect(posted['misc_fee'], 0.3);
+          expect(posted['discount'], 0.5);
+          app.tradeReceipt = {
+            'num': number,
+            'total': mismatch ? gross + 1 : gross,
+            'audit': '待审核',
+          };
+          app.detail = {
+            'head': {
+              'num': number,
+              doc.party: '甲单位',
+              'audit': '待审核',
+              'total': gross,
+            },
+            'items': posted['items'],
+            'review': null,
+          };
+          resume(t);
+          resume(t);
+          app.response.complete(
+            mismatch
+                ? http.Response(jsonEncode({'num': wrong, 'total': gross}), 200)
+                : http.Response('{}', 504),
+          );
+          await t.pumpAndSettle();
+          expect(app.receipts, 1);
+          expect(app.posts, hasLength(1));
+          if (mismatch) {
+            intact(t, locked: true);
+            expect(find.textContaining('提交结果未确认'), findsOneWidget);
+            expect(find.textContaining('已保存'), findsNothing);
+          } else {
+            expect(find.byType(Detail), findsOneWidget);
+            expect(find.textContaining('已核实原单'), findsOneWidget);
+          }
+        },
+      );
+    }
+  }
+
   for (final key in ['prod_out', 'prod_in']) {
     final issue = key == 'prod_out', doc = docs[key]!;
     final number = issue ? 'SCQ001' : 'SCR001';

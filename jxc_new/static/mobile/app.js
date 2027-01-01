@@ -20,8 +20,9 @@ const app = createApp({
   computed:{
     view(){return this.route.view},
     recheckRecords(){return ['order','production'].includes(this.d.type)},
+    recheckDraft(){return this.view==='form' && (this.recheckRecords || this.d.type==='bill')},
     lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
-    lockedDraft(){return this.view==='form' && this.recheckRecords && this.uncertain},
+    lockedDraft(){return this.recheckDraft && this.uncertain},
     detailNotice(){
       if(this.view!=='detail' || !this.head.num)return ''
       if(this.note==='已核实原单 · '+this.head.num)return '已核实原单'
@@ -254,6 +255,13 @@ const app = createApp({
       if(this.busy) return
       if(this.modal){this.close();return}
       if(this.view==='form' && !confirm('离开后未保存的内容将丢失，确定离开？')) return
+      this.previous()
+    },
+    previous(){
+      const last=this.trail[this.trail.length-1]
+      // A draft may keep its create permission after losing access to the list.
+      if(this.view==='form' && this.d.type==='bill' && last?.view==='list' &&
+          last.key===this.d.key && !this.can(last.key))this.trail.pop()
       this.route=this.trail.pop() || {view:'home'}
       this.load()
     },
@@ -284,10 +292,10 @@ const app = createApp({
     },
     checkDraftOptions(opts,head){
       const {key,type}=this.d, f=this.f, issue=key==='prod_out'
-      const required=type==='order'?['partners']:['departments','plans',...(issue?['staff']:[])]
+      const required=type==='production'?['departments','plans',...(issue?['staff']:[])]:['partners']
       if(!['warehouses',...required].every(k=>Array.isArray(opts?.[k])))
         throw new Error('开单资料不完整，请重试')
-      if(type==='order' && f.partner && !opts.partners.some(p=>p?.name===f.partner))
+      if(this.d.party && f.partner && !opts.partners.some(p=>p?.name===f.partner))
         throw new Error(`原${this.d.partnerLabel}已不可用，草稿已隐藏。`)
       if(f.wid && !opts.warehouses.some(w=>w?.id===f.wid))
         throw new Error('原仓库已不可用，草稿已隐藏。')
@@ -312,7 +320,7 @@ const app = createApp({
       if(!this.token) return
       this.reviewNotice=typeof notice==='string'?notice:''
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
-      const recheckForm=view==='form' && this.recheckRecords
+      const recheckForm=this.recheckDraft
       const keepDraft=recheckForm && route.recordOwner!=null
       if(keepDraft && !this.loading && !this.error)route.scroll=window.scrollY
       if(view==='form')this.note=''
@@ -329,7 +337,7 @@ const app = createApp({
       try{
         const user=await this.api('mobile/workspace')
         if(seq!==this.tick)return
-        if(this.recheckRecords){
+        if(this.recheckRecords || recheckForm){
           const owner=route.recordOwner ?? this.user?.username
           if(typeof user?.username!=='string' || !user.username.trim() || (owner && owner!==user.username))
             throw new Error('登录账号已变化，请返回后重新进入')
@@ -582,6 +590,7 @@ const app = createApp({
         if(incoming)return productionInMatches(r,body,body.request_id,this.can(d.key))
         if(d.key==='check')return countMatches(r,body,body.request_id)
         if(transfer)return transferMatches(r,body,body.request_id)
+        if(d.type==='bill')return tradeMatches(r,d.key,body)
         if(d.type==='order')return orderMatches(r,d.key,body,body.request_id)
         if(d.type==='misc')return miscMatches(r,d.key,body,body.request_id)
         return typeof r?.num==='string' && r.num.trim() &&
@@ -672,12 +681,12 @@ const app = createApp({
           }
           message=result.status || (a==='audit'?'已审核':'已恢复待审核')
         }else throw new Error('无效操作')
-        const num=['invoice','production'].includes(d.type)?result.num:result.billnum || result.num
+        const num=['invoice','production','bill'].includes(d.type)?result.num:result.billnum || result.num
         if(!reviewing)this.flash(message+(num?' · '+num:''))
         if(a==='save' || a==='convert'){
           if(this.can(dest) && num)this.show(dest,{num},true)
           else if(this.can(dest))this.go({view:'list',key:dest},true)
-          else {this.route=this.trail.pop() || {view:'home'};this.load()}
+          else this.previous()
         }else this.load()
       }catch(e){
         if(a==='save' && d.key==='prod_out' && e.duplicate && !this.route.refreshAfterSave){
@@ -721,14 +730,14 @@ const app = createApp({
     document.addEventListener('visibilitychange',()=>{
       if(document.hidden || !this.token)return
       if(this.busy){
-        if(this.view==='form' && this.recheckRecords){
+        if(this.recheckDraft){
           this.route.refreshAfterSave=true
           this.close()
           this.loading=true
         }
         return
       }
-      if(this.recheckRecords && ['list','form'].includes(this.view))return this.refresh()
+      if(this.recheckDraft || this.recheckRecords && this.view==='list')return this.refresh()
       if(this.view==='detail' && (this.modal?.action==='convert' || this.d.type==='production'))this.close()
       if(['tasks','home','detail'].includes(this.view) && !this.modal)this.load()
     })

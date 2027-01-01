@@ -121,7 +121,22 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
   Future<void> open(Widget next) async {
     FocusScope.of(context).unfocus();
     await push(context, next);
-    if (mounted) load();
+    if (!mounted) return;
+    if (next is Editor && d.type == 'bill' && !api.can(d.key)) {
+      // The editor may still save after list access was revoked.
+      final leave =
+          ModalRoute.of(context)?.isCurrent == true &&
+          Navigator.canPop(context);
+      setState(() {
+        seq++;
+        loading = false;
+        all = [];
+        error = leave ? '' : '当前账号没有查询权限';
+      });
+      if (leave) Navigator.pop(context);
+      return;
+    }
+    load();
   }
 
   Object? recordKey(Data r) => switch (d.type) {
