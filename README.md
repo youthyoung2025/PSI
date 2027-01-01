@@ -1,12 +1,12 @@
-# JXC 进销存系统 · PSI 2.9.68 本地候选
+# JXC 进销存系统 · PSI 2.9.69 本地候选
 
 [![许可协议 MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 JXC 面向制造和商贸企业，管理采购、销售、生产、库存和资金往来。办公室可以用电脑建计划、分配权限、核对报表，仓库和车间可以用手机领料、审核、退料和入库。**电脑网页、手机网页和 Android App 共用同一套账号、单据和库存。**
 
-**PSI 2.9.68 本地候选 · Flutter 源码 0.3.16+25 · 数据库 v34**。生产退料、报溢和报损保存时立即变动库存。新版网页和 App 源码在保存结果不明时只查询原单，不自动重新提交。同一操作员在同一业务中重试相同请求号和内容只过账一次。尚未发布新 APK，生产环境请继续使用已验收的版本。
+**PSI 2.9.69 本地候选 · Flutter 源码 0.3.16+25 · 数据库 v34**。电脑端委外加工领料、退料和入库保存即变动库存。新版遇到保存结果不明时只查询原单，不自动重发。同一操作员在同一业务中重试相同请求号和内容只过账一次。委外单据仍仅在电脑端办理。尚未发布新 APK，生产环境请继续使用已验收的版本。
 
-[2.9.68 退料、报溢和报损验证记录](docs/verification-2.9.68.md) · [Android 测试包及历史版本](releases/README.md) · [Flutter 源码](jxc_flutter/) · [更新日志](CHANGELOG.md) · [2.9.7 正式版](https://github.com/youthyoung2025/PSI/releases/tag/v2.9.7)
+[2.9.69 委外单据验证记录](docs/verification-2.9.69.md) · [Android 测试包及历史版本](releases/README.md) · [Flutter 源码](jxc_flutter/) · [更新日志](CHANGELOG.md) · [2.9.7 正式版](https://github.com/youthyoung2025/PSI/releases/tag/v2.9.7)
 
 | 想做什么 | 从这里开始 |
 | --- | --- |
@@ -16,6 +16,7 @@ JXC 面向制造和商贸企业，管理采购、销售、生产、库存和资�
 | 验证领料和入库是否重复扣料 | [生产实例](#生产实例)，按一批周转箱核对每一步库存 |
 | 设置谁能查看、修改和审核单据 | [操作员权限](#操作员权限) |
 | 在电脑上开单、查询、审核和反审 | [单据操作](docs/entry-2.9.2.md) |
+| 核对委外领料、退料和入库的保存结果与成本 | [2.9.69 候选验证记录](docs/verification-2.9.69.md) |
 | 核对退料、报溢、报损的过账结果和计划成本 | [2.9.68 候选验证记录](docs/verification-2.9.68.md) |
 | 核对断线后的调拨单、两仓库存和撤销 | [2.9.67 候选验证记录](docs/verification-2.9.67.md) |
 | 核对生产入库保存结果、断线重试和分批入库 | [2.9.66 候选验证记录](docs/verification-2.9.66.md) |
@@ -162,7 +163,7 @@ docker compose ps
 | `http://SERVER_IP:8899/` | 电脑端登录页 |
 | `http://SERVER_IP:8899/m` | 手机工作台登录页 |
 | `http://SERVER_IP:8899/api/health` | HTTP 200，`status` 为 `ok`，`db` 为 `true` |
-| `http://SERVER_IP:8899/api/version` | 本版源码构建时 `version` 为 `2.9.68`，`engine` 显示实际数据库类型 |
+| `http://SERVER_IP:8899/api/version` | 本版源码构建时 `version` 为 `2.9.69`，`engine` 显示实际数据库类型 |
 
 仅对可信网络开放服务。跨网访问请使用 HTTPS 或 VPN。群晖 Container Manager、Nginx 分离部署、数据卷、连接数和恢复步骤见 [DOCKER.md](DOCKER.md)。
 
@@ -301,7 +302,7 @@ docker compose ps
 
 2.9.6 为 **v32**。2.9.7 依次执行 **v33**（期间修订号，已有期间从 0 开始）和 **v34**（新增购销请求回执表，不为历史单据补造回执）。旧分支中相同的版本号可能对应不同的表结构。请从原库副本直接试升，不要手工修改迁移版本号。
 
-**从 2.9.65 至 2.9.67 试升至 2.9.68** 无需迁移数据库。统一切换服务和网页资源，刷新电脑端和 `/m`，不要混用新旧写入节点。先核对未确认的退料、报溢、报损、调拨和生产入库单，再恢复开单。参见[退料、报溢和报损](docs/verification-2.9.68.md)、[调拨回执](docs/verification-2.9.67.md)及[生产入库说明](docs/verification-2.9.66.md)。
+**从 2.9.65 至 2.9.68 试升至 2.9.69** 无需迁移数据库。统一切换服务和网页资源，刷新电脑端和 `/m`，不要混用新旧写入节点。先核对结果不明的库存单据和流水，再恢复开单。参见[委外加工单据](docs/verification-2.9.69.md)、[退料、报溢和报损](docs/verification-2.9.68.md)、[调拨回执](docs/verification-2.9.67.md)及[生产入库说明](docs/verification-2.9.66.md)。
 
 **从 2.9.64 试升** 还要在隔离副本核对已补关联的领料单及退料记录；不批量改写旧计划号。参见[材料计划核对](docs/verification-2.9.65.md)。
 

@@ -15,6 +15,7 @@ const output = process.env.TEST_SCREENSHOTS;
 const env = Object.fromEntries(Object.entries(process.env).filter(([k])=>! /^(JXC_|PG|REDIS_|RQ_|DATABASE_URL)/i.test(k)));
 const errors = [];
 const actions = ['打印','重置','单据查询','审核','反审','保存'];
+const miscDeltas = {scrt:1, baoyi:1, baosun:-1, wailiao:-1, watui:1, wairu:1};
 const queries = {
   prod_out:'q_prod_out', prod_in:'q_prod_in', misc_out:'q_qt_out', misc_in:'q_qt_in', purchase:'q_cg_in', sale:'q_xs_out',
   transfer:'r2_diaobo', check:'r2_pandian', purchase_order:'q_cg_order', sale_order:'q_xs_order',
@@ -4309,17 +4310,20 @@ async function main() {
       console.log('Verified mobile funds after lost reply',kind);
     }
     async function miscReceipts() {
-      for (const key of ['scrt','baoyi','baosun']) {
+      for (const [key,delta] of Object.entries(miscDeltas)) {
         const page=await login('admin'), before=await stock(), route='misc/'+key;
         try {
           const f=await open(key,page);
           await add(f);
-          await f.locator('#be_reason').fill('原料核对');
+          const reason=key.startsWith('w')?'加工厂甲':'原料核对';
+          await f.locator('#be_reason').fill(reason);
           const num=await loseReply(page,route,btn(f,'保存'));
           await state(f,'已保存','单据查询');
           assert.equal(await f.locator('#be_num').inputValue(),num);
-          assert.equal(await stock(),before+(key==='baosun'?-1:1));
-          assert.equal((await api(route+'/'+num)).head.reason,'原料核对');
+          assert.equal(await stock(),before+delta);
+          const {head}=await api(route+'/'+num);
+          assert.equal(head.reason,reason);
+          assert.equal(head.partner,reason);
           await shot(page,'desktop-receipt-'+key);
           await api(route+'/'+num,null,'DELETE');
           assert.equal(await stock(),before);
@@ -4327,10 +4331,42 @@ async function main() {
         } finally {
           await page.close();
         }
-        await mobileLostReply(key);
+        if (['scrt','baoyi','baosun'].includes(key)) await mobileLostReply(key);
         await wrongStockReceipt(key);
       }
+      await outsourceWithoutQuery();
       await mobileLostReply('scrt',true);
+    }
+    async function outsourceWithoutQuery() {
+      const username='external-maker';
+      await api('users',{username,password,realname:'委外制单员'});
+      const id=(await api('users')).find(r=>r.username===username).id;
+      await api(`users/${id}/perms`,{perms:{'menu:q_ww_ling':false}},'PUT');
+      const page=await login(username), before=await stock(), requests=[];
+      let num;
+      try {
+        const f=await open('wailiao',page);
+        await add(f);
+        assert.equal(await btn(f,'单据查询').count(),0);
+        await page.route(/\/api\/misc\/wailiao(?:$|\/receipt\?)/,async route=>{
+          requests.push(route.request().method());
+          if (route.request().method()!=='POST') return route.abort();
+          const result=await (await route.fetch()).json();
+          num=result.num;
+          await route.abort('connectionreset');
+        });
+        await btn(f,'保存').click();
+        await f.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
+        assert.match(errors.pop(),/保存结果未确认/);
+        assert.ok(await f.locator('#ms_save').isDisabled());
+        assert.deepEqual(requests,['POST']);
+        assert.equal(await stock(),before-1);
+        await api('misc/wailiao/'+num,null,'DELETE');
+        assert.equal(await stock(),before);
+        console.log('Verified no lookup or resubmit without outsourcing query permission');
+      } finally {
+        await page.close();
+      }
     }
     async function mobileLostReply(key,mismatch=false) {
       const page = await mobileLogin();
@@ -4391,7 +4427,7 @@ async function main() {
     }
     async function wrongStockReceipt(key) {
       const page=await login('admin'), f=await open(key,page), transfer=key==='transfer';
-      const misc=['scrt','baoyi','baosun'].includes(key);
+      const misc=key in miscDeltas;
       const requests=[], before=await stock();
       let num;
       try {
@@ -4401,7 +4437,7 @@ async function main() {
           await f.locator('#be_keyman').selectOption('装配一组');
         }
         await add(f);
-        const intercept=misc?/\/api\/misc\/(scrt|baoyi|baosun)(?:$|\/receipt\?)/:
+        const intercept=misc?new RegExp(`/api/misc/${key}(?:$|/receipt\\?)`):
           transfer?/\/api\/transfer(?:$|\/receipt\?)/:/\/api\/production\/(?:in_batch$|in-receipt\?)/;
         await page.route(intercept,async route=>{
           requests.push(route.request().method());
@@ -4410,6 +4446,9 @@ async function main() {
           const receipt=await response.json();
           num=receipt.num;
           if (transfer) [receipt.wid_from,receipt.wid_to]=[receipt.wid_to,receipt.wid_from];
+          else if (key==='wailiao') receipt.partner='加工厂乙';
+          else if (key==='watui') receipt.num='WR'+num.slice(2);
+          else if (key==='wairu') receipt.kind='watui';
           else if (misc) receipt.total+=1;
           else {
             receipt.items[0].qty=3;
@@ -4425,12 +4464,12 @@ async function main() {
         if (!misc) assert.ok(await btn(f,'审核').isDisabled());
         await save.evaluate(el=>el.click());
         assert.deepEqual(requests,['POST','GET']);
-        assert.equal(await stock(),transfer || key==='baosun'?before-1:misc?before+1:before);
+        assert.equal(await stock(),before+(transfer?-1:miscDeltas[key]??0));
         if (transfer || misc) {
           await api((misc?'misc/'+key:'miscq')+'/'+num,null,'DELETE');
           assert.equal(await stock(),before);
         }
-        console.log('Verified mismatched receipt locks save and review',key);
+        console.log('Verified mismatched receipt locks save',key);
       } finally {
         await page.close();
       }

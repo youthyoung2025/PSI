@@ -20,7 +20,7 @@ from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, get_args
 from fastapi import FastAPI, HTTPException, Depends, Response, Request, UploadFile, File, Form, Query, Header
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -2919,6 +2919,8 @@ class MiscReq(BaseModel):
 class MiscCreateReq(MiscReq, TradeRequest):
     pass
 
+PostedMiscType = Literal['scrt', 'baoyi', 'baosun', 'wailiao', 'watui', 'wairu']
+
 @app.get('/api/misc/{btype}')
 def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: bool = False):
     info = MISC_TYPES.get(btype)
@@ -2990,7 +2992,7 @@ def _misc_receipt(c, user, btype, request_id, digest=None):
 
 
 @app.get('/api/misc/{btype}/receipt')
-def misc_receipt(btype: Literal['scrt', 'baoyi', 'baosun'], request_id: str = Query(pattern=_TRADE_REQUEST_ID),
+def misc_receipt(btype: PostedMiscType, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
                  token: str = ''):
     user = auth(token)
     with closing(db()) as c:
@@ -3138,7 +3140,7 @@ def misc_add(btype: str, req: MiscCreateReq, token: str = ''):
         raise HTTPException(400, '未知类型')
     _require_stock_document(user, btype, 'create')
     prefixes = {'misc_in': 'QTR', 'misc_out': 'QTC', 'baoyi': 'BY', 'baosun': 'BS', 'scrt': 'TL', **MISC_PREFIX}
-    request_id = req.request_id if btype in ('scrt', 'baoyi', 'baosun') else ''
+    request_id = req.request_id if btype in get_args(PostedMiscType) else ''
     with DB_LOCK, closing(db()) as c:
         if request_id:
             payload = req.model_dump(exclude={'request_id'})

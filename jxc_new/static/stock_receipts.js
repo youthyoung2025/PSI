@@ -12,7 +12,10 @@ function transferMatches(result, body, id) {
     });
 }
 
-const miscReceiptNumbers = {scrt:/^TL\d{11,}$/, baoyi:/^BY\d{11,}$/, baosun:/^BS\d{11,}$/};
+const miscReceiptNumbers = {
+  scrt:/^TL\d{11,}$/, baoyi:/^BY\d{11,}$/, baosun:/^BS\d{11,}$/,
+  wailiao:/^WL\d{11,}$/, watui:/^WT\d{11,}$/, wairu:/^WR\d{11,}$/
+};
 
 function miscMatches(result, key, body, id) {
   if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) ||
