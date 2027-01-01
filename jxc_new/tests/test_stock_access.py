@@ -15,6 +15,8 @@ DAY = "2025-06-01"
 BODY = dict(mdate=DAY, wid=1, items=[dict(pid=1, qty=2, price=7)])
 APPROVE = dict(status="已审核")
 REOPEN = dict(status="待审核")
+OUTSOURCED = ("wailiao", "watui", "wairu")
+DIRECT_STOCK = ("scrt", "baoyi", "baosun", *OUTSOURCED)
 
 
 @pytest.fixture
@@ -246,7 +248,7 @@ def _seed_stock(client, key):
     return num, ("/api/miscq" if key in ("check", "transfer") else path) + "/" + num
 
 
-@pytest.mark.parametrize("key", ["scrt", "baoyi", "baosun"])
+@pytest.mark.parametrize("key", DIRECT_STOCK)
 @pytest.mark.parametrize("action", ["edit", "delete"])
 def test_direct_stock_stale_after_another_operator_reposts(clerk, key, action):
     client, server, web, _, _ = clerk
@@ -254,7 +256,7 @@ def test_direct_stock_stale_after_another_operator_reposts(clerk, key, action):
     desktop = {**web, "X-JXC-Client": "desktop-web"}
     original = client.get(path, headers=desktop).raise_for_status().json()["head"]
     old = {**desktop, "X-JXC-Expected": original["expected"]}
-    other = dict(BODY, reason="复核后更正", items=[dict(pid=1, qty=3, price=8)])
+    other = dict(BODY, reason="复核后更正", partner="厂乙", items=[dict(pid=1, qty=3, price=8)])
     client.put(path, json=other, headers=misc_headers(client, path)).raise_for_status()
     before = snapshot(server)
     result = (client.put(path, headers=old, json=BODY) if action == "edit" else
@@ -263,6 +265,7 @@ def test_direct_stock_stale_after_another_operator_reposts(clerk, key, action):
     assert snapshot(server) == before
     head = client.get("/api/miscq/" + num, headers=desktop).json()["head"]
     assert head["num"] == num and head["reason"] == other["reason"]
+    assert head["partner"] == "厂乙" and head["operator"] == "admin"
     assert head["expected"] != original["expected"] and head["actions"] == ["edit", "delete"]
     fresh = misc_headers(client, path, desktop)
     assert fresh["X-JXC-Expected"] == head["expected"]
@@ -278,7 +281,7 @@ def test_direct_stock_stale_after_another_operator_reposts(clerk, key, action):
     assert not state["stock_moves"] and not state["approval_logs"]
 
 
-@pytest.mark.parametrize("key", ["scrt", "baoyi", "baosun"])
+@pytest.mark.parametrize("key", DIRECT_STOCK)
 @pytest.mark.parametrize("other", ["edit", "delete"])
 def test_direct_stock_competing_changes_post_once(clerk, key, other):
     client, server, web, _, _ = clerk
@@ -300,7 +303,7 @@ def test_direct_stock_competing_changes_post_once(clerk, key, other):
     assert (two if one.is_success else one).status_code in (404, 409)
     qty = 3 if one.is_success else (4 if other == "edit" else 0)
     state = snapshot(server)
-    assert state["stock"][0]["qty"] == 10 + qty * (-1 if key == "baosun" else 1)
+    assert state["stock"][0]["qty"] == 10 + qty * (-1 if key in ("baosun", "wailiao") else 1)
     assert len(state["stock_moves"]) == len(state["misc_stock"]) == len(state["misc_stock_items"]) == int(bool(qty))
     if qty:
         move, = state["stock_moves"]
@@ -309,7 +312,7 @@ def test_direct_stock_competing_changes_post_once(clerk, key, other):
     assert not state["approval_logs"]
 
 
-@pytest.mark.parametrize("key", ["scrt", "baoyi", "baosun"])
+@pytest.mark.parametrize("key", DIRECT_STOCK)
 @pytest.mark.parametrize("case", ["period", "operator", "unchanged_content", "missing", "unposted"])
 def test_direct_stock_checks_account_period_and_original_posting(clerk, key, case):
     client, server, web, phone, deny = clerk
@@ -318,8 +321,13 @@ def test_direct_stock_checks_account_period_and_original_posting(clerk, key, cas
     desktop = {**web, "X-JXC-Client": "desktop-web"}
     old = misc_headers(client, path, desktop)
     assert old["X-JXC-Expected"]
-    head = client.get(mobile, headers=phone).json()["head"]
-    assert not head.get("actions") and "expected" not in head
+    response = client.get(mobile, headers=phone)
+    if key in OUTSOURCED:
+        assert response.status_code == 403
+        assert client.get(path, headers=phone).status_code == 403
+    else:
+        head = response.raise_for_status().json()["head"]
+        assert not head.get("actions") and "expected" not in head
     assert client.delete(mobile, headers=phone).status_code == 403
     assert client.put(mobile, headers=phone, json=BODY).status_code == 403
     checks = [old]
@@ -332,7 +340,8 @@ def test_direct_stock_checks_account_period_and_original_posting(clerk, key, cas
     elif case == "unchanged_content":
         client.put(path, headers=old, json=BODY).raise_for_status()
     elif case == "missing":
-        checks = [desktop, {**web, "X-JXC-Expected": ""}, {**web, "X-JXC-Expected": "invalid"}]
+        checks = [desktop, {**web, "X-JXC-Expected": ""}, {**web, "X-JXC-Expected": "invalid"},
+                  [*old.items(), ("X-JXC-Expected", old["X-JXC-Expected"])]]
     else:
         with closing(server.db()) as c:
             c.execute("UPDATE misc_stock SET stock_applied=0 WHERE num=?", (num,))

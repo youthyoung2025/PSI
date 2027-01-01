@@ -3138,8 +3138,8 @@ class MiscCreateReq(MiscReq, TradeRequest):
     pass
 
 ReviewedMiscType = Literal['misc_in', 'misc_out']
-DirectMiscType = Literal['scrt', 'baoyi', 'baosun']
-MiscReceiptType = Literal[ReviewedMiscType, DirectMiscType, 'wailiao', 'watui', 'wairu']
+DirectMiscType = Literal['scrt', 'baoyi', 'baosun', 'wailiao', 'watui', 'wairu']
+MiscReceiptType = Literal[ReviewedMiscType, DirectMiscType]
 
 @app.get('/api/misc/{btype}')
 def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: bool = False):
@@ -3231,7 +3231,7 @@ def _confirm_desktop_posting(c, request, user, result):
     # 不改变旧回执的过账凭据。在同一快照内另附电脑读回版本，识别内容相同的重新过账。
     key = result['kind']
     if (key in get_args(DirectMiscType) and request.headers.get('X-JXC-Client') == 'desktop-web'
-            and not _ctx_web_user.get() and user['rights'][key]['read']
+            and not _ctx_web_user.get() and _stock_document_rights(user, key)[0]
             and _period_state(c, result['mdate'][:7])['status'] == '未结账'):
         result['expected'] = _misc_version(c, user, result['num'])
     return result
@@ -6790,9 +6790,9 @@ def _stock_detail(user, num, expected=None):
         result = {'head': public_head, 'items': items}
         key = _MISC_KEYS[head['btype']]
         if key in get_args(DirectMiscType):
-            # 手机只开单和查询；电脑修改或删除会回冲原过账，必须核对所见版本。
+            # 委外只在电脑端操作，权限取自库存菜单；改删前必须核对所见版本。
             public_head['actions'] = []
-            if (not _ctx_web_user.get() and not public_head['period_closed'] and user['rights'][key]['write']
+            if (not _ctx_web_user.get() and not public_head['period_closed'] and _stock_document_rights(user, key)[1]
                     and head['audit'] == '已审核' and head['stock_applied'] == 1 and items):
                 public_head['actions'] = ['edit', 'delete']
                 public_head['expected'] = _misc_version(c, user, num)

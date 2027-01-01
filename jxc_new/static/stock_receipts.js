@@ -65,7 +65,11 @@ const miscReceiptNumbers = {
   wailiao:/^WL\d{11,}$/, watui:/^WT\d{11,}$/, wairu:/^WR\d{11,}$/
 };
 
-const stockLabels = {transfer:'调拨', check:'盘点', scrt:'生产退料', baoyi:'报溢', baosun:'报损'};
+const directStockLabels = {
+  scrt:'生产退料', baoyi:'报溢', baosun:'报损',
+  wailiao:'委外加工领料', watui:'委外加工退料', wairu:'委外加工入库'
+};
+const stockLabels = {transfer:'调拨', check:'盘点', ...directStockLabels};
 
 function documentTrailMatches(rows, num, btype) {
   return rows == null || Array.isArray(rows) && rows.every(row =>
@@ -75,7 +79,7 @@ function documentTrailMatches(rows, num, btype) {
 
 function checkMiscDetail(data, label, num, row) {
   const head = data?.head;
-  const direct = ['生产退料','报溢','报损'].includes(label);
+  const direct = Object.values(directStockLabels).includes(label);
   // Legacy read-only details may omit line numbers. Actionable rows must all match.
   if (typeof num !== 'string' || !num.trim() || head?.num !== num || head.btype !== label ||
       !Array.isArray(data.items) || (!data.items.length && label !== '盘点') || data.items.some(line =>

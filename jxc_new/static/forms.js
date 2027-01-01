@@ -403,6 +403,7 @@ const entryForms = (() => {
       }
     }
     function expire(message = '原单已修改，请重新查询') {
+      feedback?.close();
       stale = true;
       setDocument(num,message,[],true);
     }

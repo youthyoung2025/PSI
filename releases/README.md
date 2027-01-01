@@ -1,5 +1,17 @@
 # Android 安装包
 
+## PSI 2.9.99 测试版
+
+- [下载 JXC-Flutter-0.3.30-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.99/JXC-Flutter-0.3.30-android.apk) · [下载校验文件](https://github.com/youthyoung2025/PSI/releases/download/v2.9.99/JXC-Flutter-0.3.30-android.apk.sha256)
+- App 版本：`0.3.30+39`，最低 Android 7.0（API 24），支持 arm64-v8a、armeabi-v7a 和 x86_64
+- 包名：`com.jsh.jxc_mobile`，大小 53,979,807 字节
+- APK SHA-256：`3184d38e1413d452c2bd991d5eb2011add42f4f805e56562c0b4223de5bc027e`
+- 签名证书 SHA-256：`8091ce836eb8d3260c42792b5a8b68db491d74b3edb2735f5c89a7d666a5e4a9`
+
+**仅供内部测试，未做真机验收。** 与 0.3.13 使用相同包名和调试证书，版本号由 22 升至 39。先处理未提交单据和结果未知的操作，在测试设备上覆盖安装。首次使用请填写测试服务器根地址，进入「我的」核对服务端 `2.9.99` 和客户端 `0.3.30`。请勿在仍需连接旧服务的生产设备上提前覆盖。
+
+相比 0.3.13，新版在多类单据保存断线后核对回执，切回 App 时重新核对权限，并支持调拨经手人。旧服务不一定支持回执；连接 2.9.96 以前的服务时，调拨、盘点原单只读。未能确认保存结果时请先查单，不要重复提交。详见[客户端说明](../jxc_flutter/README.md)与[验证记录](../docs/verification-2.9.99.md)。
+
 ## PSI 2.9.64 测试版
 
 - [下载 JXC-Flutter-0.3.13-android.apk](https://github.com/youthyoung2025/PSI/releases/download/v2.9.64/JXC-Flutter-0.3.13-android.apk) · [下载校验文件](https://github.com/youthyoung2025/PSI/releases/download/v2.9.64/JXC-Flutter-0.3.13-android.apk.sha256)

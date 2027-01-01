@@ -62,8 +62,9 @@ def test_outsource_entry_only_revocation_and_mobile_scope(books, kind):
     query = 'menu:' + KINDS[kind][1]
     uid, web, phone = account(client, server, 'subcontractor', {query: False})
     body = document()
-    saved = client.post(path, json=body, headers=web).json()
-    assert saved['kind'] == kind and saved['items'] == body['items']
+    desktop = {**web, 'X-JXC-Client': 'desktop-web'}
+    saved = client.post(path, json=body, headers=desktop).raise_for_status().json()
+    assert saved['kind'] == kind and saved['items'] == body['items'] and 'expected' not in saved
     before = snapshot(server)
     assert client.get(path + LOOKUP).status_code == 404
     assert client.get(path + LOOKUP, headers=web).status_code == 403
@@ -77,6 +78,35 @@ def test_outsource_entry_only_revocation_and_mobile_scope(books, kind):
         client.put(f'/api/users/{uid}/perms', json={'perms': {permission: False}}).raise_for_status()
         for r in (client.get(path + LOOKUP, headers=web), client.post(path, json=body, headers=web)):
             assert r.status_code == 403 and saved['num'] not in r.text
+    assert snapshot(server) == before
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_outsource_desktop_receipt_identifies_exact_posting(books, kind):
+    client, server = books
+    buy(client, 1, 10, 10, 'A')
+    _, web, _ = account(client, server, 'subcontractor')
+    desktop = {**web, 'X-JXC-Client': 'desktop-web'}
+    path = '/api/misc/' + kind
+    body = dict(document(), reason='加工更正', partner='厂甲')
+    saved = client.post(path, json=body, headers=desktop).raise_for_status().json()
+    url = path + '/' + saved['num']
+    head = client.get(url, headers=desktop).raise_for_status().json()['head']
+    version = head['expected']
+    assert saved['expected'] == version and head['actions'] == ['edit', 'delete']
+    assert client.get(path + LOOKUP, headers=desktop).json() == dict(saved, replayed=True)
+    assert client.post(path, headers=desktop, json=body).json() == dict(saved, replayed=True)
+    assert 'expected' not in client.get(path + LOOKUP, headers=web).raise_for_status().json()
+    assert client.get(path, headers=desktop, params={'pending': True}).json() == []
+    headers = {**desktop, 'X-JXC-Expected': version}
+    updated = client.put(url, headers=headers, json=body).raise_for_status().json()
+    assert updated['expected'] != version and updated['total'] == saved['total']
+    before = snapshot(server)
+    assert client.get(path + LOOKUP, headers=desktop).status_code == 409
+    assert client.post(path, headers=desktop, json=body).status_code == 409
+    assert client.delete(url, headers=headers).status_code == 409
+    assert client.delete('/api/miscq/' + saved['num'], headers=headers).status_code == 409
+    assert client.post(url + '/audit', headers=headers, json={'status': '待审核'}).status_code == 400
     assert snapshot(server) == before
 
 

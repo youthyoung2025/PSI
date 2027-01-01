@@ -481,6 +481,13 @@ async function main() {
         return;
       }
     }
+    for (const mode of ['version','reposted','edit','reply','scope']) {
+      if (process.argv.includes('--outsource-'+mode)) {
+        for (const key of ['wailiao','watui','wairu']) await directVersion(mode,key);
+        assert.deepEqual(errors,[]);
+        return;
+      }
+    }
     if (process.argv.includes('--misc-history')) {
       await miscHistory();
       assert.deepEqual(errors,[]);
@@ -4581,10 +4588,11 @@ async function main() {
         }
       }finally{await page.close();}
     }
-    async function directVersion(mode) {
+    async function directVersion(mode, key='scrt') {
       const before=await stock(), mdate=await pc.evaluate(()=>jxcUI.today());
-      const body=qty=>({mdate,wid:1,reason:'余量核实',keyman:'经办人甲',items:[{pid,qty,price:10,memo:'已核对 '+qty}]});
-      const username='stock-operator';
+      const reason=key==='scrt'?'余量核实':'加工厂甲';
+      const body=qty=>({mdate,wid:1,reason,keyman:'经办人甲',items:[{pid,qty,price:10,memo:'已核对 '+qty}]});
+      const username='stock-operator-'+key;
       await api('users',{username,password,realname:'仓库操作员'});
       const page=await login(username);
       const waitChange=(path,method)=>page.waitForResponse(r=>r.url()===url+'/api/'+path && r.request().method()===method);
@@ -4637,7 +4645,7 @@ async function main() {
           }
           return;
         }
-        const key='scrt', route='misc/'+key;
+        const route='misc/'+key, sign=miscDeltas[key];
         if (['edit','scope','reply'].includes(mode)) {
           const {num}=await api(route,{...body(2),partner:'独立往来单位'}), path=route+'/'+num;
           const show=async (target,qty)=>{
@@ -4649,18 +4657,18 @@ async function main() {
             return {list,dlg,row};
           };
           if(mode==='scope'){
-            await api(`users/${user.id}/perms`,{perms:{'menu:scrt':false}},'PUT');
+            await api(`users/${user.id}/perms`,{perms:{['menu:'+key]:false}},'PUT');
             const viewer=await login('maker');
             try{
               const {dlg}=await show(viewer,2);
               assert.equal(await dlg.getByRole('button',{name:/修改|删除|审核|反审/}).count(),0);
-              await shot(viewer,'readonly-return');
+              await shot(viewer,'readonly-'+key);
             }finally{ await viewer.close(); }
-            await api(`users/${user.id}/perms`,{perms:{'menu:q_sc_ret':false}},'PUT');
+            await api(`users/${user.id}/perms`,{perms:{['menu:'+queries[key]]:false}},'PUT');
             const maker=await login('maker');
             try{
               let lookups=0;
-              maker.on('request',r=>{if(r.url().includes('/api/misc/scrt/') && r.method()==='GET')lookups++;});
+              maker.on('request',r=>{if(r.url().includes('/api/'+route+'/') && r.method()==='GET')lookups++;});
               const entry=await open(key,maker);
               await add(entry);
               await btn(entry,'保存').click();
@@ -4668,7 +4676,7 @@ async function main() {
               assert.ok(await btn(entry,'保存').isDisabled());
               assert.equal(await btn(entry,'单据查询').count(),0);
               assert.equal(lookups,0);
-              assert.equal(await stock(),before+3);
+              assert.equal(await stock(),before+sign*3);
             }finally{ await maker.close(); }
             return;
           }
@@ -4680,7 +4688,7 @@ async function main() {
             await state(list,'载入失败','单据查询');
             assert.match(errors.pop(),/原单已变更/);
             assert.ok(await btn(list,'保存').isDisabled());
-            assert.equal(await stock(),before+3);
+            assert.equal(await stock(),before+sign*3);
             await btn(list,'单据查询').click();
             await show(page,3);
           }
@@ -4704,12 +4712,13 @@ async function main() {
             assert.notEqual((await changed.json()).expected,changed.request().headers()['x-jxc-expected']);
             assert.equal(Number(await qty.inputValue()),5);
             assert.equal((await api(path)).head.partner,'独立往来单位');
-            await shot(page,'edited-return');
+            assert.equal((await api(path)).head.operator,'admin');
+            await shot(page,'edited-'+key);
           }else{
             await state(list,'待核对','单据查询');
             assert.match(errors.pop(),/修改结果未确认/);
             assert.ok(await btn(list,'保存').isDisabled());
-            await shot(page,'uncertain-update');
+            await shot(page,'uncertain-update-'+key);
             discardDraft=true;
             await btn(list,'单据查询').click();
             const row=list.locator('.el-table__row').filter({hasText:num}).first();
@@ -4723,12 +4732,12 @@ async function main() {
             await list.locator('.el-message--error').filter({hasText:'操作结果未确认'}).waitFor();
             await row.waitFor({state:'detached'});
           }
-          assert.equal(await stock(),before+(mode==='edit'?5:0));
+          assert.equal(await stock(),before+(mode==='edit'?sign*5:0));
           return;
         }
         const f=await open(key,page);
         await add(f);
-        await f.locator('#be_reason').fill('余量核实');
+        await f.locator('#be_reason').fill(reason);
         if(mode==='readback' || mode==='reposted'){
           await page.route(url+'/api/'+route,async r=>{
             const response=await r.fetch(), saved=await response.json();
@@ -4739,21 +4748,23 @@ async function main() {
           await btn(f,'保存').click();
           await state(f,'原单已修改','单据查询');
           assert.ok(await btn(f,'保存').isDisabled());
-          assert.equal(await stock(),before+(mode==='readback'?4:1));
-          await shot(page,'late-return-'+mode);
+          assert.equal(await stock(),before+sign*(mode==='readback'?4:1));
+          await shot(page,'late-'+key+'-'+mode);
           return;
         }
         const [created]=await Promise.all([waitChange(route,'POST'),btn(f,'保存').click()]);
-        const {num}=await created.json(), path=route+'/'+num;
+        const {num,expected}=await created.json(), path=route+'/'+num;
+        assert.match(expected,/^[a-f0-9]{64}$/);
         const line=f.locator('#be_items [data-field="qty"]').first();
         await state(f,'已保存','保存');
         await line.fill('2');
         const [changed]=await Promise.all([waitChange(path,'PUT'),btn(f,'保存').click()]);
         assert.equal(changed.status(),200);
+        assert.equal(changed.request().headers()['x-jxc-expected'],expected);
         const current=(await changed.json()).expected;
         assert.match(current,/^[a-f0-9]{64}$/);
         await state(f,'已保存','保存');
-        assert.equal(await stock(),before+2);
+        assert.equal(await stock(),before+sign*2);
         await line.fill('5');
         const update=async qty=>api(path,body(qty),'PUT',(await api(path)).head.expected);
         await update(3);
@@ -4761,12 +4772,14 @@ async function main() {
         assert.equal(late.status(),409);
         assert.equal(late.request().headers()['x-jxc-expected'],current);
         await state(f,'原单已修改','单据查询');
-        assert.match(errors.pop(),/生产退料单已变更/);
+        assert.match(errors.pop(),/单已变更/);
         assert.equal(errors.pop(),'/api/'+path+' 409');
         assert.ok(await btn(f,'保存').isDisabled());
+        await f.locator('.entry-feedback').first().waitFor({state:'detached'});
+        assert.equal(await f.locator('.entry-feedback').count(),0);
         assert.equal(await line.inputValue(),'5');
-        assert.equal(await stock(),before+3);
-        await shot(page,'stale-return-entry');
+        assert.equal(await stock(),before+sign*3);
+        await shot(page,'stale-entry-'+key);
         await btn(f,'单据查询').click();
         const list=frame(page,queries[key]), dlg=list.getByRole('dialog');
         const row=list.locator('.el-table__row').filter({hasText:num}).first();
@@ -4786,10 +4799,10 @@ async function main() {
         assert.equal(stale.status(),409);
         await dlg.waitFor({state:'hidden'});
         assert.equal(errors.pop(),'/api/'+path+' 409');
-        assert.equal(await stock(),before+4);
+        assert.equal(await stock(),before+sign*4);
         const checked=await view(4);
         assert.notEqual(old,checked);
-        await shot(page,'rechecked-return');
+        await shot(page,'rechecked-'+key);
         const [deleted]=await Promise.all([waitChange(path,'DELETE'),remove.click()]);
         assert.equal(deleted.request().headers()['x-jxc-expected'],checked);
         assert.equal(deleted.status(),200);

@@ -13,6 +13,8 @@ const BE_MISC_CFG = {
   wairu:     ['委外加工入库单', '委外加工入库', 1]
 };
 
+const editableDirectQueries = {scrt:'q_sc_ret', wailiao:'q_ww_ling', watui:'q_ww_tui', wairu:'q_ww_in'};
+
 window.editMisc = function(btype, num, expected){ window.__MISC_EDIT__ = { btype, num, expected }; nav(btype); };
 
 async function miscPage(btype, bar, grid) {
@@ -23,12 +25,13 @@ async function miscPage(btype, bar, grid) {
   const planField = btype === 'scrt' ? await materialPlanField('ms_plan') : '';
   window.MISC_ITEMS = MISC_STATE.items;
 
-  const query = {misc_in:'q_qt_in',misc_out:'q_qt_out',baoyi:'r2_baoyi',baosun:'r2_baosun',
-    scrt:'q_sc_ret',wailiao:'q_ww_ling',watui:'q_ww_tui',wairu:'q_ww_in'}[btype];
+  const editable = !!editableDirectQueries[btype];
+  const query = editableDirectQueries[btype] || {misc_in:'q_qt_in',misc_out:'q_qt_out',baoyi:'r2_baoyi',baosun:'r2_baosun'}[btype];
   const audit = ['misc_in','misc_out'].includes(btype);
   const postedMisc = !!miscReceiptNumbers[btype];
-  const directMisc = ['scrt','baoyi','baosun'].includes(btype) ? btype : null;
-  const tools = entryForms.toolbar(bar,grid,{prefix:'ms',title:info[0],query,path:'/api/misc/'+btype+'/',audit,postedMisc,editable:btype==='scrt',
+  const directMisc = directStockLabels[btype] ? btype : null;
+  const byReason = ['scrt','baoyi','baosun'].includes(btype);
+  const tools = entryForms.toolbar(bar,grid,{prefix:'ms',title:info[0],query,path:'/api/misc/'+btype+'/',audit,postedMisc,editable,
     directMisc,
     onReadback: restoreItems,
     async onStockChange() {
@@ -46,7 +49,7 @@ async function miscPage(btype, bar, grid) {
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     planField +
-    '<label style="text-align:right;color:#555">' + (directMisc ? '业务原因' : info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (directMisc ? '选填' : info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
+    '<label style="text-align:right;color:#555">' + (byReason ? '业务原因' : info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (byReason ? '选填' : directMisc ? '加工厂' : info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">制单</label><input id="ms_operator" readonly value="' + esc(ME ? ME.realname : '') + '">' +
     '</div>' +
@@ -85,7 +88,7 @@ async function miscPage(btype, bar, grid) {
       const h = d.head || d;
       if (directMisc) {
         checkMiscDetail(d,info[1],editInfo.num);
-        if (btype!=='scrt' || !directStockActions(h).includes('edit') || h.expected!==editInfo.expected)
+        if (!editable || !directStockActions(h).includes('edit') || h.expected!==editInfo.expected)
           throw new Error('原单已变更或不可修改，请重新查询');
       }
       if (audit && (h.num!==editInfo.num || h.btype!==info[1] || !Array.isArray(d.items) ||
