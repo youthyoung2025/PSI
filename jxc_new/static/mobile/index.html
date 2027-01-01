@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2994">
-  <script defer src="/static/amounts.js?v=2994"></script>
-  <script defer src="/static/stock_receipts.js?v=2994"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2994"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2994"></script>
-  <script defer src="/static/mobile/business.js?v=2994"></script>
-  <script defer src="/static/mobile/app.js?v=2994"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2995">
+  <script defer src="/static/amounts.js?v=2995"></script>
+  <script defer src="/static/stock_receipts.js?v=2995"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2995"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2995"></script>
+  <script defer src="/static/mobile/business.js?v=2995"></script>
+  <script defer src="/static/mobile/app.js?v=2995"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -241,7 +241,7 @@
             <div class="line"><b>{{head.num || head.name}}</b><span v-if="state" class="status" :class="{done:state.startsWith('已')}">{{state}}</span></div>
             <small v-if="head.period_closed">已结账 · 原单只读</small>
             <p v-if="uncertain && d.type==='order'" class="warning" role="alert">转单结果未确认，请先核对来源单及出入库记录。</p>
-            <p v-if="uncertain && d.type==='production'" class="warning" role="alert">提交结果未知，请返回列表核对原单及库存流水。</p>
+            <p v-if="uncertain && (d.type==='production' || reviewedMisc)" class="warning" role="alert">提交结果未知，请返回列表核对原单及库存流水。</p>
             <p v-else-if="uncertain && d.type==='bill'" class="warning" role="alert">提交结果未知，请返回列表核对原单和流转记录，避免重复提交。</p>
             <p v-else-if="reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
             <p v-else-if="d.type==='production' && head.actions?.length && !inventoryVersion" class="warning" role="alert">生产单操作需升级服务器后再核对。</p>
@@ -303,7 +303,7 @@
           </section>
         </template>
         <p v-if="lockedDraft && !can(d.key)" class="warning" role="alert">提交结果未知，请联系有查询权限的同事核对。</p>
-        <p v-else-if="uncertain && !(view==='detail' && ['order','bill','production'].includes(d.type))" class="warning" role="alert">提交结果未知，请先查询单据再操作。</p>
+        <p v-else-if="uncertain && !(view==='detail' && recheckRecords)" class="warning" role="alert">提交结果未知，请先查询单据再操作。</p>
       </template>
     </main>
     <nav v-if="!route.key && user"><button v-for="[k,label,icon] in tabs" :aria-label="label" :aria-current="k===view?'page':null" :class="{active:k===view}" @click="tab(k)">

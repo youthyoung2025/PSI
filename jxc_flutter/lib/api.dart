@@ -17,6 +17,16 @@ const _orderSources = {
   'quote': (key: 'quote', prefix: 'BJ'),
 };
 
+bool _matchesTrail(Object? entries, String number, String type) =>
+    entries == null ||
+    entries is List &&
+        entries.every(
+          (r) =>
+              r is Data &&
+              (!r.containsKey('billnum') || r['billnum'] == number) &&
+              (!r.containsKey('btype') || r['btype'] == type),
+        );
+
 bool _matchesTrade(Data result, Data body, String id, String kind) {
   final number = result['num'];
   final prefix = kind == 'sale' ? 'XS' : 'CG';
@@ -401,6 +411,7 @@ abstract class Api {
       return can(d.key, 'write') &&
           head['btype'] == d.label &&
           head['audit'] == '待审核' &&
+          d.state(head) == '待审核' &&
           head['stock_applied'] == 0 &&
           inventoryVersion(head) != null &&
           const {'audit', 'delete'}.contains(action) &&
@@ -510,6 +521,7 @@ abstract class Api {
     if (mine && (!production || !productionViews)) {
       throw const Problem('当前服务端不支持本人待审查询');
     }
+    if (pending && d.reviewedMisc && !canProcess(d)) return [];
     final out = rows(
       await get(d.query, {
         if (pending && d.review) 'pending': '1',
@@ -565,15 +577,22 @@ abstract class Api {
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
       final legacyBill = d.type == 'bill' && !out.containsKey('review');
-      if (d.type == 'order' || d.type == 'production' || d.type == 'bill') {
+      if (d.type == 'order' || d.versionedInventory || d.type == 'bill') {
         final number = row['num'], head = out['head'];
         // Older servers may supply approval history without any product rows.
         final items = out['items'] ?? const [];
         final production = d.type == 'production';
+        // Old read-only inventory details may omit the number on each line.
+        final legacyMisc =
+            d.reviewedMisc &&
+            head is Data &&
+            head['actions'] == null &&
+            head['expected'] == null;
         if (number is! String ||
             number.trim().isEmpty ||
             head is! Data ||
             head['num'] != number ||
+            (d.reviewedMisc && head['btype'] != d.label) ||
             (production &&
                 head.containsKey('ptype') &&
                 head['ptype'] != d.label) ||
@@ -582,17 +601,14 @@ abstract class Api {
             items.any(
               (line) =>
                   line is! Data ||
-                  ((!production || line.containsKey('num')) &&
+                  ((!(production || legacyMisc) || line.containsKey('num')) &&
                       line['num'] != number),
             )) {
           throw const Problem('原单明细不匹配，请重新查询');
         }
-      }
-      if (d.reviewedMisc &&
-          (out['head']?['num'] != row['num'] ||
-              out['head']?['btype'] != d.label ||
-              rows(out['items']).isEmpty)) {
-        throw const Problem('原单明细不匹配，请重新查询');
+        if (d.reviewedMisc && !_matchesTrail(out['logs'], number, d.label)) {
+          throw const Problem('原单流转记录不匹配，请重新查询');
+        }
       }
       if (d.type == 'bill') {
         if (legacyBill) {
@@ -685,15 +701,7 @@ abstract class Api {
     final head = detail['head'], number = head['num'];
     final type = d.key == 'sale' ? '销售单' : '采购单';
     for (final field in ['steps', 'logs']) {
-      final entries = detail[field];
-      if (entries == null) continue;
-      if (entries is! List ||
-          entries.any(
-            (r) =>
-                r is! Data ||
-                (r.containsKey('billnum') && r['billnum'] != number) ||
-                (r.containsKey('btype') && r['btype'] != type),
-          )) {
+      if (!_matchesTrail(detail[field], number, type)) {
         throw const Problem('原单审批记录不匹配，请重新查询');
       }
     }
@@ -755,6 +763,24 @@ abstract class Api {
     return result;
   }
 
+  Future<Data> _auditMisc(Doc d, String id, String expected) async {
+    final result = await post('${d.detailPath}/$id/audit', {
+      'status': '已审核',
+    }, expected: expected);
+    final updated = inventoryVersion(result);
+    if (updated == null ||
+        updated == expected ||
+        (result.containsKey('num') &&
+            result['num'] != Uri.decodeComponent(id)) ||
+        (result.containsKey('unchanged') && result['unchanged'] != false) ||
+        (result.containsKey('status') && result['status'] != '已审核') ||
+        (result.containsKey('audit') && result['audit'] != '已审核') ||
+        (result.containsKey('stock_applied') && result['stock_applied'] != 1)) {
+      throw const Problem('审核结果未确认，请返回查单。', uncertain: true);
+    }
+    return result;
+  }
+
   Future<Data> action(Doc d, Data detail, String action) {
     if (d.review && detail['head']['period_closed'] == true) {
       throw const Problem('已结账，原单只读');
@@ -801,6 +827,7 @@ abstract class Api {
         if (d.versionedInventory && !canAct(d, detail['head'], action)) {
           throw const Problem('当前账号没有此单据的操作权限');
         }
+        if (d.reviewedMisc) return _auditMisc(d, id, expected!);
         return post('${d.detailPath}/$id/audit', {
           'status': action == 'audit' ? '已审核' : '待审核',
         }, expected: expected);
@@ -1034,7 +1061,9 @@ class ServerApi extends Api {
   @override
   Future<Data> delete(String path, {String? expected}) async {
     final result = await _send('DELETE', path, {}, null, expected: expected);
-    if (result['ok'] != 1) {
+    if (result['ok'] != 1 ||
+        (result.containsKey('num') &&
+            result['num'] != Uri.decodeComponent(path.split('/').last))) {
       throw const Problem('删除结果未确认，请返回查单。', uncertain: true);
     }
     return result;

@@ -654,7 +654,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.26'), findsOneWidget);
+    expect(find.text('0.3.27'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');
@@ -850,6 +850,11 @@ void main() {
     addTearDown(api.close);
     final shared = catalog.where((d) => d.review && d.type != 'production');
     expect(shared, hasLength(10));
+    api.user = {
+      'rights': {
+        for (final d in shared) d.key: {'read': true, 'write': true},
+      },
+    };
     for (final d in shared) {
       final result = await api.list(d, pending: true);
       expect(requests.last.queryParameters['pending'], '1');
@@ -859,6 +864,13 @@ void main() {
       expect(result.single['num'], 'open');
       expect(await api.list(d), hasLength(3));
       expect(requests.last.queryParameters, isNot(contains('pending')));
+      if (d.reviewedMisc) {
+        final count = requests.length;
+        api.user['rights'][d.key]['write'] = false;
+        expect(await api.list(d, pending: true), isEmpty);
+        expect(requests, hasLength(count));
+        expect(await api.list(d), hasLength(3));
+      }
     }
     for (final d in catalog.where((d) => d.type == 'order')) {
       expect(await api.list(d, pending: true), hasLength(3));

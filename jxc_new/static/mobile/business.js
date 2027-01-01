@@ -100,15 +100,21 @@ const lineTotal = x => {
   try { return jxcAmount.line(...[x.qty,x.price,x.discont ?? 100].map(jxcAmount.check)) }
   catch { return NaN }
 }
+function miscAuditMatches(result,confirmation) {
+  return typeof result.expected==='string' && /^[a-f0-9]{64}$/.test(result.expected) &&
+    result.expected!==confirmation.expected && (!('num' in result) || result.num===confirmation.num) &&
+    (!('unchanged' in result) || result.unchanged===false) &&
+    (!('audit' in result) || result.audit==='已审核') && (!('status' in result) || result.status==='已审核') &&
+    (!('stock_applied' in result) || result.stock_applied===1)
+}
 function tradeApproval(data,key,num,tasks) {
   const btype=key==='sale'?'销售单':'采购单'
   const record=r=>r && typeof r==='object' && !Array.isArray(r)
   // Never combine lines or approval history from different documents.
-  const trail=rows=>Array.isArray(rows) && rows.every(r=>record(r) &&
-    (!('billnum' in r) || r.billnum===num) && (!('btype' in r) || r.btype===btype))
   if(typeof num!=='string' || !num.trim() || data.head?.num!==num ||
       !Array.isArray(data.items) || !data.items.length ||
-      data.items.some(r=>!record(r) || r.num!==num) || !trail(data.steps ?? []) || !trail(data.logs ?? []))
+      data.items.some(r=>!record(r) || r.num!==num) || !documentTrailMatches(data.steps,num,btype) ||
+      !documentTrailMatches(data.logs,num,btype))
     throw new Error('原单明细或审批记录不匹配，请重新查询')
   const step=data.steps?.find(r=>r.status!=='已审批')
   if(data.head.audit!=='审批中' || data.head.period_closed || step?.status!=='待审批' ||

@@ -1,7 +1,7 @@
 part of 'main.dart';
 
 bool _recheckRecords(Doc doc) =>
-    doc.type == 'order' || doc.type == 'production' || doc.type == 'bill';
+    doc.type == 'order' || doc.versionedInventory || doc.type == 'bill';
 
 String _recordAccount(Api api, String previous) {
   final current = s(api.user['username']);
@@ -122,7 +122,9 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
     FocusScope.of(context).unfocus();
     await push(context, next);
     if (!mounted) return;
-    if (next is Editor && d.type == 'bill' && !api.can(d.key)) {
+    if (next is Editor &&
+        (d.type == 'bill' || d.reviewedMisc) &&
+        !api.can(d.key)) {
       // The editor may still save after list access was revoked.
       final leave =
           ModalRoute.of(context)?.isCurrent == true &&
@@ -563,7 +565,9 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     if (route == null || !route.isActive) return;
     if (busy && !confirming) {
       // Do not issue a read ahead of a submitted review or deletion.
-      if (d.type == 'bill' && route.isCurrent) setState(() => loading = true);
+      if ((d.type == 'bill' || d.reviewedMisc) && route.isCurrent) {
+        setState(() => loading = true);
+      }
       return;
     }
     if (confirming && !route.isCurrent) Navigator.pop(context);
@@ -743,7 +747,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
         setState(() => busy = false);
         // A read after resuming updates the status but cannot confirm our write.
         if (!uncertain ||
-            d.type == 'production' ||
+            d.versionedInventory ||
             (d.type == 'bill' && loading)) {
           await load();
         }
@@ -854,7 +858,11 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
             info('类别', first([r['category'], r['sort']])),
             info('经办人', r['keyman']),
             info('制单人', r['operator']),
-            info('审核人', r['auditor']),
+            if (!d.reviewedMisc || r['audit'] == '已审核')
+              info('审核人', r['auditor'])
+            else if (r['audit'] == '待审核' &&
+                rows(data['logs']).lastOrNull?['action'] == '反审核')
+              info('反审人', r['auditor']),
             for (final e in {
               'freight': '运费',
               'misc_fee': '杂费',

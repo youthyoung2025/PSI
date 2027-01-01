@@ -345,13 +345,13 @@ class Draft {
     final party = fields['partner'], wid = fields['wid'];
     final production = doc.type == 'production', issue = doc.key == 'prod_out';
     if (next['warehouses'] is! List ||
-        (!production && next['partners'] is! List) ||
+        (doc.party.isNotEmpty && next['partners'] is! List) ||
         (production &&
             (next['departments'] is! List || next['plans'] is! List)) ||
         (issue && next['staff'] is! List)) {
       throw const Problem('开单资料不完整，请重新加载');
     }
-    if (!production &&
+    if (doc.party.isNotEmpty &&
         s(party).isNotEmpty &&
         !rows(next['partners']).any((p) => p['name'] == party)) {
       throw Problem('原${doc.partyLabel}已不可用，草稿已隐藏。');

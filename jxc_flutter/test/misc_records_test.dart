@@ -1,0 +1,363 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:jxc_mobile/api.dart';
+import 'package:jxc_mobile/business.dart';
+import 'package:jxc_mobile/main.dart';
+import 'package:material_ui/material_ui.dart';
+
+class _Misc {
+  _Misc(this.doc);
+  final Doc doc;
+  String get number => '${doc.key == 'misc_in' ? 'QTR' : 'QTC'}20261215001';
+  String get path => '/api/${doc.detailPath}/$number';
+  bool read = true, write = true, visible = true, audited = false;
+  final logs = <Data>[];
+  String username = 'checker', version = 'a' * 64;
+  int reads = 0;
+  Data? replacement;
+  final writes = <http.Request>[];
+  Future<http.Response>? delayed, sending;
+  late final api = ServerApi(
+    'https://example.org',
+    () {},
+    client: MockClient(handle),
+  );
+  Data get head => {
+    'num': number,
+    'btype': doc.label,
+    'partner': '装配车间',
+    'warehouse': '总仓库',
+    'mdate': '2026-12-15',
+    'total': 25,
+    'audit': audited ? '已审核' : '待审核',
+    if (logs.isNotEmpty) 'auditor': '库存员',
+    'stock_applied': audited ? 1 : 0,
+    'actions': !write
+        ? []
+        : audited
+        ? ['reverse']
+        : ['edit', 'audit', 'delete'],
+    if (write) 'expected': version,
+  };
+  Data get detail => {
+    'head': head,
+    'items': [
+      {'num': number, 'pid': 1, 'pname': '型材', 'qty': 1, 'price': 7},
+      {'num': number, 'pid': 1, 'pname': '型材', 'qty': 2, 'price': 9},
+    ],
+    'logs': logs,
+    ...?replacement,
+  };
+  http.Response reply(Object value, [int code = 200]) =>
+      http.Response.bytes(utf8.encode(jsonEncode(value)), code);
+  Future<http.Response> handle(http.Request req) async {
+    if (req.method != 'GET') {
+      writes.add(req);
+      return sending ?? reply({}, 504);
+    }
+    final route = req.url.path;
+    if (route == '/api/mobile/workspace') {
+      return reply({
+        'username': username,
+        'rights': {
+          doc.key: {'read': read, 'write': write},
+        },
+        'delete_impact': {doc.key: '未过账。'},
+      });
+    }
+    reads++;
+    if (route == '/api/${doc.path}') {
+      return delayed ?? reply([if (visible) head]);
+    }
+    if (route == path) {
+      if (!visible) return reply({'detail': '单据不存在'}, 404);
+      return delayed ?? reply(detail);
+    }
+    throw StateError(route);
+  }
+
+  Future<void> open(
+    WidgetTester t, {
+    bool list = false,
+    bool pending = false,
+  }) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(320, 740);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    addTearDown(api.close);
+    await api.refresh();
+    await t.pumpWidget(
+      MaterialApp(
+        home: list
+            ? Records(api, doc, pending: pending)
+            : Detail(api, doc, head),
+      ),
+    );
+    await t.pumpAndSettle();
+  }
+}
+
+Future<void> tap(WidgetTester t, String text) async {
+  await t.tap(find.text(text).last);
+  await t.pumpAndSettle();
+}
+
+Future<void> resume(WidgetTester t, {bool settle = true}) async {
+  for (final state in [
+    AppLifecycleState.inactive,
+    AppLifecycleState.hidden,
+    AppLifecycleState.paused,
+    AppLifecycleState.hidden,
+    AppLifecycleState.inactive,
+    AppLifecycleState.resumed,
+  ]) {
+    t.binding.handleAppLifecycleStateChanged(state);
+  }
+  await t.pump();
+  if (settle) await t.pumpAndSettle();
+}
+
+void main() {
+  for (final key in ['misc_in', 'misc_out']) {
+    final d = docs[key]!, label = d.label;
+    testWidgets('$label列表撤权、切换账号和迟到的查询不显示旧单，恢复时保留搜索', (t) async {
+      final a = _Misc(d);
+      await a.open(t, list: true);
+      await t.enterText(find.byType(TextField), a.number.toLowerCase());
+      await t.tap(find.byTooltip('筛选'));
+      await t.pumpAndSettle();
+      a.read = false;
+      await resume(t);
+      expect(find.text('确定'), findsNothing);
+      expect(find.text('装配车间'), findsNothing);
+      expect(find.text('新建'), findsNothing);
+      expect(find.textContaining('没有查询权限'), findsOneWidget);
+      a.read = true;
+      a.username = 'other';
+      await resume(t);
+      expect(find.textContaining('账号已变化'), findsOneWidget);
+      expect(a.reads, 1);
+      a.username = 'checker';
+      await tap(t, '重新加载');
+      expect(find.text('装配车间'), findsOneWidget);
+      expect(find.text(a.number.toLowerCase()), findsOneWidget);
+      final late = Completer<http.Response>();
+      a.delayed = late.future;
+      await resume(t, settle: false);
+      expect(find.text('装配车间'), findsNothing);
+      a.delayed = null;
+      a.visible = false;
+      await resume(t);
+      late.complete(a.reply([a.head]));
+      await t.pumpAndSettle();
+      expect(find.text('共 0 条'), findsOneWidget);
+      expect(a.writes, isEmpty);
+    });
+    testWidgets('$label待办切回时重新读取，已审或已失权的不再保留', (t) async {
+      final a = _Misc(d);
+      await a.open(t, list: true, pending: true);
+      expect(find.text('装配车间'), findsOneWidget);
+      a.audited = true;
+      await resume(t);
+      expect(find.text('装配车间'), findsNothing);
+      a.audited = false;
+      await resume(t);
+      expect(find.text('装配车间'), findsOneWidget);
+      a.write = false;
+      await resume(t);
+      expect(find.text('装配车间'), findsNothing);
+      expect(find.text('新建'), findsNothing);
+      expect(a.writes, isEmpty);
+    });
+    testWidgets('$label电脑审核反审后关闭旧删除，更新版本再审核，不开放手机反审', (t) async {
+      final a = _Misc(d);
+      await a.open(t);
+      await tap(t, '删除单据');
+      a.audited = true;
+      await resume(t);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('已审核'), findsOneWidget);
+      expect(find.text('反审核'), findsNothing);
+      expect(find.text('删除单据'), findsNothing);
+      a.audited = false;
+      a.version = 'b' * 64;
+      await resume(t);
+      await tap(t, '确认审核');
+      a.write = false;
+      await resume(t);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('确认审核'), findsNothing);
+      a.write = true;
+      a.version = 'c' * 64;
+      await resume(t);
+      await tap(t, '确认审核');
+      a.sending = Future.value(a.reply({'ok': 1, 'expected': 'd' * 64}));
+      a.audited = true;
+      await tap(t, '确认');
+      expect(a.writes.single.url.path, '${a.path}/audit');
+      expect(a.writes.single.headers['X-JXC-Expected'], 'c' * 64);
+      expect(find.text('已审核'), findsOneWidget);
+    });
+    testWidgets('$label反审人和当前审核人不混用，缺少流转记录时不猜测', (t) async {
+      final a = _Misc(d)..audited = true;
+      a.logs.add({'action': '审核', 'username': 'checker'});
+      await a.open(t);
+      expect(find.text('审核人'), findsOneWidget);
+      expect(find.text('反审人'), findsNothing);
+      a.audited = false;
+      a.logs.add({'action': '反审核', 'username': 'other'});
+      await resume(t);
+      expect(find.text('审核人'), findsNothing);
+      expect(find.text('反审人'), findsOneWidget);
+      expect(find.text('库存员'), findsOneWidget);
+      a.replacement = {'logs': []};
+      await resume(t);
+      expect(find.text('审核人'), findsNothing);
+      expect(find.text('反审人'), findsNothing);
+    });
+    test('$label混入别单的记录或流转记录格式错误时拒绝显示', () async {
+      final a = _Misc(d);
+      addTearDown(a.api.close);
+      await a.api.refresh();
+      for (final bad in [
+        [
+          {'action': '反审核', 'billnum': 'other'},
+        ],
+        [
+          {'btype': '销售单'},
+        ],
+        [null],
+        {},
+      ]) {
+        a.replacement = {'logs': bad};
+        await expectLater(
+          a.api.detail(d, a.head),
+          throwsA(
+            isA<Problem>().having((e) => e.message, 'message', contains('不匹配')),
+          ),
+        );
+      }
+      expect(a.writes, isEmpty);
+    });
+    testWidgets('$label其它单明细、空明细和迟到的旧详情不放开审核', (t) async {
+      final a = _Misc(d);
+      await a.open(t);
+      final first = rows(a.detail['items']).first;
+      for (final bad in [
+        [
+          first,
+          {'num': 'other'},
+        ],
+        [first, {}],
+        [first, null],
+        [],
+      ]) {
+        a.replacement = {'items': bad};
+        await t.tap(find.byTooltip('刷新'));
+        await t.pumpAndSettle();
+        expect(find.textContaining('不匹配'), findsOneWidget);
+        expect(find.text('装配车间'), findsNothing);
+        expect(find.text('确认审核'), findsNothing);
+      }
+      a.replacement = null;
+      final late = Completer<http.Response>();
+      final old = a.reply(a.detail);
+      a.delayed = late.future;
+      await resume(t, settle: false);
+      a.delayed = null;
+      a.audited = true;
+      await resume(t);
+      late.complete(old);
+      await t.pumpAndSettle();
+      expect(find.text('已审核'), findsOneWidget);
+      expect(find.text('确认审核'), findsNothing);
+      a.username = 'other';
+      final before = a.reads;
+      await resume(t);
+      expect(find.textContaining('账号已变化'), findsOneWidget);
+      expect(a.reads, before);
+      expect(a.writes, isEmpty);
+    });
+    for (final deleting in [false, true]) {
+      final action = deleting ? '删除单据' : '确认审核';
+      testWidgets('$label$action途中切回不抢读，断线后刷新和恢复权限不解锁', (t) async {
+        final a = _Misc(d);
+        final sent = Completer<http.Response>();
+        a.sending = sent.future;
+        await a.open(t);
+        await tap(t, action);
+        await tap(t, deleting ? '确认删除' : '确认');
+        expect(a.writes.single.method, deleting ? 'DELETE' : 'POST');
+        expect(a.writes.single.headers['X-JXC-Expected'], a.version);
+        await resume(t, settle: false);
+        await resume(t, settle: false);
+        expect(find.text('装配车间'), findsNothing);
+        expect(a.reads, 1);
+        a.audited = !deleting;
+        a.visible = !deleting;
+        sent.complete(a.reply({}, 504));
+        await t.pumpAndSettle();
+        void locked() {
+          expect(find.text('结果未确认，请返回查单，避免重复提交。'), findsOneWidget);
+          expect(find.text('确认审核'), findsNothing);
+          expect(find.text('删除单据'), findsNothing);
+          expect(a.writes, hasLength(1));
+        }
+
+        locked();
+        expect(a.reads, 2);
+        expect(find.text(deleting ? '单据不存在' : '已审核'), findsOneWidget);
+        a.read = false;
+        await resume(t);
+        locked();
+        expect(find.textContaining('没有查询权限'), findsOneWidget);
+        a.read = a.visible = true;
+        a.audited = false;
+        await tap(t, '重新加载');
+        await t.tap(find.byTooltip('刷新'));
+        await t.pumpAndSettle();
+        locked();
+        expect(find.text('装配车间'), findsOneWidget);
+      });
+    }
+    test('$label删除回执可不带单号，但不能指向另一张单', () async {
+      final a = _Misc(d);
+      addTearDown(a.api.close);
+      await a.api.refresh();
+      final detail = await a.api.detail(d, a.head);
+      a.sending = Future.value(a.reply({'ok': 1, 'num': 'other'}));
+      await expectLater(
+        a.api.action(d, detail, 'delete'),
+        throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+      );
+      a.sending = Future.value(a.reply({'ok': 1}));
+      expect(await a.api.action(d, detail, 'delete'), {'ok': 1});
+    });
+    test('$label审核回包缺少新版本或与原单不符不能报成功', () async {
+      final a = _Misc(d);
+      addTearDown(a.api.close);
+      await a.api.refresh();
+      final detail = await a.api.detail(d, a.head);
+      for (final invalid in <Data>[
+        {},
+        {'expected': 'stale'},
+        {'expected': a.version},
+        {'expected': 'c' * 64, 'num': 'other'},
+        {'expected': 'c' * 64, 'audit': '待审核'},
+        {'expected': 'c' * 64, 'stock_applied': 0},
+      ]) {
+        a.sending = Future.value(a.reply({'ok': 1, ...invalid}));
+        await expectLater(
+          a.api.action(d, detail, 'audit'),
+          throwsA(isA<Problem>().having((e) => e.uncertain, 'uncertain', true)),
+        );
+      }
+      expect(a.writes, hasLength(6));
+    });
+  }
+}

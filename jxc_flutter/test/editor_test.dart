@@ -67,9 +67,10 @@ class _Fixture {
           {'id': 1, 'name': '一号仓'},
           {'id': 2, 'name': '二号仓'},
         ],
-        'partners': [
-          for (final name in partners) {'name': name},
-        ],
+        if (!doc.reviewedMisc)
+          'partners': [
+            for (final name in partners) {'name': name},
+          ],
         if (doc.type == 'production') ...productionOptions,
       });
     }
@@ -98,7 +99,7 @@ class _Fixture {
       });
     }
     if (req.method == 'GET' &&
-        doc.type == 'bill' &&
+        (doc.type == 'bill' || doc.reviewedMisc) &&
         path == '/api/${doc.path}') {
       listReads++;
       return read ? reply([]) : http.Response('{}', 403);
@@ -216,6 +217,128 @@ void resume(WidgetTester t) {
 }
 
 void main() {
+  Future<void> blocked(WidgetTester t, String reason) async {
+    resume(t);
+    await t.pumpAndSettle();
+    expect(find.byType(Picker), findsNothing);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.text('型材'), findsNothing);
+    expect(find.text('甲单位'), findsNothing);
+    expect(find.text('保存单据'), findsNothing);
+    expect(find.textContaining(reason), findsOneWidget);
+  }
+
+  for (final key in ['misc_in', 'misc_out']) {
+    final doc = docs[key]!;
+    final number = key == 'misc_in' ? 'QTR20270101001' : 'QTC20270101001';
+    Future<_Fixture> draft(WidgetTester t) async {
+      final app = _Fixture(key);
+      app.goods.first['available'] = 30;
+      await app.open(t, seed: {'memo': '装配车间', 'keyman': '经手甲'});
+      for (var i = 0; i < 2; i++) {
+        await pick(t, '添加商品', i == 0 ? '型材' : '支架');
+        await enter(t, '数量', '${i + 1}', line: i);
+        await enter(t, '单价', i == 0 ? '7' : '9', line: i);
+        await enter(t, '行备注', '记录$i', line: i);
+      }
+      return app;
+    }
+
+    void intact(WidgetTester t) {
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.byType(Picker), findsNothing);
+      expect(find.text('一号仓'), findsOneWidget);
+      expect(value(t, doc.miscLabel), '装配车间');
+      expect(value(t, '经办人'), '经手甲');
+      for (var i = 0; i < 2; i++) {
+        expect(value(t, '数量', line: i), '${i + 1}');
+        expect(value(t, '单价', line: i), i == 0 ? '7' : '9');
+        expect(value(t, '行备注', line: i), '记录$i');
+      }
+      expect(selected(t, '支架'), isTrue);
+    }
+
+    testWidgets('${doc.label}草稿切回撤权、停仓、换账号后恢复原单位与两行明细', (t) async {
+      final app = await draft(t);
+      intact(t);
+      await tap(t, '保存单据');
+      app.write = false;
+      await blocked(t, '没有新建权限');
+      app.write = true;
+      app.user = 'other';
+      await blocked(t, '账号已变化');
+      app.user = 'tester';
+      await tap(t, '重新加载');
+      intact(t);
+      await tap(t, '添加商品');
+      app.options = Future.value(http.Response('{"warehouses":[]}', 200));
+      await blocked(t, '原仓库已不可用');
+      app.options = null;
+      app.stock = false;
+      await tap(t, '重新加载');
+      intact(t);
+      expect(find.textContaining('库存 30'), findsNothing);
+      expect(app.posts, isEmpty);
+    });
+    testWidgets('${doc.label}草稿保存中切回两次，断线后待核对，恢复授权仍不能重提', (t) async {
+      final app = await draft(t);
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      expect(app.posts.single['reason'], '装配车间');
+      expect(app.posts.single['items'].map((r) => r['memo']), ['记录0', '记录1']);
+      resume(t);
+      resume(t);
+      await t.pump();
+      expect(find.text('型材'), findsNothing);
+      app.response.complete(http.Response('{}', 504));
+      await t.pumpAndSettle();
+      intact(t);
+      expect(find.textContaining('提交结果未确认'), findsOneWidget);
+      app.write = false;
+      await blocked(t, '提交结果未确认');
+      app.write = true;
+      await tap(t, '重新加载');
+      intact(t);
+      expect(find.text('保存单据'), findsNothing);
+      expect(app.receipts, 1);
+      expect(app.posts, hasLength(1));
+    });
+    testWidgets('${doc.label}草稿只剩开单权时保存成功跳过无权限列表', (t) async {
+      final app = _Fixture(key);
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient(app.handle),
+      );
+      addTearDown(api.close);
+      await api.refresh();
+      await t.pumpWidget(const MaterialApp(home: Scaffold(body: Text('工作台'))));
+      push(t.element(find.text('工作台')), Records(api, doc));
+      await t.pumpAndSettle();
+      await tap(t, '新建');
+      await pick(t, '仓库', '一号仓');
+      await pick(t, '添加商品', '型材');
+      app.read = false;
+      resume(t);
+      await t.pumpAndSettle();
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      app.response.complete(
+        http.Response.bytes(
+          utf8.encode(
+            jsonEncode({'ok': 1, 'num': number, 'total': 12, 'audit': '待审核'}),
+          ),
+          200,
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(app.posts, hasLength(1));
+      expect(app.receipts, 0);
+      expect(app.listReads, 1);
+      expect(find.text('工作台'), findsOneWidget);
+      expect(find.textContaining(number), findsOneWidget);
+    });
+  }
   for (final key in ['sale', 'purchase']) {
     final doc = docs[key]!, sale = key == 'sale';
     final number = sale ? 'XS20270101001' : 'CG20270101001';
@@ -270,17 +393,6 @@ void main() {
       expect(value(t, '备注'), '整单备注');
       expect(find.text('保存单据'), locked ? findsNothing : findsOneWidget);
       if (!locked) expect(find.text(money(gross + 1)), findsOneWidget);
-    }
-
-    Future<void> blocked(WidgetTester t, String reason) async {
-      resume(t);
-      await t.pumpAndSettle();
-      expect(find.byType(Picker), findsNothing);
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(find.text('型材'), findsNothing);
-      expect(find.text('甲单位'), findsNothing);
-      expect(find.text('保存单据'), findsNothing);
-      expect(find.textContaining(reason), findsOneWidget);
     }
 
     testWidgets('购销草稿${doc.label}撤销新建、换账号、单位与仓库停用后恢复同品两行', (t) async {
@@ -531,16 +643,6 @@ void main() {
       expect(value(t, '备注'), '手机草稿');
       expect(selected(t, '型材'), isTrue);
       expect(find.text('保存单据'), findsOneWidget);
-    }
-
-    Future<void> blocked(WidgetTester t, String reason) async {
-      resume(t);
-      await t.pumpAndSettle();
-      expect(find.byType(Picker), findsNothing);
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(find.text('型材'), findsNothing);
-      expect(find.text('保存单据'), findsNothing);
-      expect(find.textContaining(reason), findsOneWidget);
     }
 
     testWidgets('${doc.label}草稿切回撤销新建、调岗、计划失效和库存撤权', (t) async {

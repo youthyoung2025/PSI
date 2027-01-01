@@ -336,6 +336,7 @@ function mountQueryVue(key, bar, grid) {
         if (cfg.returned && k === 'supplier') return cfg.partnerSrc==='customers' ? '客户' : '供应商';
         if (cfg.returned && k === 'total') return '退货金额';
         if (this.misc && k==='btype') return '单据类型';
+        if (this.misc && k==='auditor') return miscAuditLabel(this.curHead,this.curLogs);
         if (this.misc && k==='reason') return key==='q_qt_in'?'来源单位':'发往单位';
         if (this.misc && k==='custom_num') return '自定义单号';
         if (key==='q_cg_in' || key==='q_xs_out') {
@@ -356,7 +357,8 @@ function mountQueryVue(key, bar, grid) {
         if (!this.curHead) return [];
         if (this.misc) {
           const h=this.curHead;
-          return ['num','mdate','btype','wid','reason','keyman','operator','audit','auditor','total',
+          return ['num','mdate','btype','wid','reason','keyman','operator','audit',
+            ...(miscAuditLabel(h,this.curLogs)?['auditor']:[]),'total',
             ...(h.partner && h.partner!==h.reason?['partner']:[]),...(h.custom_num?['custom_num']:[])];
         }
         return Object.keys(this.curHead).filter(function(k){ return ['id','wid_name','dept_name','makedate','items','logs','dept_id','warehouse_id','mobile_posted','actions','expected','inventory_tracked','period_closed'].indexOf(k) < 0; });
@@ -459,8 +461,7 @@ function mountQueryVue(key, bar, grid) {
           if (id !== detailRequest) return;
           if (this.production && (d.head?.num!==row.num || d.head.ptype!==(key==='q_prod_out'?'生产领料':'生产入库') ||
               !Array.isArray(d.items) || !d.items.length)) throw new Error('原单不匹配，请重新查询');
-          if (this.misc && (d.head?.num!==row.num || d.head.btype!==(key==='q_qt_in'?'其它入库':'其它出库') ||
-              !Array.isArray(d.items) || !d.items.length)) throw new Error('出入库原单不匹配，请重新查询');
+          if (this.misc) checkMiscDetail(d,key==='q_qt_in'?'其它入库':'其它出库',row.num);
           if (key==='q_cg_in' || key==='q_xs_out') {
             if (d.head?.num!==row.num || !Array.isArray(d.items)) throw new Error('原单不匹配，请重新查询');
             if (/^[0-9a-f]{64}$/.test(d.changes?.delete)) this.tradeDelete=d.changes.delete;

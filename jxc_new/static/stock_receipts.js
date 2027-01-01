@@ -59,6 +59,30 @@ const miscReceiptNumbers = {
   wailiao:/^WL\d{11,}$/, watui:/^WT\d{11,}$/, wairu:/^WR\d{11,}$/
 };
 
+function documentTrailMatches(rows, num, btype) {
+  return rows == null || Array.isArray(rows) && rows.every(row =>
+    row && typeof row === 'object' && !Array.isArray(row) &&
+    (!('billnum' in row) || row.billnum === num) && (!('btype' in row) || row.btype === btype));
+}
+
+function checkMiscDetail(data, label, num) {
+  const head = data?.head;
+  // Legacy read-only details may omit line numbers. Actionable rows must all match.
+  if (typeof num !== 'string' || !num.trim() || head?.num !== num || head.btype !== label ||
+      !Array.isArray(data.items) || !data.items.length || data.items.some(line =>
+        !line || typeof line !== 'object' || Array.isArray(line) ||
+        (head.actions != null || head.expected != null || 'num' in line) && line.num !== num))
+    throw new Error('原单明细不匹配，请重新查询');
+  if (!documentTrailMatches(data.logs, num, label)) throw new Error('原单流转记录不匹配，请重新查询');
+}
+
+function miscAuditLabel(head, logs) {
+  // The same field holds the most recent reviewer or the person who reversed the review.
+  if (!head?.auditor) return '';
+  if (head.audit === '已审核') return '审核人';
+  return head.audit === '待审核' && logs?.at(-1)?.action === '反审核' ? '反审人' : '';
+}
+
 function miscMatches(result, key, body, id) {
   if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) || result.ok !== 1) return false;
   if (key === 'misc_in' || key === 'misc_out') {

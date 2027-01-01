@@ -25,7 +25,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   String error = '';
   String? savedNum;
   String? draftOwner;
-  bool get waitForSave => d.type == 'production' || d.type == 'bill';
+  bool get waitForSave => d.versionedInventory || d.type == 'bill';
   bool sending = false;
   bool feesOpen = false;
   int loadId = 0;

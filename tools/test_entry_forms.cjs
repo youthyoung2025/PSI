@@ -344,6 +344,12 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    const miscCheck=process.argv.find(a=>/^--mobile-misc-(lists|pending|review|detail|history|uncertain|deletion|delete-reply|reply|drafts|save|write)$/.test(a));
+    if (miscCheck) {
+      await mobileMisc(miscCheck.slice('--mobile-misc-'.length));
+      assert.deepEqual(errors,[]);
+      return;
+    }
     const tradeCheck=process.argv.find(a=>/^--mobile-trade-(lists|review|steps|identity|uncertain|deletion|reply)$/.test(a));
     if (tradeCheck) {
       await mobileTradeRecords(tradeCheck);
@@ -459,6 +465,11 @@ async function main() {
     }
     if (process.argv.includes('--misc-version')) {
       await miscVersion();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--misc-history')) {
+      await miscHistory();
       assert.deepEqual(errors,[]);
       return;
     }
@@ -4446,6 +4457,65 @@ async function main() {
         await page.close();
       }
     }
+    async function miscHistory() {
+      const username='inventory-checker', mdate=await pc.evaluate(()=>jxcUI.today());
+      await api('users',{username,password,realname:'库存复核员'});
+      const page=await login(username);
+      try{
+        for(const key of reviewedMisc){
+          const before=await stock(), path='misc/'+key, sign=key==='misc_in'?1:-1;
+          const {num}=await api(path,{mdate,wid:1,reason:'装配车间',items:[{pid,qty:2,price:7}]});
+          const detail=path+'/'+num, endpoint=url+'/api/'+detail;
+          await page.evaluate(pg=>nav(pg),queries[key]);
+          const list=frame(page,queries[key]), dlg=list.getByRole('dialog');
+          const row=list.locator('.el-table__row').filter({hasText:num}).first();
+          const view=()=>row.getByRole('button',{name:'查看',exact:true}).click();
+          const close=async()=>{
+            await dlg.getByRole('button',{name:'关闭',exact:true}).click();
+            await dlg.waitFor({state:'hidden'});
+          };
+          const head=dlg.locator('.el-descriptions'), roles=head.getByText(/^(审核人|反审人)$/);
+          await view();
+          await dlg.getByRole('button',{name:'确认审核'}).click();
+          await dlg.waitFor({state:'hidden'});
+          await row.getByRole('button',{name:'反审',exact:true}).waitFor();
+          assert.equal(await stock(),before+sign*2);
+          await view();
+          await head.getByText('审核人',{exact:true}).waitFor();
+          await head.getByText('库存复核员',{exact:true}).waitFor();
+          await close();
+          await api(detail+'/audit',{status:'待审核'},'POST',(await api(detail)).head.expected);
+          await view();
+          await head.getByText('待审核',{exact:true}).waitFor();
+          await shot(page,'desktop-reversed-'+key);
+          assert.deepEqual(await roles.allInnerTexts(),['反审人']);
+          await head.getByText('系统管理员',{exact:true}).waitFor();
+          await close();
+          await page.route(endpoint,async route=>{
+            const data=await (await route.fetch()).json();
+            delete data.logs;
+            await route.fulfill({json:data});
+          },{times:1});
+          await view();
+          await head.getByText('待审核',{exact:true}).waitFor();
+          assert.equal(await roles.count(),0);
+          await close();
+          for(const field of ['items','logs']){
+            await page.route(endpoint,async route=>{
+              const data=await (await route.fetch()).json();
+              data[field][0][field==='items'?'num':'billnum']=num+'1';
+              await route.fulfill({json:data});
+            },{times:1});
+            await view();
+            await list.locator('.el-message--error').filter({hasText:field==='items'?'明细不匹配':'流转记录不匹配'}).waitFor();
+            assert.equal(await dlg.isVisible(),false);
+          }
+          assert.equal(await stock(),before);
+          assert.deepEqual((await api(detail)).logs.map(r=>r.username),[username,'admin']);
+          console.log('Verified desktop audit roles, absent history and mismatched items/logs',key);
+        }
+      }finally{await page.close();}
+    }
     async function miscVersion() {
       const username='inventory-reviewer';
       await api('users',{username,password,realname:'库存复核员'});
@@ -6221,6 +6291,315 @@ async function main() {
         await shot(page,'order-drafts-failure');
         throw e;
       } finally { await page.close(); }
+    }
+    async function mobileMisc(mode) {
+      const username='misc-reviewer';
+      await api('users',{username,password,realname:'库存员'});
+      const draft=['drafts','save','write'].includes(mode);
+      const second=draft && (await api('products',{name:'导线',code:'RM-002',pym:'DX',sort:'原料',unit:'米',
+        price_in:9,init_wid:1,init_qty:30,init_price:9})).id;
+      const grant=async (perms={})=>{
+        const user=(await api('users')).find(r=>r.username===username);
+        await api('users/'+user.id+'/perms',{perms},'PUT',user.expected);
+      };
+      for(const key of reviewedMisc){
+        await grant();
+        const inbound=key==='misc_in', label=inbound?'其它入库':'其它出库', sign=inbound?1:-1;
+        const path='misc/'+key, query='menu:'+queries[key], write='menu:'+key;
+        const before=await stock(), page=await mobileLogin(username), writes=[], receipts=[];
+        const button=name=>page.getByRole('button',{name,exact:true}), modal=page.getByRole('dialog');
+        const alert=page.getByRole('alert'), form=page.locator('form.document'), panel=page.locator('main .panel');
+        const bar=page.locator('.actionbar'), action=name=>bar.getByRole('button',{name,exact:true});
+        const confirm=button('确认'), retry=button('重试'), search=page.getByLabel('搜索',{exact:true});
+        const resume=async()=>{
+          await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+          assert.equal(await modal.count(),0,'未关闭旧的出入库确认');
+        };
+        const blocked=async reason=>{
+          await resume();
+          await alert.filter({hasText:reason}).waitFor({timeout:4000});
+          assert.equal(await page.locator('.record,.panel,.actionbar,form.document').count(),0);
+          assert.equal(await button('新建').count(),0);
+        };
+        const locked=async()=>{
+          await alert.filter({hasText:/结果未知|结果未确认/}).waitFor({timeout:4000});
+          assert.equal(await page.locator('.actionbar button:enabled,.panel button:enabled').count(),0);
+        };
+        const switchUser=()=>page.route(url+'/api/mobile/workspace',async r=>{
+          const data=await (await r.fetch()).json();
+          await r.fulfill({json:{...data,username:'another'}});
+        },{times:1});
+        async function loseDuringResume(target,submit){
+          let committed, release;
+          const done=new Promise(r=>committed=r), hold=new Promise(r=>release=r);
+          await page.route(target,async route=>{
+            const response=await route.fetch();
+            committed(response.status());
+            await hold;
+            await route.abort('connectionreset');
+          },{times:1});
+          try{
+            await submit.tap();
+            assert.equal(await done,200);
+            await resume();
+            await resume();
+            assert.equal(await page.locator('.panel,.actionbar,form.document').count(),0);
+          }finally{release();}
+        }
+        try{
+          await page.setViewportSize({width:320,height:740});
+          const body=qty=>({mdate:'2026-12-15',wid:1,reason:'装配车间',keyman:'库存员',items:[
+            {pid,qty,price:7,memo:'第一行'},{pid,qty:2,price:9,memo:'第二行'}]});
+          const num=draft?'':(await api(path,body(1))).num;
+          const original=()=>api(path+'/'+num);
+          const desktop=async status=>api(path+'/'+num+'/audit',{status},'POST',(await original()).head.expected);
+          const endpoint=url+'/api/mobile/document/'+key+'/'+num;
+          const menu=page.locator('.group').getByRole('button',{name:label,exact:true});
+          const record=page.locator('button.record').filter({hasText:num});
+          const show=async state=>{
+            await panel.first().locator('.status').filter({hasText:state}).waitFor();
+            assert.equal(await panel.first().locator('b').first().innerText(),num);
+            assert.equal(await action('反审核').count(),0);
+          };
+          page.on('request',r=>{
+            if(r.method()!=='GET')writes.push(r);
+            if(r.url().startsWith(url+'/api/'+path+'/receipt?'))receipts.push(new URL(r.url()).searchParams.get('request_id'));
+          });
+          if(mode==='pending'){
+            await page.locator('button.pending').tap();
+            await page.locator('.panel .record').filter({hasText:label}).tap();
+          }else await menu.tap();
+          if(draft){
+            await button('新建').tap();
+            const lines=form.locator('article.item'), field=(i,name)=>lines.nth(i).getByLabel(name,{exact:true});
+            const save=button('确认保存'), warehouse=form.locator('.doc-fields select');
+            await warehouse.selectOption('1');
+            await form.getByLabel('经办人').fill('经手甲');
+            await form.locator('textarea').fill('装配车间');
+            for(const i of [0,1]){
+              await button('添加商品').tap();
+              await modal.locator('.choices button').filter({hasText:i?'RM-002':'RM-001'}).tap();
+              await field(i,'数量').fill(String(i+1));
+              await field(i,'单价').fill(i?'9':'7');
+              await field(i,'行备注').fill(i?'第二行':'第一行');
+            }
+            const intact=async()=>{
+              await form.waitFor();
+              assert.equal(await warehouse.inputValue(),'1');
+              assert.equal(await form.getByLabel('经办人').inputValue(),'经手甲');
+              assert.equal(await form.locator('textarea').inputValue(),'装配车间');
+              assert.equal(await lines.count(),2);
+              assert.equal(await lines.last().getAttribute('aria-current'),'true');
+              assert.equal(await form.locator('.doc-total strong').innerText(),'¥25.00');
+              assert.equal(await field(0,'行备注').inputValue(),'第一行');
+              assert.equal(await field(1,'行备注').inputValue(),'第二行');
+            };
+            await intact();
+            await save.tap();
+            await modal.getByText(/保存为待审核/).waitFor();
+            if(mode==='drafts'){
+              await grant({[write]:false});
+              await blocked(/权限/);
+              await grant();
+              await retry.tap();
+              await intact();
+              await switchUser();
+              await blocked(/账号已变化/);
+              await retry.tap();
+              await intact();
+              await button('添加商品').tap();
+              await modal.locator('.choices button').first().waitFor();
+              await api('warehouses/1',{name:'总仓库',stop:1},'PUT');
+              await blocked(/仓库/);
+              await api('warehouses/1',{name:'总仓库',stop:0},'PUT');
+              await grant({'menu:stock':false});
+              await retry.tap();
+              await intact();
+              assert.doesNotMatch((await lines.allInnerTexts()).join(''),/库存/);
+              assert.equal(writes.length,0);
+            }else if(mode==='save'){
+              await loseDuringResume(url+'/api/'+path,confirm);
+              await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
+              await panel.first().getByText('待审核',{exact:true}).waitFor();
+              assert.deepEqual(receipts,[writes[0].postDataJSON().request_id]);
+              assert.equal(writes.length,1);
+              assert.equal((await api(path)).length,1);
+            }else{
+              await grant({[query]:false});
+              await resume();
+              await intact();
+              await save.tap();
+              await confirm.tap();
+              await page.locator('.toast').filter({hasText:inbound?'QTR':'QTC'}).waitFor();
+              await page.locator('nav').waitFor();
+              assert.equal(await alert.count(),0);
+              assert.deepEqual(receipts,[]);
+              assert.equal(writes.length,1);
+              assert.equal((await api(path))[0].stock_applied,0);
+            }
+            assert.equal((await api('stock')).find(r=>r.pid===second && r.wid===1).qty,30);
+          }else if(mode==='lists' || mode==='pending'){
+            await record.waitFor();
+            const status=page.getByLabel('状态',{exact:true});
+            await search.fill(num.toLowerCase());
+            if(mode==='lists')await status.selectOption('待审核');
+            await record.tap();
+            await show('待审核');
+            await button('返回').tap();
+            await record.waitFor();
+            assert.equal(await record.getAttribute('aria-current'),'true');
+            await grant({[query]:false});
+            await blocked(/权限/);
+            await grant();
+            await retry.tap();
+            await record.waitFor();
+            if(mode==='pending'){
+              await grant({[write]:false});
+              await resume();
+              await page.getByText('共 0 条',{exact:true}).waitFor();
+              assert.equal(await button('新建').count(),0);
+              await grant();
+              await resume();
+              await record.waitFor();
+            }
+            await switchUser();
+            await blocked(/账号已变化/);
+            await retry.tap();
+            await record.waitFor();
+            await desktop('已审核');
+            await resume();
+            await page.getByText('共 0 条',{exact:true}).waitFor();
+            assert.equal(await search.inputValue(),num.toLowerCase());
+            if(mode==='lists'){
+              assert.equal(await status.inputValue(),'待审核');
+              await status.selectOption('');
+              await record.filter({hasText:'已审核'}).waitFor();
+            }
+            assert.equal(await stock(),before+3*sign);
+            await desktop('待审核');
+            await resume();
+            await record.filter({hasText:'待审核'}).waitFor();
+            assert.equal(writes.length,0);
+          }else{
+            const [opened]=await Promise.all([page.waitForResponse(endpoint),record.tap()]);
+            const first=(await opened.json()).head.expected;
+            await show('待审核');
+            if(mode==='review'){
+              await action('删除单据').tap();
+              await api(path+'/'+num,body(3),'PUT',(await original()).head.expected);
+              await resume();
+              await show('待审核');
+              await panel.first().getByText('¥39.00',{exact:true}).waitFor();
+              await action('确认审核').tap();
+              await desktop('已审核');
+              await resume();
+              await show('已审核');
+              assert.equal(await panel.first().getByText('审核人',{exact:true}).count(),1);
+              assert.equal(await bar.count(),0);
+              assert.equal(await stock(),before+5*sign);
+              await desktop('待审核');
+              const [fresh]=await Promise.all([page.waitForResponse(endpoint),resume()]);
+              const current=(await fresh.json()).head.expected;
+              assert.notEqual(first,current);
+              await show('待审核');
+              assert.equal(await panel.first().getByText('审核人',{exact:true}).count(),0);
+              assert.equal(await panel.first().getByText('反审人',{exact:true}).count(),1);
+              assert.equal(await stock(),before);
+              await action('确认审核').tap();
+              await confirm.tap();
+              await show('已审核');
+              assert.equal(writes.length,1);
+              assert.equal(writes[0].headers()['x-jxc-expected'],current);
+              assert.deepEqual((await original()).logs.map(x=>x.action),['审核','反审核','审核']);
+              assert.equal(await stock(),before+5*sign);
+              await desktop('待审核');
+              await resume();
+              await show('待审核');
+              assert.equal(await panel.first().getByText('反审人',{exact:true}).count(),1);
+            }else if(mode==='history'){
+              await desktop('已审核');
+              await desktop('待审核');
+              for(const logs of [[{billnum:num+'1',action:'反审核'}],[{btype:'销售单'}],[null],{}]){
+                await page.route(endpoint,async r=>{
+                  const data=await (await r.fetch()).json();
+                  await r.fulfill({json:{...data,logs}});
+                },{times:1});
+                await blocked(/不匹配/);
+                await retry.tap();
+                await show('待审核');
+                assert.equal(await panel.first().getByText('反审人',{exact:true}).count(),1);
+              }
+              await page.route(endpoint,async r=>{
+                const data=await (await r.fetch()).json();
+                delete data.logs;
+                await r.fulfill({json:data});
+              },{times:1});
+              await resume();
+              await show('待审核');
+              assert.equal(await panel.first().getByText(/^(反审人|审核人)$/).count(),0);
+              assert.equal(writes.length,0);
+            }else if(mode==='detail'){
+              for(const bad of [{num:num+'1'},{},null]){
+                await page.route(endpoint,async r=>{
+                  const data=await (await r.fetch()).json();
+                  data.items[1]=bad;
+                  await r.fulfill({json:data});
+                },{times:1});
+                await blocked(/不匹配/);
+                await retry.tap();
+                await show('待审核');
+              }
+              await action('确认审核').tap();
+              await grant({[write]:false});
+              await resume();
+              await show('待审核');
+              assert.equal(await bar.count(),0);
+              await grant();
+              await switchUser();
+              await blocked(/账号已变化/);
+              await retry.tap();
+              await show('待审核');
+              assert.equal(writes.length,0);
+            }else{
+              const deleting=mode==='deletion' || mode==='delete-reply', target=deleting?endpoint:endpoint+'/audit';
+              await action(deleting?'删除单据':'确认审核').tap();
+              if(mode==='delete-reply'){
+                await page.route(target,r=>r.fulfill({json:{ok:1,num:num+'1'}}),{times:1});
+                await button('确认删除').tap();
+              }else if(mode==='reply'){
+                await page.route(target,r=>r.fulfill({json:{ok:1,expected:first}}),{times:1});
+                await confirm.tap();
+              }else await loseDuringResume(target,deleting?button('确认删除'):confirm);
+              await locked();
+              if(mode==='uncertain'){
+                await show('已审核');
+                assert.equal(await stock(),before+3*sign);
+                await desktop('待审核');
+              }
+              await resume();
+              await locked();
+              await grant({[query]:false});
+              await blocked(/结果未知.*权限|结果未确认.*权限/);
+              await grant();
+              await retry.tap();
+              await locked();
+              if(mode==='deletion'){
+                assert.equal((await api(path)).length,0);
+                assert.equal(await panel.count(),0);
+              }else await show('待审核');
+              assert.equal(writes.length,1);
+              assert.equal(writes[0].url(),target);
+              assert.equal(writes[0].headers()['x-jxc-expected'],first);
+            }
+          }
+          assert.equal(await stock(),before);
+          await shot(page,'misc-'+mode+'-'+key);
+          console.log('Verified mobile misc',mode,key);
+        }catch(e){
+          await shot(page,'failure-'+mode+'-'+key);
+          throw e;
+        }finally{await page.close();}
+      }
     }
     async function mobileTradeRecords(mode) {
       const username='trade-checker';
