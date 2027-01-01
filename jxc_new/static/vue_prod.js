@@ -14,7 +14,7 @@ const __VUE_PROD_TPL = `
     <el-button v-if="canImport" :icon="icons.Upload" :disabled="importing" @click="$refs.file.click()">导入</el-button>
     <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
-    <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
+    <el-button :icon="icons.Printer" :disabled="!current || loading || deleting || printing" @click="printBarcode">条码打印</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -39,8 +39,8 @@ const __VUE_PROD_TPL = `
     </div>
     <div class="vp-table" v-loading="loading">
       <el-table :data="rows" @sort-change="changeOrder" stripe size="small" height="100%" highlight-current-row
-                @current-change="r => current = r" @row-dblclick="openEdit" :row-class-name="()=>'vp-row'">
-        <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>暂无符合条件的产品</div></template>
+                @current-change="selectRow" @row-dblclick="openEdit" :row-class-name="()=>'vp-row'">
+        <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>{{listError || '暂无符合条件的产品'}}</div></template>
         <el-table-column type="index" :index="i=>(page-1)*pageSize+i+1" label="#" width="46" align="center" fixed="left"/>
         <el-table-column v-for="(col,i) in columns" :key="col.field" :prop="col.field" :label="col.label"
           :fixed="i===0 && col.width<=200 ? 'left':false" :align="col.align" :width="col.width"
@@ -54,7 +54,7 @@ const __VUE_PROD_TPL = `
     </div>
   </div>
   <div class="vp-foot">
-    <span class="vp-sum">{{current ? '已选中　'+current.code+'　'+current.name : '第 '+page+' 页'}}</span>
+    <span class="vp-sum" role="status">{{printNotice || (current ? '已选中　'+current.code+'　'+current.name : '第 '+page+' 页')}}</span>
     <el-select v-model="pageSize" aria-label="每页条数" @change="firstPage">
       <el-option v-for="n in [50,100,200,500]" :key="n" :value="n" :label="n+' 条 / 页'"/>
     </el-select>
@@ -115,7 +115,7 @@ const __VUE_PROD_TPL = `
 </div>`;
 
 function mountProductsVue(bar, grid) {
-  let request = 0, editorData = null;
+  let request = 0, selection = 0, editorData = null;
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-prod-app" style="height:100%"></div>';
   const { createApp } = Vue;
@@ -127,7 +127,7 @@ function mountProductsVue(bar, grid) {
         canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false, importing:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
-        form: {}, notice:'', deleting:false,
+        form: {}, notice:'', deleting:false, printing:false, printNotice:'', listError:'',
         rules: { code: [{ required: true, message: '产品编号必填', trigger: 'blur' }], name: [{ required: true, message: '产品名称必填', trigger: 'blur' }], pym: [{ required: true, message: '拼音码必填', trigger: 'blur' }], unit: [{ required: true, message: '计量单位必填', trigger: 'change' }], sort: [{ required: true, message: '产品类别必填', trigger: 'change' }] }
       };
     },
@@ -165,10 +165,18 @@ function mountProductsVue(bar, grid) {
         }
         return '/api/products?' + params;
       },
+      clearList(error) {
+        this.current = null;
+        this.rows = [];
+        this.total = 0;
+        this.listError = error;
+        this.printNotice = '';
+      },
       async load() {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
+        this.printNotice = this.listError = '';
         try {
           const data = await api(this.listPath(this.page));
           if (id !== request) return;
@@ -178,15 +186,13 @@ function mountProductsVue(bar, grid) {
           this.rows = jxcTableRows(data.rows);
         } catch (e) {
           if (id !== request) return;
-          this.current = null;
-          this.rows = [];
-          this.total = 0;
-          ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          this.clearList('加载失败: ' + e.message);
         }
         finally { if (id === request) this.loading = false; }
       },
       onKw() {
         ++request;
+        this.loading = true;
         clearTimeout(this._t);
         this._t = setTimeout(() => this.firstPage(), 200);
       },
@@ -288,9 +294,24 @@ function mountProductsVue(bar, grid) {
         } catch (e) { ElementPlus.ElMessage.error('导入失败: ' + e.message); }
         finally { ev.target.value = ''; this.importing = false; }
       },
-      printBarcode() {
-        if (!this.current) { ElementPlus.ElMessage.warning('请先选择一行产品'); return; }
-        if (typeof printBarcode === 'function') { PROD_SELECTED = this.current; printBarcode(); }
+      selectRow(row) {
+        ++selection;
+        this.current = row;
+        if (row) this.printNotice = '';
+      },
+      async printBarcode() {
+        const row = this.current, id = request, selected = selection;
+        if (!row || this.loading || this.deleting || this.printing) return;
+        this.printing = true;
+        try {
+          await printProductBarcode(row,
+            () => this.$el.isConnected && id===request && selected===selection && this.current===row && !this.deleting,
+            async message => {
+              await this.load();
+              if (id+1===request && !this.listError && !this.current) this.printNotice = message;
+            },
+            error => this.clearList('核对失败: ' + error.message));
+        } finally { this.printing = false; }
       },
       openTblCfg() {
         if (typeof tblSettingsDialog === 'function') tblSettingsDialog();

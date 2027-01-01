@@ -246,6 +246,16 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--product-print')) {
+      await productPrint();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--barcode-entry')) {
+      await barcodeEntry();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--warehouse-review')) {
       await warehouseReview();
       assert.deepEqual(errors,[]);
@@ -1104,6 +1114,178 @@ async function main() {
         assert.equal((await warehouses()).find(w=>w.id===added[0].id).phone,'0034');
         console.log('Verified warehouse conflict drafts, reviewed delete, lost creation reply and classic edit');
       } finally { await page.close(); }
+    }
+    async function barcodeEntry() {
+      const before=await api('stock'), wrong=[];
+      const labels=[['00Ab91','大写标签','SCAN-1'],['00ab91','小写标签','SCAN-2']];
+      for (const [barcode,name,code] of labels) {
+        await api('products',{code,name,pym:'BQ'+code,barcode,sort:'耗材',unit:'件',price_in:7,price_sale:12});
+      }
+      const page=await login('admin');
+      try {
+        for (const key of ['prod_out','prod_in','misc_in','purchase_order','sale_order','quote','sale_return','transfer']) {
+          const f=await open(key,page);
+          await f.locator('#be_prod_dl').waitFor({state:'attached'});
+          const partner={purchase_order:'#be_partner',sale_order:'#be_partner',quote:'#qo_cust',sale_return:'#xt_partner'}[key];
+          if (partner) await f.locator(partner).selectOption(key==='purchase_order'?'试用供应商':'试用客户');
+          const input=f.locator('#be_quick'), names=f.locator('#be_items [data-line] .line-name');
+          for (const [i,[barcode]] of labels.entries()) {
+            await input.fill(barcode);
+            await input.press('Enter');
+            await names.nth(i).waitFor();
+          }
+          const selected=await names.allTextContents();
+          if (selected.join(',')!==labels.map(([,name])=>name).join(',')) wrong.push([key,selected]);
+          if (key==='prod_out') await shot(page,'scan-case-issue');
+          if (key==='prod_in') {
+            await input.fill('00AB91');
+            await input.press('Enter');
+            assert.equal(errors.pop(),'未找到产品: 00AB91');
+            assert.deepEqual(await names.allTextContents(),selected);
+            await input.fill('写标签');
+            await input.press('Enter');
+            const matches=f.locator('#dlg button[data-pid]');
+            await matches.nth(1).waitFor();
+            assert.equal(await matches.count(),2);
+            assert.deepEqual(await names.allTextContents(),selected);
+            await matches.first().click();
+            await names.nth(2).waitFor();
+            assert.equal(await input.inputValue(),'');
+          }
+        }
+        assert.deepEqual(await api('stock'),before);
+        assert.deepEqual(wrong,[],'Incorrect product for a case-sensitive barcode: '+JSON.stringify(wrong));
+        console.log('Verified exact barcode case and leading zeros in eight desktop document forms');
+      } finally { await page.close(); }
+    }
+    async function productPrint() {
+      const stale=[];
+      for (const mode of ['vue','classic']) {
+        const username='label-'+mode, classic=mode==='classic';
+        await api('users',{username,password,realname:'条码员'+mode});
+        const code='LABEL-'+mode, original={code,name:'旧标签'+mode,pym:'BQ',unit:'件',sort:'耗材',barcode:'00002',price_sale:3};
+        const id=(await api('products',original)).id;
+        const updated={...original,name:'新标签'+mode,barcode:'001&"A'+(classic?'2':'1'),price_sale:12.75,
+          color:'红',brand:'示例',memo:'仅限档案'};
+        const page=await login(username), f=frame(page,'products'), previews=[];
+        try {
+          await page.context().route('https://cdn.jsdelivr.net/**',route=>route.abort());
+          page.on('popup',popup=>previews.push(popup));
+          await f.locator('.vp-row').filter({hasText:code}).first().waitFor();
+          if (classic) await f.locator('body').evaluate(()=>classicProductsPage($('bar'),$('grid')));
+          // Keep the real preview DOM and script load event, without a CDN or a printer.
+          await f.locator('body').evaluate(()=>{
+            const open=window.open;
+            window.open=(...args)=>{
+              const w=open(...args);
+              if (!w) return w;
+              const proto=w.HTMLScriptElement.prototype;
+              const src=Object.getOwnPropertyDescriptor(proto,'src');
+              Object.defineProperty(proto,'src',{...src,set(value){
+                if (!value.endsWith('/JsBarcode.all.min.js')) throw new Error('Unexpected label script');
+                const stub=window.failLabel?'throw new Error("invalid code")':
+                  "document.querySelector(sel).setAttribute('data-value',value)";
+                src.set.call(this,'data:text/javascript,'+encodeURIComponent(
+                  "window.print=()=>document.body.dataset.printed='1';window.JsBarcode=(sel,value)=>{"+stub+"};"));
+              }});
+              return w;
+            };
+          });
+          const row=text=>f.locator(classic?'#pp_grid tr[data-pid]':'.vp-row').filter({hasText:text}).first();
+          const print=f.getByRole('button',{name:'条码打印',exact:true});
+          const select=async text=>{
+            await row(text).click();
+            await f.locator(classic?'#pp_grid tr[aria-current=true]':'.vp-sum').filter({hasText:text}).first().waitFor();
+            await f.locator('button:enabled').filter({hasText:'条码打印'}).waitFor();
+          };
+          await select(code);
+          await api('products/'+id,updated,'PUT');
+          const changed=Promise.race([
+            page.waitForEvent('popup'),
+            row(updated.name).waitFor().then(()=>null)
+          ]);
+          await print.click();
+          const previous=await changed;
+          if (previous) {
+            stale.push(mode);
+            await previous.close();
+            continue;
+          }
+          assert.deepEqual(previews,[]);
+          if (classic) assert.match(errors.pop(),/产品资料已变化/);
+          else await f.getByText(/产品资料已变化/).first().waitFor();
+          await shot(page,'label-changed-'+mode);
+          if (classic) {
+            await f.locator('#pp_kw').fill(updated.barcode);
+            await row('RM-001').waitFor({state:'hidden'});
+            await row(updated.name).waitFor();
+            await f.locator('#pp_kw').clear();
+            await row('RM-001').waitFor();
+          }
+          await select(code);
+          const check=url+'/api/products?review=1&kw='+code;
+          let release;
+          const held=new Promise(resolve=>{release=resolve;});
+          await page.route(check,async route=>{
+            const response=await route.fetch();
+            await held;
+            await route.fulfill({response});
+          },{times:1});
+          const pending=page.waitForRequest(check);
+          await print.click();
+          await pending;
+          assert.ok(await print.isDisabled());
+          await row('RM-001').click();
+          const reply=page.waitForResponse(check);
+          release();
+          assert.equal((await reply).status(),200);
+          await f.locator(classic?'#pp_grid tr[aria-current=true]':'.vp-sum').filter({hasText:'RM-001'}).first().waitFor();
+          await select(code);
+          assert.deepEqual(previews,[]);
+          const [popup]=await Promise.all([page.waitForEvent('popup'),print.click()]);
+          await popup.locator('body[data-printed="1"]').waitFor({timeout:7000});
+          assert.equal(await popup.locator('#bc').getAttribute('data-value'),updated.barcode);
+          const label=await popup.locator('body').innerText();
+          assert.ok(label.includes(updated.name) && label.includes(code) && label.includes('12.75') && !label.includes(original.name));
+          await popup.close();
+          await f.locator('body').evaluate(()=>{ window.failLabel=true; });
+          const [invalid]=await Promise.all([page.waitForEvent('popup'),print.click()]);
+          await invalid.getByText(/条码生成失败/).first().waitFor({timeout:7000});
+          assert.equal(await invalid.locator('body').getAttribute('data-printed'),null);
+          await invalid.close();
+          const clerk=(await api('users')).find(r=>r.username===username);
+          await api(`users/${clerk.id}/perms`,{perms:{'menu:products':false}},'PUT',clerk.expected);
+          const denied=page.waitForResponse(check);
+          await print.click();
+          assert.equal((await denied).status(),403);
+          await row(code).waitFor({state:'hidden'});
+          await f.getByText(/没有产品资料.*权限/).first().waitFor();
+          assert.equal(errors.pop(),'/api/products 403');
+          assert.equal(previews.length,2);
+          await shot(page,'label-denied-'+mode);
+
+          // Revoking the catalog menu alone still allows an otherwise authorized sale.
+          const bill=await open('sale',page);
+          if (classic) {
+            await bill.locator('body').evaluate(()=>billEntryPage('sale',$('bar'),$('grid')));
+            await bill.locator('#be_quick').fill(updated.barcode);
+            await bill.locator('#be_quick').press('Enter');
+            const line=await bill.locator('body').evaluate(()=>window.BE.items.find(r=>r.pid));
+            assert.ok(line,'Classic entry did not find the printed barcode');
+            assert.deepEqual([line.pid,line.pname,line.color,line.brand,line.price],[id,updated.name,'红','示例',12.75]);
+          } else {
+            const picker=bill.locator('.vb-picker input');
+            await bill.locator('.vb-picker').click();
+            await picker.fill(updated.barcode);
+            await bill.locator('.el-select-dropdown__item:visible').filter({hasText:code}).click();
+            const line=bill.locator('.vb-table tr.el-table__row').filter({hasText:updated.name});
+            assert.equal(await line.getByLabel('单价').inputValue(),'12.75');
+          }
+          await shot(page,'label-picker-'+mode);
+        } finally { await page.close(); }
+      }
+      assert.deepEqual(stale,[],'Stale product label printed: '+stale.join(', '));
+      console.log('Verified product labels after edits, delayed replies, changed selection, revocation and authorized sales in both layouts');
     }
     async function productReview() {
       const original={code:'RACE-048',name:'原套管',pym:'YTG',sort:'耗材',unit:'件',price_sale:9.75,sortcode:'1'};
@@ -5499,6 +5681,8 @@ async function main() {
       await miscVersion();
       await inventoryDates();
       await productionPrintScope();
+      await productPrint();
+      await barcodeEntry();
       assert.deepEqual(errors,[]);
     } catch (e) {
       await shot(pc,'failure');

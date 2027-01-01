@@ -7,6 +7,14 @@ async function billStockRows() {
   return apiGet('/api/stock?for_bill=1').catch(() => null);
 }
 
+function billProductMatches(products, input, {includeSpec=false}={}) {
+  // 条码须保留大小写和前导零。其它匹配仍然参与选品，避免重名时直接选错行。
+  const kw = input.toLowerCase();
+  return products.filter(p => p.barcode === input ||
+    (p.code || '').toLowerCase() === kw || (p.pym || '').toLowerCase() === kw ||
+    (p.name || '').toLowerCase().includes(kw) || (includeSpec && (p.spec || '').toLowerCase().includes(kw)));
+}
+
 async function countChoices(wid) {
   const rows = await apiGet('/api/check/options?wid=' + wid);
   if (!Array.isArray(rows) || rows.some(r => !Number.isSafeInteger(r?.id) || r.id <= 0 ||
@@ -165,14 +173,10 @@ async function billEntryPage(kind, bar, grid) {
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1 ||
-             (p.spec || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw,{includeSpec:true});
     if (hits.length === 1) { beAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) { bePickFrom(hits, qty); $('be_quick').value = ''; }
     else { alert('未找到产品: ' + kw); }

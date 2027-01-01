@@ -2355,7 +2355,7 @@ async function changeProduct(row, data) {
 async function productsPage(bar, grid) { return classicProductsPage(bar, grid); }
 
 async function classicProductsPage(bar, grid) {
-  let request = 0, busy = false;
+  let request = 0, busy = false, printing = false, loading = false;
   PROD_SELECTED = null;
   const cats = await api('/api/categories');
   const catOpts = cats.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
@@ -2407,7 +2407,19 @@ async function classicProductsPage(bar, grid) {
   $('pp_imp').hidden = !navGuard('dataimport',true);
   $('pp_imp').onclick = function(){ nav('dataimport'); };
   $('pp_exp').onclick = function(){ doExport('products', '产品资料.xlsx'); };
-  $('pp_barcode').onclick = printBarcode;
+  const barcode = $('pp_barcode');
+  function updateBarcode() { barcode.disabled = !PROD_SELECTED || loading || printing; }
+  barcode.onclick = async function() {
+    const row = PROD_SELECTED, id = request;
+    if (!row || busy || loading || printing) return;
+    printing = true;
+    updateBarcode();
+    try {
+      await printProductBarcode(row, () => $('pp_grid')===g2 && id===request && PROD_SELECTED===row && !busy,
+        async message => { PROD_SELECTED = null; alert(message); await loadProd(); },
+        error => { PROD_SELECTED = null; g2.textContent = '核对失败：'+error.message; });
+    } finally { printing = false; updateBarcode(); }
+  };
   $('pp_sortset').onclick = function() {
     PROD_SORT_MODE = !PROD_SORT_MODE;
     nav('products');
@@ -2440,6 +2452,8 @@ async function classicProductsPage(bar, grid) {
     const kw = ($('pp_kw') ? $('pp_kw').value : '').trim().toLowerCase();
     const sort = $('pp_sort') ? $('pp_sort').value : '';
     let rows;
+    loading = true;
+    updateBarcode();
     try {
       rows = await api('/api/products?review=1');
     } catch (e) {
@@ -2447,15 +2461,18 @@ async function classicProductsPage(bar, grid) {
       PROD_SELECTED = null;
       g2.textContent = '加载失败：'+e.message;
       return;
+    } finally {
+      if (id===request) { loading = false; updateBarcode(); }
     }
     if (id!==request || $('pp_grid')!==g2) return;
     if (PROD_TREE_FILTER) rows = rows.filter(function(r){ return r.sort === PROD_TREE_FILTER; });
     if (sort) rows = rows.filter(function(r){ return r.sort === sort; });
     if (kw) rows = rows.filter(function(r) {
       return (r.code || '').toLowerCase().indexOf(kw) !== -1 || (r.name || '').toLowerCase().indexOf(kw) !== -1 ||
-             (r.pym || '').toLowerCase().indexOf(kw) !== -1 || (r.barcode || '').indexOf(kw) !== -1;
+             (r.pym || '').toLowerCase().indexOf(kw) !== -1 || (r.barcode || '').toLowerCase().indexOf(kw) !== -1;
     });
     PROD_SELECTED = rows.find(row=>row.id===PROD_SELECTED?.id) || null;
+    updateBarcode();
     const cols = prodCols().filter(function(c2){ return c2.show; }).sort(function(a, b){ return a.order - b.order; });
     let h = '<table data-managed-selection><tr><th style="width:50px">操作</th>' + cols.map(function(c2) {
       return '<th' + (c2.align === 'right' ? ' style="text-align:right"' : '') + '>' + esc(c2.label) + '</th>';
@@ -2759,23 +2776,39 @@ function prodDialog(pid, refresh) {
 }
 
 /* ---- 条码打印 ---- */
-function printBarcode() {
-  if (!PROD_SELECTED) { alert('请先在表格中点击选择要打印条码的产品'); return; }
-  const p = PROD_SELECTED;
+async function printProductBarcode(row, isCurrent, changed, failed) {
+  let p;
+  try {
+    const rows = await api('/api/products?review=1&kw='+encodeURIComponent(row.code));
+    p = rows.find(item=>item.id===row.id);
+  } catch (e) {
+    if (isCurrent()) failed(e);
+    return;
+  }
+  if (!isCurrent()) return;
+  if (!row.expected || p?.expected!==row.expected) {
+    return changed('产品资料已变化，请重新选择后打印');
+  }
   const w = window.open('', '_blank');
   if (!w) { alert('浏览器拦截了打印窗口'); return; }
-  w.document.write('<html><head><title>条码打印</title>' +
-    '<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"><\/script></head><body>' +
+  const doc = w.document;
+  doc.write('<!doctype html><html><head><meta charset="utf-8"><title>条码打印</title></head><body>' +
     '<div style="text-align:center;font-family:SimSun;margin:10px">' +
     '<div style="font-size:15px;font-weight:bold">' + esc(p.name) + '</div>' +
     '<div>规格: ' + esc(p.spec || '-') + ' | 单位: ' + esc(p.unit || '-') + ' | 预设售价1: ' + jxcUI.num(p.price_sale) + '</div>' +
-    '<svg id="bc"></svg><div style="font-size:12px">' + esc(p.code) + '</div></div>' +
-    '<scr' + 'ipt>window.onload=function(){if(typeof JsBarcode==="function"){try{JsBarcode("#bc","' +
-    esc(p.barcode || p.code) + '",{format:"CODE128",width:2,height:60,fontSize:14,displayValue:true});}catch(e){' +
-    'document.body.insertAdjacentHTML("beforeend","<p>条码生成失败: "+e.message+"</p>");}}' +
-    'else{document.body.insertAdjacentHTML("beforeend","<p>条码库需联网加载</p>");}' +
-    'setTimeout(function(){window.print();},600);}</scr' + 'ipt></body></html>');
-  w.document.close();
+    '<svg id="bc"></svg><div style="font-size:12px">' + esc(p.code) + '</div></div></body></html>');
+  doc.close();
+  const library = doc.createElement('script');
+  library.src = 'https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js';
+  library.onerror = () => doc.body.append('条码库加载失败，请检查网络后重试');
+  library.onload = () => {
+    if (w.closed) return;
+    try {
+      w.JsBarcode('#bc',p.barcode || p.code,{format:'CODE128',width:2,height:60,fontSize:14,displayValue:true});
+    } catch (e) { doc.body.append('条码生成失败：'+e.message); return; }
+    w.print();
+  };
+  doc.head.append(library);
 }
 
 /* ==== /static/newpages10.js ==== */
@@ -3107,6 +3140,14 @@ async function billStockRows() {
   return apiGet('/api/stock?for_bill=1').catch(() => null);
 }
 
+function billProductMatches(products, input, {includeSpec=false}={}) {
+  // 条码须保留大小写和前导零。其它匹配仍然参与选品，避免重名时直接选错行。
+  const kw = input.toLowerCase();
+  return products.filter(p => p.barcode === input ||
+    (p.code || '').toLowerCase() === kw || (p.pym || '').toLowerCase() === kw ||
+    (p.name || '').toLowerCase().includes(kw) || (includeSpec && (p.spec || '').toLowerCase().includes(kw)));
+}
+
 async function countChoices(wid) {
   const rows = await apiGet('/api/check/options?wid=' + wid);
   if (!Array.isArray(rows) || rows.some(r => !Number.isSafeInteger(r?.id) || r.id <= 0 ||
@@ -3265,14 +3306,10 @@ async function billEntryPage(kind, bar, grid) {
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1 ||
-             (p.spec || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw,{includeSpec:true});
     if (hits.length === 1) { beAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) { bePickFrom(hits, qty); $('be_quick').value = ''; }
     else { alert('未找到产品: ' + kw); }
@@ -3776,13 +3813,10 @@ async function miscPage(btype, bar, grid) {
 
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     if (hits.length === 1) { msAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) { msPick(hits, qty); $('be_quick').value = ''; }
     else { alert('未找到产品: ' + kw); }
@@ -3919,13 +3953,10 @@ async function porderPage(kind, a, b, c) {
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     if (hits.length === 1) { poAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -4036,14 +4067,13 @@ async function prodInPage(bar, grid) {
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
-    if (hits.length === 1) piAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus();
+    const hits = billProductMatches(products,kw);
+    if (hits.length === 1) piAddItem(hits[0], qty);
+    $('be_quick').value = '';
+    $('be_quick').focus();
     if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
         hits.map(p => billStockChoice(p, hints)).join('') +
@@ -4211,13 +4241,10 @@ async function prodOutPage(bar, grid) {
   const hints = bindBillProductHints(products, 'be_wid', st);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     const add = function(p) {
       const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: p.price_in || 0, memo: '' };
       POUT.items.push(data);
@@ -4396,12 +4423,9 @@ async function beQuotePage(bar, grid) {
   }
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -4487,13 +4511,10 @@ async function saleReturnPage(bar, grid) {
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     const add = function(p) {
       const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: p.price_sale, memo: '' };
       XT_STATE.items.push(data);
@@ -4694,13 +4715,10 @@ async function transferPage(bar, grid) {
   const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     const add = function(p) {
       const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: qty, memo: '' };
       TRS.items.push(data);
@@ -6245,7 +6263,7 @@ const __VUE_PROD_TPL = `
     <el-button v-if="canImport" :icon="icons.Upload" :disabled="importing" @click="$refs.file.click()">导入</el-button>
     <input v-if="canImport" ref="file" type="file" accept=".csv" style="display:none" @change="doImport">
     <el-button v-if="canExport" :icon="icons.Download" @click="exportCsv">导出</el-button>
-    <el-button :icon="icons.Printer" :disabled="!current" @click="printBarcode">条码打印</el-button>
+    <el-button :icon="icons.Printer" :disabled="!current || loading || deleting || printing" @click="printBarcode">条码打印</el-button>
     </div>
   </div>
   <div class="vp-toolbar list-filters">
@@ -6270,8 +6288,8 @@ const __VUE_PROD_TPL = `
     </div>
     <div class="vp-table" v-loading="loading">
       <el-table :data="rows" @sort-change="changeOrder" stripe size="small" height="100%" highlight-current-row
-                @current-change="r => current = r" @row-dblclick="openEdit" :row-class-name="()=>'vp-row'">
-        <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>暂无符合条件的产品</div></template>
+                @current-change="selectRow" @row-dblclick="openEdit" :row-class-name="()=>'vp-row'">
+        <template #empty><div class="list-empty"><el-icon><FolderOpened/></el-icon>{{listError || '暂无符合条件的产品'}}</div></template>
         <el-table-column type="index" :index="i=>(page-1)*pageSize+i+1" label="#" width="46" align="center" fixed="left"/>
         <el-table-column v-for="(col,i) in columns" :key="col.field" :prop="col.field" :label="col.label"
           :fixed="i===0 && col.width<=200 ? 'left':false" :align="col.align" :width="col.width"
@@ -6285,7 +6303,7 @@ const __VUE_PROD_TPL = `
     </div>
   </div>
   <div class="vp-foot">
-    <span class="vp-sum">{{current ? '已选中　'+current.code+'　'+current.name : '第 '+page+' 页'}}</span>
+    <span class="vp-sum" role="status">{{printNotice || (current ? '已选中　'+current.code+'　'+current.name : '第 '+page+' 页')}}</span>
     <el-select v-model="pageSize" aria-label="每页条数" @change="firstPage">
       <el-option v-for="n in [50,100,200,500]" :key="n" :value="n" :label="n+' 条 / 页'"/>
     </el-select>
@@ -6346,7 +6364,7 @@ const __VUE_PROD_TPL = `
 </div>`;
 
 function mountProductsVue(bar, grid) {
-  let request = 0, editorData = null;
+  let request = 0, selection = 0, editorData = null;
   bar.innerHTML = '';
   grid.innerHTML = '<div id="vue-prod-app" style="height:100%"></div>';
   const { createApp } = Vue;
@@ -6358,7 +6376,7 @@ function mountProductsVue(bar, grid) {
         canOpenStock:navGuard('stock',true), canImport:navGuard('dataimport',true), saving:false, importing:false,
         rows: [], cats: [], suppliers: [], whs: [], dicts: { unit: [], spec: [], color: [], brand: [] },
         kw: '', cat: '', current: null, loading: false, dlg: false, page: 1, pageSize: 50, total: 0, orderBy: '', descending: false,
-        form: {}, notice:'', deleting:false,
+        form: {}, notice:'', deleting:false, printing:false, printNotice:'', listError:'',
         rules: { code: [{ required: true, message: '产品编号必填', trigger: 'blur' }], name: [{ required: true, message: '产品名称必填', trigger: 'blur' }], pym: [{ required: true, message: '拼音码必填', trigger: 'blur' }], unit: [{ required: true, message: '计量单位必填', trigger: 'change' }], sort: [{ required: true, message: '产品类别必填', trigger: 'change' }] }
       };
     },
@@ -6396,10 +6414,18 @@ function mountProductsVue(bar, grid) {
         }
         return '/api/products?' + params;
       },
+      clearList(error) {
+        this.current = null;
+        this.rows = [];
+        this.total = 0;
+        this.listError = error;
+        this.printNotice = '';
+      },
       async load() {
         clearTimeout(this._t);
         const id = ++request;
         this.loading = true;
+        this.printNotice = this.listError = '';
         try {
           const data = await api(this.listPath(this.page));
           if (id !== request) return;
@@ -6409,15 +6435,13 @@ function mountProductsVue(bar, grid) {
           this.rows = jxcTableRows(data.rows);
         } catch (e) {
           if (id !== request) return;
-          this.current = null;
-          this.rows = [];
-          this.total = 0;
-          ElementPlus.ElMessage.error('加载失败: ' + e.message);
+          this.clearList('加载失败: ' + e.message);
         }
         finally { if (id === request) this.loading = false; }
       },
       onKw() {
         ++request;
+        this.loading = true;
         clearTimeout(this._t);
         this._t = setTimeout(() => this.firstPage(), 200);
       },
@@ -6519,9 +6543,24 @@ function mountProductsVue(bar, grid) {
         } catch (e) { ElementPlus.ElMessage.error('导入失败: ' + e.message); }
         finally { ev.target.value = ''; this.importing = false; }
       },
-      printBarcode() {
-        if (!this.current) { ElementPlus.ElMessage.warning('请先选择一行产品'); return; }
-        if (typeof printBarcode === 'function') { PROD_SELECTED = this.current; printBarcode(); }
+      selectRow(row) {
+        ++selection;
+        this.current = row;
+        if (row) this.printNotice = '';
+      },
+      async printBarcode() {
+        const row = this.current, id = request, selected = selection;
+        if (!row || this.loading || this.deleting || this.printing) return;
+        this.printing = true;
+        try {
+          await printProductBarcode(row,
+            () => this.$el.isConnected && id===request && selected===selection && this.current===row && !this.deleting,
+            async message => {
+              await this.load();
+              if (id+1===request && !this.listError && !this.current) this.printNotice = message;
+            },
+            error => this.clearList('核对失败: ' + error.message));
+        } finally { this.printing = false; }
       },
       openTblCfg() {
         if (typeof tblSettingsDialog === 'function') tblSettingsDialog();

@@ -64,12 +64,9 @@ async function beQuotePage(bar, grid) {
   }
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -155,13 +152,10 @@ async function saleReturnPage(bar, grid) {
   const hints = bindBillProductHints(products);
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     const add = function(p) {
       const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: p.price_sale, memo: '' };
       XT_STATE.items.push(data);

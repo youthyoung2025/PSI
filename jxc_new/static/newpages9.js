@@ -44,7 +44,7 @@ async function changeProduct(row, data) {
 async function productsPage(bar, grid) { return classicProductsPage(bar, grid); }
 
 async function classicProductsPage(bar, grid) {
-  let request = 0, busy = false;
+  let request = 0, busy = false, printing = false, loading = false;
   PROD_SELECTED = null;
   const cats = await api('/api/categories');
   const catOpts = cats.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
@@ -96,7 +96,19 @@ async function classicProductsPage(bar, grid) {
   $('pp_imp').hidden = !navGuard('dataimport',true);
   $('pp_imp').onclick = function(){ nav('dataimport'); };
   $('pp_exp').onclick = function(){ doExport('products', '产品资料.xlsx'); };
-  $('pp_barcode').onclick = printBarcode;
+  const barcode = $('pp_barcode');
+  function updateBarcode() { barcode.disabled = !PROD_SELECTED || loading || printing; }
+  barcode.onclick = async function() {
+    const row = PROD_SELECTED, id = request;
+    if (!row || busy || loading || printing) return;
+    printing = true;
+    updateBarcode();
+    try {
+      await printProductBarcode(row, () => $('pp_grid')===g2 && id===request && PROD_SELECTED===row && !busy,
+        async message => { PROD_SELECTED = null; alert(message); await loadProd(); },
+        error => { PROD_SELECTED = null; g2.textContent = '核对失败：'+error.message; });
+    } finally { printing = false; updateBarcode(); }
+  };
   $('pp_sortset').onclick = function() {
     PROD_SORT_MODE = !PROD_SORT_MODE;
     nav('products');
@@ -129,6 +141,8 @@ async function classicProductsPage(bar, grid) {
     const kw = ($('pp_kw') ? $('pp_kw').value : '').trim().toLowerCase();
     const sort = $('pp_sort') ? $('pp_sort').value : '';
     let rows;
+    loading = true;
+    updateBarcode();
     try {
       rows = await api('/api/products?review=1');
     } catch (e) {
@@ -136,15 +150,18 @@ async function classicProductsPage(bar, grid) {
       PROD_SELECTED = null;
       g2.textContent = '加载失败：'+e.message;
       return;
+    } finally {
+      if (id===request) { loading = false; updateBarcode(); }
     }
     if (id!==request || $('pp_grid')!==g2) return;
     if (PROD_TREE_FILTER) rows = rows.filter(function(r){ return r.sort === PROD_TREE_FILTER; });
     if (sort) rows = rows.filter(function(r){ return r.sort === sort; });
     if (kw) rows = rows.filter(function(r) {
       return (r.code || '').toLowerCase().indexOf(kw) !== -1 || (r.name || '').toLowerCase().indexOf(kw) !== -1 ||
-             (r.pym || '').toLowerCase().indexOf(kw) !== -1 || (r.barcode || '').indexOf(kw) !== -1;
+             (r.pym || '').toLowerCase().indexOf(kw) !== -1 || (r.barcode || '').toLowerCase().indexOf(kw) !== -1;
     });
     PROD_SELECTED = rows.find(row=>row.id===PROD_SELECTED?.id) || null;
+    updateBarcode();
     const cols = prodCols().filter(function(c2){ return c2.show; }).sort(function(a, b){ return a.order - b.order; });
     let h = '<table data-managed-selection><tr><th style="width:50px">操作</th>' + cols.map(function(c2) {
       return '<th' + (c2.align === 'right' ? ' style="text-align:right"' : '') + '>' + esc(c2.label) + '</th>';
@@ -448,21 +465,37 @@ function prodDialog(pid, refresh) {
 }
 
 /* ---- 条码打印 ---- */
-function printBarcode() {
-  if (!PROD_SELECTED) { alert('请先在表格中点击选择要打印条码的产品'); return; }
-  const p = PROD_SELECTED;
+async function printProductBarcode(row, isCurrent, changed, failed) {
+  let p;
+  try {
+    const rows = await api('/api/products?review=1&kw='+encodeURIComponent(row.code));
+    p = rows.find(item=>item.id===row.id);
+  } catch (e) {
+    if (isCurrent()) failed(e);
+    return;
+  }
+  if (!isCurrent()) return;
+  if (!row.expected || p?.expected!==row.expected) {
+    return changed('产品资料已变化，请重新选择后打印');
+  }
   const w = window.open('', '_blank');
   if (!w) { alert('浏览器拦截了打印窗口'); return; }
-  w.document.write('<html><head><title>条码打印</title>' +
-    '<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"><\/script></head><body>' +
+  const doc = w.document;
+  doc.write('<!doctype html><html><head><meta charset="utf-8"><title>条码打印</title></head><body>' +
     '<div style="text-align:center;font-family:SimSun;margin:10px">' +
     '<div style="font-size:15px;font-weight:bold">' + esc(p.name) + '</div>' +
     '<div>规格: ' + esc(p.spec || '-') + ' | 单位: ' + esc(p.unit || '-') + ' | 预设售价1: ' + jxcUI.num(p.price_sale) + '</div>' +
-    '<svg id="bc"></svg><div style="font-size:12px">' + esc(p.code) + '</div></div>' +
-    '<scr' + 'ipt>window.onload=function(){if(typeof JsBarcode==="function"){try{JsBarcode("#bc","' +
-    esc(p.barcode || p.code) + '",{format:"CODE128",width:2,height:60,fontSize:14,displayValue:true});}catch(e){' +
-    'document.body.insertAdjacentHTML("beforeend","<p>条码生成失败: "+e.message+"</p>");}}' +
-    'else{document.body.insertAdjacentHTML("beforeend","<p>条码库需联网加载</p>");}' +
-    'setTimeout(function(){window.print();},600);}</scr' + 'ipt></body></html>');
-  w.document.close();
+    '<svg id="bc"></svg><div style="font-size:12px">' + esc(p.code) + '</div></div></body></html>');
+  doc.close();
+  const library = doc.createElement('script');
+  library.src = 'https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js';
+  library.onerror = () => doc.body.append('条码库加载失败，请检查网络后重试');
+  library.onload = () => {
+    if (w.closed) return;
+    try {
+      w.JsBarcode('#bc',p.barcode || p.code,{format:'CODE128',width:2,height:60,fontSize:14,displayValue:true});
+    } catch (e) { doc.body.append('条码生成失败：'+e.message); return; }
+    w.print();
+  };
+  doc.head.append(library);
 }

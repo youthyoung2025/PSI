@@ -355,7 +355,7 @@ async def _token_mw(request, call_next):
                                       '/api/finance/', '/api/bank/', '/api/export/', '/api/report/', '/api/report2/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
-        if path in ('/api/products', '/api/warehouses') and 'review' in request.query_params:
+        if path.startswith('/api/product_img/') or (path == '/api/warehouses' and 'review' in request.query_params):
             with_epoch = True
         if request.method in ('POST', 'PUT', 'DELETE') and path.split('/', 3)[2] in (
                 'matplan', 'check', 'transfer', 'stock', 'mobile', 'sale', 'purchase', 'sale_return',
@@ -369,6 +369,7 @@ async def _token_mw(request, call_next):
                     '/api/production_permissions', '/api/productions', '/api/production_pending',
                     '/api/sale', '/api/purchase',
                     '/api/mobile/queue', '/api/mobile/workspace',
+                    '/api/products', '/api/stock', '/api/stock2', '/api/stock_history', '/api/moves',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/bankflow', '/api/invoices', '/api/invoices/receipt', '/api/fundbill',
@@ -648,37 +649,38 @@ _PRODUCT_ORDER = ("CASE WHEN sortcode IS NULL OR sortcode='' THEN 1 ELSE 0 END, 
 
 _snapshots = SnapshotCache()
 _snapshots.MAX_BYTES = plan(os.environ, detect()).cache_mib * 1024 * 1024
-_public_rows = frozenset(('/api/stock', '/api/stock2', '/api/products'))
+
+
+def _json_rows(value):
+    return value if isinstance(value, Response) else JSONResponse(value)
 
 
 def _rows_api(path):
-    """Only share identity-independent JSON after live login and permission checks."""
+    """Serialize HTTP results without changing the return type for direct Excel and task calls."""
     def register(fn):
         @wraps(fn)
         def http(*args, **kwargs):
-            def render():
-                value = fn(*args, **kwargs)
-                return value if isinstance(value, Response) else JSONResponse(value)
-
-            # Reports handle reuse inside their authorized read transaction.
-            if path == '/api/products' and kwargs.get('review'):
-                return fn(*args, **kwargs)  # 编辑确认值绑定操作员和账套，不能共用分页缓存。
-            if path == '/api/products' and not (kwargs.get('for_bill') or kwargs.get('page')):
-                return fn(*args, **kwargs)
-            if (path not in _public_rows or dbcompat._PG or args or not _ctx_user.get() or _ctx_web_user.get()
-                    or os.getenv('JXC_SNAPSHOT_REUSE', '1') != '1' or os.getenv('JXC_SQLITE_REUSE') != '1'
-                    or any(isinstance(v, str) and len(v) > 256 for v in kwargs.values())):
-                return render()
-            user = auth(kwargs.get('token', ''))
-            if path in ('/api/stock', '/api/stock2'):
-                _require_stock_document(user, 'stock')
-            key = (path, date.today(), tuple(sorted((k, v) for k, v in kwargs.items() if k != 'token')))
-            body = _snapshots.get(key, lambda: render().body)
-            return Response(body, media_type='application/json')
+            return _json_rows(fn(*args, **kwargs))
 
         app.get(path)(http)
         return fn
     return register
+
+
+def _snapshot_rows(user, key, reader, load):
+    # 先记录提交版本，再在同一只读事务复核权限和取数。传入空键时不共享结果。
+    reuse = (key and user['is_admin'] and _ctx_user.get() and not _ctx_web_user.get()
+             and not user.get('file_export') and not user.get('csv_export')
+             and os.getenv('JXC_SNAPSHOT_REUSE', '1') == '1'
+             and all(not isinstance(v, str) or len(v) <= 256 for v in key))
+    with closing(db()) as c:
+        revision = dbcompat.local_revision() if reuse else None
+        current = reader(c, user)
+        if revision is not None and current['is_admin']:
+            body = _snapshots.get((date.today(), *key), lambda: _json_rows(load(c, current)).body,
+                                  required_revision=revision)
+            return Response(body, media_type='application/json')
+        return load(c, current)
 
 
 def _catalog_stamp(kind, user, row):
@@ -694,21 +696,42 @@ def _product_order(c):
             "COALESCE(CAST(substring(left(trim(sortcode),32) FROM '^[+-]{0,1}[0-9]+') AS NUMERIC),0),id")
 
 
-@_rows_api('/api/products')
+def _product_reader(c, user, *, review=False, image=False):
+    current = _stock_reader(c, user)
+    if review:
+        _require_product_write(current)
+    if not current['rights'].get('products', {}).get('read'):
+        if (image or user.get('file_export') or user.get('csv_export') or _ctx_web_user.get()
+                or current['perms'].get('products') is False):
+            raise HTTPException(403, '没有产品资料查看权限')
+    return current
+
+
+@app.get('/api/products')
 def products_list(kw: str = '', token: str = '', for_bill: bool = False, category: str = '',
                   page: int = 0, page_size: int = 50, order_by: str = '', descending: bool = False,
                   review: bool = False):
-    """旧接口默认返回完整列表。开单只读选品字段，产品资料页按需查询。"""
+    """产品资料与开单使用同一搜索和分页规则，按当前岗位决定可见列。"""
     if page < 0 or (page and not 1 <= page_size <= 500) or order_by not in ('', 'name', 'code'):
         raise HTTPException(400, '无效的分页或排序参数')
-    if review:
-        if for_bill:
-            raise HTTPException(400, '开单选品不能用于修改产品资料')
-        user = auth(token)
-        _require_product_write(user)
-    columns = 'id,code,name,pym,barcode,spec,unit,price_in,price_sale' if for_bill else '*'
+    if review and for_bill:
+        raise HTTPException(400, '开单选品不能用于修改产品资料')
+    key = None
+    if not review and (page or for_bill):
+        key = ('products', kw, for_bill, category, page, page_size, order_by, descending)
+    return _snapshot_rows(auth(token), key, lambda c, user: _product_reader(c, user, review=review),
+                          lambda c, user: _product_rows(c, user, kw, for_bill, category, page, page_size,
+                                                        order_by, descending, review))
+
+
+def _product_rows(c, user, kw, for_bill, category, page, page_size, order_by, descending, review):
+    # 旧版电脑开单未传 for_bill，还使用颜色和品牌；不因此返回整份档案和停用商品。
+    picker = for_bill or not user['rights'].get('products', {}).get('read')
+    columns = 'id,code,name,pym,barcode,spec,unit,price_in,price_sale' if picker else '*'
+    if picker and not for_bill:
+        columns += ',color,brand'
     base, args = ' FROM products WHERE 1=1', []
-    if for_bill:
+    if picker:
         base += ' AND COALESCE(stop,0)=0'
     if kw:
         base += " AND (LOWER(code) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?) OR LOWER(pym) LIKE LOWER(?) OR LOWER(barcode) LIKE LOWER(?) OR LOWER(spec) LIKE LOWER(?))"
@@ -716,17 +739,14 @@ def products_list(kw: str = '', token: str = '', for_bill: bool = False, categor
     if category:
         base += ' AND sort=?'
         args.append(category)
-    with closing(db()) as c:
-        order = (order_by + (' DESC' if descending else ' ASC') + ',id') if order_by else _product_order(c)
-        sql = 'SELECT ' + columns + base + ' ORDER BY ' + order
-        if page:
-            # 总数与明细在同一快照中读取。删除最后一条后自动回退至有效页。
-            _begin_snapshot(c)
-            count = c.execute('SELECT count(*)' + base, args).fetchone()[0]
-            page = min(page, max(1, (count + page_size - 1) // page_size))
-            sql += ' LIMIT ? OFFSET ?'
-            args += [page_size, (page - 1) * page_size]
-        rows = [dict(r) for r in c.execute(sql, args)]
+    order = (order_by + (' DESC' if descending else ' ASC') + ',id') if order_by else _product_order(c)
+    sql = 'SELECT ' + columns + base + ' ORDER BY ' + order
+    if page:
+        count = c.execute('SELECT count(*)' + base, args).fetchone()[0]
+        page = min(page, max(1, (count + page_size - 1) // page_size))
+        sql += ' LIMIT ? OFFSET ?'
+        args += [page_size, (page - 1) * page_size]
+    rows = [dict(r) for r in c.execute(sql, args)]
     if review:
         for row in rows:
             row['expected'] = _catalog_stamp('products', user, row)
@@ -1028,18 +1048,27 @@ partner_routes('suppliers', 'suppliers')
 # ---------- 库存查询 ----------
 @app.get('/api/stock_history')
 def stock_history(date: str = '', wid: int = 0, token: str = ''):
-    _require_stock_document(auth(token), 'stock')
+    user = auth(token)
+    _require_stock_document(user, 'stock')
     day = order_flow.validate_date(date or datetime.now().date().isoformat())
     if not 0 <= wid <= 2**63-1:
         raise HTTPException(400, '请核对仓库编号')
     with closing(db()) as c:
+        _stock_reader(c, user, 'stock')
         return inventory_reports.history(c, day, wid)
+
+
+def _inventory_reader(c, user):
+    return _stock_reader(c, user, 'stock')
 
 
 @_rows_api('/api/stock')
 def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = False):
-    _require_stock_document(auth(token), 'stock')
-    c = db()
+    return _snapshot_rows(auth(token), ('stock', kw, wid, for_bill), _inventory_reader,
+                          lambda c, _: _stock_rows(c, kw, wid, for_bill))
+
+
+def _stock_rows(c, kw, wid, for_bill):
     if for_bill:
         sql = ('SELECT s.pid,s.wid,s.qty FROM stock s JOIN products p ON s.pid=p.id '
                'JOIN warehouses w ON s.wid=w.id WHERE 1=1')
@@ -1058,7 +1087,6 @@ def stock_list(token: str = '', kw: str = '', wid: int = 0, for_bill: bool = Fal
         sql += ' AND s.wid=?'
         args.append(wid)
     rows = [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
-    c.close()
     return JSONResponse(rows) if for_bill else rows
 
 # ---------- 销售出库 ----------
@@ -1361,8 +1389,9 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
             row.pop('period_closed', None)
         fn = '销售出库.xlsx' if table == 'sale' else '采购入库.xlsx'
     elif table == 'moves':
-        condition, args = _movement_filter(user, d1, d2, kw, pcode, billnum, pname, wid, direction, btype)
         with closing(db()) as c:
+            current = _stock_reader(c, user, 'moves')
+            condition, args = _movement_filter(current, d1, d2, kw, pcode, billnum, pname, wid, direction, btype)
             rows = [dict(r) for r in c.execute(
                 'SELECT sm.mdate,sm.billnum,sm.btype,p.code,p.name,w.name AS warehouse,sm.qty,sm.price,sm.direction,sm.operator '
                 'FROM stock_moves sm JOIN products p ON sm.pid=p.id JOIN warehouses w ON sm.wid=w.id '
@@ -2292,20 +2321,14 @@ def _report_reader(c, user, kind):
 
 
 def _report_result(token, kind, d1, d2, load):
-    user = auth(token)
-    reuse = (kind in _SHARED_REPORTS and user['is_admin'] and _ctx_user.get() and not _ctx_web_user.get()
-             and not user.get('file_export') and os.getenv('JXC_SNAPSHOT_REUSE', '1') == '1'
-             and max(len(d1), len(d2)) <= 256)
-    with closing(db()) as c:
-        revision = dbcompat.local_revision() if reuse else None
+    def reader(c, user):
         current = _report_reader(c, user, kind)
         if kind.startswith('report2:') and d1 and d2 and d1 > d2:
             raise HTTPException(400, '开始日期不能晚于结束日期')
-        if revision is not None and current['is_admin']:
-            key = ('report', kind, date.today(), d1, d2)
-            body = _snapshots.get(key, lambda: JSONResponse(load(c, current)).body, required_revision=revision)
-            return Response(body, media_type='application/json')
-        return load(c, current)
+        return current
+
+    key = ('report', kind, d1, d2) if kind in _SHARED_REPORTS else None
+    return _snapshot_rows(auth(token), key, reader, load)
 
 
 @_rows_api('/api/report/sales_summary')
@@ -3067,7 +3090,7 @@ def _stock_actor(c, user, key, action):
 def _stock_reader(c, user, key=None, action='read'):
     # 共用查询和原单详情按库中实际类型另行授权，确认值沿用同一快照核实的账套。
     current = _receipt_actor(c, user)
-    if user.get('csv_export'):
+    if user.get('csv_export') or user.get('file_export'):
         _check_export(current, '')
     if key is not None:
         _require_stock_document(current, key, action)
@@ -5008,11 +5031,10 @@ def _ensure_pimg():
 
 @app.get('/api/product_img/{pid}')
 def product_img_get(pid: int, token: str = ''):
-    if not auth(token)['rights'].get('products', {}).get('read'):
-        raise HTTPException(403, '没有产品资料查看权限')
-    c = db()
-    row = c.execute('SELECT img FROM product_images WHERE pid=?', (pid,)).fetchone()
-    c.close()
+    user = auth(token)
+    with closing(db()) as c:
+        _product_reader(c, user, image=True)
+        row = c.execute('SELECT img FROM product_images WHERE pid=?', (pid,)).fetchone()
     return {'img': row['img'] if row else ''}
 
 @app.post('/api/product_img/{pid}')
@@ -5806,7 +5828,7 @@ def _movement_filter(user, d1, d2, kw, pcode, billnum, pname, wid, direction, bt
 def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode: str = '',
                 billnum: str = '', pname: str = '', wid: int = 0, direction: int = 0, btype: str = '',
                 preview: bool = False):
-    condition, args = _movement_filter(auth(token), d1, d2, kw, pcode, billnum, pname, wid, direction, btype)
+    user = auth(token)
     sql = (
         'SELECT sm.mdate, sm.billnum, sm.btype, '
         'COALESCE(po.custom_num, so.custom_num, "") AS custom_num, '
@@ -5821,8 +5843,11 @@ def moves_query(token: str = '', d1: str = '', d2: str = '', kw: str = '', pcode
         'LEFT JOIN purchase_orders po ON po.num=sm.billnum '
         'LEFT JOIN sale_orders so ON so.num=sm.billnum '
         'LEFT JOIN misc_stock ms ON ms.num=sm.billnum '
-        'WHERE ' + condition + _MOVEMENT_ORDER + ' LIMIT ?')
+        'WHERE ')
     with closing(db()) as c:
+        current = _stock_reader(c, user, 'moves')
+        condition, args = _movement_filter(current, d1, d2, kw, pcode, billnum, pname, wid, direction, btype)
+        sql += condition + _MOVEMENT_ORDER + ' LIMIT ?'
         rows = [dict(r) for r in c.execute(sql, [*args, _MOVEMENT_LIMIT + int(preview)])]
     if preview:
         return {'rows': rows[:_MOVEMENT_LIMIT], 'has_more': len(rows) > _MOVEMENT_LIMIT}
@@ -6429,8 +6454,11 @@ def _ensure_stockcols():
 
 @_rows_api('/api/stock2')
 def stock2_list(wid: int = 0, kw: str = '', hide0: int = 0, token: str = ''):
-    _require_stock_document(auth(token), 'stock')
-    c = db()
+    return _snapshot_rows(auth(token), ('stock2', wid, kw, hide0), _inventory_reader,
+                          lambda c, _: _stock2_rows(c, wid, kw, hide0))
+
+
+def _stock2_rows(c, wid, kw, hide0):
     method = cost_method_get(c)
     amount, join = transfer_cost.valuation_sql(method)
     # 按每个商品和仓库的有序索引查最近一次盘点与出库。无需每次搜索都扫描历史流水。
@@ -6453,9 +6481,7 @@ def stock2_list(wid: int = 0, kw: str = '', hide0: int = 0, token: str = ''):
         args += ['%' + kw + '%'] * 5
     if hide0: sql += ' AND s.qty <> 0'
     sql += ' ORDER BY w.name, p.code'
-    rows = [dict(r) for r in c.execute(sql, args)]
-    c.close()
-    return rows
+    return [dict(r) for r in c.execute(sql, args)]
 
 def _adjustment_user(token):
     # 调整属于电脑端的产品库存菜单；手机上的库存查询始终只读。

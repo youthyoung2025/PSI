@@ -134,13 +134,10 @@ async function transferPage(bar, grid) {
   const hints = bindBillProductHints(products, 'tr_from');
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
-    const kw = $('be_quick').value.trim().toLowerCase();
+    const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = products.filter(function(p) {
-      return (p.code || '').toLowerCase() === kw || (p.barcode || '') === kw ||
-             (p.pym || '').toLowerCase() === kw || (p.name || '').toLowerCase().indexOf(kw) !== -1;
-    });
+    const hits = billProductMatches(products,kw);
     const add = function(p) {
       const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', qty: qty, memo: '' };
       TRS.items.push(data);
