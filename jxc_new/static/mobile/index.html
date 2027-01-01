@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2989">
-  <script defer src="/static/amounts.js?v=2989"></script>
-  <script defer src="/static/stock_receipts.js?v=2989"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2989"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2989"></script>
-  <script defer src="/static/mobile/business.js?v=2989"></script>
-  <script defer src="/static/mobile/app.js?v=2989"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2990">
+  <script defer src="/static/amounts.js?v=2990"></script>
+  <script defer src="/static/stock_receipts.js?v=2990"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2990"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2990"></script>
+  <script defer src="/static/mobile/business.js?v=2990"></script>
+  <script defer src="/static/mobile/app.js?v=2990"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -43,8 +43,8 @@
       <span v-if="detailNotice" class="status done" role="status">{{detailNotice}}</span>
       <span v-else-if="lockedOrder && !busy" class="status" role="status">待核对</span>
       <time v-if="view==='home' && user">{{user.today}}</time>
-      <button v-if="view!=='form'" class="tool" aria-label="刷新" @click="load" :disabled="loading || busy"><ico name="Refresh"></ico></button>
-      <button v-if="view==='list' && can(d.key,'write')" class="primary compact" @click="form(d.key)"><ico name="Plus"></ico>新建</button>
+      <button v-if="view!=='form'" class="tool" aria-label="刷新" @click="refresh" :disabled="loading || busy"><ico name="Refresh"></ico></button>
+      <button v-if="view==='list' && can(d.key,'write') && (d.type!=='order' || !loading && !error)" class="primary compact" @click="form(d.key)"><ico name="Plus"></ico>新建</button>
     </header>
     <main :class="{padded:view==='form'||actions.length>0}">
       <div v-if="error" class="empty"><ico name="Warning"></ico><p role="alert">{{error}}</p>

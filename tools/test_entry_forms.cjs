@@ -349,6 +349,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--mobile-order-resume') || process.argv.includes('--mobile-order-lists')) {
+      await mobileOrderResume(process.argv.includes('--mobile-order-lists'));
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--mobile-order-details')) {
       await mobileOrderDetails();
       assert.deepEqual(errors,[]);
@@ -5737,6 +5742,259 @@ async function main() {
       assert.deepEqual(await api('stock'),before);
       console.log('Verified mobile quote, sale and purchase order draft partner changes, same partner, cancellation, confirmation and memo-only drafts');
     }
+    async function mobileOrderResume(lists) {
+      const username='mobile-orders', before=await stock();
+      await api('users',{username,password,realname:'手机制单员'});
+      await api('customers',{name:'另一客户'});
+      const supplier=(await api('suppliers')).find(r=>r.name==='试用供应商');
+      const grant=async perms=>{
+        const account=(await api('users')).find(r=>r.username===username);
+        await api(`users/${account.id}/perms`,{perms},'PUT',account.expected);
+      };
+      const contact=(from,to)=>api('custauth',{username,customers:[to],expected:from?[from]:[]});
+      await contact('','试用客户');
+      for (const [key,label,waiting,done] of [['quote','销售报价','待下单','已下单'],
+          ['sale_order','销售订单','待出库','已出库'],['purchase_order','采购订单','待入库','已入库']]) {
+        const page=await mobileLogin(username), writes=[];
+        const purchase=key==='purchase_order', quote=key==='quote', party=purchase?'试用供应商':'试用客户';
+        const endpoint=quote?'quote':purchase?'porder/purchase':'porder/sale';
+        const trigger=()=>page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+        const refresh=async path=>{
+          const response=page.waitForResponse(`${url}/api/${path}`);
+          await trigger();
+          await (await response).finished();
+        };
+        const add=page.getByRole('button',{name:'新建',exact:true});
+        const retry=page.getByRole('button',{name:'重试',exact:true});
+        const form=page.locator('form.document'), modal=page.getByRole('dialog');
+        const save=page.getByRole('button',{name:'确认保存'});
+        const alert=page.locator('main [role=alert]').first();
+        const opts='mobile/options/'+key;
+        const workspace=`${url}/api/mobile/workspace`;
+        const wrongUser=async()=>{
+          await page.route(workspace,async route=>{
+            const user=await (await route.fetch()).json();
+            await route.fulfill({json:{...user,username:'other-user'}});
+          },{times:1});
+          await trigger();
+          await blocked(/账号已变化/);
+          await retry.tap();
+        };
+        const blocked=async pattern=>{
+          await alert.waitFor();
+          assert.match(await alert.innerText(),pattern);
+          assert.equal(await modal.count(),0);
+          assert.equal(await form.count(),0);
+          assert.equal(await add.count(),0);
+          assert.equal(await page.locator('.record').count(),0);
+          assert.equal(await page.locator('main .panel').count(),0);
+        };
+        try {
+          await page.setViewportSize({width:320,height:740});
+          await page.locator('.group').getByRole('button',{name:label,exact:true}).waitFor();
+          page.on('request',r=>{if (r.method()!=='GET') writes.push(r.method());});
+          const open=()=>page.locator('.group').getByRole('button',{name:label,exact:true}).tap();
+          if (lists) {
+            const day='2026-12-29';
+            const source={wid:1,mdate:day,[quote?'customer':'partner']:party,items:[{pid,qty:2,price:6.25}]};
+            const {num}=await api(endpoint,source);
+            await open();
+            const row=page.locator('.rows .record').filter({hasText:num});
+            const search=page.getByLabel('搜索',{exact:true}), status=page.getByLabel('状态',{exact:true});
+            await row.tap();
+            await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
+            if (key==='sale_order') {
+              const detail=`${url}/api/${endpoint}/${num}`, reads=[];
+              page.on('request',r=>{if(r.url()===detail)reads.push(r.method());});
+              await page.getByRole('button',{name:'转销售出库'}).tap();
+              await modal.waitFor();
+              await wrongUser();
+              await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
+              assert.deepEqual(reads,['GET']);
+            }
+            await page.getByRole('button',{name:'返回',exact:true}).tap();
+            await row.waitFor();
+            await page.locator('.filters summary').tap();
+            await page.getByLabel('开始日期').fill(day);
+            await page.getByRole('button',{name:'筛选',exact:true}).tap();
+            await row.waitFor();
+            await search.fill(num);
+            await status.selectOption({label:waiting});
+            await grant({['menu:'+key]:false});
+            await trigger();
+            await add.waitFor({state:'hidden'});
+            await row.waitFor();
+            assert.equal(await search.inputValue(),num);
+            assert.equal(await status.inputValue(),waiting);
+            assert.equal(await page.getByLabel('开始日期').inputValue(),day);
+            assert.equal(await row.getAttribute('aria-current'),'true');
+            await grant({['menu:'+queries[key]]:false});
+            await trigger();
+            await blocked(/权限/);
+            await shot(page,'mobile-list-denied-'+key);
+            await grant({});
+            await retry.tap();
+            await row.waitFor();
+            assert.equal(await search.inputValue(),num);
+            await add.waitFor();
+            if (key==='sale_order') {
+              await wrongUser();
+              await row.waitFor();
+              assert.equal(await search.inputValue(),num);
+            }
+            if (!purchase) {
+              await contact(party,'另一客户');
+              await refresh(endpoint);
+              await page.getByText('暂无记录').waitFor();
+              assert.equal(await row.count(),0);
+              await contact('另一客户',party);
+              await refresh(endpoint);
+              await row.waitFor();
+            }
+            const amount=await stock();
+            await api(endpoint+(quote?'/tosale':'/tobill'),{num,mdate:day});
+            await refresh(endpoint);
+            await page.getByText('暂无记录').waitFor();
+            assert.equal(await status.inputValue(),waiting);
+            await status.selectOption('');
+            await row.locator('.status').filter({hasText:done}).waitFor();
+            assert.equal(await search.inputValue(),num);
+            assert.equal(await row.getAttribute('aria-current'),'true');
+            assert.equal(await stock(),amount+(purchase?2:-2));
+            await shot(page,'mobile-list-converted-'+key);
+          } else {
+            await open();
+            await add.tap();
+            const field=form.locator('.party .choice'), warehouse=form.locator('.doc-fields select').first();
+            const qty=page.getByLabel('数量',{exact:true}), price=page.getByLabel('单价',{exact:true});
+            const memo=form.locator('textarea'), item=form.locator('.doc-items article');
+            const original=async()=>{
+              await form.waitFor();
+              assert.equal(await field.innerText(),party);
+              assert.equal(await warehouse.inputValue(),'1');
+              assert.equal(await qty.inputValue(),'4');
+              assert.equal(await price.inputValue(),'6.25');
+              assert.equal(await memo.inputValue(),'本单专用');
+              assert.equal(await item.getAttribute('aria-current'),'true');
+              assert.equal(await form.locator('.doc-total strong').innerText(),'¥25.00');
+              assert.ok(await save.isEnabled());
+            };
+            await field.tap();
+            await modal.locator('.choices button').filter({hasText:party}).tap();
+            await warehouse.selectOption('1');
+            await page.getByRole('button',{name:'添加商品'}).tap();
+            await modal.locator('.choices button').filter({hasText:'RM-001'}).tap();
+            await qty.fill('4');
+            await price.fill('6.25');
+            await memo.fill('本单专用');
+            await original();
+            assert.match(await item.innerText(),/库存 100/);
+            await save.tap();
+            await modal.waitFor();
+            await grant({['menu:'+key]:false});
+            await trigger();
+            await blocked(/权限/);
+            await shot(page,'mobile-draft-denied-'+key);
+            await grant({});
+            await retry.tap();
+            await original();
+            await field.tap();
+            await modal.waitFor();
+            const change=unavailable=>purchase?
+              api('suppliers/'+supplier.id,{name:party,stop:unavailable?1:0},'PUT'):
+              contact(unavailable?party:'另一客户',unavailable?'另一客户':party);
+            await change(true);
+            await trigger();
+            await blocked(purchase?/供应商/:/客户/);
+            await change(false);
+            await retry.tap();
+            await original();
+            await api('warehouses/1',{name:'总仓库',stop:1},'PUT');
+            await trigger();
+            await blocked(/仓库/);
+            await api('warehouses/1',{name:'总仓库',stop:0},'PUT');
+            await retry.tap();
+            await original();
+            if (key==='sale_order') {
+              await wrongUser();
+              await original();
+              const choices=`${url}/api/${opts}`;
+              await page.route(choices,r=>r.abort('connectionreset'),{times:1});
+              await trigger();
+              await blocked(/连接失败/);
+              await retry.tap();
+              await original();
+              await page.route(choices,r=>r.fulfill({json:{warehouses:[]}}),{times:1});
+              await trigger();
+              await blocked(/资料不完整/);
+              await retry.tap();
+              await original();
+              for (const picking of [true,false]) {
+                const path=picking?choices+'/products?*':choices;
+                let release;
+                const hold=new Promise(resolve=>release=resolve);
+                await page.route(path,async route=>{
+                  await hold;
+                  await route.fulfill({json:picking?[{id:99,name:'过期商品',price:0}]:{partners:[],warehouses:[]}});
+                },{times:1});
+                try {
+                  const [first]=await Promise.all([page.waitForRequest(path),
+                    picking?page.getByRole('button',{name:'添加商品'}).tap():trigger()]);
+                  await refresh(opts);
+                  await original();
+                  assert.equal(await modal.count(),0);
+                  if (picking) {
+                    await page.getByRole('button',{name:'添加商品'}).tap();
+                    await modal.locator('.choices button').filter({hasText:'RM-001'}).waitFor();
+                  }
+                  release();
+                  await (await first.response()).finished();
+                  await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+                  if (picking) {
+                    assert.equal(await modal.getByText('过期商品').count(),0);
+                    await modal.getByRole('button',{name:'关闭'}).tap();
+                  }
+                  await original();
+                } finally { release(); }
+              }
+            }
+            await grant({'menu:stock':false});
+            await refresh(opts);
+            await original();
+            assert.doesNotMatch(await item.innerText(),/库存/);
+            await shot(page,'mobile-draft-restored-'+key);
+            await grant({});
+            if (key==='sale_order') {
+              const path=`${url}/api/${endpoint}`;
+              const message='单据未保存，请核对商品后重试';
+              let release;
+              const hold=new Promise(resolve=>release=resolve);
+              await page.route(path,async route=>{
+                await hold;
+                await route.fulfill({status:422,json:{detail:message}});
+              },{times:1});
+              try {
+                await save.tap();
+                await Promise.all([page.waitForRequest(path),modal.getByRole('button',{name:'确认',exact:true}).tap()]);
+                await trigger();
+                await modal.waitFor({state:'hidden'});
+                assert.equal(await save.count(),0);
+                release();
+                await original();
+                assert.equal(await page.locator('header .form-note').textContent({timeout:1600}),message);
+                await shot(page,'mobile-draft-save-rejected');
+              } finally { release(); }
+            }
+          }
+          assert.deepEqual(writes,!lists && key==='sale_order'?['POST']:[]);
+          console.log('Verified mobile order',lists?'list':'draft',key);
+        } catch (e) {
+          await shot(page,'mobile-resume-failure-'+key);
+          throw e;
+        } finally { await page.close(); }
+      }
+      assert.equal(await stock(),before-(lists?2:0));
+    }
     async function mobileOrderDetails() {
       const before=await stock();
       for (const kind of ['quote','sale','purchase']) {
@@ -5806,7 +6064,7 @@ async function main() {
         const party=purchase?'试用供应商':'试用客户', before=await stock();
         const name=limited?username:'admin', page=mobile?await mobileLogin(name):await login(name);
         const requests=[];
-        const testBusy=!mobile && quote && mode==='recover';
+        const testBusy=quote && (mode==='recover' || mobile && mode==='mismatch');
         let release,received;
         const hold=new Promise(resolve=>release=resolve), posted=new Promise(resolve=>received=resolve);
         let form,submit,save,saved;
@@ -5859,14 +6117,22 @@ async function main() {
           await submit.click();
           if (testBusy) {
             await Promise.race([posted,new Promise((_,fail)=>setTimeout(()=>fail(new Error('Missing quote POST')),10000).unref())]);
-            await page.evaluate(()=>nav('products'));
-            await open(key,page);
-            await form.locator('#grid').waitFor();
-            assert.ok(await save.isDisabled());
-            assert.ok(await btn(form,'重置').isDisabled());
-            assert.ok(await form.locator('#qo_cust').isDisabled());
-            assert.ok(await form.locator('#be_items [data-field="price"]').isDisabled());
-            await save.evaluate(b=>b.click());
+            if (mobile) {
+              await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+              await page.getByRole('dialog').waitFor({state:'hidden'});
+              assert.equal(await save.count(),0);
+              await page.getByRole('button',{name:'返回',exact:true}).tap();
+              assert.equal(await page.locator('header h1').innerText(),'新建'+label);
+            } else {
+              await page.evaluate(()=>nav('products'));
+              await open(key,page);
+              await form.locator('#grid').waitFor();
+              assert.ok(await save.isDisabled());
+              assert.ok(await btn(form,'重置').isDisabled());
+              assert.ok(await form.locator('#qo_cust').isDisabled());
+              assert.ok(await form.locator('#be_items [data-field="price"]').isDisabled());
+              await save.evaluate(b=>b.click());
+            }
             assert.deepEqual(requests,['POST']);
             release();
           }
@@ -5876,6 +6142,13 @@ async function main() {
               const warning=page.getByRole('alert').filter({hasText:'提交结果未知'});
               await warning.waitFor();
               assert.match(await warning.innerText(),limited?/联系有查询权限的同事/:/先查询单据/);
+              await page.route(`${url}/api/mobile/options/${key}`,r=>r.abort('connectionreset'),{times:1});
+              await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+              await page.locator('main .empty [role=alert]').waitFor();
+              assert.equal(await save.count(),0);
+              await page.getByRole('button',{name:'重试',exact:true}).tap();
+              await warning.waitFor();
+              await page.locator('header [role=status]').filter({hasText:'待核对'}).waitFor();
               assert.equal(await page.locator('.toast').count(),0);
               assert.equal(await page.locator('.document :is(input,textarea):read-write,.document :is(button,select):enabled').count(),0);
               assert.equal(await page.getByLabel('单价').inputValue(),'9');

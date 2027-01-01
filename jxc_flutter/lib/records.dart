@@ -1,5 +1,13 @@
 part of 'main.dart';
 
+String _orderAccount(Api api, String previous) {
+  final current = s(api.user['username']);
+  if (current.isEmpty || (previous.isNotEmpty && previous != current)) {
+    throw const Problem('登录账号已变化，请返回后重新查询');
+  }
+  return current;
+}
+
 class Records extends StatefulWidget {
   const Records(
     this.api,
@@ -19,7 +27,7 @@ class Records extends StatefulWidget {
   State<Records> createState() => _RecordsState();
 }
 
-class _RecordsState extends State<Records> {
+class _RecordsState extends State<Records> with WidgetsBindingObserver {
   Api get api => widget.api;
   Doc get d => widget.doc;
   late final search = TextEditingController(text: widget.keyword);
@@ -30,6 +38,8 @@ class _RecordsState extends State<Records> {
   Rows all = [];
   Object? currentRecord;
   bool loading = true;
+  bool filtering = false;
+  String orderOwner = '';
   int seq = 0;
   Timer? debounce;
   bool get production => d.type == 'production';
@@ -40,14 +50,34 @@ class _RecordsState extends State<Records> {
   @override
   void initState() {
     super.initState();
+    if (d.type == 'order') {
+      WidgetsBinding.instance.addObserver(this);
+      orderOwner = s(api.user['username']);
+    }
     load();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     debounce?.cancel();
     search.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    // Leave an editor or detail screen above this list in charge of its own refresh.
+    if (filtering && !route.isCurrent) {
+      Navigator.of(context).popUntil((r) => r == route || r is! PopupRoute);
+    }
+    if (route.isCurrent) {
+      FocusScope.of(context).unfocus();
+      load();
+    }
   }
 
   Future<void> load() async {
@@ -55,8 +85,15 @@ class _RecordsState extends State<Records> {
     setState(() {
       loading = true;
       error = '';
+      if (d.type == 'order') all = [];
     });
     try {
+      if (d.type == 'order') {
+        await api.refresh();
+        if (!mounted || id != seq) return;
+        orderOwner = _orderAccount(api, orderOwner);
+        if (!api.can(d.key)) throw const Problem('当前账号没有查询权限');
+      }
       final out = await api.list(
         d,
         from: from,
@@ -100,6 +137,8 @@ class _RecordsState extends State<Records> {
   }
 
   Future<void> filters() async {
+    final opened = seq;
+    filtering = true;
     var a = from, b = to, c = state, w = warehouse;
     final states = production
         ? {'待审核', '已审核'}
@@ -207,7 +246,8 @@ class _RecordsState extends State<Records> {
         },
       ),
     );
-    if (apply == true && mounted) {
+    filtering = false;
+    if (apply == true && mounted && (d.type != 'order' || opened == seq)) {
       from = a;
       to = b;
       state = widget.pending ? widget.state : c;
@@ -327,6 +367,12 @@ class _RecordsState extends State<Records> {
 
   @override
   Widget build(BuildContext context) {
+    if (d.type == 'order' && (loading || error.isNotEmpty)) {
+      return Scaffold(
+        appBar: AppBar(title: Text(d.label)),
+        body: loading ? spinner() : empty(error, retry: load),
+      );
+    }
     final result = all.where(matches).toList();
     final filter = join([
       if (worklist) widget.mine ? '我制单的待审单据' : '待我审核',
@@ -469,11 +515,15 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
   String error = '';
   bool loading = true, busy = false, uncertain = false;
   bool confirmingConversion = false;
+  String orderOwner = '';
   int loadId = 0;
   @override
   void initState() {
     super.initState();
-    if (d.type == 'order') WidgetsBinding.instance.addObserver(this);
+    if (d.type == 'order') {
+      WidgetsBinding.instance.addObserver(this);
+      orderOwner = s(api.user['username']);
+    }
     load();
   }
 
@@ -504,6 +554,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     try {
       await api.refresh();
       if (!mounted || id != loadId) return;
+      if (d.type == 'order') orderOwner = _orderAccount(api, orderOwner);
       if (!api.can(d.key)) throw const Problem('当前账号没有查询权限');
       final result = await api.detail(d, widget.row);
       if (mounted && id == loadId) data = result;

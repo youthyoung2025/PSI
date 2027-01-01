@@ -65,7 +65,11 @@ const app = createApp({
     acrossDates(){return this.d.type==='production' && (this.productionTask || this.exactNum || this.filters.status==='待审核')},
     shortList(){return ['prod_out','stock','purchase','sale','prod_in','check','shoukuan','fukuan'].filter(k=>this.rights[k]).slice(0,4)},
     receivers(){return (this.opts.staff || []).filter(s=>s.dept_id===this.f.dept)},
-    statusList(){return [...new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))]},
+    statusList(){
+      const states=new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))
+      if(this.d.type==='order' && this.filters.status)states.add(this.filters.status)
+      return [...states]
+    },
     warehouseList(){return [...new Set(this.rows.map(r=>r.warehouse).filter(Boolean))]},
     results(){
       const {q,from,to,status,wh} = this.filters
@@ -263,19 +267,47 @@ const app = createApp({
         else this.flash('当前账号仅可查看汇总')
       }else this.go({view:'detail',key,row},replace)
     },
+    refresh(){
+      if(this.d.type==='order' && this.view==='list' && !this.loading && !this.error){
+        Object.assign(this.route,{filters:{...this.filters},limit:this.limit,scroll:window.scrollY})
+      }
+      return this.load()
+    },
+    checkOrderOptions(opts){
+      if(!Array.isArray(opts?.partners) || !Array.isArray(opts.warehouses))
+        throw new Error('开单资料不完整，请重试')
+      if(this.f.partner && !opts.partners.some(p=>p?.name===this.f.partner))
+        throw new Error(`原${this.d.partnerLabel}已不可用，草稿已隐藏。`)
+      if(this.f.wid && !opts.warehouses.some(w=>w?.id===this.f.wid))
+        throw new Error('原仓库已不可用，草稿已隐藏。')
+      if(!this.can('stock'))for(const item of this.f.items)delete item.available
+    },
     async load(notice=''){
       if(!this.token) return
       this.reviewNotice=typeof notice==='string'?notice:''
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
+      const orderForm=view==='form' && d.type==='order'
+      const keepDraft=orderForm && route.orderOwner!=null
+      if(keepDraft && !this.loading && !this.error)route.scroll=window.scrollY
       if(view==='form')this.note=''
-      this.currentLines={}
-      this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={};this.f={};this.modal=null
-      this.uncertain=view==='detail' && d.type==='order' && route.checkConversion===true
+      this.close()
+      // A resumed draft keeps its line identities and any unresolved save, even across failed reads.
+      if(!keepDraft){
+        this.currentLines={};this.f={}
+        this.uncertain=view==='detail' && d.type==='order' && route.checkConversion===true
+      }
+      this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={}
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
       window.scrollTo(0,0)
       try{
         const user=await this.api('mobile/workspace')
         if(seq!==this.tick)return
+        if(d?.type==='order'){
+          const owner=route.orderOwner ?? this.user?.username
+          if(typeof user?.username!=='string' || !user.username.trim() || (owner && owner!==user.username))
+            throw new Error('登录账号已变化，请返回后重新进入')
+          if(!orderForm)route.orderOwner=user.username
+        }
         this.user=user
         if(view==='tasks'){
           const queue=await this.api('mobile/queue?include_created=1')
@@ -300,11 +332,24 @@ const app = createApp({
         }else if(view==='form'){
           const opts=d.type==='master'?{}:await this.api('mobile/options/'+key)
           if(seq!==this.tick)return
+          if(keepDraft){
+            this.checkOrderOptions(opts)
+            this.opts=opts
+            if(route.saveFailure){
+              this.flash(route.saveFailure)
+              delete route.saveFailure
+            }
+            return
+          }
           this.opts=opts
           this.f=d.type==='master'?{name:'',memo:'',price_in:0,price_sale:0}:{
             mdate:user.today,partner:'',wid:opts.warehouses?.length===1?opts.warehouses[0].id:'',wid_to:'',
             plan_num:'',dept:'',keyman:user.realname||user.username,receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
             way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
+          }
+          if(orderForm){
+            route.orderOwner=user.username
+            this.checkOrderOptions(opts)
           }
           if (d.funds && this.f.amount !== '') this.f.amount=jxcAmount.fmt(jxcAmount.check(this.f.amount))
           if(user.production?.[key]?.scope==='department' && opts.departments?.length===1)
@@ -354,7 +399,7 @@ const app = createApp({
       finally{
         if(seq===this.tick){
           this.loading=false
-          if(route.scroll)this.$nextTick(()=>window.scrollTo(0,route.scroll))
+          if(route.scroll && !this.error)this.$nextTick(()=>{if(seq===this.tick)window.scrollTo(0,route.scroll)})
         }
       }
     },
@@ -431,7 +476,7 @@ const app = createApp({
       this.$nextTick(()=>this.$refs.add?.scrollIntoView({block:'nearest'}))
     },
     save(){
-      if(this.busy || this.modal || this.uncertain || (this.route.edit && !this.inventoryVersion))return
+      if(this.loading || this.error || this.busy || this.modal || this.uncertain || (this.route.edit && !this.inventoryVersion))return
       this.note=''
       try{
         const d=this.d, f=this.f, body=buildBody(d,f,this.opts)
@@ -527,7 +572,7 @@ const app = createApp({
       }
     },
     async submit(){
-      if(this.busy || !this.modal || this.uncertain)return
+      if(this.loading || this.error || this.busy || !this.modal || this.uncertain)return
       const m=this.modal, d=this.d, a=m.action, id=encodeURIComponent(this.head.num)
       const reviewing=(['bill','production'].includes(d.type) || this.reviewedMisc) && ['audit','recall','reverse','approve','delete'].includes(a)
       if(reviewing)this.reviewNotice=''
@@ -603,9 +648,16 @@ const app = createApp({
           if(!this.uncertain)this.load(e.message)
           return
         }
-        if(!this.uncertain || (a!=='convert' && !this.lockedOrder))this.flash(e.message)
+        if(this.route.refreshAfterSave && !this.uncertain)this.route.saveFailure=e.message
+        else if(!this.uncertain || (a!=='convert' && !this.lockedOrder))this.flash(e.message)
         if(a!=='save' && this.token && !this.uncertain)this.load()
-      }finally{this.busy=false}
+      }finally{
+        this.busy=false
+        if(this.route.refreshAfterSave){
+          delete this.route.refreshAfterSave
+          this.load()
+        }
+      }
     }
   },
   mounted(){
@@ -617,7 +669,16 @@ const app = createApp({
       }
     })
     document.addEventListener('visibilitychange',()=>{
-      if(document.hidden || !this.token || this.busy)return
+      if(document.hidden || !this.token)return
+      if(this.busy){
+        if(this.view==='form' && this.d.type==='order'){
+          this.route.refreshAfterSave=true
+          this.close()
+          this.loading=true
+        }
+        return
+      }
+      if(this.d.type==='order' && ['form','list'].includes(this.view))return this.refresh()
       if(this.view==='detail' && this.modal?.action==='convert')this.close()
       if(['tasks','home','detail'].includes(this.view) && !this.modal)this.load()
     })
