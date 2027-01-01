@@ -1,0 +1,25 @@
+// Desktop and mobile compare the saved lines in order. A zero input price
+// means the server used the product cost at the time of creation.
+function productionInMatches(result, body, id, canRead) {
+  if (typeof result?.num !== 'string' || !/^SCR\d{11,}$/.test(result.num)) return false;
+  if (!('request_id' in result) && !('kind' in result) && !('replayed' in result)) {
+    return result.audit === '待审核'; // Direct response from an older server only.
+  }
+  if (result.request_id !== id || result.kind !== 'prod_in' || result.mdate !== body.mdate ||
+      result.wid !== body.wid || result.plan_num !== (body.plan_num || '').trim() ||
+      result.dept !== (body.dept || '').trim() || !['待审核', '已审核'].includes(result.audit)) return false;
+  if (!canRead && !result.replayed && !result.items) return result.audit === '待审核';
+  if (!Array.isArray(result.items) || result.items.length !== body.items.length) return false;
+  const totals = [];
+  try {
+    for (const [i, row] of result.items.entries()) {
+      const input = body.items[i];
+      if (row?.pid !== input.pid || row.qty !== input.qty || !Number.isFinite(row.price) || row.price < 0 ||
+          (input.price > 0 && row.price !== input.price)) return false;
+      totals.push(jxcAmount.line(row.qty, row.price));
+    }
+    return result.total === jxcAmount.moneySumArray(totals);
+  } catch {
+    return false;
+  }
+}

@@ -11,6 +11,45 @@ String issueRequestId() {
   return base64Url.encode(List.generate(16, (_) => random.nextInt(256)));
 }
 
+bool _matchesProductionIn(Data result, Data body, String id, bool canRead) {
+  final number = result['num'];
+  if (number is! String || !RegExp(r'^SCR\d{11,}$').hasMatch(number)) {
+    return false;
+  }
+  if (!result.containsKey('request_id') &&
+      !result.containsKey('kind') &&
+      !result.containsKey('replayed')) {
+    return result['audit'] == '待审核'; // Direct response from an older server.
+  }
+  if (result['request_id'] != id ||
+      result['kind'] != 'prod_in' ||
+      result['mdate'] != body['mdate'] ||
+      result['wid'] != body['wid'] ||
+      result['plan_num'] != s(body['plan_num']) ||
+      result['dept'] != s(body['dept']) ||
+      !const {'待审核', '已审核'}.contains(result['audit'])) {
+    return false;
+  }
+  final saved = result['items'];
+  if (!canRead && result['replayed'] != true && saved == null) {
+    return result['audit'] == '待审核';
+  }
+  final items = rows(body['items']);
+  if (saved is! List || saved.length != items.length) return false;
+  for (final (i, input) in items.indexed) {
+    final row = saved[i];
+    if (row is! Data ||
+        row['pid'] != input['pid'] ||
+        row['qty'] != input['qty'] ||
+        row['price'] is! num ||
+        row['price'] < 0 ||
+        (amount(input['price']) > 0 && row['price'] != input['price'])) {
+      return false;
+    }
+  }
+  return result['total'] == linesTotal(rows(saved));
+}
+
 class DuplicateIssue extends Problem {
   const DuplicateIssue(super.message, this.confirmation);
   final String confirmation;
@@ -568,9 +607,11 @@ class ServerApi extends Api {
     }.contains(path);
     final invoice = path == 'invoices';
     final returned = path == 'purchase_return' || path == 'sale_return';
+    final incoming = path == 'production/in_batch';
     if (!funds &&
         !invoice &&
         !returned &&
+        !incoming &&
         path != 'purchase' &&
         path != 'sale') {
       final result = await _send('POST', path, {}, body);
@@ -591,6 +632,8 @@ class ServerApi extends Api {
               .where((d) => d.path == path && d.kind == kind)
               .firstOrNull
               ?.key
+        : incoming
+        ? 'prod_in'
         : path;
     if (key == null) throw const Problem('未知财务单据类型');
     final expectedTotal = returned ? linesTotal(rows(body['items'])) : null;
@@ -602,12 +645,15 @@ class ServerApi extends Api {
             (key == 'c_inv' ? RegExp(r'^KP\d{11,}$') : RegExp(r'^GP\d{11,}$'))
                 .hasMatch(number));
     final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
+    bool validResult(Data result) => incoming
+        ? _matchesProductionIn(result, body, id, can(key))
+        : validNumber(result['num']);
     try {
       final Data result = await _send('POST', path, {}, {
         ...body,
         'request_id': id,
       });
-      if (!validNumber(result['num'])) {
+      if (!validResult(result)) {
         throw const Problem('保存结果待核对，请先查询原单。', uncertain: true);
       }
       return result;
@@ -615,7 +661,9 @@ class ServerApi extends Api {
       if (!e.uncertain || !can(key) || !can(key, 'write')) rethrow;
       // 旧服务器可能没有回执接口。只查询，不能自动重发开单请求。
       try {
-        final lookup = invoice
+        final lookup = incoming
+            ? 'production/in-receipt'
+            : invoice
             ? 'invoices/receipt'
             : funds
             ? 'bank/receipt'
@@ -628,7 +676,7 @@ class ServerApi extends Api {
         if (receipt is Data &&
             receipt['request_id'] == id &&
             receipt['replayed'] == true &&
-            validNumber(receipt['num']) &&
+            validResult(receipt) &&
             (!invoice ||
                 (receipt['itype'] == kind &&
                     receipt['mdate'] == body['mdate'] &&

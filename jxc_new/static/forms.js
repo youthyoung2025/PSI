@@ -179,7 +179,7 @@ const entryForms = (() => {
 
   async function postVerified(path, body, canRead, lookup, matches, warning, validNumber = () => true, field = 'num') {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
-    const valid = r => typeof r?.[field]==='string' && r[field].trim() && validNumber(r[field],r);
+    const valid = r => typeof r?.[field]==='string' && r[field].trim() && validNumber(r[field],r,id);
     try {
       const result = await api(path,'POST',{...body,request_id:id});
       if (valid(result)) return result;
@@ -245,6 +245,11 @@ const entryForms = (() => {
     const versioned = path==='/api/production/' || ['q_qt_in','q_qt_out'].includes(query);
     const canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
+    function postProductionIn(body) {
+      return postVerified('/api/production/in_batch',body,canQuery,'/api/production/in-receipt?request_id=',
+        r=>r.kind==='prod_in','生产入库结果未确认，请先查询原单，避免重复入库。',
+        (_,r,id)=>productionInMatches(r,body,id,canQuery));
+    }
     function postReturn(body) {
       const sale = query==='q_xs_ret';
       const kind = sale ? 'sale_return' : 'purchase_return';
@@ -428,7 +433,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn, bindWarehouses, get expected() { return expected; }};
+    return {run, saved, setDocument, active, postReturn, postProductionIn, bindWarehouses, get expected() { return expected; }};
   }
 
   // The selected record may disappear when a status or date filter changes.

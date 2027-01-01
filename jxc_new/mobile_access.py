@@ -131,6 +131,8 @@ def allowed(pages, method, path, query, body, production=None):
     if method == 'GET':
         if route in ('mobile/workspace', 'mobile/queue'):
             return True
+        if route == 'production/in-receipt':
+            return can('prod_in') and can('prod_in', 'write')
         if route in ('order-receipt/purchase', 'order-receipt/sale', 'order-receipt/quote'):
             source = route.split('/')[1]
             key = 'quote' if source == 'quote' else source + '_order'

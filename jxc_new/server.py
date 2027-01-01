@@ -8,6 +8,7 @@ import sqlite3, os, time, threading, json
 import credential_store as credentials
 from starlette.concurrency import run_in_threadpool
 import hashlib
+import re
 import secrets
 import math
 from collections import Counter, defaultdict
@@ -149,13 +150,17 @@ def _load_account(c, username, *, lock=False):
 
 
 def _check_write_session(c, user):
-    # 已锁定操作账号。HTTP 请求还要核对本次登录，另一台设备的有效登录不能代替它。
+    _check_session(c, user, lock=True)
+
+
+def _check_session(c, user, *, lock):
+    # 写操作已锁定账号；只读回执在同一快照内核对账号、账套和本次登录。
     _check_job_epoch(c, user.get('job_epoch'))
     token = _ctx_token.get()
     if token:
         sql = 'SELECT 1 FROM auth_tokens WHERE token=? AND username=? AND expires_at>=?'
         args = (credentials.token_key(token), user['username'], datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-        if not c.execute(sql + (' FOR SHARE' if c._is_pg else ''), args).fetchone():
+        if not c.execute(sql + (' FOR SHARE' if lock and c._is_pg else ''), args).fetchone():
             raise HTTPException(401, '登录已失效，请重新登录')
 
 
@@ -2523,8 +2528,11 @@ class ProdReq(BaseModel):
 
 @app.post('/api/production/in')
 def production_in(req: ProdReq, token: str = ''):
-    return production_in_batch(dict(mdate=req.mdate, wid=req.wid, dept=req.dept, memo=req.memo,
-                                    plan_num=req.plan_num, items=[dict(pid=req.pid, qty=req.qty)]), token)
+    body = dict(mdate=req.mdate, wid=req.wid, dept=req.dept, memo=req.memo,
+                plan_num=req.plan_num, items=[dict(pid=req.pid, qty=req.qty)])
+    if 'request_id' in req.model_fields_set:
+        body['request_id'] = req.request_id
+    return production_in_batch(body, token)
 
 @app.post('/api/production/out')
 def production_out(req: ProdReq, token: str = ''):
@@ -5619,6 +5627,65 @@ def _check_production_version(c, user, num, expected):
         raise HTTPException(409, detail, headers={'X-JXC-Conflict': 'production-version'})
 
 
+def _production_receipt_rows(c, num):
+    return [dict(r) for r in c.execute(
+        'SELECT id,ptype,mdate,wid,dept,receiver,operator,keyman,plan_num,pid,qty,price,memo,audit '
+        'FROM productions WHERE num=? ORDER BY id', (num,))]
+
+
+def _production_revision(user, rows):
+    # 审核、反审不改变开单内容。编辑会重新生成明细行；关联计划也可能原地变更。
+    lines = [{k: v for k, v in r.items() if k != 'audit'} for r in rows]
+    return hashlib.sha256(json.dumps([user['id'], lines], sort_keys=True).encode()).hexdigest()
+
+
+def _in_receipt_result(request_id, num, rows, expected, *, replayed=False):
+    head = rows[0]
+    total = bill_amount.money_sum(*(bill_amount.line(r['qty'], r['price']) for r in rows))
+    result = dict(request_id=request_id, kind='prod_in', num=num, audit=head['audit'], total=total,
+                  wid=head['wid'], mdate=head['mdate'], plan_num=head['plan_num'], dept=head['dept'],
+                  materials=0, expected=expected)
+    if expected or replayed:
+        result['items'] = [dict(pid=r['pid'], qty=r['qty'], price=r['price']) for r in rows]
+    if replayed:
+        result['replayed'] = True
+    return result
+
+
+def _in_receipt(c, user, request_id, digest=None):
+    _begin_snapshot(c)
+    current = _trade_actor(c, user)
+    _check_session(c, user, lock=False)
+    rule = current['production']['prod_in']
+    if not rule['read'] or not rule['create']:
+        raise HTTPException(403, '核对生产入库回执需要查询和新建权限')
+    saved = c.execute("SELECT billnum,payload_hash FROM trade_requests WHERE user_id=? AND kind='prod_in' AND request_id=?",
+                      (current['id'], request_id)).fetchone()
+    if not saved:
+        raise HTTPException(404, '未找到生产入库回执，请核对原单')
+    proof = saved['payload_hash'].split(':')
+    rows = _production_receipt_rows(c, saved['billnum'])
+    if not rows:
+        raise HTTPException(409, '原入库单已删除，请先核对原单')
+    access.require(current, rows, 'read', 'prod_in')
+    access.require_entry(current, 'prod_in', rows[0]['dept'])
+    if (len(proof) != 3 or proof[1] != _production_revision(current, rows) or
+            rows[0]['operator'] != current['username'] or len({r['audit'] for r in rows}) != 1 or
+            rows[0]['audit'] not in ('待审核', '已审核')):
+        raise HTTPException(409, '原入库单已变更，请先核对原单，勿重复提交')
+    if digest is not None and digest != proof[0]:
+        raise HTTPException(409, '入库请求编号已使用，提交内容不同，请先核对原单')
+    # 回执只说明原单已建，不为后续审核、反审或反结账签发新的操作版本。
+    return _in_receipt_result(request_id, saved['billnum'], rows, proof[2] or None, replayed=True)
+
+
+@app.get('/api/production/in-receipt')
+def production_in_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        return _in_receipt(c, user, request_id)
+
+
 @app.post('/api/production/in_batch')
 def production_in_batch(req: dict, token: str = ''):
     user = auth(token)
@@ -5628,10 +5695,22 @@ def production_in_batch(req: dict, token: str = ''):
     wid, items = _production_lines(req)
     dept = str(req.get('dept') or '').strip()
     keyman = req.get('keyman', ''); memo = req.get('memo', '')
-    with DB_LOCK:
-        c = db()
+    request_id = req.get('request_id')
+    if 'request_id' in req:
+        if not isinstance(request_id, str) or not re.fullmatch(_TRADE_REQUEST_ID, request_id):
+            raise HTTPException(400, '入库请求编号无效')
+        # 按原请求核对，不能用重试当天的日期或商品现价代替开单时的缺省值。
+        payload = [req.get('mdate'), wid, dept, keyman, memo, req.get('plan_num', '').strip(), items]
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    with DB_LOCK, closing(db()) as c:
         cur = c.cursor()
         try:
+            if request_id:
+                inserted = c.execute("INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,'prod_in',?,?) "
+                                     "ON CONFLICT(user_id,kind,request_id) DO NOTHING", (user['id'], request_id, digest))
+                if not inserted.rowcount:
+                    c.rollback()
+                    return _in_receipt(c, user, request_id, digest)
             _open_periods(c, mdate)
             user = _production_maker(c, user, 'prod_in', dept)
             plan = plans.lock(c, req.get('plan_num'))
@@ -5643,13 +5722,20 @@ def production_in_batch(req: dict, token: str = ''):
                             (num, mdate, '生产入库', it['pid'], wid, it['qty'], user['username'], memo or it.get('memo', ''),
                              dept, '待审核', it['price'], 0, keyman, plan['num'] if plan else ''))
             expected = _production_version(c, user, num)
+            if request_id:
+                rows = _production_receipt_rows(c, num)
+                proof = ':'.join((digest, _production_revision(user, rows), expected or ''))
+                c.execute("UPDATE trade_requests SET payload_hash=?,billnum=? WHERE user_id=? AND kind='prod_in' AND request_id=?",
+                          (proof, num, user['id'], request_id))
+                result = _in_receipt_result(request_id, num, rows, expected)
+            else:
+                result = dict(num=num, total=total_amt, materials=0, audit='待审核', expected=expected)
             c.commit()
         except HTTPException:
-            c.rollback(); c.close(); raise
+            c.rollback(); raise
         except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
-    return {'num': num, 'total': total_amt, 'materials': 0, 'audit': '待审核', 'expected': expected}
+            c.rollback(); raise HTTPException(400, str(e))
+    return result
 
 class ProdAuditReq(BaseModel):
     status: str
@@ -5884,18 +5970,6 @@ def _check_recent_issues(c, user, mdate, wid, dept, receiver, items, now, digest
         raise HTTPException(409, msg, headers={'X-JXC-Duplicate': challenge})
 
 
-def _issue_receipt_rows(c, num):
-    return [dict(r) for r in c.execute(
-        'SELECT id,ptype,mdate,wid,dept,receiver,operator,keyman,plan_num,pid,qty,price,memo,audit '
-        'FROM productions WHERE num=? ORDER BY id', (num,))]
-
-
-def _issue_revision(user, rows):
-    # 审核、反审不改变开单内容。编辑会重新生成明细行；关联计划也可能原地变更。
-    lines = [{k: v for k, v in r.items() if k != 'audit'} for r in rows]
-    return hashlib.sha256(json.dumps([user['id'], lines], sort_keys=True).encode()).hexdigest()
-
-
 def _replay_issue(c, user, req, source, stored):
     current = _production_maker(c, user, 'prod_out', req.get('dept'))
     if source == 'plan':
@@ -5908,11 +5982,11 @@ def _replay_issue(c, user, req, source, stored):
         result = None
     if not isinstance(result, dict) or not isinstance(result.get('num'), str) or not result.get('_revision'):
         raise HTTPException(409, '旧领料回执无法确认原单版本，请先核对原单，勿重复提交')
-    rows = _issue_receipt_rows(c, result['num'])
+    rows = _production_receipt_rows(c, result['num'])
     if not rows:
         raise HTTPException(409, '原领料单已删除，请先核对原单')
     access.require(current, rows, 'read', 'prod_out')
-    if (result.pop('_revision') != _issue_revision(current, rows) or
+    if (result.pop('_revision') != _production_revision(current, rows) or
             len({r['audit'] for r in rows}) != 1 or rows[0]['audit'] not in ('待审核', '已审核')):
         raise HTTPException(409, '原领料单已变更，请先核对原单，勿重复提交')
     return dict(result, audit=rows[0]['audit'], replayed=True)
@@ -5951,7 +6025,7 @@ def _submit_issue(user, req, source):
         result = _save_issue(c, user, req, plan, 'SCQ' if source == 'batch' else 'SCL', digest)
         result['expected'] = _production_version(c, user, result['num'])
         if request_id:
-            revision = _issue_revision(user, _issue_receipt_rows(c, result['num']))
+            revision = _production_revision(user, _production_receipt_rows(c, result['num']))
             c.execute('UPDATE issue_requests SET result=? WHERE username=? AND request_id=?',
                       (json.dumps(dict(result, _revision=revision)), username, request_id))
         c.commit()

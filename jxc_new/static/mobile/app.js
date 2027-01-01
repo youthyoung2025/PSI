@@ -471,20 +471,21 @@ const app = createApp({
       throw new Error('转单结果未确认，请先核对来源单及出入库记录。')
     },
     async createBill(d,body){
-      const invoice=d.type==='invoice'
-      const validNum=num=>typeof num==='string' && num.trim() &&
-        (!invoice || (d.key==='c_inv'?/^KP\d{11,}$/:/^GP\d{11,}$/).test(num))
+      const invoice=d.type==='invoice', incoming=d.key==='prod_in'
+      const valid=r=>incoming?productionInMatches(r,body,body.request_id,this.can(d.key)):
+        typeof r?.num==='string' && r.num.trim() &&
+        (!invoice || (d.key==='c_inv'?/^KP\d{11,}$/:/^GP\d{11,}$/).test(r.num))
       try{
         const result=await this.api(d.path,'POST',body)
-        if(validNum(result?.num))return result
+        if(valid(result))return result
         this.uncertain=true
         throw new Error('保存结果待核对，请先查询原单。')
       }catch(e){
         if(!this.uncertain || !this.can(d.key) || !this.can(d.key,'write'))throw e
-        const path=invoice?`invoices/receipt?itype=${encodeURIComponent(d.kind)}&`:
+        const path=incoming?'production/in-receipt?':invoice?`invoices/receipt?itype=${encodeURIComponent(d.kind)}&`:
           d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
         const receipt=await this.api(path+'request_id='+body.request_id).catch(()=>null)
-        if(receipt?.request_id!==body.request_id || !validNum(receipt.num) || receipt.replayed!==true)throw e
+        if(receipt?.request_id!==body.request_id || !valid(receipt) || receipt.replayed!==true)throw e
         if(invoice){
           if(['itype','partner','amount','mdate','billnum','invoicenum'].some(k=>receipt[k]!==body[k]))throw e
         }else if(d.funds && (receipt.btype!==d.kind || receipt.amount!==body.amount))throw e

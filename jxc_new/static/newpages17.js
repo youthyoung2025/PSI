@@ -253,18 +253,18 @@ async function prodInPage(bar, grid) {
     if (!dept) { alert('入库部门必填'); $('pi_dept').focus(); return; }
     if (!keyman) { alert('经手人必填'); $('be_keyman').focus(); return; }
     const wasEdit = PIN.editMode;
-    const saveApi = wasEdit ? ('/api/production/' + encodeURIComponent(PIN.num)) : '/api/production/in_batch';
-    const saveMethod = wasEdit ? 'PUT' : 'POST';
     tools.run(async () => {
-      const r = await api(saveApi, saveMethod, { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
-      plan_num: $('pi_plan').value, dept: dept, keyman: keyman, memo: $('be_memo').value,
-      items: items.map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price, memo: x.memo }; }) }, tools.expected);
+      const body = {mdate:$('be_mdate').value, wid:parseInt($('be_wid').value),
+        plan_num:$('pi_plan').value, dept, keyman, memo:$('be_memo').value,
+        items:items.map(({pid,qty,price,memo})=>({pid,qty,price,memo}))};
+      const r = wasEdit ? await api('/api/production/' + encodeURIComponent(PIN.num),'PUT',body,tools.expected)
+                        : await tools.postProductionIn(body);
       if (!tools.active()) return;
       $('pi_num').value = r.num || PIN.num;
       PIN.num = r.num || PIN.num;
       PIN.editMode = true;
       if (!await tools.saved(PIN.num,r.audit,'edit',r.expected)) return;
-      entryForms.success((wasEdit ? '已修改 ' : '已保存 ') + PIN.num);
+      entryForms.success((wasEdit ? '已修改 ' : r.replayed ? '已核实原单 ' : '已保存 ') + PIN.num);
     });
   };
   status('生产入库单 · 有 BOM 的成品须关联计划，审核前须完成领料');
