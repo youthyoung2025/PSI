@@ -11,6 +11,61 @@ String issueRequestId() {
   return base64Url.encode(List.generate(16, (_) => random.nextInt(256)));
 }
 
+const _miscPrefixes = {
+  'misc/scrt': 'TL',
+  'misc/baoyi': 'BY',
+  'misc/baosun': 'BS',
+};
+
+bool _matchesMisc(
+  Data result,
+  Data body,
+  String id,
+  String key,
+  String prefix,
+) {
+  final number = result['num'];
+  final items = rows(body['items']);
+  if (number is! String ||
+      !RegExp('^$prefix[0-9]{11,}\$').hasMatch(number) ||
+      result['ok'] != 1 ||
+      result['audit'] != '已审核' ||
+      result['total'] != linesTotal(items)) {
+    return false;
+  }
+  if (!result.containsKey('request_id') &&
+      !result.containsKey('kind') &&
+      !result.containsKey('replayed')) {
+    return true; // Direct response from an older server.
+  }
+  final saved = result['items'];
+  final reason = body['reason'] ?? '';
+  if (result['request_id'] != id ||
+      result['kind'] != key ||
+      result['mdate'] != body['mdate'] ||
+      result['wid'] != body['wid'] ||
+      result['plan_num'] != (key == 'scrt' ? s(body['plan_num']) : '') ||
+      result['reason'] != reason ||
+      result['partner'] !=
+          (s(body['partner']).isEmpty ? reason : body['partner']) ||
+      result['keyman'] != (body['keyman'] ?? '') ||
+      saved is! List ||
+      saved.length != items.length) {
+    return false;
+  }
+  for (final (i, input) in items.indexed) {
+    final row = saved[i];
+    if (row is! Data ||
+        row['pid'] != input['pid'] ||
+        row['qty'] != input['qty'] ||
+        row['price'] != (input['price'] ?? 0) ||
+        row['memo'] != (input['memo'] ?? '')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool _matchesTransfer(Data result, Data body, String id) {
   final number = result['num'];
   if (number is! String || !RegExp(r'^DB\d{11,}$').hasMatch(number)) {
@@ -643,10 +698,12 @@ class ServerApi extends Api {
     final invoice = path == 'invoices';
     final returned = path == 'purchase_return' || path == 'sale_return';
     final incoming = path == 'production/in_batch';
+    final miscPrefix = _miscPrefixes[path];
     if (!funds &&
         !invoice &&
         !returned &&
         !incoming &&
+        miscPrefix == null &&
         path != 'transfer' &&
         path != 'purchase' &&
         path != 'sale') {
@@ -670,6 +727,8 @@ class ServerApi extends Api {
               ?.key
         : incoming
         ? 'prod_in'
+        : miscPrefix != null
+        ? path.split('/').last
         : path;
     if (key == null) throw const Problem('未知财务单据类型');
     final expectedTotal = returned ? linesTotal(rows(body['items'])) : null;
@@ -684,6 +743,13 @@ class ServerApi extends Api {
     bool validResult(Data result) => switch (path) {
       'production/in_batch' => _matchesProductionIn(result, body, id, can(key)),
       'transfer' => _matchesTransfer(result, body, id),
+      _ when miscPrefix != null => _matchesMisc(
+        result,
+        body,
+        id,
+        key,
+        miscPrefix,
+      ),
       _ => validNumber(result['num']),
     };
     try {
@@ -703,6 +769,7 @@ class ServerApi extends Api {
           'production/in_batch' => 'production/in-receipt',
           'transfer' => 'transfer/receipt',
           'invoices' => 'invoices/receipt',
+          _ when miscPrefix != null => '$path/receipt',
           _ => funds ? 'bank/receipt' : 'trade-receipt/$path',
         };
         final receipt = await get(lookup, {

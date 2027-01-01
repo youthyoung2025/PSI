@@ -475,6 +475,7 @@ const app = createApp({
       const valid=r=>{
         if(incoming)return productionInMatches(r,body,body.request_id,this.can(d.key))
         if(transfer)return transferMatches(r,body,body.request_id)
+        if(d.type==='misc')return miscMatches(r,d.key,body,body.request_id)
         return typeof r?.num==='string' && r.num.trim() &&
           (!invoice || (d.key==='c_inv'?/^KP\d{11,}$/:/^GP\d{11,}$/).test(r.num))
       }
@@ -486,6 +487,7 @@ const app = createApp({
       }catch(e){
         if(!this.uncertain || !this.can(d.key) || !this.can(d.key,'write'))throw e
         const path=incoming?'production/in-receipt?':transfer?'transfer/receipt?':
+          d.type==='misc'?`${d.path}/receipt?`:
           invoice?`invoices/receipt?itype=${encodeURIComponent(d.kind)}&`:
           d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
         const receipt=await this.api(path+'request_id='+body.request_id).catch(()=>null)

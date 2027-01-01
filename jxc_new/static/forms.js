@@ -245,6 +245,12 @@ const entryForms = (() => {
     const versioned = path==='/api/production/' || ['q_qt_in','q_qt_out'].includes(query);
     const canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
+    function postMisc(key,body) {
+      const endpoint = '/api/misc/'+key;
+      return postVerified(endpoint,body,canQuery,endpoint+'/receipt?request_id=',
+        r=>r.kind===key,title+'保存结果未确认，请先核对原单和库存流水，避免重复过账。',
+        (_,r,id)=>miscMatches(r,key,body,id));
+    }
     function postTransfer(body) {
       return postVerified('/api/transfer',body,canQuery,'/api/transfer/receipt?request_id=',
         r=>r.kind==='transfer','调拨结果未确认，请先核对调拨单和两仓流水，避免重复调拨。',
@@ -331,7 +337,7 @@ const entryForms = (() => {
       try { await fn(); }
       catch (e) {
         if (versioned && e.stale) expire();
-        if (e.uncertain && (options.funds || returned || versioned || prefix==='ck' || prefix==='tr')) {
+        if (e.uncertain && (options.funds || options.postedMisc || returned || versioned || prefix==='ck' || prefix==='tr')) {
           uncertain = true;
           state = '待核对';
           if (!versioned) save.querySelector('span').textContent = '待核对';
@@ -438,7 +444,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, bindWarehouses,
+    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, postMisc, bindWarehouses,
       get expected() { return expected; }};
   }
 

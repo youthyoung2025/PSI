@@ -3736,7 +3736,8 @@ async function miscPage(btype, bar, grid) {
   const query = {misc_in:'q_qt_in',misc_out:'q_qt_out',baoyi:'r2_baoyi',baosun:'r2_baosun',
     scrt:'q_sc_ret',wailiao:'q_ww_ling',watui:'q_ww_tui',wairu:'q_ww_in'}[btype];
   const audit = ['misc_in','misc_out'].includes(btype);
-  const tools = entryForms.toolbar(bar,grid,{prefix:'ms',title:info[0],query,path:'/api/misc/'+btype+'/',audit,editable:btype==='scrt',
+  const postedMisc = !!miscReceiptNumbers[btype];
+  const tools = entryForms.toolbar(bar,grid,{prefix:'ms',title:info[0],query,path:'/api/misc/'+btype+'/',audit,postedMisc,editable:btype==='scrt',
     onReadback(head,items) {
       $('ms_operator').value = head.operator || '';
       MISC_STATE.items = items;
@@ -3845,10 +3846,10 @@ async function miscPage(btype, bar, grid) {
     const saveApi = wasEdit ? ('/api/misc/' + btype + '/' + encodeURIComponent(MISC_STATE.num)) : ('/api/misc/' + btype);
     const saveMethod = wasEdit ? 'PUT' : 'POST';
     tools.run(async () => {
-      const r = await api(saveApi, saveMethod, { mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
-      plan_num: btype === 'scrt' ? $('ms_plan').value : undefined,
-      reason: $('be_reason').value, keyman: $('be_keyman').value,
-      partner: $('be_reason').value, items: items },tools.expected);
+      const body = {mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
+        plan_num: btype === 'scrt' ? $('ms_plan').value : undefined,
+        reason: $('be_reason').value, keyman: $('be_keyman').value, partner: $('be_reason').value, items};
+      const r = postedMisc && !wasEdit ? await tools.postMisc(btype,body) : await api(saveApi,saveMethod,body,tools.expected);
       if (!tools.active()) return;
       if (audit && (r?.ok!==1 || !r.num || (wasEdit && r.num!==MISC_STATE.num) || r.audit!=='待审核')) {
         throw Object.assign(new Error('保存结果未确认，请先核对出入库单'),{uncertain:true});
@@ -3857,7 +3858,7 @@ async function miscPage(btype, bar, grid) {
       MISC_STATE.num = r.num || MISC_STATE.num;
       MISC_STATE.editMode = true;
       if (!await tools.saved(MISC_STATE.num,audit ? r.audit : '已保存','edit',r.expected)) return;
-      entryForms.success((wasEdit ? '已修改 ' : '已保存 ') + MISC_STATE.num);
+      entryForms.success((wasEdit ? '已修改 ' : r.replayed ? '已核实原单 ' : '已保存 ') + MISC_STATE.num);
     });
   }
   status(info[0] + ' — 录入完成后点【保存】');

@@ -12,6 +12,30 @@ function transferMatches(result, body, id) {
     });
 }
 
+const miscReceiptNumbers = {scrt:/^TL\d{11,}$/, baoyi:/^BY\d{11,}$/, baosun:/^BS\d{11,}$/};
+
+function miscMatches(result, key, body, id) {
+  if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) ||
+      result.ok !== 1 || result.audit !== '已审核') return false;
+  // A plan return can carry a different inventory cost. Compare the entered prices only.
+  try {
+    const totals = body.items.map(row => jxcAmount.line(row.qty, row.price ?? 0));
+    if (result.total !== jxcAmount.moneySumArray(totals)) return false;
+  } catch {
+    return false;
+  }
+  if (!('request_id' in result) && !('kind' in result) && !('replayed' in result)) return true;
+  return result.request_id === id && result.kind === key && result.mdate === body.mdate &&
+    result.wid === body.wid && result.plan_num === (key === 'scrt' ? (body.plan_num || '').trim() : '') &&
+    result.reason === (body.reason || '') && result.partner === (body.partner || body.reason || '') &&
+    result.keyman === (body.keyman || '') && Array.isArray(result.items) && result.items.length === body.items.length &&
+    result.items.every((row, i) => {
+      const input = body.items[i];
+      return row?.pid === input.pid && row.qty === input.qty && row.price === (input.price ?? 0) &&
+        row.memo === (input.memo || '');
+    });
+}
+
 // Desktop and mobile compare the saved lines in order. A zero input price
 // means the server used the product cost at the time of creation.
 function productionInMatches(result, body, id, canRead) {

@@ -135,6 +135,9 @@ def allowed(pages, method, path, query, body, production=None):
             return can('prod_in') and can('prod_in', 'write')
         if route == 'transfer/receipt':
             return can('transfer') and can('transfer', 'write')
+        if re.fullmatch('misc/(scrt|baoyi|baosun)/receipt', route):
+            key = route.split('/')[1]
+            return can(key) and can(key, 'write')
         if route in ('order-receipt/purchase', 'order-receipt/sale', 'order-receipt/quote'):
             source = route.split('/')[1]
             key = 'quote' if source == 'quote' else source + '_order'
