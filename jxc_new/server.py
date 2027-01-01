@@ -8360,7 +8360,7 @@ def web_workspace():
                      if rights.get(k, {}).get('read') and
                      (user['production'][k]['delete'] != 'none' if k in access.TYPES else rights[k]['write'])}
     return dict(username=user['username'], realname=user['realname'], rights=rights, delete_impact=delete_impact,
-                production=user['production'], production_views=True, is_admin=user['is_admin'],
+                production=user['production'], production_views=True, stock_report_scope_applied=True, is_admin=user['is_admin'],
                 tasks=tasks, warehouses=warehouses, today=date.today().isoformat(), version=APP_VERSION)
 
 

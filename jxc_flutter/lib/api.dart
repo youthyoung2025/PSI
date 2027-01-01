@@ -356,9 +356,10 @@ abstract class Api {
 
   void close() {}
   bool can(String key, [String verb = 'read']) {
-    // Desktop routes these four query menus through the reports module.
+    // Only legacy workspaces need the reports switch cached at login.
     if (verb == 'read' &&
         _reportsDisabled &&
+        user['stock_report_scope_applied'] != true &&
         const {'check', 'transfer', 'baoyi', 'baosun'}.contains(key)) {
       return false;
     }

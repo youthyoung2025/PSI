@@ -349,6 +349,54 @@ void main() {
     }
   });
 
+  test('库存查询随工作台撤权和恢复，重启后不沿用登录时的旧限制', () async {
+    const keys = ['check', 'transfer', 'baoyi', 'baosun'];
+    var enabled = false;
+    ServerApi connect() {
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          if (req.url.path == '/api/login') {
+            return http.Response(
+              '{"token":"mw.test","is_admin":0,"perms":{"reports":false}}',
+              200,
+            );
+          }
+          expect(req.url.path, '/api/mobile/workspace');
+          return http.Response(
+            jsonEncode({
+              'username': 'maker',
+              'stock_report_scope_applied': true,
+              'rights': {
+                for (final key in keys)
+                  key: {'read': enabled && key != 'baosun', 'write': true},
+              },
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      return api;
+    }
+
+    final api = connect();
+    await api.login('maker', 'test');
+    final saved = SavedSession.decode(api.exportSession());
+    expect(keys.where(api.can), isEmpty);
+    enabled = true;
+    await api.refresh();
+    expect(keys.where(api.can), ['check', 'transfer', 'baoyi']);
+    final resumed = connect();
+    await resumed.resume(saved);
+    expect(keys.where(resumed.can), ['check', 'transfer', 'baoyi']);
+    enabled = false;
+    await resumed.refresh();
+    expect(keys.where(resumed.can), isEmpty);
+    expect(keys.every((key) => resumed.can(key, 'write')), isTrue);
+  });
+
   testWidgets('生产工作台、按权限筛选、隐藏菜单保留待办与账号隔离', (t) async {
     size(t, 390, 844);
     const channel = MethodChannel('jxc/server');
@@ -426,7 +474,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.16'), findsOneWidget);
+    expect(find.text('0.3.17'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');

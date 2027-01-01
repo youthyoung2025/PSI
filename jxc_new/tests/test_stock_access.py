@@ -95,6 +95,67 @@ def test_write_only_cannot_read_audit_or_delete(clerk, key, query, kind):
     assert snapshot(server) == applied
 
 
+@pytest.mark.parametrize("key,kind", [
+    ("check", "盘点"), ("transfer", "调拨"), ("baoyi", "报溢"), ("baosun", "报损"),
+])
+def test_reports_off_keeps_stock_entry_but_hides_documents_and_receipts(clerk, key, kind):
+    client, server, web, phone, deny = clerk
+    deny("reports")
+    uses_miscq = key in ("check", "transfer")
+    path = "/api/" + (key if uses_miscq else "misc/" + key)
+    data = count_body(client, BODY, web) if key == "check" else dict(BODY, request_id="maker-01")
+    if key == "transfer":
+        data.update(wid_from=1, wid_to=2)
+    client.get(f"/api/mobile/options/{key}", headers=phone).raise_for_status()
+    saved = client.post(path, json=data, headers=phone)
+    saved.raise_for_status()
+    num = saved.json()["num"]
+    before = snapshot(server)
+    common = "/api/miscq/" + num
+    detail = f"/api/mobile/document/{key}/{num}"
+    listing = "/api/miscq?bname=" + kind
+    reads = [client.get(url, headers=web) for url in (listing, common)]
+    reads.extend(client.get(url, headers=phone) for url in (listing if uses_miscq else path, detail))
+    if not uses_miscq:
+        reads.extend(client.get(url, headers=web) for url in (path, path + "/" + num))
+    if key != "check":
+        receipt = path + "/receipt?request_id=maker-01"
+        for headers in (web, phone):
+            reads.append(client.get(receipt, headers=headers))
+            reads.append(client.post(path, json=data, headers=headers))
+    assert all(r.status_code == 403 and num not in r.text for r in reads), [r.status_code for r in reads]
+    workspace = client.get("/api/mobile/workspace", headers=phone).json()
+    assert workspace["stock_report_scope_applied"] is True
+    assert workspace["rights"][key] == dict(read=False, write=True)
+    assert key not in workspace["delete_impact"]
+    assert not any(r["key"] == key for r in client.get("/api/mobile/queue", headers=phone).json())
+    assert snapshot(server) == before
+    deny()
+    restored = client.get("/api/mobile/workspace", headers=phone).json()
+    assert restored["stock_report_scope_applied"] is True
+    assert restored["rights"][key] == dict(read=True, write=True)
+    assert client.get(detail, headers=phone).json()["head"]["num"] == num
+    assert client.get(common, headers=web).json()["head"]["num"] == num
+    if key != "check":
+        assert client.get(receipt, headers=phone).json() == dict(saved.json(), replayed=True)
+    assert snapshot(server) == before
+
+
+def test_reports_switch_only_restricts_report_queries(clerk):
+    client, server, _, phone, deny = clerk
+    original = client.get("/api/mobile/workspace", headers=phone).json()["rights"]
+    keys = {"check", "transfer", "baoyi", "baosun"}
+    deny("reports")
+    current = client.get("/api/mobile/workspace", headers=phone).json()["rights"]
+    assert current == {**original, **{key: dict(read=False, write=True) for key in keys}}
+    deny("reports", "products")
+    assert keys.isdisjoint(client.get("/api/mobile/workspace", headers=phone).json()["rights"])
+    deny("menu:r2_baoyi")
+    rights = client.get("/api/mobile/workspace", headers=phone).json()["rights"]
+    assert rights == {**original, "baoyi": dict(read=False, write=True)}
+    assert server.mobile_access.rights(1, {"reports": False}) == server.mobile_access.rights(1, {})
+
+
 def test_misc_detail_requires_correct_type_and_hides_reversal_snapshot(clerk):
     client, _, web, _, deny = clerk
     num = client.post("/api/transfer", json=dict(BODY, wid_from=1, wid_to=2)).json()["num"]
@@ -182,6 +243,29 @@ def _seed_stock(client, key):
     data = count_body(client, BODY) if key == "check" else dict(BODY, wid_from=1, wid_to=2)
     num = client.post(path, json=data).json()["num"]
     return num, ("/api/miscq" if key in ("check", "transfer") else path) + "/" + num
+
+
+@pytest.mark.parametrize("key,action", [
+    ("check", "audit"), ("transfer", "audit"), ("check", "reverse"), ("transfer", "reverse"),
+    ("check", "delete"), ("transfer", "delete"), ("baoyi", "edit"), ("baosun", "delete"),
+])
+def test_reports_revoked_while_waiting_for_stock_document(clerk, monkeypatch, key, action):
+    client, server, web, phone, _ = clerk
+    num, route = _seed_stock(client, key)
+    if action == "reverse":
+        client.post(route + "/audit", headers=web, json=APPROVE).raise_for_status()
+    before = snapshot(server)
+    _before_write(server, monkeypatch, _revoke("reports"), document=True)
+    if action == "audit":
+        result = client.post(f"/api/mobile/document/{key}/{num}/audit", headers=phone, json=APPROVE)
+    elif action == "reverse":
+        result = client.post(route + "/audit", headers=web, json=REOPEN)
+    elif action == "edit":
+        result = client.put(route, headers=web, json=dict(BODY, items=[dict(pid=1, qty=3, price=8)]))
+    else:
+        result = client.delete(route, headers=web)
+    assert result.status_code == 403, result.text
+    assert snapshot(server) == before
 
 
 @pytest.mark.parametrize("key", ["misc_in", "misc_out", "transfer", "check"])

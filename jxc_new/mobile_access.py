@@ -54,7 +54,8 @@ def rights(admin, perms):
     for key, (module, query) in PAGES.items():
         if not enabled(module):
             continue
-        read = enabled('menu:' + query)
+        # Desktop r2_ queries belong to the reports module; new stock entries do not.
+        read = enabled('menu:' + query) and (not query.startswith('r2_') or enabled('reports'))
         write = key not in READ_ONLY and enabled('menu:' + key)
         if key in LINES and not enabled('products'):
             write = False

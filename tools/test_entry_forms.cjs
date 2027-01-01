@@ -330,6 +330,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--stock-report-scope')) {
+      await stockReportScope();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--misc-version')) {
       await miscVersion();
       assert.deepEqual(errors,[]);
@@ -4309,6 +4314,65 @@ async function main() {
       await page.close();
       console.log('Verified mobile funds after lost reply',kind);
     }
+    async function stockReportScope() {
+      const username='stock-writer', labels={check:'库存盘点',transfer:'库存调拨',baoyi:'库存报溢',baosun:'库存报损'};
+      await api('users',{username,password,realname:'库存制单员'});
+      const operator=async ()=>(await api('users')).find(u=>u.username===username);
+      const reports=async enabled=>{
+        const u=await operator();
+        await api(`users/${u.id}/perms`,{perms:{reports:enabled}},'PUT',u.expected);
+      };
+      await reports(false);
+      const before=await stock();
+      const {num}=await api('transfer',{mdate:'2026-12-01',wid_from:1,wid_to:2,items:[{pid,qty:1}]});
+      const page=await login(username), phone=await mobileLogin(username);
+      const menu=key=>phone.locator('.group').getByRole('button',{name:labels[key],exact:true});
+      const refresh=phone.getByRole('button',{name:'刷新',exact:true});
+      const reads=[];
+      phone.on('dialog',d=>d.accept());
+      phone.on('request',r=>{
+        const path=new URL(r.url()).pathname;
+        if (/^\/api\/(miscq|misc\/baoyi|misc\/baosun|mobile\/document\/)/.test(path)) reads.push(path);
+      });
+      try {
+        for (const key of Object.keys(labels)) {
+          assert.equal(await page.evaluate(k=>navGuard(k,true),queries[key]),false);
+          const f=await open(key,page);
+          await btn(f,'保存').waitFor();
+          for (const name of ['单据查询','审核','反审','打印']) assert.equal(await btn(f,name).count(),0,key+' '+name);
+          await menu(key).click();
+          await phone.locator('form.document').waitFor();
+          assert.equal(await phone.locator('header h1').innerText(),'新建'+labels[key]);
+          if (key==='transfer') {
+            await shot(page,'desktop-stock-entry-only');
+            await shot(phone,'mobile-stock-entry-only');
+          }
+          await phone.getByRole('button',{name:'返回',exact:true}).click();
+          await menu(key).waitFor();
+        }
+        assert.deepEqual(reads,[]);
+        await reports(true);
+        await Promise.all([phone.waitForResponse(url+'/api/mobile/workspace'),refresh.click()]);
+        await menu('transfer').click();
+        await phone.locator('.rows .record').filter({hasText:num}).click();
+        await phone.getByRole('button',{name:'确认审核',exact:true}).waitFor();
+        assert.deepEqual(reads,['/api/miscq','/api/mobile/document/transfer/'+num]);
+        await reports(false);
+        await refresh.click();
+        await phone.getByRole('alert').filter({hasText:'当前账号没有该操作权限'}).waitFor();
+        assert.equal(await phone.getByText(num,{exact:true}).count(),0);
+        assert.equal(await phone.getByRole('button',{name:'确认审核'}).count(),0);
+        assert.equal(reads.length,2);
+        assert.equal((await api('miscq/'+num)).head.audit,'待审核');
+        await shot(phone,'mobile-stock-revoked');
+        console.log('Verified four stock entry-only forms, restored query and live revocation');
+      } finally {
+        await page.close();
+        await phone.close();
+        await api('miscq/'+num,null,'DELETE');
+        assert.equal(await stock(),before);
+      }
+    }
     async function miscReceipts() {
       for (const [key,delta] of Object.entries(miscDeltas)) {
         const page=await login('admin'), before=await stock(), route='misc/'+key;
@@ -4863,6 +4927,7 @@ async function main() {
       await tradePermissions();
       await flowEditor();
       await verifyReportExport();
+      await stockReportScope();
       await returnDateAndMismatch();
       await miscReceipts();
       for (const key of ['purchase','sale','purchase_return','sale_return','prod_in','transfer']) await mobileLostReply(key);
