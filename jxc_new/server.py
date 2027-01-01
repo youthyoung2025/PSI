@@ -351,9 +351,8 @@ async def _token_mw(request, call_next):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
-                                      '/api/mobile/document/sale/', '/api/mobile/document/purchase/', '/api/mobile/options/'))
-        if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
-                            '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
+                                      '/api/mobile/document/', '/api/mobile/options/'))
+        if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path in ('/api/products', '/api/warehouses') and 'review' in request.query_params:
             with_epoch = True
@@ -365,7 +364,7 @@ async def _token_mw(request, call_next):
                 'bom', 'bom_item', 'import', 'products', 'product_img', 'warehouses',
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
-        if path in ('/api/check/options', '/api/check/receipt',
+        if path in ('/api/check/options', '/api/check/receipt', '/api/miscq', '/api/export/miscq',
                     '/api/production_permissions', '/api/productions', '/api/production_pending',
                     '/api/approvals/pending', '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
@@ -396,6 +395,7 @@ async def _token_mw(request, call_next):
         if request.method == 'GET' and request.query_params.get('csv_export') == '1':
             try:
                 _check_export(u, '')
+                u['csv_export'] = True
                 if path in ('/api/products', '/api/stock2'):
                     key = 'products' if path == '/api/products' else 'stock'
                     if not u['rights'].get(key, {}).get('read'):
@@ -1387,7 +1387,10 @@ def export(table: str, token: str = '', kw: str = '', wid: int = 0, d1: str = ''
         if not report or (d1 and d2 and d1 > d2):
             raise HTTPException(400, '请核对库存查询类型和日期')
         _require_report2(user, report)
-        data = miscq_list(btype, token, d1, d2, wfrom, wto, wid, audit, kw)
+        with closing(db()) as c:
+            current = _stock_reader(c, user)
+            _check_export(current, 'report2:' + report)
+            data = _miscq_rows(c, current, btype, d1, d2, wfrom, wto, wid, audit, kw)
         cols = {'num': '单据编号', 'mdate': '日期'}
         if report == 'diaobo':
             cols.update(custom_num='自定义单号', btype='类型', wname_from='调出仓库', wname_to='调入仓库', keyman='经手人')
@@ -1615,7 +1618,7 @@ def _count_choices(user, wid, kw=None):
     if not 0 < wid <= 2**63-1:
         raise HTTPException(400, '请选择有效的盘点仓库')
     with closing(db()) as c:
-        user = _stock_preview_actor(c, user, 'check', 'create')
+        user = _stock_reader(c, user, 'check', 'create')
         visible = user['rights'].get('stock', {}).get('read')
         rows = _count_rows(c, wid, kw, visible)
     for row in rows:
@@ -3018,10 +3021,13 @@ def _stock_actor(c, user, key, action):
     return current
 
 
-def _stock_preview_actor(c, user, key, action):
-    # 盘点和调整的确认值使用同一只读快照中核实的账套、账号权限和库存。
+def _stock_reader(c, user, key=None, action='read'):
+    # 共用查询和原单详情按库中实际类型另行授权，确认值沿用同一快照核实的账套。
     current = _receipt_actor(c, user)
-    _require_stock_document(current, key, action)
+    if user.get('csv_export'):
+        _check_export(current, '')
+    if key is not None:
+        _require_stock_document(current, key, action)
     current['job_epoch'] = user['job_epoch']
     return current
 
@@ -3043,15 +3049,15 @@ def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: 
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
     user = auth(token)
-    _require_stock_document(user, btype)
-    if pending and (btype not in ('misc_in', 'misc_out') or not user['rights'][btype]['write']):
-        return []
     conds, args = ['m.btype=?'], [info[0]]
     if pending: conds.append(period_read.pending('m'))
     if d1: conds.append('substr(m.mdate,1,10)>=?'); args.append(d1)
     if d2: conds.append('substr(m.mdate,1,10)<=?'); args.append(d2)
     limit = '' if pending else ' LIMIT 5000'
     with closing(db()) as c:
+        user = _stock_reader(c, user, btype)
+        if pending and (btype not in ('misc_in', 'misc_out') or not user['rights'][btype]['write']):
+            return []
         return [period_read.record(r) for r in c.execute(
             f"SELECT m.*, {period_read.column('m')}, w.name AS warehouse "
             'FROM misc_stock m LEFT JOIN warehouses w ON m.wid=w.id '
@@ -3059,21 +3065,20 @@ def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: 
 
 @app.get('/api/misc/misc_in/items')
 def misc_in_items(token: str = '', d1: str = '', d2: str = ''):
-    _require_stock_document(auth(token), 'misc_in')
-    c = db()
+    user = auth(token)
     conds, args = ["m.btype='其它入库'"], []
     if d1: conds.append('substr(m.mdate,1,10)>=?'); args.append(d1)
     if d2: conds.append('substr(m.mdate,1,10)<=?'); args.append(d2)
-    rows = [period_read.record(r) for r in c.execute(
-        'SELECT m.num, m.mdate, m.btype, m.wid, w.name AS warehouse, '
-        f"{period_read.column('m')}, "
-        'COALESCE(m.audit,\'已审核\') AS audit, m.reason, m.operator, '
-        'i.pcode, i.pname, i.qty, i.price, i.total '
-        'FROM misc_stock m JOIN misc_stock_items i ON m.num=i.num '
-        'LEFT JOIN warehouses w ON m.wid=w.id WHERE ' + ' AND '.join(conds) +
-        ' ORDER BY m.makedate DESC, i.sort', args)]
-    c.close()
-    return rows
+    with closing(db()) as c:
+        _stock_reader(c, user, 'misc_in')
+        return [period_read.record(r) for r in c.execute(
+            'SELECT m.num, m.mdate, m.btype, m.wid, w.name AS warehouse, '
+            f"{period_read.column('m')}, "
+            'COALESCE(m.audit,\'已审核\') AS audit, m.reason, m.operator, '
+            'i.pcode, i.pname, i.qty, i.price, i.total '
+            'FROM misc_stock m JOIN misc_stock_items i ON m.num=i.num '
+            'LEFT JOIN warehouses w ON m.wid=w.id WHERE ' + ' AND '.join(conds) +
+            ' ORDER BY m.makedate DESC, i.sort', args)]
 
 def _posted_misc_evidence(c, head, lines, direction):
     num, kind = head['num'], head['btype']
@@ -6432,7 +6437,7 @@ def _adjustment_view(c, user, pid, wid, method):
 def adjustment_view(pid: int = Query(gt=0, le=2**63-1), wid: int = Query(gt=0, le=2**63-1), token: str = ''):
     user = _adjustment_user(token)
     with closing(db()) as c:
-        user = _stock_preview_actor(c, user, 'stock', 'read')
+        user = _stock_reader(c, user, 'stock')
         return _adjustment_view(c, user, pid, wid, cost_method_get(c))
 
 
@@ -6540,10 +6545,15 @@ def _ensure_misccols():
 def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: int = 0, wto: int = 0,
                wid: int = 0, audit: str = '', kw: str = '', pending: bool = False):
     user = auth(token)
+    with closing(db()) as c:
+        current = _stock_reader(c, user)
+        return _miscq_rows(c, current, bname, d1, d2, wfrom, wto, wid, audit, kw, pending)
+
+
+def _miscq_rows(c, user, bname, d1, d2, wfrom, wto, wid, audit, kw, pending=False):
     _require_stored_stock(user, bname)
     if pending and (bname not in ('调拨', '盘点') or not user['rights'][_MISC_KEYS[bname]]['write']):
         return []
-    c = db()
     conds, args = ['ms.btype=?'], [bname]
     if pending: conds.append(period_read.pending('ms'))
     if d1: conds.append("substr(ms.mdate,1,10)>=?"); args.append(d1)
@@ -6553,7 +6563,7 @@ def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: i
     if wid: conds.append('ms.wid=?'); args.append(wid)
     if audit: conds.append("COALESCE(ms.audit,'待审核')=?"); args.append(audit)
     if kw: conds.append('(ms.num LIKE ? OR ms.reason LIKE ? OR ms.custom_num LIKE ?)'); args += ['%' + kw + '%'] * 3
-    rows = [period_read.record(r) for r in c.execute(
+    return [period_read.record(r) for r in c.execute(
         'SELECT ms.num, ms.mdate, ms.btype, ms.reason, ms.keyman, ms.operator, ms.total, '
         f"{period_read.column('ms')}, "
         'ms.wid, ms.wid_from, ms.wid_to, ms.custom_num, COALESCE(ms.audit,\'待审核\') AS audit, ms.auditor, '
@@ -6563,8 +6573,6 @@ def miscq_list(bname: str, token: str = '', d1: str = '', d2: str = '', wfrom: i
         'LEFT JOIN warehouses wf ON ms.wid_from=wf.id '
         'LEFT JOIN warehouses wt ON ms.wid_to=wt.id '
         'WHERE ' + ' AND '.join(conds) + ' ORDER BY ms.mdate DESC, ms.num DESC', args)]
-    c.close()
-    return rows
 
 @app.get('/api/miscq/{num}')
 def miscq_detail(num: str, token: str = ''):
@@ -6573,7 +6581,7 @@ def miscq_detail(num: str, token: str = ''):
 
 def _stock_detail(user, num, expected=None):
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _stock_reader(c, user)
         head = c.execute(f'SELECT doc.*, {period_read.column()} FROM misc_stock doc WHERE num=?', (num,)).fetchone()
         if not head or (expected and head['btype'] != _WEB_MISC[expected]):
             raise HTTPException(404, '单据不存在或类型不匹配')
