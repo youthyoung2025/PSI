@@ -365,7 +365,7 @@ async def _token_mw(request, call_next):
                 'bom', 'bom_item', 'import', 'products', 'product_img', 'warehouses',
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
-        if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust',
+        if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust', '/api/transfer/receipt',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -1700,12 +1700,58 @@ def check_add(req: CheckReq, token: str = ''):
         c.commit()
     return {'num': num}
 
+def _claim_stock_request(c, user, kind, request_id, digest):
+    inserted = c.execute('INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,?,?,?) '
+                         'ON CONFLICT(user_id,kind,request_id) DO NOTHING', (user['id'], kind, request_id, digest))
+    if inserted.rowcount:
+        return True
+    # 等待首笔提交之后，释放写事务，改用同一只读快照核对权限、原单和回执。
+    c.rollback()
+    return False
+
+
+def _store_stock_request(c, user, kind, request_id, num, proof):
+    c.execute('UPDATE trade_requests SET payload_hash=?,billnum=? WHERE user_id=? AND kind=? AND request_id=?',
+              (proof, num, user['id'], kind, request_id))
+
+
+def _receipt_actor(c, user):
+    _begin_snapshot(c)
+    current = _trade_actor(c, user)
+    _check_session(c, user, lock=False)
+    return current
+
+
 # ---------- 调拨单 ----------
 class TransferItem(BaseModel):
     pid: StockId; qty: Number
     memo: str = ''
-class TransferReq(BaseModel):
+class TransferReq(TradeRequest):
     mdate: StockDay; wid_from: StockId; wid_to: StockId; memo: str = ''; items: list[TransferItem]
+
+
+def _transfer_receipt(c, user, request_id, digest=None):
+    current = _receipt_actor(c, user)
+    _require_stock_document(current, 'transfer', 'change')
+    saved = c.execute("SELECT billnum,payload_hash FROM trade_requests WHERE user_id=? AND kind='transfer' AND request_id=?",
+                      (current['id'], request_id)).fetchone()
+    if not saved:
+        raise HTTPException(404, '未找到调拨回执，请核对原单及库存流水')
+    original, _, revision = saved['payload_hash'].partition(':')
+    if digest is not None and digest != original:
+        raise HTTPException(409, '调拨请求编号已使用，提交内容不同，请先核对原单')
+    result, actual = transfer_cost.receipt(c, saved['billnum'], current['username'], request_id)
+    if revision != actual:
+        raise HTTPException(409, '调拨明细或库存流水已变更，请先核对原单')
+    return dict(result, replayed=True)
+
+
+@app.get('/api/transfer/receipt')
+def transfer_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        return _transfer_receipt(c, user, request_id)
+
 
 @app.post('/api/transfer')
 def transfer_add(req: TransferReq, token: str = ''):
@@ -1714,12 +1760,21 @@ def transfer_add(req: TransferReq, token: str = ''):
     if req.wid_from == req.wid_to: raise HTTPException(400, '调出/调入仓库相同')
     if not req.items: raise HTTPException(400, '明细为空')
     with DB_LOCK, closing(db()) as c:
+        if req.request_id:
+            payload = req.model_dump(exclude={'request_id'})
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            if not _claim_stock_request(c, user, 'transfer', req.request_id, digest):
+                return _transfer_receipt(c, user, req.request_id, digest)
         _open_periods(c, req.mdate)
         user = _stock_actor(c, user, 'transfer', 'create')
         num = _reserve_number(c, 'DB')
         transfer_cost.post(c, num, req, cost_method_get(c), user['username'])
+        result = {'num': num}
+        if req.request_id:
+            result, revision = transfer_cost.receipt(c, num, user['username'], req.request_id)
+            _store_stock_request(c, user, 'transfer', req.request_id, num, digest + ':' + revision)
         c.commit()
-    return {'num': num}
+    return result
 
 # ---------- 退货 ----------
 class ReturnItem(BaseModel):
@@ -5653,9 +5708,7 @@ def _in_receipt_result(request_id, num, rows, expected, *, replayed=False):
 
 
 def _in_receipt(c, user, request_id, digest=None):
-    _begin_snapshot(c)
-    current = _trade_actor(c, user)
-    _check_session(c, user, lock=False)
+    current = _receipt_actor(c, user)
     rule = current['production']['prod_in']
     if not rule['read'] or not rule['create']:
         raise HTTPException(403, '核对生产入库回执需要查询和新建权限')
@@ -5705,12 +5758,8 @@ def production_in_batch(req: dict, token: str = ''):
     with DB_LOCK, closing(db()) as c:
         cur = c.cursor()
         try:
-            if request_id:
-                inserted = c.execute("INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,'prod_in',?,?) "
-                                     "ON CONFLICT(user_id,kind,request_id) DO NOTHING", (user['id'], request_id, digest))
-                if not inserted.rowcount:
-                    c.rollback()
-                    return _in_receipt(c, user, request_id, digest)
+            if request_id and not _claim_stock_request(c, user, 'prod_in', request_id, digest):
+                return _in_receipt(c, user, request_id, digest)
             _open_periods(c, mdate)
             user = _production_maker(c, user, 'prod_in', dept)
             plan = plans.lock(c, req.get('plan_num'))
@@ -5725,8 +5774,7 @@ def production_in_batch(req: dict, token: str = ''):
             if request_id:
                 rows = _production_receipt_rows(c, num)
                 proof = ':'.join((digest, _production_revision(user, rows), expected or ''))
-                c.execute("UPDATE trade_requests SET payload_hash=?,billnum=? WHERE user_id=? AND kind='prod_in' AND request_id=?",
-                          (proof, num, user['id'], request_id))
+                _store_stock_request(c, user, 'prod_in', request_id, num, proof)
                 result = _in_receipt_result(request_id, num, rows, expected)
             else:
                 result = dict(num=num, total=total_amt, materials=0, audit='待审核', expected=expected)

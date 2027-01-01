@@ -193,6 +193,27 @@ def _signature(c, num, before, method):
     return digest.hexdigest()
 
 
+def receipt(c, num, operator, request_id):
+    # 回执只绑定本单不变的记录。撤销签名还依赖当前余额，后续正常出入库会使它失效。
+    head = c.execute("SELECT num,btype,mdate,wid,wid_from,wid_to,reason,total,operator,transfer_state,audit "
+                     "FROM misc_stock WHERE num=?", (num,)).fetchone()
+    if (not head or head["btype"] != "调拨" or head["operator"] != operator or not head["transfer_state"]
+            or head["audit"] not in ("待审核", "已审核")):
+        raise HTTPException(409, "原调拨单已删除或变更，请先核对原单及库存流水")
+    lines = [dict(r) for r in c.execute("SELECT id,pid,qty,price,total,memo FROM misc_stock_items WHERE num=? ORDER BY id", (num,))]
+    moves = [dict(r) for r in c.execute("SELECT id,btype,pid,wid,qty,price,direction,operator,mdate "
+                                        "FROM stock_moves WHERE billnum=? ORDER BY id", (num,))]
+    if not lines or len(moves) != 2 * len(lines):
+        raise HTTPException(409, "调拨明细或库存流水不完整，请先核对原单")
+    fields = dict(head)
+    audit = fields.pop("audit")
+    revision = hashlib.sha256(json.dumps([fields, lines, moves], sort_keys=True).encode()).hexdigest()
+    result = dict(kind="transfer", request_id=request_id, num=num, audit=audit, mdate=head["mdate"],
+                  wid_from=head["wid_from"], wid_to=head["wid_to"], memo=head["reason"],
+                  items=[dict(pid=r["pid"], qty=r["qty"], memo=r["memo"]) for r in lines])
+    return result, revision
+
+
 def post(c, num, req, method, operator):
     src, dst = req.wid_from, req.wid_to
     catalog.warehouses(c, src, dst)

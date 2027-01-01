@@ -11,6 +11,41 @@ String issueRequestId() {
   return base64Url.encode(List.generate(16, (_) => random.nextInt(256)));
 }
 
+bool _matchesTransfer(Data result, Data body, String id) {
+  final number = result['num'];
+  if (number is! String || !RegExp(r'^DB\d{11,}$').hasMatch(number)) {
+    return false;
+  }
+  if (!result.containsKey('request_id') &&
+      !result.containsKey('kind') &&
+      !result.containsKey('replayed')) {
+    return true; // Older servers only returned the number on creation.
+  }
+  final saved = result['items'];
+  final items = rows(body['items']);
+  if (result['request_id'] != id ||
+      result['kind'] != 'transfer' ||
+      result['mdate'] != body['mdate'] ||
+      result['wid_from'] != body['wid_from'] ||
+      result['wid_to'] != body['wid_to'] ||
+      result['memo'] != (body['memo'] ?? '') ||
+      !const {'待审核', '已审核'}.contains(result['audit']) ||
+      saved is! List ||
+      saved.length != items.length) {
+    return false;
+  }
+  for (final (i, input) in items.indexed) {
+    final row = saved[i];
+    if (row is! Data ||
+        row['pid'] != input['pid'] ||
+        row['qty'] != input['qty'] ||
+        row['memo'] != (input['memo'] ?? '')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool _matchesProductionIn(Data result, Data body, String id, bool canRead) {
   final number = result['num'];
   if (number is! String || !RegExp(r'^SCR\d{11,}$').hasMatch(number)) {
@@ -612,6 +647,7 @@ class ServerApi extends Api {
         !invoice &&
         !returned &&
         !incoming &&
+        path != 'transfer' &&
         path != 'purchase' &&
         path != 'sale') {
       final result = await _send('POST', path, {}, body);
@@ -645,9 +681,11 @@ class ServerApi extends Api {
             (key == 'c_inv' ? RegExp(r'^KP\d{11,}$') : RegExp(r'^GP\d{11,}$'))
                 .hasMatch(number));
     final id = body['request_id'] ?? issueRequestId().replaceAll('=', '');
-    bool validResult(Data result) => incoming
-        ? _matchesProductionIn(result, body, id, can(key))
-        : validNumber(result['num']);
+    bool validResult(Data result) => switch (path) {
+      'production/in_batch' => _matchesProductionIn(result, body, id, can(key)),
+      'transfer' => _matchesTransfer(result, body, id),
+      _ => validNumber(result['num']),
+    };
     try {
       final Data result = await _send('POST', path, {}, {
         ...body,
@@ -661,13 +699,12 @@ class ServerApi extends Api {
       if (!e.uncertain || !can(key) || !can(key, 'write')) rethrow;
       // 旧服务器可能没有回执接口。只查询，不能自动重发开单请求。
       try {
-        final lookup = incoming
-            ? 'production/in-receipt'
-            : invoice
-            ? 'invoices/receipt'
-            : funds
-            ? 'bank/receipt'
-            : 'trade-receipt/$path';
+        final lookup = switch (path) {
+          'production/in_batch' => 'production/in-receipt',
+          'transfer' => 'transfer/receipt',
+          'invoices' => 'invoices/receipt',
+          _ => funds ? 'bank/receipt' : 'trade-receipt/$path',
+        };
         final receipt = await get(lookup, {
           'request_id': id,
           if (funds) 'btype': kind,

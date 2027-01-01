@@ -4745,12 +4745,12 @@ async function transferPage(bar, grid) {
     const items = pageDocumentLines(TRS.items).map(({pid, qty, memo}) => ({pid, qty, memo}));
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
-      const r = await api('/api/transfer', 'POST', { mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
+      const r = await tools.postTransfer({ mdate: $('tr_date').value, wid_from: parseInt($('tr_from').value),
         wid_to: parseInt($('tr_to').value), keyman: $('tr_keyman').value, memo: $('tr_memo').value, items });
       if (!tools.active()) return;
       $('tr_num').value = r.num;
-      await tools.saved(r.num);
-      entryForms.success('调拨完成 ' + r.num);
+      if (!await tools.saved(r.num,r.audit)) return;
+      entryForms.success((r.replayed ? '已核实原单 ' : '调拨完成 ') + r.num);
     });
   };
   status('库存调拨 — 保存后可在 库存调拨查询 里查看');

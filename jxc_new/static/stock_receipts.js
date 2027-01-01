@@ -1,3 +1,17 @@
+// Older servers only return a number. Never accept this as a lookup result.
+function transferMatches(result, body, id) {
+  if (typeof result?.num !== 'string' || !/^DB\d{11,}$/.test(result.num)) return false;
+  if (!('request_id' in result) && !('kind' in result) && !('replayed' in result)) return true;
+  return result.request_id === id && result.kind === 'transfer' &&
+    result.mdate === body.mdate && result.wid_from === body.wid_from && result.wid_to === body.wid_to &&
+    result.memo === (body.memo || '') && ['待审核', '已审核'].includes(result.audit) &&
+    Array.isArray(result.items) && result.items.length === body.items.length &&
+    result.items.every((row, i) => {
+      const input = body.items[i];
+      return row?.pid === input.pid && row.qty === input.qty && row.memo === (input.memo || '');
+    });
+}
+
 // Desktop and mobile compare the saved lines in order. A zero input price
 // means the server used the product cost at the time of creation.
 function productionInMatches(result, body, id, canRead) {

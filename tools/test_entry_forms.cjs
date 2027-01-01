@@ -342,7 +342,14 @@ async function main() {
     if (process.argv.includes('--production-receipt')) {
       await cycle('prod_in');
       await mobileLostReply('prod_in');
-      await wrongProductionReceipt();
+      await wrongStockReceipt('prod_in');
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--transfer-receipt')) {
+      await cycle('transfer');
+      await mobileLostReply('transfer');
+      await wrongStockReceipt('transfer');
       assert.deepEqual(errors,[]);
       return;
     }
@@ -3854,6 +3861,7 @@ async function main() {
       const conversion = key.endsWith('/tobill') || key.endsWith('/tosale');
       const field = conversion?'billnum':'num';
       const lookup = conversion ? `/api/order-receipt/${kind}` :
+        key==='transfer' ? '/api/transfer/receipt' :
         key==='production/in_batch' ? '/api/production/in-receipt' :
         key==='invoices' ? '/api/invoices/receipt' : kind ? '/api/bank/receipt' : `/api/trade-receipt/${key}`;
       const attempts = [];
@@ -3881,6 +3889,13 @@ async function main() {
         assert.match(receipt.request_id,/^[a-f0-9]{32}$/);
         assert.equal(receipt.replayed,true);
         assert.equal(conversion?receipt.kind:key==='invoices'?receipt.itype:receipt.btype,kind);
+        if (key==='transfer') {
+          assert.equal(receipt.kind,'transfer');
+          assert.equal(receipt.audit,'待审核');
+          assert.equal(receipt.wid_from,1);
+          assert.notEqual(receipt.wid_to,1);
+          assert.deepEqual(receipt.items,[{pid,qty:1,memo:''}]);
+        }
         if (key==='production/in_batch') {
           assert.equal(receipt.kind,'prod_in');
           assert.equal(receipt.audit,'待审核');
@@ -4283,54 +4298,73 @@ async function main() {
     async function mobileLostReply(key) {
       const page = await mobileLogin();
       const sale = key.startsWith('sale');
-      const incoming = key==='prod_in';
-      const labels = {sale:'销售出库',purchase:'采购入库',sale_return:'销售退货',purchase_return:'采购退货',prod_in:'生产入库'};
+      const incoming = key==='prod_in', transfer=key==='transfer';
+      const labels = {sale:'销售出库',purchase:'采购入库',sale_return:'销售退货',purchase_return:'采购退货',prod_in:'生产入库',transfer:'库存调拨'};
       await page.locator('.group').getByRole('button',{name:labels[key],exact:true}).click();
       await page.getByRole('button',{name:'新建'}).click();
       if (incoming) {
         await page.locator('.doc-fields label').filter({hasText:'部门'}).locator('select').selectOption(dept.name);
-      } else {
+      } else if (!transfer) {
         await page.locator('.party .choice').click();
         await page.locator('.choices button').filter({hasText:sale?'试用客户':'试用供应商'}).click();
       }
       await page.locator('.doc-fields select').first().selectOption('1');
+      if (transfer) await page.locator('.doc-fields select').nth(1).selectOption({label:'备用仓库'});
       await page.getByRole('button',{name:'添加商品'}).click();
       await page.locator('.choices button').filter({hasText:'RM-001'}).click();
       await page.getByRole('button',{name:'确认保存'}).click();
       const before = await stock();
       const num = await loseReply(page,incoming?'production/in_batch':key,page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}));
       await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
-      assert.equal(await stock(),incoming?before:before+(['sale','purchase_return'].includes(key)?-1:1));
+      assert.equal(await stock(),incoming?before:before+(['sale','purchase_return','transfer'].includes(key)?-1:1));
       await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
       await shot(page,'mobile-receipt-'+key);
       await page.close();
+      if (transfer) {
+        await api('miscq/'+num,null,'DELETE');
+        assert.equal(await stock(),before);
+      }
       console.log('Verified mobile receipt after lost reply',key);
     }
-    async function wrongProductionReceipt() {
-      const page=await login('admin'), f=await open('prod_in',page);
+    async function wrongStockReceipt(key) {
+      const page=await login('admin'), f=await open(key,page), transfer=key==='transfer';
       const requests=[], before=await stock();
+      let num;
       try {
-        await f.locator('#pi_dept').selectOption(dept.name);
-        await f.locator('#be_keyman').selectOption('装配一组');
+        if (transfer) await f.locator('#tr_to').selectOption({label:'备用仓库'});
+        else {
+          await f.locator('#pi_dept').selectOption(dept.name);
+          await f.locator('#be_keyman').selectOption('装配一组');
+        }
         await add(f);
-        await page.route(/\/api\/production\/(?:in_batch$|in-receipt\?)/,async route=>{
+        const intercept=transfer?/\/api\/transfer(?:$|\/receipt\?)/:/\/api\/production\/(?:in_batch$|in-receipt\?)/;
+        await page.route(intercept,async route=>{
           requests.push(route.request().method());
           const response=await route.fetch();
           if (route.request().method()==='POST') return route.abort('connectionreset');
           const receipt=await response.json();
-          receipt.items[0].qty=3;
-          receipt.total=30;
+          num=receipt.num;
+          if (transfer) [receipt.wid_from,receipt.wid_to]=[receipt.wid_to,receipt.wid_from];
+          else {
+            receipt.items[0].qty=3;
+            receipt.total=30;
+          }
           await route.fulfill({json:receipt});
         });
         await btn(f,'保存').click();
         await state(f,'待核对','单据查询');
-        assert.match(errors.pop(),/生产入库结果未确认/);
-        assert.ok(await btn(f,'保存').isDisabled());
+        assert.match(errors.pop(),transfer?/调拨结果未确认/:/生产入库结果未确认/);
+        const save=f.locator(transfer?'#tr_save':'#pi_save');
+        assert.ok(await save.isDisabled());
         assert.ok(await btn(f,'审核').isDisabled());
-        await btn(f,'保存').evaluate(el=>el.click());
+        await save.evaluate(el=>el.click());
         assert.deepEqual(requests,['POST','GET']);
-        assert.equal(await stock(),before);
-        console.log('Verified mismatched production lines lock save and review');
+        assert.equal(await stock(),transfer?before-1:before);
+        if (transfer) {
+          await api('miscq/'+num,null,'DELETE');
+          assert.equal(await stock(),before);
+        }
+        console.log('Verified mismatched receipt locks save and review',key);
       } finally {
         await page.close();
       }
@@ -4380,7 +4414,7 @@ async function main() {
       }
       const trade = ['purchase','sale'].includes(key);
       const recovered = key==='prod_in' ? await loseReply(pc,'production/in_batch',btn(f,'保存')) :
-        trade ? await loseReply(pc,key,btn(f,'保存')) : await btn(f,'保存').click();
+        trade || key==='transfer' ? await loseReply(pc,key,btn(f,'保存')) : await btn(f,'保存').click();
       await state(f,'待审核','审核');
       if (key==='prod_in') assert.equal(await f.locator('#be_items [data-field="price"]').first().inputValue(),'10');
       if (['prod_out','prod_in','misc_out','misc_in','purchase','sale','transfer'].includes(key)) {
@@ -4392,6 +4426,10 @@ async function main() {
       const number = async ()=>f.locator('.entry-heading').evaluate(()=>document.querySelector('.vb-num')?.textContent || document.querySelector('#grid [id$="_num"]')?.value);
       const num = await number();
       assert.ok(num);
+      if (key==='transfer') {
+        assert.equal(num,recovered);
+        assert.equal(await stock(),before-1);
+      }
       if (key==='prod_in') {
         assert.equal(num,recovered);
         assert.equal(await stock(),before);
@@ -4721,8 +4759,8 @@ async function main() {
       await flowEditor();
       await verifyReportExport();
       await returnDateAndMismatch();
-      for (const key of ['purchase','sale','purchase_return','sale_return','prod_in']) await mobileLostReply(key);
-      await wrongProductionReceipt();
+      for (const key of ['purchase','sale','purchase_return','sale_return','prod_in','transfer']) await mobileLostReply(key);
+      for (const key of ['prod_in','transfer']) await wrongStockReceipt(key);
       for (const args of [['shoukuan','收款单',1],['fukuan','付款单',-1],['zhuanzhang','银行转账',-1],
                           ['bankaccess','银行存款',1],['bankaccess','银行取款',-1]]) await bankLostReply(...args);
       await wrongBankReceipt();
