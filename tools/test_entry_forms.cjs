@@ -450,7 +450,7 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
-    const productionCheck=process.argv.find(a=>/^--production-(resume|lists|uncertain|identity|handoff)$/.test(a));
+    const productionCheck=process.argv.find(a=>/^--production-(resume|lists|uncertain|identity|handoff|drafts|edit-resume|save-resume|draft-result|edit-result)$/.test(a));
     if (productionCheck) {
       await productionResume(productionCheck);
       assert.deepEqual(errors,[]);
@@ -4647,6 +4647,204 @@ async function main() {
           });
           await page.locator('.group').getByRole('button',{name:label,exact:true}).tap();
           await row.waitFor();
+          if (['--production-drafts','--production-edit-resume','--production-save-resume','--production-draft-result','--production-edit-result'].includes(mode)) {
+            const edit=mode.startsWith('--production-edit-');
+            const draft=page.locator('form.document'), item=draft.locator('article.item');
+            const save=button('确认保存'), choices=url+'/api/mobile/options/'+key;
+            const qty=item.locator('input').first(), price=item.locator('input').last();
+            const note=draft.locator('textarea'), selects=draft.locator('.doc-fields select');
+            const check=async()=>{
+              await draft.waitFor();
+              assert.equal(await qty.inputValue(),'7.25');
+              if (!issue) assert.equal(await price.inputValue(),'8.5');
+              assert.equal(await note.inputValue(),'手机草稿');
+              assert.equal(await selects.nth(0).inputValue(),'1');
+              assert.equal(await selects.nth(2).inputValue(),issue?String(dept.id):dept.name);
+              if (issue) assert.equal(await selects.nth(3).inputValue(),edit?'领用员1':'装配一组');
+              assert.equal(await item.getAttribute('aria-current'),'true');
+              assert.ok(await save.isEnabled());
+            };
+            const blocked=async pattern=>{
+              await resume();
+              await alert.filter({hasText:pattern}).first().waitFor();
+              assert.equal(await draft.count(),0);
+              assert.equal(await save.count(),0);
+            };
+            const restore=async()=>{
+              await grant({create:!edit});
+              await button('重试').tap();
+              await check();
+            };
+            if (edit) {
+              await grant({create:false});
+              await row.tap();
+              await action('修改').tap();
+            } else {
+              await button('新建').tap();
+              await selects.nth(0).selectOption('1');
+              await selects.nth(2).selectOption({label:dept.name});
+              if (issue) await selects.nth(3).selectOption({label:'装配一组'});
+              await button('添加商品').tap();
+              await modal.locator('.choices button').filter({hasText:'RM-001'}).tap();
+              assert.match(await item.innerText(),/库存 100/);
+            }
+            await qty.fill('7.25');
+            if (!issue) await price.fill('8.5');
+            await note.fill('手机草稿');
+            await check();
+            await save.tap();
+            await modal.waitFor();
+            if (mode.endsWith('-result')) {
+              const target=edit?mobile:url+`/api/production/${issue?'out':'in'}_batch`;
+              let release, committed;
+              const hold=new Promise(resolve=>release=resolve), sent=new Promise(resolve=>committed=resolve);
+              await page.route(target,async route=>{
+                const response=await route.fetch();
+                assert.equal(response.status(),200);
+                const data=await response.json();
+                committed(data.num);
+                await hold;
+                if (issue && !edit) await route.fulfill({json:{...data,num:'SCR20270101001'}});
+                else await route.abort('connectionreset');
+              },{times:1});
+              try {
+                await button('确认').tap();
+                const created=await sent;
+                await resume();
+                await resume();
+                assert.equal(await draft.count(),0);
+                release();
+                if (edit) {
+                  assert.equal(created,num);
+                  await alert.filter({hasText:/结果未知.*原单已变更/}).waitFor();
+                  await button('重试').tap();
+                  await alert.filter({hasText:/结果未知.*原单已变更/}).waitFor();
+                  assert.equal(await draft.count(),0);
+                  assert.match(writes[0][1],/^[a-f0-9]{64}$/);
+                } else if (issue) {
+                  await page.locator('main [role=alert],main .panel .status').first().waitFor();
+                  assert.equal(await draft.count(),1,'Mismatched receipt discarded the draft');
+                  await alert.filter({hasText:'结果未知'}).waitFor();
+                  assert.ok(await save.isDisabled());
+                } else {
+                  await page.locator('main .panel b').filter({hasText:created}).first().waitFor();
+                  assert.equal(await draft.count(),0);
+                }
+                await shot(page,'production-committed-'+key);
+                const saved=await api('production/'+created);
+                assert.equal(saved.items[0].qty,7.25);
+                assert.equal(saved.head.audit,'待审核');
+                if (!issue) assert.equal(saved.items[0].price,8.5);
+                assert.deepEqual(writes.map(w=>w[0]),[edit?'PUT':'POST']);
+              } finally { release(); }
+            } else if (mode==='--production-save-resume') {
+              const target=url+`/api/production/${issue?'out':'in'}_batch`;
+              let release;
+              const hold=new Promise(resolve=>release=resolve);
+              await page.route(target,async route=>{
+                await hold;
+                await route.fulfill(issue?
+                  {status:409,headers:{'X-JXC-Duplicate':'guard'},json:{detail:'可能重复领料'}}:
+                  {status:422,json:{detail:'请核对入库信息'}});
+              },{times:1});
+              try {
+                await Promise.all([page.waitForRequest(target),button('确认').tap()]);
+                await resume();
+                assert.equal(await draft.count(),0);
+                release();
+                await check();
+                assert.equal(await modal.count(),0);
+                assert.match(await page.locator('header .form-note').innerText(),issue?/重复领料/:/入库信息/);
+              } finally { release(); }
+              if (issue) {
+                await page.route(target,r=>r.fulfill({status:409,headers:{'X-JXC-Duplicate':'guard'},
+                  json:{detail:'已有相同单据'}}),{times:1});
+                await save.tap();
+                await button('确认').tap();
+                await button('仍要新建').waitFor();
+                await resume();
+                await check();
+              }
+              await page.route(target,r=>r.abort('connectionreset'),{times:1});
+              await save.tap();
+              await button('确认').tap();
+              await alert.filter({hasText:'结果未知'}).waitFor();
+              await grant({create:false});
+              await blocked(/结果未知.*权限/);
+              await grant();
+              await button('重试').tap();
+              await alert.filter({hasText:'结果未知'}).waitFor();
+              await resume();
+              await alert.filter({hasText:'结果未知'}).waitFor();
+              assert.equal(await qty.isEditable(),false);
+              assert.equal(await draft.locator('button:enabled,select:enabled').count(),0);
+              assert.equal(await writes.length,issue?3:2);
+              await shot(page,'production-locked-'+key);
+            } else {
+              await grant({create:false,edit:edit?'none':'scope'});
+              await blocked(/权限|不可修改/);
+              await shot(page,'production-denied-'+key);
+              await restore();
+              await button('添加商品').tap();
+              await modal.locator('.choices button').first().waitFor();
+              await page.route(choices,r=>r.abort('connectionreset'),{times:1});
+              await blocked(/连接失败/);
+              await restore();
+              await shot(page,'production-restored-'+key);
+              await page.route(url+'/api/mobile/workspace',async route=>{
+                const data=await (await route.fetch()).json();
+                await route.fulfill({json:{...data,username:'different-operator'}});
+              },{times:1});
+              await blocked(/账号已变化/);
+              await restore();
+              if (edit) {
+                await save.tap();
+                await modal.waitFor();
+                if (issue) await api(path,body(3),'PUT',(await api(path)).head.expected);
+                else await review('已审核');
+                await blocked(/原单已变更|不可修改/);
+                await shot(page,'production-stale-edit-'+key);
+                if (!issue) await review('待审核');
+                await button('重试').tap();
+                await alert.filter({hasText:/原单已变更|不可修改/}).waitFor();
+                assert.equal(await draft.count(),0);
+                assert.equal((await api(path)).items[0].qty,issue?3:1);
+              } else {
+                await api('departments',{name:'新部门'+key});
+                const other=(await api('departments')).find(d=>d.name==='新部门'+key);
+                await grant({scope:'department',department:other.id});
+                await blocked(/部门/);
+                await restore();
+                if (issue) {
+                  await page.route(choices,async route=>{
+                    const data=await (await route.fetch()).json();
+                    await route.fulfill({json:{...data,staff:[]}});
+                  },{times:1});
+                  await blocked(/领料人/);
+                  await restore();
+                  await selects.nth(2).selectOption({label:other.name});
+                  const manual=draft.getByPlaceholder('请输入姓名');
+                  await manual.fill('手填领料人');
+                  await resume();
+                  assert.equal(await manual.inputValue(),'手填领料人');
+                  await selects.nth(2).selectOption({label:dept.name});
+                  await selects.nth(3).selectOption({label:'装配一组'});
+                }
+                await api('warehouses/1',{name:'总仓库',stop:1},'PUT');
+                await blocked(/仓库/);
+                await api('warehouses/1',{name:'总仓库',stop:0},'PUT');
+                await restore();
+                await grant({}, {'menu:stock':false});
+                await resume();
+                await check();
+                assert.doesNotMatch(await item.innerText(),/库存/);
+                await shot(page,'production-no-stock-'+key);
+              }
+              assert.deepEqual(writes,[]);
+            }
+            assert.equal(await stock(),before);
+            continue;
+          }
           if (mode==='--production-identity') {
             await row.tap();
             await action('确认审核').waitFor();

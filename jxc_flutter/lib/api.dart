@@ -812,6 +812,22 @@ class ServerApi extends Api {
       }
       return result;
     }
+    if (path == 'production/out_batch') {
+      final Data result = await _send('POST', path, {}, body);
+      final number = result['num'];
+      if (number is! String ||
+          !RegExp(r'^SCQ\d+$').hasMatch(number) ||
+          (result.containsKey('materials') &&
+              result['materials'] != body['items'].length) ||
+          (result.containsKey('request_id') &&
+              result['request_id'] != body['request_id']) ||
+          (result.containsKey('audit') &&
+              result['audit'] != '待审核' &&
+              !(result['replayed'] == true && result['audit'] == '已审核'))) {
+        throw const Problem('领料结果未确认，请先核对原单。', uncertain: true);
+      }
+      return result;
+    }
     final funds = const {
       'bank/bill',
       'fundbill',

@@ -21,7 +21,7 @@ const app = createApp({
     view(){return this.route.view},
     recheckRecords(){return ['order','production'].includes(this.d.type)},
     lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
-    lockedOrder(){return this.view==='form' && this.d.type==='order' && this.uncertain},
+    lockedDraft(){return this.view==='form' && this.recheckRecords && this.uncertain},
     detailNotice(){
       if(this.view!=='detail' || !this.head.num)return ''
       if(this.note==='已核实原单 · '+this.head.num)return '已核实原单'
@@ -282,31 +282,48 @@ const app = createApp({
           !line || typeof line!=='object' || Array.isArray(line) || ('num' in line && line.num!==num)))
         throw new Error('原单明细不匹配，请重新查询')
     },
-    checkOrderOptions(opts){
-      if(!Array.isArray(opts?.partners) || !Array.isArray(opts.warehouses))
+    checkDraftOptions(opts,head){
+      const {key,type}=this.d, f=this.f, issue=key==='prod_out'
+      const required=type==='order'?['partners']:['departments','plans',...(issue?['staff']:[])]
+      if(!['warehouses',...required].every(k=>Array.isArray(opts?.[k])))
         throw new Error('开单资料不完整，请重试')
-      if(this.f.partner && !opts.partners.some(p=>p?.name===this.f.partner))
+      if(type==='order' && f.partner && !opts.partners.some(p=>p?.name===f.partner))
         throw new Error(`原${this.d.partnerLabel}已不可用，草稿已隐藏。`)
-      if(this.f.wid && !opts.warehouses.some(w=>w?.id===this.f.wid))
+      if(f.wid && !opts.warehouses.some(w=>w?.id===f.wid))
         throw new Error('原仓库已不可用，草稿已隐藏。')
-      if(!this.can('stock'))for(const item of this.f.items)delete item.available
+      if(type==='production'){
+        const department=x=>x?.[issue?'id':'name']===f.dept
+        const previous=this.opts.departments?.find(department)
+        const current=opts.departments.find(department)
+        if(f.dept && (!current || previous && (current.id!==previous.id || current.name!==previous.name)))
+          throw new Error('原部门已不可用，草稿已隐藏。')
+        if(f.plan_num && !opts.plans.some(p=>p?.num===f.plan_num))
+          throw new Error('原领用计划已不可用，草稿已隐藏。')
+        // Only the original receiver on the original department may be historical.
+        if(issue && f.receiver && !(head?.receiver===f.receiver && head.dept===current?.name)){
+          const roster=opts.staff.filter(s=>s.dept_id===f.dept)
+          if((roster.length || this.receivers.length) && !roster.some(s=>s.name===f.receiver))
+            throw new Error('原领料人已不可用，草稿已隐藏。')
+        }
+      }
+      if(!this.can('stock'))for(const item of f.items)delete item.available
     },
     async load(notice=''){
       if(!this.token) return
       this.reviewNotice=typeof notice==='string'?notice:''
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
-      const orderForm=view==='form' && d.type==='order'
-      const keepDraft=orderForm && route.recordOwner!=null
+      const recheckForm=view==='form' && this.recheckRecords
+      const keepDraft=recheckForm && route.recordOwner!=null
       if(keepDraft && !this.loading && !this.error)route.scroll=window.scrollY
       if(view==='form')this.note=''
       this.close()
       // A resumed draft keeps its line identities and any unresolved save, even across failed reads.
       if(!keepDraft){
-        this.currentLines={};this.f={}
+        this.currentLines={};this.f={};this.opts={}
         this.uncertain=view==='detail' && (d.type==='order' && route.checkConversion===true ||
           d.type==='production' && route.checkProduction===true)
       }
-      this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={}
+      this.error='';this.loading=true;this.detail=null;this.rows=[]
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
       window.scrollTo(0,0)
       try{
@@ -316,7 +333,7 @@ const app = createApp({
           const owner=route.recordOwner ?? this.user?.username
           if(typeof user?.username!=='string' || !user.username.trim() || (owner && owner!==user.username))
             throw new Error('登录账号已变化，请返回后重新进入')
-          if(!orderForm)route.recordOwner=user.username
+          if(view!=='form')route.recordOwner=user.username
         }
         this.user=user
         if(view==='tasks'){
@@ -340,10 +357,22 @@ const app = createApp({
           const statement=await this.api('finance/statement?'+new URLSearchParams({kind:d.party,partner:row.partner,d1:route.from||'',d2:route.to||''}))
           if(seq===this.tick)this.detail=statement
         }else if(view==='form'){
+          let doc
+          if(route.edit){
+            doc=await this.api(`mobile/document/${key}/${encodeURIComponent(route.edit)}`)
+            if(seq!==this.tick)return
+            this.checkProductionDetail(doc,route.edit,d.label)
+            const h=doc.head
+            if(!/^[0-9a-f]{64}$/.test(h.expected) || h.period_closed || h.mobile_posted || h.audit!=='待审核' ||
+              h.unposted!==true || !Number.isInteger(h.revision) || !Array.isArray(h.actions) || !h.actions.includes('edit'))
+              throw new Error('该单据已不可修改，请返回详情核对')
+            if(keepDraft && (h.expected!==this.f.expected || h.revision!==this.f.revision))
+              throw new Error('原单已变更，请返回详情重新核对')
+          }
           const opts=d.type==='master'?{}:await this.api('mobile/options/'+key)
           if(seq!==this.tick)return
           if(keepDraft){
-            this.checkOrderOptions(opts)
+            this.checkDraftOptions(opts,doc?.head)
             this.opts=opts
             if(route.saveFailure){
               this.flash(route.saveFailure)
@@ -351,31 +380,27 @@ const app = createApp({
             }
             return
           }
-          this.opts=opts
           this.f=d.type==='master'?{name:'',memo:'',price_in:0,price_sale:0}:{
             mdate:user.today,partner:'',wid:opts.warehouses?.length===1?opts.warehouses[0].id:'',wid_to:'',
             plan_num:'',dept:'',keyman:user.realname||user.username,receiver:'',memo:'',items:[],freight:0,misc_fee:0,discount:0,
             way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
           }
-          if(orderForm){
-            route.recordOwner=user.username
-            this.checkOrderOptions(opts)
-          }
           if (d.funds && this.f.amount !== '') this.f.amount=jxcAmount.fmt(jxcAmount.check(this.f.amount))
           if(user.production?.[key]?.scope==='department' && opts.departments?.length===1)
             this.f.dept=key==='prod_out'?opts.departments[0].id:opts.departments[0].name
-          if(route.edit){
-            const doc=await this.api(`mobile/document/${key}/${encodeURIComponent(route.edit)}`)
-            if(seq!==this.tick)return
-            this.checkProductionDetail(doc,route.edit,d.label)
+          if(doc){
             const h=doc.head
-            if(!/^[0-9a-f]{64}$/.test(h.expected) || h.period_closed || !h.unposted ||
-              !Array.isArray(h.actions) || !h.actions.includes('edit'))throw new Error('该单据已不可修改，请返回详情核对')
-            const dept=opts.departments.find(x=>x.name===h.dept)
+            const dept=opts.departments?.find(x=>x.name===h.dept)
+            if(h.dept && !dept)throw new Error('原部门已不可用，请返回详情核对')
             Object.assign(this.f,{mdate:h.mdate,wid:h.wid,keyman:h.keyman||'',memo:h.memo||'',receiver:h.receiver||'',
               plan_num:h.plan_num,dept:(key==='prod_out'?dept?.id:dept?.name)??'',revision:h.revision,expected:h.expected,
               items:doc.items.map(x=>({...x,discont:100}))})
           }
+          if(recheckForm){
+            this.checkDraftOptions(opts,doc?.head)
+            route.recordOwner=user.username
+          }
+          this.opts=opts
         }else if(view==='detail'){
           const id=encodeURIComponent(row.num)
           let data={head:row,items:[],logs:[]}
@@ -407,7 +432,8 @@ const app = createApp({
           if(seq===this.tick)this.detail=data
         }
       }catch(e){
-        if(seq===this.tick)this.error=route.checkProduction?`提交结果未知，请返回列表核对原单及库存流水。${e.message}`:e.message
+        if(seq===this.tick)this.error=route.checkProduction || (keepDraft && this.uncertain)?
+          `提交结果未知，请返回列表核对原单及库存流水。${e.message}`:e.message
       }
       finally{
         if(seq===this.tick){
@@ -607,6 +633,13 @@ const app = createApp({
             return
           }
           result=d.receipt?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
+          if(d.key==='prod_out' && (typeof result?.num!=='string' || !/^SCQ\d+$/.test(result.num) ||
+            ('materials' in result && result.materials!==m.body.items.length) ||
+            ('request_id' in result && result.request_id!==m.body.request_id) ||
+            ('audit' in result && result.audit!=='待审核' && !(result.replayed===true && result.audit==='已审核')))){
+            this.uncertain=true
+            throw new Error('领料结果未确认，请先核对原单。')
+          }
           message=result.replayed?(d.receipt?'已核实原单':'沿用已保存的领料单'):'已保存'
         }else if(a==='delete'){
           if(d.type==='bill' && (!m.expected || m.expected!==this.billDelete))throw new Error('请刷新原单后重新核对')
@@ -639,7 +672,7 @@ const app = createApp({
           }
           message=result.status || (a==='audit'?'已审核':'已恢复待审核')
         }else throw new Error('无效操作')
-        const num=d.type==='invoice'?result.num:result.billnum || result.num
+        const num=['invoice','production'].includes(d.type)?result.num:result.billnum || result.num
         if(!reviewing)this.flash(message+(num?' · '+num:''))
         if(a==='save' || a==='convert'){
           if(this.can(dest) && num)this.show(dest,{num},true)
@@ -647,7 +680,7 @@ const app = createApp({
           else {this.route=this.trail.pop() || {view:'home'};this.load()}
         }else this.load()
       }catch(e){
-        if(a==='save' && d.key==='prod_out' && e.duplicate){
+        if(a==='save' && d.key==='prod_out' && e.duplicate && !this.route.refreshAfterSave){
           this.modal={...m,title:'可能重复领料',text:e.message,body:{...m.body,duplicate_confirmation:e.duplicate}}
           return
         }
@@ -665,8 +698,8 @@ const app = createApp({
           }else if(!this.uncertain)this.load(e.message)
           return
         }
-        if(this.route.refreshAfterSave && !this.uncertain)this.route.saveFailure=e.message
-        else if(!this.uncertain || (a!=='convert' && !this.lockedOrder))this.flash(e.message)
+        if(this.route.refreshAfterSave && !this.uncertain)this.route.saveFailure=e.duplicate?'可能重复领料，请重新核对后保存。':e.message
+        else if(!this.uncertain || (a!=='convert' && !this.lockedDraft))this.flash(e.message)
         if(a!=='save' && this.token && !this.uncertain)this.load()
       }finally{
         this.busy=false
@@ -688,14 +721,14 @@ const app = createApp({
     document.addEventListener('visibilitychange',()=>{
       if(document.hidden || !this.token)return
       if(this.busy){
-        if(this.view==='form' && this.d.type==='order'){
+        if(this.view==='form' && this.recheckRecords){
           this.route.refreshAfterSave=true
           this.close()
           this.loading=true
         }
         return
       }
-      if((this.recheckRecords && this.view==='list') || (this.d.type==='order' && this.view==='form'))return this.refresh()
+      if(this.recheckRecords && ['list','form'].includes(this.view))return this.refresh()
       if(this.view==='detail' && (this.modal?.action==='convert' || this.d.type==='production'))this.close()
       if(['tasks','home','detail'].includes(this.view) && !this.modal)this.load()
     })

@@ -341,17 +341,46 @@ class Draft {
   final Data fields = {};
   final Rows items = [];
 
-  void refreshOrder(Data next, {required bool showStock}) {
+  void refreshOptions(Data next, {required bool showStock, Data? original}) {
     final party = fields['partner'], wid = fields['wid'];
-    if (next['partners'] is! List || next['warehouses'] is! List) {
+    final production = doc.type == 'production', issue = doc.key == 'prod_out';
+    if (next['warehouses'] is! List ||
+        (!production && next['partners'] is! List) ||
+        (production &&
+            (next['departments'] is! List || next['plans'] is! List)) ||
+        (issue && next['staff'] is! List)) {
       throw const Problem('开单资料不完整，请重新加载');
     }
-    if (s(party).isNotEmpty &&
+    if (!production &&
+        s(party).isNotEmpty &&
         !rows(next['partners']).any((p) => p['name'] == party)) {
       throw Problem('原${doc.partyLabel}已不可用，草稿已隐藏。');
     }
     if (wid != null && !rows(next['warehouses']).any((w) => w['id'] == wid)) {
       throw const Problem('原仓库已不可用，草稿已隐藏。');
+    }
+    if (production) {
+      final dept = fields['dept'], plan = s(fields['plan_num']);
+      final name = lookup('departments', 'dept');
+      if (dept != null &&
+          !rows(next['departments'])
+              .any((x) => x['id'] == dept && x['name'] == name)) {
+        throw const Problem('原部门已不可用，草稿已隐藏。');
+      }
+      if (plan.isNotEmpty &&
+          !rows(next['plans']).any((p) => p['num'] == plan)) {
+        throw const Problem('原领用计划已不可用，草稿已隐藏。');
+      }
+      final receiver = s(fields['receiver']);
+      final historical =
+          original?['receiver'] == receiver && original?['dept'] == name;
+      if (issue && receiver.isNotEmpty && !historical) {
+        final roster = rows(next['staff']).where((p) => p['dept_id'] == dept);
+        if ((roster.isNotEmpty || receivers.isNotEmpty) &&
+            !roster.any((p) => p['name'] == receiver)) {
+          throw const Problem('原领料人已不可用，草稿已隐藏。');
+        }
+      }
     }
     options = next;
     if (!showStock) {
@@ -366,6 +395,9 @@ class Draft {
     final dept = rows(options['departments'])
         .where((x) => x['name'] == head['dept'])
         .firstOrNull;
+    if (s(head['dept']).isNotEmpty && dept == null) {
+      throw const Problem('原部门已不可用，请返回详情核对');
+    }
     fields.addAll({
       for (final k in [
         'mdate',

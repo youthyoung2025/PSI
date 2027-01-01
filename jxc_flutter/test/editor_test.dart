@@ -23,6 +23,18 @@ class _Fixture {
   bool stock = true;
   String user = 'tester';
   Data? detail;
+  int detailReads = 0;
+  final productionOptions = <String, dynamic>{
+    'departments': [
+      {'id': 3, 'name': '装配车间'},
+    ],
+    'staff': [
+      {'dept_id': 3, 'name': '领用员'},
+    ],
+    'plans': [
+      {'num': 'JH001', 'pname': '成品', 'status': '待领料'},
+    ],
+  };
   Future<http.Response>? options;
   Future<http.Response>? search;
   final partners = ['甲单位', '乙单位'];
@@ -56,7 +68,21 @@ class _Fixture {
         'partners': [
           for (final name in partners) {'name': name},
         ],
+        if (doc.type == 'production') ...productionOptions,
       });
+    }
+    if (doc.type == 'production' &&
+        path.startsWith('/api/${doc.detailPath}/')) {
+      if (req.method == 'PUT') {
+        posts.add(jsonDecode(utf8.decode(req.bodyBytes)));
+        return response.future;
+      }
+      detailReads++;
+      return reply(detail!);
+    }
+    if (path == '/api/production/in-receipt') {
+      receipts++;
+      return http.Response('{}', 404);
     }
     if (path == '/api/mobile/options/${doc.key}/products') {
       queries.add(req.url.queryParameters);
@@ -87,7 +113,11 @@ class _Fixture {
     throw StateError('Unexpected request ${req.method} $path');
   }
 
-  Future<void> open(WidgetTester t, {Data seed = const {}}) async {
+  Future<void> open(
+    WidgetTester t, {
+    Data seed = const {},
+    String? editNum,
+  }) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(360, 740);
     addTearDown(t.view.resetPhysicalSize);
@@ -99,7 +129,9 @@ class _Fixture {
     );
     addTearDown(api.close);
     await t.pumpWidget(
-      MaterialApp(home: Editor(api, doc, seed: {'wid': 1, ...seed})),
+      MaterialApp(
+        home: Editor(api, doc, seed: {'wid': 1, ...seed}, editNum: editNum),
+      ),
     );
     await t.pumpAndSettle();
   }
@@ -154,6 +186,259 @@ void resume(WidgetTester t) {
 }
 
 void main() {
+  for (final key in ['prod_out', 'prod_in']) {
+    final issue = key == 'prod_out', doc = docs[key]!;
+    final number = issue ? 'SCQ001' : 'SCR001';
+    final seed = {'dept': 3, 'plan_num': 'JH001', if (issue) 'receiver': '领用员'};
+    Future<_Fixture> draft(WidgetTester t, {bool edit = false}) async {
+      final app = _Fixture(key);
+      app.goods.first['available'] = 33;
+      if (edit) {
+        app.write = false;
+        app.detail = {
+          'head': {
+            'num': number,
+            'ptype': doc.label,
+            'mdate': '2025-12-16',
+            'dept': '装配车间',
+            'wid': 1,
+            'audit': '待审核',
+            'unposted': true,
+            'revision': 55,
+            'expected': 'a' * 64,
+            'actions': ['edit'],
+            'plan_num': 'JH001',
+            if (issue) 'receiver': '历史领料人',
+          },
+          'items': [
+            {'pid': 5, 'pname': '型材', 'qty': 1, 'price': 12},
+          ],
+        };
+      }
+      await app.open(t, seed: seed, editNum: edit ? number : null);
+      if (!edit) await pick(t, '添加商品', '型材');
+      await enter(t, '数量', '7.25');
+      if (!issue) await enter(t, '单价', '8.5');
+      await enter(t, '备注', '手机草稿');
+      return app;
+    }
+
+    void intact(WidgetTester t, {bool edit = false}) {
+      expect(find.byType(Picker), findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('装配车间'), findsOneWidget);
+      expect(find.text('JH001'), findsOneWidget);
+      if (issue) expect(find.text(edit ? '历史领料人' : '领用员'), findsOneWidget);
+      expect(value(t, '数量'), '7.25');
+      expect(value(t, '单价'), issue ? '12' : '8.5');
+      expect(value(t, '备注'), '手机草稿');
+      expect(selected(t, '型材'), isTrue);
+      expect(find.text('保存单据'), findsOneWidget);
+    }
+
+    Future<void> blocked(WidgetTester t, String reason) async {
+      resume(t);
+      await t.pumpAndSettle();
+      expect(find.byType(Picker), findsNothing);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('型材'), findsNothing);
+      expect(find.text('保存单据'), findsNothing);
+      expect(find.textContaining(reason), findsOneWidget);
+    }
+
+    testWidgets('${doc.label}草稿切回撤销新建、调岗、计划失效和库存撤权', (t) async {
+      final app = await draft(t);
+      intact(t);
+      await tap(t, '保存单据');
+      app.write = false;
+      await blocked(t, '没有新建权限');
+      app.write = true;
+      await tap(t, '重新加载');
+      intact(t);
+      for (final field in ['departments', 'plans', if (issue) 'staff']) {
+        await tap(t, field == 'staff' ? '领料人' : '添加商品');
+        final old = app.productionOptions[field];
+        app.productionOptions[field] = [];
+        await blocked(t, '已不可用');
+        app.productionOptions[field] = old;
+        await tap(t, '重新加载');
+        intact(t);
+      }
+      expect(find.textContaining('库存 33'), findsOneWidget);
+      app.stock = false;
+      resume(t);
+      await t.pumpAndSettle();
+      intact(t);
+      expect(find.textContaining('库存 33'), findsNothing);
+      expect(app.posts, isEmpty);
+    });
+
+    testWidgets('${doc.label}改单切回只许修改不许新建，账号变化不查原单，撤权后恢复未改草稿', (t) async {
+      final app = await draft(t, edit: true);
+      intact(t, edit: true);
+      await tap(t, '保存单据');
+      app.user = 'other';
+      await blocked(t, '账号已变化');
+      expect(app.detailReads, 1);
+      app.user = 'tester';
+      app.read = false;
+      await blocked(t, '查询权限');
+      expect(app.detailReads, 1);
+      app.read = true;
+      final head = app.detail!['head'];
+      head['actions'] = [];
+      await blocked(t, '不可修改');
+      head['actions'] = ['edit'];
+      await tap(t, '重新加载');
+      intact(t, edit: true);
+      expect(app.posts, isEmpty);
+    });
+
+    testWidgets('${doc.label}改单切回他端改版、审核及反审不得把新版本换进旧稿', (t) async {
+      final app = await draft(t, edit: true);
+      final head = app.detail!['head'];
+      await tap(t, '保存单据');
+      head['revision'] = 56;
+      await blocked(t, '原单已变更');
+      head['revision'] = 55;
+      head['audit'] = '已审核';
+      await blocked(t, '不可修改');
+      head['audit'] = '待审核';
+      head['expected'] = 'b' * 64;
+      await blocked(t, '原单已变更');
+      await tap(t, '重新加载');
+      expect(find.text('保存单据'), findsNothing);
+      expect(app.posts, isEmpty);
+    });
+
+    testWidgets('${doc.label}保存途中切回先隐藏草稿，断线重查不重发不解锁', (t) async {
+      final app = await draft(t);
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      resume(t);
+      await t.pump();
+      expect(find.text('型材'), findsNothing);
+      app.response.complete(http.Response('{}', 504));
+      await t.pumpAndSettle();
+      for (final allowed in [true, false, true]) {
+        app.write = allowed;
+        resume(t);
+        await t.pumpAndSettle();
+        expect(find.textContaining('提交结果未确认'), findsOneWidget);
+        expect(find.text('型材'), allowed ? findsOneWidget : findsNothing);
+        expect(find.text('保存单据'), findsNothing);
+      }
+      expect(app.posts, hasLength(1));
+      expect(app.receipts, issue ? 0 : 1);
+    });
+
+    testWidgets('${doc.label}修改回复丢失，重查版本变化不认定是本次保存且不重发', (t) async {
+      final app = await draft(t, edit: true);
+      await tap(t, '保存单据');
+      await tap(t, '确认保存');
+      final sent = app.posts.single;
+      expect(sent['revision'], 55);
+      expect(sent['dept'], issue ? '3' : '装配车间');
+      expect(sent['plan_num'], 'JH001');
+      expect(sent['items'].single['qty'], 7.25);
+      if (issue) expect(sent['receiver'], '历史领料人');
+      app.detail!['head']['expected'] = 'b' * 64;
+      resume(t);
+      await t.pump();
+      expect(app.detailReads, 1);
+      app.response.complete(http.Response('{}', 504));
+      await t.pumpAndSettle();
+      for (var i = 0; i < 2; i++) {
+        expect(find.textContaining('提交结果未确认'), findsOneWidget);
+        expect(find.textContaining('原单已变更'), findsOneWidget);
+        expect(find.textContaining('已修改'), findsNothing);
+        expect(find.text('保存单据'), findsNothing);
+        expect(find.text('型材'), findsNothing);
+        await tap(t, '重新加载');
+      }
+      expect(app.posts, hasLength(1));
+    });
+
+    if (issue) {
+      testWidgets('生产领料无在职名单的部门切回可继续使用手写姓名', (t) async {
+        final app = _Fixture(key);
+        app.productionOptions['staff'] = [];
+        await app.open(t, seed: {'dept': 3});
+        await enter(t, '领料人', '手填领料人');
+        resume(t);
+        await t.pumpAndSettle();
+        expect(value(t, '领料人'), '手填领料人');
+        expect(app.posts, isEmpty);
+      });
+
+      testWidgets('生产领料收到其他类型的单号不能报成功或再保存', (t) async {
+        final app = await draft(t);
+        await tap(t, '保存单据');
+        await tap(t, '确认保存');
+        app.response.complete(http.Response('{"num":"SCR20270101001"}', 200));
+        await t.pumpAndSettle();
+        expect(find.textContaining('已保存'), findsNothing);
+        expect(find.textContaining('提交结果未确认'), findsOneWidget);
+        expect(find.text('保存单据'), findsNothing);
+        expect(app.posts, hasLength(1));
+        expect(app.detailReads, 0);
+      });
+
+      testWidgets('生产领料明确拒绝后复查时再切回，以最后一次权限为准', (t) async {
+        final app = await draft(t);
+        await tap(t, '保存单据');
+        await tap(t, '确认保存');
+        final delayed = Completer<http.Response>();
+        app.options = delayed.future;
+        resume(t);
+        app.response.complete(http.Response('{"detail":"rejected"}', 422));
+        await t.pump();
+        await t.pump();
+        expect(find.text('型材'), findsNothing);
+        app.options = null;
+        app.write = false;
+        resume(t);
+        await t.pump();
+        delayed.complete(http.Response('{}', 503));
+        await t.pump();
+        await t.pump();
+        expect(find.text('当前账号没有新建权限'), findsOneWidget);
+        app.write = true;
+        await tap(t, '重新加载');
+        intact(t);
+        expect(app.posts, hasLength(1));
+      });
+
+      for (final late in [false, true]) {
+        testWidgets('生产领料切回不沿用${late ? '迟到的' : '已弹出的'}重复领料确认', (t) async {
+          final app = await draft(t);
+          await tap(t, '保存单据');
+          await tap(t, '确认保存');
+          if (late) resume(t);
+          app.response.complete(
+            http.Response(
+              '{"detail":"duplicate"}',
+              409,
+              headers: {'X-JXC-Duplicate': 'guard'},
+            ),
+          );
+          await t.pumpAndSettle();
+          if (!late) {
+            expect(find.text('仍要新建'), findsOneWidget);
+            resume(t);
+            await t.pumpAndSettle();
+          }
+          intact(t);
+          expect(app.posts, hasLength(1));
+          expect(
+            app.posts.single.containsKey('duplicate_confirmation'),
+            isFalse,
+          );
+        });
+      }
+    }
+  }
+
   for (final key in ['quote', 'sale_order', 'purchase_order']) {
     final doc = docs[key]!;
     final party = doc.partyLabel;

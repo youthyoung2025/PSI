@@ -24,7 +24,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   Data get f => form.fields;
   String error = '';
   String? savedNum;
-  String? orderOwner;
+  String? draftOwner;
+  bool sending = false;
   int loadId = 0;
   bool loading = true,
       busy = false,
@@ -42,7 +43,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    if (d.type == 'order') WidgetsBinding.instance.addObserver(this);
+    if (_recheckRecords(d)) WidgetsBinding.instance.addObserver(this);
     load();
   }
 
@@ -63,6 +64,12 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       if (!route.isCurrent) return;
     }
     FocusScope.of(context).unfocus();
+    // A request already left the device. Wait for its result before reading again.
+    if (sending && d.type == 'production') {
+      loadId++;
+      setState(() => loading = true);
+      return;
+    }
     load();
   }
 
@@ -76,33 +83,46 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     try {
       await api.refresh();
       if (!current()) return;
+      final owner = s(api.user['username']);
+      if (draftOwner != null && draftOwner != owner) {
+        throw const Problem('登录账号已变化，请返回后重新开单');
+      }
       Data? existing;
       if (widget.editNum != null) {
+        if (!api.can(d.key)) throw const Problem('当前账号没有查询权限');
         existing = await api.detail(d, {'num': widget.editNum});
         if (!current()) return;
         final head = existing['head'];
         if (d.type != 'production' ||
             inventoryVersion(head) == null ||
+            head['revision'] is! int ||
+            head['audit'] != '待审核' ||
             head['unposted'] != true ||
             !api.canAct(d, head, 'edit')) {
           throw const Problem('该单据已不可修改，请返回详情核对');
         }
+        if (draftOwner != null &&
+            (head['expected'] != f['expected'] ||
+                head['revision'] != f['revision'])) {
+          throw const Problem('原单已变更，请返回详情重新核对');
+        }
       } else if (!api.can(d.key, 'write')) {
         throw const Problem('当前账号没有新建权限');
       }
-      final owner = s(api.user['username']);
-      if (orderOwner != null && orderOwner != owner) {
-        throw const Problem('登录账号已变化，请返回后重新开单');
-      }
       final opts = await api.options(d);
       if (!current()) return;
-      if (orderOwner != null) {
-        form.refreshOrder(opts, showStock: api.can('stock'));
-        return;
+      if (draftOwner == null) {
+        form = Draft(d, opts, api.user, widget.seed);
+        if (existing != null) form.loadProduction(existing);
       }
-      form = Draft(d, opts, api.user, widget.seed);
-      if (d.type == 'order') orderOwner = owner;
-      if (existing != null) form.loadProduction(existing);
+      if (_recheckRecords(d)) {
+        form.refreshOptions(
+          opts,
+          showStock: api.can('stock'),
+          original: existing?['head'],
+        );
+        draftOwner = owner;
+      }
     } catch (e) {
       if (current()) error = errorText(e);
     } finally {
@@ -162,6 +182,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       if (mounted) setState(() => busy = false);
       return;
     }
+    sending = true;
     try {
       if (widget.editNum != null) {
         await api.put(
@@ -169,6 +190,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           body,
           expected: inventoryVersion(f)!,
         );
+        sending = false;
         if (mounted) {
           flash(context, '已修改 ${widget.editNum}');
           Navigator.pop(context);
@@ -181,6 +203,10 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         result = await api.post(d.path, body);
       } on DuplicateIssue catch (e) {
         if (!mounted) return;
+        sending = false;
+        if (opened != loadId) {
+          throw const Problem('可能重复领料，请重新核对后保存。');
+        }
         final proceed = await confirm(
           context,
           '可能重复领料',
@@ -188,15 +214,17 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           action: '仍要新建',
         );
         if (!mounted) return;
-        if (!proceed) {
+        if (!proceed || opened != loadId) {
           setState(() => busy = false);
           return;
         }
+        sending = true;
         result = await api.post(d.path, {
           ...body,
           'duplicate_confirmation': e.confirmation,
         });
       }
+      sending = false;
       if (!mounted) return;
       final num = first([result['num'], result['billnum']]);
       flash(
@@ -216,13 +244,19 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         Navigator.pop(context);
       }
     } catch (e) {
+      sending = false;
       if (mounted) {
         setState(() {
           busy = false;
           uncertain = e is Problem && e.uncertain;
           stale = e is Problem && e.stale;
         });
-        flash(context, errorText(e));
+        if (opened != loadId && d.type == 'production') {
+          final retry = loadId + 1;
+          await load();
+          if (retry != loadId) return;
+        }
+        if (mounted && error.isEmpty) flash(context, errorText(e));
       }
     }
   }
