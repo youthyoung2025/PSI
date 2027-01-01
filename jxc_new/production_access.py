@@ -90,11 +90,15 @@ def allowed(user, row, action='read'):
     return action == 'reverse' and rule['reverse']
 
 
+def document_allowed(user, rows, action='read'):
+    mixed = len({(r['ptype'], r['operator'], r['dept']) for r in rows}) > 1
+    return (not mixed or bool(user['is_admin'])) and all(allowed(user, row, action) for row in rows)
+
+
 def require(user, rows, action, expected=None):
     if expected and any(row['ptype'] != TYPES[expected] for row in rows):
         raise HTTPException(404, '单据不存在或类型不匹配')
-    mixed = len({(r['ptype'], r['operator'], r['dept']) for r in rows}) > 1
-    if (mixed and not user['is_admin']) or not all(allowed(user, row, action) for row in rows):
+    if not document_allowed(user, rows, action):
         if action == 'read':
             raise HTTPException(404, '生产单不存在或无权查看')
         raise HTTPException(403, '当前账号无权对这张生产单执行此操作')

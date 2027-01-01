@@ -356,7 +356,7 @@ async def _token_mw(request, call_next):
                                       '/api/porder/', '/api/quote/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/bom_tree/', '/api/bom_version/',
                             '/api/bom_cost/', '/api/batch_moves/',
-                            '/api/production/', '/api/misc/', '/api/miscq/')):
+                            '/api/production/', '/api/matplan/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path.startswith('/api/product_img/') or (path == '/api/warehouses' and 'review' in request.query_params):
             with_epoch = True
@@ -373,7 +373,7 @@ async def _token_mw(request, call_next):
                     '/api/sale', '/api/purchase',
                     '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/products', '/api/stock', '/api/stock2', '/api/stock_history', '/api/moves',
-                    '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
+                    '/api/stock/adjust', '/api/transfer/receipt',
                     '/api/quote', '/api/customers', '/api/suppliers', '/api/custauth', '/api/custprice/get',
                     '/api/bankflow', '/api/invoices', '/api/invoices/receipt', '/api/fundbill',
                     '/api/income_expense', '/api/income_expense_q',
@@ -1844,8 +1844,7 @@ def _read_actor(c, user):
 
 
 def _saved_stock_request(c, user, kind, request_id, digest, label):
-    current = _receipt_actor(c, user)
-    _require_stock_document(current, kind, 'change')
+    current = _stock_reader(c, user, kind, 'change')
     num, revision = _saved_request(c, current, kind, request_id, digest, label, '原单及库存流水')
     return num, current['username'], revision
 
@@ -3076,18 +3075,23 @@ MISC_TYPES = {'misc_in': ('其它入库', +1), 'misc_out': ('其它出库', -1),
 _STOCK_QUERY_MENUS = {'matplan': 'q_plan', 'wailiao': 'q_ww_ling', 'watui': 'q_ww_tui', 'wairu': 'q_ww_in'}
 
 
-def _require_stock_document(user, key, action='read'):
+def _stock_document_rights(user, key):
     if key in _STOCK_QUERY_MENUS:
         perms = user['perms']
         def enabled(name):
-            return user['is_admin'] or perms.get(name) is not False
+            return bool(user['is_admin']) or perms.get(name) is not False
         read = enabled('stock') and enabled('menu:' + _STOCK_QUERY_MENUS[key])
         write = enabled('stock') and enabled('products') and enabled('menu:' + key)
     elif key in mobile_access.PAGES:
         rights = user['rights'].get(key, {})
-        read, write = rights.get('read'), rights.get('write')
+        read, write = rights.get('read', False), rights.get('write', False)
     else:
         raise HTTPException(400, '未知库存单据类型')
+    return read, write
+
+
+def _require_stock_document(user, key, action='read'):
+    read, write = _stock_document_rights(user, key)
     if (action != 'create' and not read) or (action != 'read' and not write):
         raise HTTPException(403, '没有该库存单据的操作权限')
 
@@ -3918,17 +3922,18 @@ def matplan_add(req: MatPlanReq, token: str = ''):
 @app.get('/api/matplan/options')
 def matplan_options(token: str = ''):
     user = auth(token)
-    if not (user['rights'].get('scrt', {}).get('write') or
-            any(rule['create'] or rule['edit'] != 'none' for rule in user['production'].values())):
-        raise HTTPException(403, '没有使用材料计划的权限')
     with closing(db()) as c:
+        user = _stock_reader(c, user)
+        if not any(mobile_access.can_fill_form(user['rights'], key, user['production'])
+                   for key in (*access.TYPES, 'scrt')):
+            raise HTTPException(403, '没有使用材料计划的权限')
         return plans.choices(c)
 
 
 def _may_delete_plan(user, plan):
     # Both callers already checked plan query permission.
     return user['is_admin'] or (plan['operator'] == user['username'] and
-                                all(user['perms'].get(k) is not False for k in ('products', 'menu:matplan')))
+                                _stock_document_rights(user, 'matplan')[1])
 
 
 def _plan_delete_stamp(user, plan):
@@ -3938,12 +3943,18 @@ def _plan_delete_stamp(user, plan):
 
 
 @app.get('/api/matplan')
-def matplan_list(token: str = '', review: bool = False):
+def matplan_list(token: str = '', review: bool = False, workspace: Literal['', 'entry', 'query'] = ''):
     user = auth(token)
-    _require_stock_document(user, 'matplan')
+    entry = workspace == 'entry' and not user.get('csv_export')
     links = (',EXISTS(SELECT 1 FROM productions WHERE plan_num=m.num) OR '
              'EXISTS(SELECT 1 FROM misc_stock WHERE plan_num=m.num) AS linked' if review else '')
     with closing(db()) as c:
+        user = _stock_reader(c, user)
+        can_read, can_create = _stock_document_rights(user, 'matplan')
+        # 只可开单的用户仍能填写计划，但不加载历史或返回计划操作权限。
+        if entry and can_create and not can_read:
+            return dict(rows=[], can_read=False, can_create=True, can_convert=False, can_export=False)
+        _require_stock_document(user, 'matplan')
         rows = [dict(r) for r in c.execute(f'SELECT m.*,p.name AS pname,w.name AS warehouse{links} FROM material_plans m '
                                            'LEFT JOIN products p ON p.id=m.pid LEFT JOIN warehouses w ON w.id=m.wid '
                                            'ORDER BY m.makedate DESC,m.num DESC')]
@@ -3951,14 +3962,23 @@ def matplan_list(token: str = '', review: bool = False):
         for row in rows:
             if not row.pop('linked') and row['status'] == '待领料' and _may_delete_plan(user, row):
                 row['expected'] = _plan_delete_stamp(user, row)
+    if workspace:
+        try:
+            _check_export(user, 'report2:matplan')
+            can_export = True
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            can_export = False
+        return dict(rows=rows, can_read=True, can_create=can_create,
+                    can_convert=user['production']['prod_out']['create'], can_export=can_export)
     return rows
 
 @app.get('/api/matplan/{num}')
 def matplan_detail(num: str, token: str = ''):
     user = auth(token)
-    _require_stock_document(user, 'matplan')
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _stock_reader(c, user, 'matplan')
         head = c.execute('SELECT * FROM material_plans WHERE num=?', (num,)).fetchone()
         if not head:
             raise HTTPException(404, '不存在')
@@ -3973,7 +3993,7 @@ def matplan_detail(num: str, token: str = ''):
     data['documents'] = [d for d in data['documents'] if
                          (d['kind'] in access.KEYS and d['num'] in permitted) or
                          (d['kind'] == '生产退料' and returns)]
-    return {'head': dict(head), **data}
+    return {'head': dict(head), 'can_link': bool(user['is_admin']), **data}
 
 @app.delete('/api/matplan/{num}')
 def matplan_del(num: str, token: str = '', request: Request = None):
@@ -4006,7 +4026,11 @@ class ToLingReq(BaseModel):
 def matplan_toling(req: ToLingReq, token: str = ''):
     user = auth(token)
     _require_stock_document(user, 'matplan')
-    return _submit_issue(user, dict(req), 'plan')
+    result = _submit_issue(user, dict(req), 'plan')
+    if req.request_id:
+        # 新建和重试均已核对请求内容，不改写旧版保存的回执。
+        return dict(result, request_id=req.request_id, plan_num=req.num.strip())
+    return result
 
 
 class LinkIssue(BaseModel):
@@ -6382,7 +6406,7 @@ def _check_recent_issues(c, user, mdate, wid, dept, receiver, items, now, digest
         challenge = hashlib.sha256(f"{digest}:{head['id']}:{head['audit']}".encode()).hexdigest()
         if confirmation == challenge:
             return
-        can_read = all(access.allowed(user, row) for row in rows)
+        can_read = access.document_allowed(user, rows)
         reference = f" {num}（{head['audit']}，{head['makedate']}）" if can_read else ''
         msg = (f"近 {ISSUE_WINDOW} 分钟已有相同领料单{reference}。"
                "领料日期、部门、领料人、仓库、物料和数量均相同。请核对是否确需再领一次。")

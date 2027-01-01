@@ -203,7 +203,10 @@ body:is(.theme-dark,.theme-glass-dark) .vb-num {color:#98c8ff}
 #be_items th:last-child {z-index:2}
 #be_items .num {text-align:right}
 #be_items .line-name,.vb-table td.line-name,.line-amount {font-weight:600}
-#be_items .line-name {min-width:120px;max-width:280px;white-space:normal;overflow-wrap:anywhere}
+#be_items :is(.line-code,.line-name,.line-spec,.line-unit) {white-space:normal;overflow-wrap:anywhere}
+#be_items .line-name {min-width:120px;max-width:280px}
+#be_items :is(.line-code,.line-spec) {min-width:92px;max-width:210px}
+#be_items .line-unit {min-width:54px;max-width:88px}
 #be_items .line-stock {color:var(--entry-money)}
 #be_items tr.short .line-stock {color:var(--c-danger);font-weight:600}
 #be_items input {width:100%;min-width:88px}
@@ -308,6 +311,7 @@ body:is(.theme-dark,.theme-glass-dark) .entry-state.approved {color:#83edca;back
   .vb-table .el-table td.el-table__cell {padding:5px 8px!important;height:43px}
 }
 @media (max-width:1030px) {
+  #be_items .line-name {min-width:104px}
   .vb-form,.entry-fields,.vinv-form {grid-template-columns:repeat(3,minmax(0,1fr));column-gap:10px}
   .vb-foot {gap:10px}
   .vb-foot input {width:84px}

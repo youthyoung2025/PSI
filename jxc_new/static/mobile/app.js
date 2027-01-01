@@ -267,6 +267,7 @@ const app = createApp({
       if(!this.token) return
       this.reviewNotice=typeof notice==='string'?notice:''
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
+      if(view==='form')this.note=''
       this.currentLines={}
       this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={};this.f={};this.modal=null;this.uncertain=false
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
@@ -384,26 +385,38 @@ const app = createApp({
     },
     choose(pick){
       if(pick==='products' && !this.f.wid)return this.flash('请先选择仓库')
+      this.note=''
       this.modal={pick,q:'',title:pick==='products'?'选择商品':'选择'+this.d.partnerLabel}
       if(pick==='products')this.findProducts()
       this.$nextTick(()=>this.$refs.search?.focus())
     },
-    close(){this.searchId++;clearTimeout(this.debounce);this.modal=null;this.searching=false;this.products=[]},
+    close(){
+      if(this.modal?.pick)this.note=''
+      this.searchId++;clearTimeout(this.debounce);this.modal=null;this.searching=false;this.products=[]
+    },
     findProducts(){
       if(this.modal?.pick!=='products')return
+      this.note=''
       const n=++this.searchId
       clearTimeout(this.debounce);this.searching=true;this.products=[]
       this.debounce=setTimeout(async()=>{
         try {
           const list=await this.api('mobile/options/'+this.d.key+'/products?'+new URLSearchParams({wid:this.f.wid,kw:this.modal.q.trim()}))
           if(this.searchId===n)this.products=list
-        }catch(e){this.flash(e.message)}finally{if(this.searchId===n)this.searching=false}
+        }catch(e){if(this.searchId===n)this.flash(e.message)}finally{if(this.searchId===n)this.searching=false}
       },180)
     },
     select(p){
       const f=this.f
-      if(this.modal.pick==='partners')f.partner=p.name
-      else{
+      if(this.modal.pick==='partners'){
+        if(this.d.type==='order' && f.partner && f.partner!==p.name && (f.items.length || f.memo)){
+          if(!confirm(`更换${this.d.partnerLabel}会清空当前明细和备注，确认更换？`))return this.close()
+          f.items=[]
+          f.memo=''
+          delete this.currentLines.items
+        }
+        f.partner=p.name
+      }else{
         if(f.items.some(r=>r.pid===p.id) && this.d.type!=='bill')return this.flash('已添加此商品，请直接修改数量')
         let price
         try { price=jxcAmount.fmt(jxcAmount.check(p.price)) } catch(e) {return this.flash(e.message)}
@@ -415,6 +428,7 @@ const app = createApp({
     },
     save(){
       if(this.busy || this.modal || this.uncertain || (this.route.edit && !this.inventoryVersion))return
+      this.note=''
       try{
         const d=this.d, f=this.f, body=buildBody(d,f,this.opts)
         if(this.route.edit){

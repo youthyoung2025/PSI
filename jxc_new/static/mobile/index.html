@@ -9,13 +9,13 @@
   <meta name="apple-mobile-web-app-title" content="进销存">
   <title>进销存 · 移动工作台</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/mobile/app.css?v=2987">
-  <script defer src="/static/amounts.js?v=2987"></script>
-  <script defer src="/static/stock_receipts.js?v=2987"></script>
-  <script defer src="/static/vendor/vue.global.prod.js?v=2987"></script>
-  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2987"></script>
-  <script defer src="/static/mobile/business.js?v=2987"></script>
-  <script defer src="/static/mobile/app.js?v=2987"></script>
+  <link rel="stylesheet" href="/static/mobile/app.css?v=2988">
+  <script defer src="/static/amounts.js?v=2988"></script>
+  <script defer src="/static/stock_receipts.js?v=2988"></script>
+  <script defer src="/static/vendor/vue.global.prod.js?v=2988"></script>
+  <script defer src="/static/vendor/element-plus-icons.iife.min.js?v=2988"></script>
+  <script defer src="/static/mobile/business.js?v=2988"></script>
+  <script defer src="/static/mobile/app.js?v=2988"></script>
 </head>
 <body>
 <div id="app" v-cloak>
@@ -35,7 +35,11 @@
     <header :class="{home:view==='home'}">
       <button v-if="route.key" class="tool" aria-label="返回" @click="back"><ico name="ArrowLeft"></ico></button>
       <div v-else class="logo small"><ico name="Box"></ico></div>
-      <h1>{{title}}<span v-if="view==='home'">工作台</span></h1>
+      <div v-if="view==='form'" class="form-title">
+        <h1>{{title}}</h1>
+        <p v-if="note && !modal" class="form-note" role="status">{{note}}</p>
+      </div>
+      <h1 v-else>{{title}}<span v-if="view==='home'">工作台</span></h1>
       <span v-if="detailNotice" class="status done" role="status">{{detailNotice}}</span>
       <span v-else-if="lockedOrder && !busy" class="status" role="status">待核对</span>
       <time v-if="view==='home' && user">{{user.today}}</time>
@@ -149,7 +153,7 @@
           <div class="empty" v-if="!results.length"><ico name="FolderOpened"></ico>暂无记录</div>
         </template>
         <template v-else-if="view==='form'">
-          <form class="document" @submit.prevent="save">
+          <form class="document" @input="note=''" @submit.prevent="save">
             <p v-if="route.edit && reviewNotice" class="warning" role="alert">{{reviewNotice}}</p>
             <section class="panel form" v-if="d.type==='master'">
               <label>名称<input v-model.trim="f.name" required></label>
@@ -310,6 +314,7 @@
       <template v-if="modal.pick">
         <input type="search" aria-label="检索" ref="search" v-model="modal.q" @input="findProducts"
           :placeholder="modal.pick==='products'?'名称、编码、拼音码或条码':'搜索名称'">
+        <p v-if="note" class="form-note" role="status">{{note}}</p>
         <div class="choices"><button class="record" v-for="p in choices" @click="select(p)">
           <div><b>{{p.name}}</b><small v-if="p.id">{{p.code}} {{p.spec}} {{p.unit}}</small></div>
           <span v-if="p.available!=null">库存 {{qty(p.available)}}</span><ico name="Plus"></ico>
@@ -322,7 +327,7 @@
       </template>
     </section>
   </div>
-  <div class="toast" role="status" v-if="note && !detailNotice">{{note}}</div>
+  <div class="toast" role="status" v-if="note && view!=='form' && !detailNotice">{{note}}</div>
 </div>
 </body>
 </html>

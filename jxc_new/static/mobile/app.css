@@ -42,6 +42,9 @@ button:disabled{opacity:.55;cursor:wait}
 .login .primary{margin-top:8px}
 .line,header,nav,.bar,.seg,.dates{display:flex;align-items:center;justify-content:space-between;gap:10px}
 header{background:white;position:sticky;top:0;z-index:2;border-bottom:1px solid var(--line);padding:calc(7px + env(safe-area-inset-top)) 12px 7px 8px;gap:6px}
+.form-title{flex:1}
+.form-title h1{line-height:24px}
+.form-title .form-note,.sheet .form-note{flex:none;color:#b53b2e;font-size:13px;line-height:19px;max-height:24vh;overflow:auto}
 nav,.bar{position:fixed;left:0;right:0;bottom:0;background:white;border-top:1px solid var(--line);padding:7px 10px calc(7px + var(--safe));z-index:3}
 nav button{flex:1;flex-direction:column;position:relative;color:var(--sub);gap:3px;font-size:12px;min-height:49px}
 nav .active{color:var(--accent);font-weight:700}

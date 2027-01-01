@@ -61,16 +61,13 @@ const BQ_CFG = {
 async function bqPage(key, bar, grid) {
   const cfg = BQ_CFG[key];
   const trade = key==='q_cg_in' || key==='q_xs_out';
-  const plan = key==='q_plan';
-  if (plan) {
+  if (key==='q_plan') {
     bar.innerHTML = `<b>${cfg.title}</b>
       <input id="bq_kw" placeholder="计划号、成品、仓库、制单人" style="width:220px">
-      ${entryForms.button('bq_refresh','刷新','Refresh')}
-      ${navGuard('r2_matplan',true) && navGuard('export_all',true) ? entryForms.button('bq_export','导出全部计划报表','Download') : ''}`;
-    $('bq_refresh').onclick=loadBQ;
-    if ($('bq_export')) financeExport($('bq_export'),'matplan',()=>({}),'材料领用计划报表');
-    grid.onDocumentChange=path=>{ if (path==='/api/matplan/') loadBQ(); };
-  } else bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
+      ${entryForms.button('bq_refresh','刷新','Refresh')}`;
+    return materialPlanList(grid, $('bq_refresh'), $('bq_kw'))();
+  }
+  bar.innerHTML = '<b style="color:#2b528c">' + cfg.title + '</b>' +
     ' <input id="bq_kw" placeholder="搜索单号/单位/事由" style="width:200px">' +
     ' <button class="btn" onclick="nav(\'' + key + '\')">刷新</button>' +
     ' <button class="btn gray" onclick="doExport(\'' + cfg.api.replace('/api/', '') + '\',\'' + cfg.title + '.xlsx\')">导出Excel</button>';
@@ -81,31 +78,16 @@ async function bqPage(key, bar, grid) {
   async function loadBQ() {
     if (!search.isConnected) return;
     const kw = search.value.trim();
-    let rows;
-    if (plan) {
-      const current=grid.planRequest={};
-      grid.textContent='正在查询…';
-      status('');
-      try {
-        rows=await api(cfg.api+'?review=1&kw='+encodeURIComponent(kw));
-      } catch(e) {
-        if (search.isConnected && current===grid.planRequest) grid.textContent=e.message;
-        return;
-      }
-      if (!search.isConnected || current!==grid.planRequest) return;
-      if (kw) rows=rows.filter(r=>cfg.cols.some(([field])=>String(r[field]??'').includes(kw)));
-    } else {
-      const url = cfg.api + (cfg.api.indexOf('?') >= 0 ? '&' : '?') + 'kw=' + encodeURIComponent(kw);
-      rows = await api(url);
-      if (kw) rows = rows.filter(r=>JSON.stringify(r).includes(kw));
-    }
+    const url = cfg.api + (cfg.api.indexOf('?') >= 0 ? '&' : '?') + 'kw=' + encodeURIComponent(kw);
+    let rows = await api(url);
+    if (kw) rows = rows.filter(r=>JSON.stringify(r).includes(kw));
     if (cfg.ptype) rows = rows.filter(function(r){ return r.ptype === cfg.ptype; });
     let h = '<table><tr><th>操作</th>' + cfg.cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
     rows.forEach(function(r) {
       const num = r.num || '';
       h += '<tr><td>' +
         (cfg.detail ? '<button class="btn" style="padding:2px 8px;font-size:12px" data-view="' + esc(num) + '">查看</button> ' : '') +
-        (plan ? planDeleteButton(r) : cfg.del && !trade ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
+        (cfg.del && !trade ? '<button class="btn red" style="padding:2px 8px;font-size:12px" data-del="' + esc(num) + '">删</button>' : '') +
         '</td>';
       cfg.cols.forEach(function(c2) { h += '<td>' + esc(jxcUI.cell(r[c2[0]])) + '</td>'; });
       h += '</tr>';
@@ -114,7 +96,6 @@ async function bqPage(key, bar, grid) {
     status(cfg.title + ': ' + rows.length + ' 张');
     grid.querySelectorAll('button[data-view]').forEach(function(b) {
       b.onclick = async function() {
-        if (plan) return showMaterialPlan(b, loadBQ);
         if (trade) return viewBill(cfg.mod,b.dataset.view,loadBQ).catch(e=>alert(e.message));
         const d = await api(cfg.detail + b.dataset.view);
         const head = d.head || d;
@@ -134,7 +115,6 @@ async function bqPage(key, bar, grid) {
         dlgOpen(h2);
       };
     });
-    if (plan) return bindPlanDeletes(grid,rows,loadBQ);
     grid.querySelectorAll('button[data-del]').forEach(function(b) {
       b.onclick = function() {
         if (!confirm('删除单据 ' + b.dataset.del + ' ?\n相关库存/账务将自动回冲!')) return;

@@ -7,8 +7,6 @@ async function quotePage(bar, grid) { return beQuotePage(bar, grid); }
 async function beQuotePage(bar, grid) {
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const products = await apiGet('/api/products');
-  const customers = await apiGet('/api/customers?for_bill=1');
   QO_STATE = { items: [] };
   window.QO_ITEMS = QO_STATE.items;
 
@@ -21,8 +19,7 @@ async function beQuotePage(bar, grid) {
     '<label style="font-size:13px">单据编号</label><input id="qo_num" readonly placeholder="保存时生成" style="width:150px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">客户</label><select id="qo_cust"><option value="">(未选择)</option>' +
-    customers.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('') + '</select>' +
+    '<label style="text-align:right;color:#555">客户</label><select id="qo_cust"></select>' +
     '<label style="text-align:right;color:#555">出库仓库</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="qo_memo">' +
@@ -30,43 +27,44 @@ async function beQuotePage(bar, grid) {
     entryForms.detail('qo');
   tools.bindWarehouses('be_wid');
 
-  const hints = bindBillProductHints(products);
-  const customer = $('qo_cust');
-  let selected = '', pricing = 0;
-  customer.onchange = function() {
-    if (QO_STATE.items.length && !confirm('更换客户会清空当前报价明细，确认更换？')) {
-      customer.value = selected;
-      return;
-    }
-    selected = customer.value;
-    QO_STATE.items = [];
-    qoRender();
-  };
+  const customer = $('qo_cust'), quick = $('be_quick');
+  // A -> B -> A 也属于不同轮询价，旧回包不能修改新草稿或阻塞保存。
+  let pricing = {pending:0}, search = 0;
+  quick.addEventListener('input',()=>search++);
+  const draft = watchOrderDraft(bar,grid,tools,{party:customer,memo:$('qo_memo'),items:QO_STATE.items,
+    render:qoRender,invalidate:()=>{ pricing = {pending:0}; }});
+  const {hints} = draft;
   async function add(p) {
+    if (!tools.editable) return;
     const cust = customer.value;
     if (!cust) { customer.focus(); return alert('请先选择报价客户'); }
     const qty = pageDecimal('be_qty', 1);
+    const batch = pricing, original = search;
+    const current = () => tools.editable && batch===pricing && customer.value===cust &&
+      window.frameElement?.style.display!=='none';
     let price = p.price_sale;
-    pricing++;
+    batch.pending++;
     try {
       if (navGuard('custprice', true)) {
         const agreement = await api('/api/custprice/get?customer=' + encodeURIComponent(cust) + '&pid=' + p.id);
         price = agreement.price ?? price;
       }
-      if (!tools.active() || customer.value !== cust) return;
+      if (!current()) return;
       QO_STATE.items.push({pid:p.id,pcode:p.code,pname:p.name,unit:p.unit || '',spec:p.spec || '',qty,price});
       qoRender();
-      $('be_quick').value = '';
-      $('be_quick').focus();
+      if (original===search) {
+        quick.value = '';
+        quick.focus();
+      }
     } catch (e) {
-      if (tools.active()) alert('未能取得客户报价：' + e.message);
-    } finally { pricing--; }
+      if (current()) alert('未能取得客户报价：' + e.message);
+    } finally { batch.pending--; }
   }
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim();
     if (!kw) return;
-    const hits = billProductMatches(products,kw);
+    const hits = billProductMatches(hints.products,kw);
     if (hits.length === 1) add(hits[0]);
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -85,7 +83,7 @@ async function beQuotePage(bar, grid) {
   // 简化: be_pick 直接展示全部
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>售价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>'; }).join('') +
+      hints.products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(p.price_sale) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
@@ -105,8 +103,9 @@ async function beQuotePage(bar, grid) {
   }
 
   $('qo_save').onclick = function() {
+    if (!draft.canSave()) return;
     if (!customer.value) return alert('请选择客户');
-    if (pricing) return alert('正在核对报价，请稍后保存');
+    if (pricing.pending) return alert('正在核对报价，请稍后保存');
     const items = pageDocumentLines(QO_STATE.items).map(function(x){ return { pid: x.pid, qty: x.qty, price: x.price }; });
     if (!items.length) { alert('没有有效明细行'); return; }
     tools.run(async () => {
@@ -119,6 +118,7 @@ async function beQuotePage(bar, grid) {
     });
   };
   status('销售报价单 · 销售报价查询可转销售出库');
+  return draft.load();
 }
 
 /* ---- 销售退货单 易特式开单页 ---- */

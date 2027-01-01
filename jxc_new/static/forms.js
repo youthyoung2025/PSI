@@ -243,7 +243,7 @@ const entryForms = (() => {
     const page = window.__JXC_CUR_PG;
     const returned = query==='q_xs_ret' || query==='q_cg_ret';
     const versioned = path==='/api/production/' || ['q_qt_in','q_qt_out'].includes(query);
-    const canQuery = query && navGuard(query,true) && (!rule || rule.read);
+    let canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
     function postOrder(key,body) {
       const endpoint = path.slice(0,-1);
@@ -310,9 +310,23 @@ const entryForms = (() => {
     const save = $(saveId), badge = get('badge'), print = get('print'), reset = get('reset');
     const approve = get('audit'), reverse = get('unaudit');
     let num = '', state = '待保存', busy = false, dirty = false, actions = ['edit'], stale = false, refreshPending = false;
-    let uncertain = false, periodClosed = false, expected;
+    let uncertain = false, periodClosed = false, expected, entryAllowed = true, draftBlocked = false;
     const active = () => save.isConnected;
-    const locked = () => busy || uncertain || stale || !actions.includes('edit');
+    const locked = () => !entryAllowed || draftBlocked || busy || uncertain || stale || !actions.includes('edit');
+    function blockDraft(blocked) {
+      draftBlocked = blocked;
+      sync();
+    }
+    function setEntryAccess(create, read) {
+      entryAllowed = create;
+      canQuery = read;
+      const lookup = get('query');
+      if (lookup) {
+        lookup.disabled = !read;
+        lookup.style.display = read ? '' : 'none';
+      }
+      sync();
+    }
     let warehouses = [];
     function bindWarehouses(...ids) {
       warehouses = ids.map($);
@@ -338,8 +352,8 @@ const entryForms = (() => {
         if (options.showNumber && num) badge.textContent += ' ' + num;
         badge.classList.toggle('approved',!dirty && ['已审核','已保存','已退货'].includes(state));
       }
-      if (reset) reset.disabled = busy;
-      if (print) print.disabled = busy || uncertain || !num || dirty || stale || state==='载入失败';
+      if (reset) reset.disabled = busy || !entryAllowed;
+      if (print) print.disabled = draftBlocked || busy || uncertain || !num || dirty || stale || state==='载入失败';
       if (approve) approve.disabled = busy || uncertain || stale || dirty || !num || state!=='待审核' || !actions.includes('audit');
       if (reverse) reverse.disabled = busy || uncertain || stale || !num || state!=='已审核' || !actions.includes('reverse');
       save.disabled = readOnly || !warehouses.every(billWarehouses.valid);
@@ -353,7 +367,7 @@ const entryForms = (() => {
       if (num && !dirty && !locked()) { dirty = true; sync(); }
     }
     async function run(fn) {
-      if (busy || uncertain || stale || !active()) return;
+      if (!entryAllowed || draftBlocked || busy || uncertain || stale || !active()) return;
       busy = true;
       sync();
       try { await fn(); }
@@ -466,7 +480,8 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postOrder, postReturn, postProductionIn, postTransfer, postCount, postPlan, postMisc, bindWarehouses,
+    return {run, saved, setDocument, setEntryAccess, blockDraft, active, postOrder, postReturn, postProductionIn, postTransfer, postCount, postPlan, postMisc, bindWarehouses,
+      get editable() { return active() && !locked(); },
       get expected() { return expected; }};
   }
 
@@ -588,9 +603,9 @@ const entryForms = (() => {
           number ? 'type="number" required step="any" inputmode="decimal"' : 'placeholder="选填"'
         } value="${esc(String(number ? jxcUI.cell(it[key]) ?? '' : it[key] ?? ''))}"></td>`;
       }
-      return `<tr data-line="${i}"><td>${i+1}</td><td>${esc(it.pcode)}</td>
-        <td class="line-name">${esc(it.pname)}</td><td>${esc(it.unit || '')}</td>
-        ${priced ? `<td>${esc(it.spec || '')}</td>` : ''}
+      return `<tr data-line="${i}"><td>${i+1}</td><td class="line-code">${esc(it.pcode)}</td>
+        <td class="line-name">${esc(it.pname)}</td><td class="line-unit">${esc(it.unit || '')}</td>
+        ${priced ? `<td class="line-spec">${esc(it.spec || '')}</td>` : ''}
         ${field('qty','数量')}
         ${priced ? (options.fixedPrice ? `<td class="num">${esc(num(it.price))}</td>` : field('price',options.priceLabel || '单价'))+'<td class="num line-amount"></td>' : ''}
         ${stock ? '<td class="num line-stock"></td>' : ''}${memo ? field('memo','备注') : ''}

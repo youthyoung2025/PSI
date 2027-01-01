@@ -10,6 +10,83 @@ function billStockChoice(p, hints, unit = false) {
     '<td style="text-align:right">' + esc(hints.quantity(p.id)) + '</td></tr>';
 }
 
+// 同一张草稿只属于原往来单位。名单暂时不可用时可重试，不把明细交给下一位客户。
+function watchOrderDraft(bar, grid, tools, {supplier=false, party, memo, items, render, invalidate}) {
+  const label = supplier ? '供应商' : '客户';
+  const path = '/api/' + (supplier ? 'suppliers' : 'customers') + '?for_bill=1';
+  const hints = bindBillProductHints([], 'be_wid', null);
+  const heading = bar.querySelector('.entry-heading');
+  heading.insertAdjacentHTML('beforeend','<span class="entry-hint" id="order_review" role="status"></span>' +
+    entryForms.button('order_retry','重新核对','Refresh'));
+  const message = $('order_review'), retry = $('order_retry');
+  let selected = '', request;
+  party.onchange = () => {
+    if (!tools.editable || selected===party.value) return;
+    if (selected && (items.length || memo.value) && !confirm(`更换${label}会清空当前明细和备注，确认更换？`)) {
+      party.value = selected;
+      return;
+    }
+    invalidate?.();
+    if (selected) {
+      items.length = 0;
+      memo.value = '';
+      $('be_quick').value = '';
+      render();
+    }
+    selected = party.value;
+  };
+  async function load() {
+    if (!tools.active()) return;
+    const current = request = {};
+    invalidate?.();
+    tools.blockDraft(true);
+    grid.style.display = 'none';
+    party.replaceChildren();
+    dlgClose();
+    $('dlg').replaceChildren();
+    message.textContent = `正在核对${label}和商品…`;
+    retry.style.display = 'none';
+    try {
+      const [partners, products] = await Promise.all([apiGet(path),apiGet('/api/products?for_bill=1')]);
+      if (!tools.active() || current!==request) return;
+      if (!Array.isArray(partners) || !Array.isArray(products) ||
+          partners.some(p=>!p?.name) || products.some(p=>!Number.isSafeInteger(p?.id))) {
+        throw new Error('开单资料不完整');
+      }
+      if (selected && !partners.some(p=>p.name===selected)) {
+        message.textContent = `原${label}已不可用，单据已隐藏。可重新核对或重置开新单。`;
+        retry.style.display = '';
+        return;
+      }
+      party.add(new Option('(未选择)',''));
+      for (const p of partners) party.add(new Option(p.name,p.name));
+      party.value = selected;
+      hints.setProducts(products);
+      message.textContent = '';
+      grid.style.display = '';
+      tools.blockDraft(false);
+    } catch (e) {
+      if (!tools.active() || current!==request) return;
+      message.textContent = `未能核对${label}和商品：` + e.message;
+      retry.style.display = '';
+    }
+  }
+  function canSave() {
+    if (!tools.editable) return false;
+    const missing = items.find(row=>!hints.byId.has(row.pid));
+    if (!missing) return true;
+    alert(`商品 ${missing.pcode} 已不可用，请移除后再保存。`);
+    return false;
+  }
+  retry.onclick = load;
+  document.addEventListener('jxc-pane-show',load);
+  window.addEventListener('jxc-nav',()=>{
+    document.removeEventListener('jxc-pane-show',load);
+    grid.style.display = '';
+  },{once:true});
+  return {load,hints,canSave};
+}
+
 async function porderPage(kind, a, b, c) {
   let bar, grid;
   if (c !== undefined) { bar = b; grid = c; } else { bar = a; grid = b; }
@@ -19,8 +96,6 @@ async function porderPage(kind, a, b, c) {
   PO_STATE = { kind: kind, items: [], num: '', partner: '' };
   window.PO_ITEMS = PO_STATE.items;
 
-  const partners = await apiGet('/api/' + (isSale ? 'customers' : 'suppliers') + '?for_bill=1');
-  const partOpts = partners.map(function(x){ return '<option value="' + esc(x.name) + '">' + esc(x.name) + '</option>'; }).join('');
   const partnerLbl = isSale ? '客户' : '供应商';
 
   const tools = entryForms.toolbar(bar,grid,{prefix:'po',title:isSale ? '销售订单' : '采购订单',
@@ -33,7 +108,7 @@ async function porderPage(kind, a, b, c) {
     '<label style="font-size:13px">单据编号</label><input id="po_num" readonly placeholder="保存时生成" style="width:150px;background:#f4f6f9">' +
     '</div>' +
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
-    '<label style="text-align:right;color:#555">' + partnerLbl + '</label><select id="be_partner"><option value="">(未选择)</option>' + partOpts + '</select>' +
+    '<label style="text-align:right;color:#555">' + partnerLbl + '</label><select id="be_partner"></select>' +
     '<label style="text-align:right;color:#555">' + (isSale ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">备注</label><input id="be_memo">' +
@@ -41,15 +116,15 @@ async function porderPage(kind, a, b, c) {
     entryForms.detail('po');
   tools.bindWarehouses('be_wid');
 
-  const products = await apiGet('/api/products?for_bill=1');
-  if (!tools.active()) return;
-  const hints = bindBillProductHints(products);
+  const draft = watchOrderDraft(bar,grid,tools,{supplier:!isSale,party:$('be_partner'),memo:$('be_memo'),
+    items:PO_STATE.items,render:poRender});
+  const {hints} = draft;
   $('be_quick').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     const kw = $('be_quick').value.trim();
     if (!kw) return;
     const qty = pageDecimal('be_qty', 1);
-    const hits = billProductMatches(products,kw);
+    const hits = billProductMatches(hints.products,kw);
     if (hits.length === 1) { poAddItem(hits[0], qty); $('be_quick').value = ''; $('be_quick').focus(); }
     else if (hits.length > 1) {
       dlgOpen('<h3>选择产品 (' + hits.length + ')</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>库存</th></tr>' +
@@ -67,11 +142,11 @@ async function porderPage(kind, a, b, c) {
   $('be_addq').onclick = function() { $('be_quick').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); };
   $('be_pick').onclick = function() {
     dlgOpen('<h3>选择产品</h3><div style="max-height:50vh;overflow:auto"><table><tr><th>选</th><th>编号</th><th>名称</th><th>规格</th><th>单价</th></tr>' +
-      products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(isSale ? p.price_sale : p.price_in) + '</td></tr>'; }).join('') +
+      hints.products.map(function(p) { return '<tr><td><button class="btn" style="padding:2px 10px" data-pid="' + p.id + '">选</button></td><td>' + esc(p.code) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.spec || '') + '</td><td>' + jxcUI.num(isSale ? p.price_sale : p.price_in) + '</td></tr>'; }).join('') +
       '</table></div><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">取消</button></div>');
     $('dlg').querySelectorAll('button[data-pid]').forEach(function(b) {
       b.onclick = function() {
-        const p = products.find(function(x){ return x.id === parseInt(b.dataset.pid); });
+        const p = hints.byId.get(Number(b.dataset.pid));
         dlgClose();
         if (p) poAddItem(p, pageDecimal('be_qty', 1));
       };
@@ -81,6 +156,7 @@ async function porderPage(kind, a, b, c) {
   poRender();
 
   function poAddItem(p, qty) {
+    if (!tools.editable) return;
     const data = { pid: p.id, pcode: p.code, pname: p.name, unit: p.unit || '', spec: p.spec || '', qty: qty, price: (isSale ? p.price_sale : p.price_in) || 0 };
     PO_STATE.items.push(data);
     poRender();
@@ -92,6 +168,7 @@ async function porderPage(kind, a, b, c) {
   }
 
   $('po_save').onclick = function() {
+    if (!draft.canSave()) return;
     if (!$('be_partner').value) return alert('请选择' + partnerLbl);
     const items = pageDocumentLines(PO_STATE.items);
     if (!items.length) { alert('没有有效明细行'); return; }
@@ -106,6 +183,7 @@ async function porderPage(kind, a, b, c) {
     });
   };
   status(isSale ? '销售订单 · 销售订单查询可转销售出库' : '采购订单 · 采购订单查询可转采购入库');
+  return draft.load();
 }
 
 window.editProdIn = function(num){ window.__PROD_IN_EDIT__ = num; nav('prod_in'); };

@@ -78,10 +78,16 @@ function bindBillProductHints(products, warehouseId = 'be_wid', initialRows) {
     const rows = await billStockRows();
     if (id === request && token === TOKEN) index(rows);
   }
+  function setProducts(rows) {
+    products = rows;
+    byId.clear();
+    for (const p of rows) byId.set(p.id,p);
+    return reload();
+  }
   warehouse.addEventListener('change', refresh);
   if (initialRows === undefined) reload();
   else index(initialRows);
-  return {byId, stock, quantity, refresh, reload};
+  return {byId, stock, quantity, refresh, reload, setProducts, get products() { return products; }};
 }
 
 const BE_CFG = {
