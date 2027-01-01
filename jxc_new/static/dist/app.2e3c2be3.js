@@ -413,70 +413,157 @@ async function writeBom(review, row, body) {
   if (result?.ok!==1) throw Object.assign(new Error('未收到有效回执'),{uncertain:true});
 }
 
+// 新版和备用页都保留未提交用量，但不能把草稿自动绑定到其他配方或材料。
+function bomEditor() {
+  return {
+    products:[], pid:null, mid:null, qty:'1', review:null, stamp:'', request:0, loading:false,
+    saving:false, confirming:false, masked:false, notice:'',
+    get rows() { return this.review?.rows || []; },
+    get existing() { return this.rows.find(r=>r.mid===this.mid); },
+    get ready() { return !!this.review?.expected && this.review.pid===this.pid && !this.loading && !this.saving; },
+    async load(mode='refresh') {
+      const resume=mode==='resume';
+      if (resume) {
+        this.masked=true;
+        this.review=null;
+        if (this.confirming) this.confirming=this.saving=false;
+        if (this.saving || this.notice) {
+          this.notice ||= '请刷新后核对材料清单。';
+          return;
+        }
+      }
+      if (this.saving) return;
+      const id=++this.request;
+      this.loading=true;
+      this.review=null;
+      this.notice='';
+      if (mode==='select') {
+        this.mid=null;
+        this.qty='1';
+        this.stamp='';
+      }
+      try {
+        if (resume || mode==='refresh') {
+          const products=await apiGet('/api/products?for_bill=1');
+          if (id!==this.request) return;
+          const options=products.map(p=>({value:p.id,label:p.code+' '+p.name}));
+          if (this.mid) {
+            const before=this.products.find(p=>p.value===this.mid);
+            if (!options.some(p=>p.value===this.mid && p.label===before?.label)) {
+              if (resume) throw new Error('所选材料已变化，请刷新核对');
+              this.mid=null;
+            }
+          }
+          this.products=Object.freeze(options);
+          if (!this.pid && !resume && options.length) this.pid=options[0].value;
+          if (this.pid && !options.some(p=>p.value===this.pid)) {
+            this.pid=this.mid=null;
+            this.masked=false;
+            throw new Error('成品已变化，请重新选择');
+          }
+        }
+        if (this.pid) {
+          const data=await reviewBom(this.pid);
+          if (id!==this.request) return;
+          if (!this.products.some(p=>p.value===data.pid && p.label===data.code+' '+data.name))
+            throw new Error('成品已变化，请刷新核对');
+          if (resume && (this.mid || this.qty!=='1') && this.stamp && this.stamp!==data.expected)
+            throw new Error('材料清单已变化，请刷新核对');
+          // 表格和删除校验必须引用同一条原始记录，避免响应式包装改变行身份。
+          Object.freeze(data.rows);
+          this.review=Object.freeze(data);
+          this.stamp=data.expected;
+        }
+        this.masked=false;
+      } catch(e) {
+        if (id===this.request) {
+          if (this.pid) this.masked=true;
+          this.notice='材料清单未确认：'+e.message;
+        }
+      } finally {
+        if (id===this.request) this.loading=false;
+      }
+    },
+    async change(row, ask) {
+      if (!this.ready || (row && !this.rows.includes(row))) return;
+      if (!row && (!this.mid || this.mid===this.pid || !this.qty.trim())) return;
+      const review=this.review, body=row ? null : {pid:this.pid,mid:this.mid,qty:jxcUI.atLeast(this.qty,0.0000000001)};
+      const existing=row || this.existing;
+      if (existing) {
+        this.confirming=this.saving=true;
+        const accepted=await ask(bomChangeNote(review,existing,body?.qty));
+        if (review!==this.review) return;
+        this.confirming=this.saving=false;
+        if (!accepted) return;
+      }
+      this.saving=true;
+      try {
+        await writeBom(review,row,body);
+        if (!row && review===this.review) { this.mid=null; this.qty='1'; }
+      } catch(e) {
+        this.review=null;
+        if (e.stale) this.masked=true;
+        this.notice=e.uncertain ? '处理结果未确认，请刷新并核对材料清单。' : e.message;
+        return;
+      } finally { this.saving=false; }
+      if (review!==this.review) return;
+      await this.load('saved');
+      return true;
+    }
+  };
+}
+
 async function bomPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">产品BOM管理</b> <button class="btn" id="bom_refresh">刷新</button>';
-  const products = await apiGet('/api/products?for_bill=1');
-  const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = '<div style="padding:10px">' +
     '<div class="frm" style="max-width:600px;grid-template-columns:90px 1fr 90px 1fr 60px auto">' +
-    '<label>成品</label><select id="bom_pid">' + prodOpts + '</select>' +
-    '<label>材料</label><select id="bom_mid"><option value="">选择材料</option>' + prodOpts + '</select>' +
+    '<label>成品</label><select id="bom_pid"></select>' +
+    '<label>材料</label><select id="bom_mid"></select>' +
     '<label>用量</label><input id="bom_qty" type="number" step="any" value="1">' +
     '<label></label><button class="btn green" id="bom_add">添加材料</button></div>' +
     '<div id="bom_list" style="margin-top:14px"></div></div>';
   const pid=$('bom_pid'), mid=$('bom_mid'), qty=$('bom_qty'), add=$('bom_add'), refresh=$('bom_refresh'), el=$('bom_list');
-  let review=null, seq=0, saving=false;
-  function lock() {
-    pid.disabled=refresh.disabled=saving;
-    mid.disabled=qty.disabled=add.disabled=saving || !review;
-    el.querySelectorAll('button').forEach(b=>b.disabled=add.disabled);
+  const editor=bomEditor();
+  let options;
+  function render() {
+    const data=editor.review;
+    if (options!==editor.products || editor.masked) {
+      options=editor.masked ? null : editor.products;
+      const html=(options || []).map(p=>'<option value="'+p.value+'">'+esc(p.label)+'</option>').join('');
+      pid.innerHTML=html;
+      mid.innerHTML='<option value="">选择材料</option>'+html;
+    }
+    pid.value=editor.pid || '';
+    mid.value=editor.mid || '';
+    qty.value=editor.masked ? '' : editor.qty;
+    pid.disabled=editor.masked || editor.saving || editor.loading;
+    refresh.disabled=editor.saving || editor.loading;
+    mid.disabled=qty.disabled=add.disabled=!editor.ready;
+    el.textContent=editor.notice;
+    if (!data) return;
+    const stock=data.warehouse ? '<th>'+esc(data.warehouse)+'库存</th>' : '';
+    el.innerHTML='<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th>'+stock+'<th>操作</th></tr>'+
+      data.rows.map(r=>'<tr><td>'+esc(r.mcode)+'</td><td>'+esc(r.mname)+'</td><td>'+esc(r.unit)+'</td><td>'+jxcUI.num(r.qty)+'</td>'+
+        (stock ? '<td>'+jxcUI.num(r.stock_qty)+'</td>' : '')+'<td><button class="btn red">删除</button></td></tr>').join('')+'</table>'+
+      (data.rows.length ? '' : '该成品暂无 BOM');
+    el.querySelectorAll('button').forEach((b,i)=>{
+      b.disabled=!editor.ready;
+      b.onclick=()=>update(editor.change(data.rows[i],text=>confirm(text)));
+    });
   }
-  async function load() {
-    if (saving) return;
-    const id=++seq;
-    review=null;
-    el.textContent='';
-    lock();
-    if (!pid.value) return;
-    try {
-      const data=await reviewBom(Number(pid.value));
-      if (id!==seq) return;
-      if (pid.selectedOptions[0].textContent!==data.code+' '+data.name) throw new Error('成品已变化，请重新打开页面');
-      review=data;
-      const stock=data.warehouse ? '<th>'+esc(data.warehouse)+'库存</th>' : '';
-      el.innerHTML='<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th>'+stock+'<th>操作</th></tr>'+
-        data.rows.map(r=>'<tr><td>'+esc(r.mcode)+'</td><td>'+esc(r.mname)+'</td><td>'+esc(r.unit)+'</td><td>'+jxcUI.num(r.qty)+'</td>'+
-          (stock ? '<td>'+jxcUI.num(r.stock_qty)+'</td>' : '')+'<td><button class="btn red">删除</button></td></tr>').join('')+'</table>'+
-        (data.rows.length ? '' : '该成品暂无 BOM');
-      el.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>change(data.rows[i]));
-    } catch(e) {
-      if (id===seq) { review=null; el.textContent=e.message; }
-    } finally { lock(); }
+  async function update(pending) {
+    render();
+    try { await pending; }
+    catch(e) { alert(e.message); }
+    finally { render(); }
   }
-  async function change(row) {
-    if (saving || !review || (row && !review.rows.includes(row))) return;
-    let sent=false;
-    try {
-      if (!row && !mid.value) return alert('请选择材料');
-      const body=row ? null : {pid:Number(pid.value),mid:Number(mid.value),qty:jxcUI.atLeast(qty.value,0.0000000001)};
-      const existing=row || review.rows.find(r=>r.mid===body.mid);
-      if (existing && !confirm(bomChangeNote(review,existing,body?.qty))) return;
-      sent=saving=true;
-      lock();
-      await writeBom(review,row,body);
-      if (!row) { mid.value=''; qty.value='1'; }
-    } catch(e) {
-      if (!sent) return alert(e.message);
-      review=null;
-      el.textContent=e.uncertain ? '结果未确认，请刷新核对 BOM' : e.message;
-      return;
-    } finally { saving=false; lock(); }
-    await load();
-  }
-  add.onclick=()=>change();
-  refresh.onclick=load;
-  pid.onchange=()=>{ mid.value=''; qty.value='1'; load(); };
-  await load();
+  mid.onchange=()=>{ editor.mid=Number(mid.value) || null; };
+  qty.oninput=()=>{ editor.qty=qty.value; };
+  add.onclick=()=>!editor.mid || editor.mid===editor.pid ? alert('请选择不同于成品的材料') : update(editor.change(null,text=>confirm(text)));
+  refresh.onclick=()=>update(editor.load());
+  pid.onchange=()=>{ editor.pid=Number(pid.value); update(editor.load('select')); };
+  document.addEventListener('jxc-pane-show',()=>{ if (refresh.isConnected) update(editor.load('resume')); });
+  await update(editor.load());
 }
 
 /* ================= 生产入库/领料 ================= */
@@ -517,22 +604,33 @@ async function mrpPage(bar, grid) {
     '<span id="mrp_state" role="status"></span>';
   const run=$('mrp_run'), save=$('mrp_save'), state=$('mrp_state'), history=$('mrp_history');
   if (history) history.onclick=()=>entryForms.openQuery('mrp_log');
-  let expected='';
+  let expected='', request=0, saving=false, unconfirmed=false;
   grid.innerHTML=mrpTable([]);
   function message(text, failed=false) {
     state.style.color=failed?'#b63426':'#265d4a';
     state.textContent=text;
     status(text);
   }
+  document.addEventListener('jxc-pane-show',()=>{
+    if (!run.isConnected) return;
+    ++request;
+    expected='';
+    save.disabled=true;
+    run.disabled=saving;
+    grid.innerHTML=mrpTable([]);
+    if (!unconfirmed) message(saving?'正在保存…':'请重新运算');
+  });
   run.onclick=async ()=>{
     if (run.disabled) return;
+    const id=++request;
+    unconfirmed=false;
     run.disabled=save.disabled=true;
     expected='';
     grid.innerHTML=mrpTable([]);
     message('正在运算…');
     try {
       const data=await api('/api/mrp?review=1');
-      if (!run.isConnected) return;
+      if (id!==request || !run.isConnected) return;
       if (!data?.expected || !Array.isArray(data.rows)) throw new Error('未能核对运算结果，请刷新页面');
       const rows=data.rows;
       grid.innerHTML=mrpTable(rows);
@@ -540,24 +638,25 @@ async function mrpPage(bar, grid) {
       if (rows.length) expected=data.expected;
       save.disabled=!expected;
     } catch (e) {
-      if (run.isConnected) message(e.message,true);
-    } finally { run.disabled=false; }
+      if (id===request && run.isConnected) message(e.message,true);
+    } finally { if (id===request) run.disabled=false; }
   };
   save.onclick=async ()=>{
     if (save.disabled || !expected) return;
-    const original=expected;
+    const original=expected, id=++request;
     expected='';
-    run.disabled=save.disabled=true;
+    saving=run.disabled=save.disabled=true;
     message('正在保存…');
     try {
       const result=await api('/api/mrp/run','POST',{pid:0,qty:0,note:'汇总待出库订单'},original);
       if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
-      if (save.isConnected) message('已保存 '+result.num);
+      if (save.isConnected) message(id===request ? '已保存 '+result.num : '已保存，请核对运算记录');
     } catch (e) {
       if (!save.isConnected) return;
       grid.innerHTML=mrpTable([]);
-      message(e.uncertain?'保存结果未确认，请先核对运算记录，避免重复保存。':e.message,true);
-    } finally { run.disabled=false; }
+      unconfirmed=!!e.uncertain;
+      message(unconfirmed?'保存结果未确认，请先核对运算记录，避免重复保存。':id===request?e.message:'保存失败，请重新运算',true);
+    } finally { saving=run.disabled=false; }
   };
 }
 
@@ -1907,19 +2006,27 @@ async function mrpLogPage(bar, grid) {
     '<button class="btn" id="mrp_refresh">'+entryForms.icon('Refresh')+' 刷新</button>' +
     '<span id="mrp_scope"></span><span role="status" id="mrp_notice"></span>';
   const refresh=$('mrp_refresh'), scope=$('mrp_scope'), notice=$('mrp_notice');
-  let loading=false, deleting=false, detailId=0;
+  let loading=false, deleting=false, confirming=false, unconfirmed=false, detailId=0;
   const path=row=>'/api/mrp/runs/'+encodeURIComponent(row.num);
   function message(text, failed=false) {
     notice.textContent=text;
     notice.style.color=failed?'#b63426':'#265d4a';
   }
+  function clear() {
+    if ($('mrp_detail')) {
+      dlgClose();
+      $('dlg').replaceChildren();
+    }
+    grid.innerHTML='';
+    scope.textContent='';
+    status('');
+  }
   async function load() {
     if (deleting || !refresh.isConnected) return;
     const requestId=++detailId;
+    unconfirmed=false;
     loading=refresh.disabled=true;
-    if ($('mrp_detail')) dlgClose();
-    grid.innerHTML='';
-    scope.textContent='';
+    clear();
     message('正在查询…');
     try {
       const data=await api('/api/mrp/runs?review=1');
@@ -1963,35 +2070,51 @@ async function mrpLogPage(bar, grid) {
         '<label>说明</label><span>'+esc(d.note)+'</span><label>操作员</label><span>'+esc(d.operator)+'</span></div>' +
         mrpTable(d.result,true)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
     } catch (e) {
-      if (id===detailId && refresh.isConnected) message(e.message,true);
+      if (id===detailId && refresh.isConnected) {
+        clear();
+        message(e.message,true);
+      }
     }
   }
   async function remove(row) {
     if (!row.expected || loading || deleting) return;
-    ++detailId;
-    deleting=refresh.disabled=true;
+    const id=++detailId;
+    confirming=deleting=refresh.disabled=true;
     try {
       await ElementPlus.ElMessageBox.confirm('删除运算记录 '+row.num+'？该操作不可撤销。','确认删除',
         {type:'warning',confirmButtonText:'确认删除',cancelButtonText:'取消'});
     } catch {
-      deleting=refresh.disabled=false;
+      if (id===detailId) confirming=deleting=refresh.disabled=false;
       return;
     }
-    if (!refresh.isConnected) return;
+    if (id!==detailId || !refresh.isConnected) return;
+    confirming=false;
     grid.querySelectorAll('button').forEach(b=>{ b.disabled=true; });
     message('正在删除…');
     try {
-      await api(path(row),'DELETE',null,row.expected);
+      const result=await api(path(row),'DELETE',null,row.expected);
+      if (result?.ok!==1) throw Object.assign(new Error(),{uncertain:true});
     } catch (e) {
       if (refresh.isConnected) {
-        grid.innerHTML='';
-        message(e.uncertain?'删除结果未确认，请刷新后核对 '+row.num:e.message,true);
+        clear();
+        unconfirmed=true;
+        message(e.uncertain?'删除结果未确认，请刷新后核对运算记录。':e.message,true);
       }
       return;
     } finally { deleting=refresh.disabled=false; }
     await load();
   }
-  grid.refreshQuery=load;
+  document.addEventListener('jxc-pane-show',()=>{
+    if (!refresh.isConnected) return;
+    clear();
+    if (confirming) {
+      ++detailId;
+      confirming=deleting=false;
+      ElementPlus.ElMessageBox.close();
+    }
+    if (!deleting && !unconfirmed) load();
+  });
+  grid.refreshQuery=()=>{ if (!loading && !unconfirmed) return load(); };
   refresh.onclick=load;
   await load();
 }
@@ -3552,15 +3675,16 @@ async function bomQueryPage(bar, grid) {
     ' <button class="btn" id="bq_refresh">'+entryForms.icon('Refresh')+' 刷新</button>' +
     ' <button class="btn" id="bq_qitao" disabled>'+entryForms.icon('DataAnalysis')+' 齐套计算</button>' +
     ' <button class="btn" id="bq_rev">逆向查询</button>';
-  const search=$('bq_kw'), plan=$('bq_qitao');
-  let selected=null, queryId=0;
-  search.oninput=loadBQ;
-  $('bq_refresh').onclick=loadBQ;
+  const search=$('bq_kw'), plan=$('bq_qitao'), reverse=$('bq_rev');
+  let selected=null, queryId=0, wanted=null, prompting=false;
+  search.oninput=()=>loadBQ(null);
+  $('bq_refresh').onclick=()=>loadBQ(wanted);
   if (!ME.is_admin && (ME.perms.products===false || !navGuard('stock',true))) plan.remove();
   plan.onclick=async ()=>{
     const item=selected;
     if (!item || plan.disabled) return;
     plan.disabled=true;
+    prompting=true;
     try {
       const {value}=await ElementPlus.ElMessageBox.prompt(item.code+' '+item.name,'计划生产数量',{
         inputValue:'10',confirmButtonText:'计算',cancelButtonText:'取消',
@@ -3570,27 +3694,25 @@ async function bomQueryPage(bar, grid) {
         }
       });
       if (item!==selected || !plan.isConnected) return;
+      prompting=false;
       const qty=jxcAmount.check(value);
-      const rows=await api('/api/mrp?pid='+item.id+'&qty='+encodeURIComponent(qty));
-      if (item!==selected || !plan.isConnected) return;
-      // A removed BOM falls back to demand for the finished product itself.
-      if (!rows.length || rows.some(r=>r.pid===item.id)) {
-        await loadBQ();
-        throw new Error('未找到当前成品的材料清单，请核对 BOM');
-      }
+      const rows=await loadBQDetail(item,qty);
+      if (!rows || item!==selected || !plan.isConnected) return;
       let h='<h3>齐套计算 · '+esc(item.code)+' '+esc(item.name)+' · '+jxcUI.num(qty)+'</h3>'+mrpTable(rows);
       const short_n = rows.filter(function(x){ return x.short > 0; }).length;
       h += '<div style="color:' + (short_n ? '#c0392b' : '#27863f') + ';padding:6px">一级 BOM · 不含损耗 · 仅抵扣在用仓库存 · ' + (short_n ? '缺料 ' + short_n + ' 项' : '无缺口') + '</div>';
       h += '<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
     } catch (e) {
-      if (e?.message && plan.isConnected && (item===selected || !selected)) ElementPlus.ElMessage.error(e.message);
-    } finally { if (item===selected) plan.disabled=false; }
+      if (e?.message && plan.isConnected && item===selected) ElementPlus.ElMessage.error(e.message);
+    } finally {
+      if (item===selected) { prompting=false; plan.disabled=false; }
+    }
   };
-  $('bq_rev').onclick = function() {
+  reverse.onclick = function() {
     const kw = prompt('逆向查询: 输入材料名称/编码', '');
     if (!kw) return;
-    const id=queryId, reverse=$('bq_rev');
+    const id=queryId;
     reverse.disabled=true;
     api('/api/bom_reverse?kw=' + encodeURIComponent(kw)).then(function(rows) {
       if (id!==queryId || !reverse.isConnected) return;
@@ -3601,74 +3723,111 @@ async function bomQueryPage(bar, grid) {
       h += '</table><div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>';
       dlgOpen(h);
     }).catch(e=>{
-      if (id===queryId && reverse.isConnected) ElementPlus.ElMessage.error(e.message);
-    }).finally(()=>{ reverse.disabled=false; });
+      if (id===queryId && reverse.isConnected) reset(e.message);
+    }).finally(()=>{ if (id===queryId) reverse.disabled=false; });
   };
 
   grid.innerHTML = '<div style="display:flex;flex-direction:column;height:100%">' +
-    '<div id="bq_main" style="flex:1;overflow:auto"></div>' +
-    '<div style="border-top:2px solid #3a6ea5;padding-top:6px"><b style="color:#2b528c" id="bq_det_title">BOM明细 (点击上方产品行)</b>' +
+    '<div id="bq_main" style="min-height:0;overflow:auto"></div>' +
+    '<div style="flex-shrink:0;max-height:48%;overflow:auto;margin-top:16px;border-top:2px solid #3a6ea5;padding-top:10px"><b style="color:#2b528c" id="bq_det_title">BOM明细</b>' +
     '<div id="bq_detail"></div></div></div>';
 
-  await loadBQ();
+  document.addEventListener('jxc-pane-show',()=>{ if (search.isConnected) loadBQ(wanted); });
+  await loadBQ(null);
 
-  async function loadBQ() {
-    const id=++queryId;
+  function reset(error='') {
+    ++queryId;
+    if (prompting) ElementPlus.ElMessageBox.close();
+    prompting=false;
+    dlgClose();
+    $('dlg').replaceChildren();
     selected=null;
+    wanted=null;
     plan.disabled=true;
-    $('bq_main').innerHTML=$('bq_detail').innerHTML='';
+    reverse.disabled=false;
+    $('bq_main').textContent=error;
+    $('bq_detail').replaceChildren();
     $('bq_det_title').textContent='BOM明细';
+    status(error);
+  }
+
+  async function loadBQ(pid) {
+    reset();
+    wanted=pid;
+    const id=queryId;
     let rows;
     try { rows=await api('/api/bom_query?kw='+encodeURIComponent(search.value.trim())); }
     catch (e) {
-      if (id===queryId && search.isConnected) $('bq_main').textContent=e.message;
+      if (id===queryId && search.isConnected) reset(e.message);
       return;
     }
     if (id!==queryId || !search.isConnected) return;
     const cols = [['code','产品编号'],['name','产品名称'],['pym','拼音码'],['barcode','条形码'],['unit','单位'],['spec','规格'],['color','颜色'],['brand','品牌'],['sort','类别'],['supplier','供应商'],['bomcost','BOM成本'],['lowqty','库存下限'],['maxqty','库存上限'],['price_in','预设进价'],['price_maxin','最高进价'],['price_min','最低售价'],['price_sale','预设售价1'],['price_sale2','预设售价2'],['price_sale3','预设售价3'],['price_sale4','预设售价4'],['memo','备注1']];
-    let h = '<table><tr><th></th>' + cols.map(function(c2){ return '<th>' + c2[1] + '</th>'; }).join('') + '</tr>';
-    rows.forEach(function(r) {
-      h += '<tr data-pid="' + r.id + '"><td style="text-align:center"></td>';
-      cols.forEach(function(c2) {
-        const v = (c2[0] === 'bomcost') ? jxcUI.num(r.bomcost) : r[c2[0]];
-        h += '<td' + (c2[2] === 'r' || typeof v === 'number' ? ' style="text-align:right"' : '') + '>' + esc(jxcUI.cell(v)) + '</td>';
-      });
-      h += '</tr>';
-    });
-    $('bq_main').innerHTML = h + '</table>';
+    const cells=r=>cols.map(([key])=>{
+      const v=key!=='bomcost'?r[key]:r.bomcost==null?'待核对':jxcUI.num(r.bomcost);
+      return '<td'+(typeof r[key]==='number'?' style="text-align:right"':'')+'>'+esc(jxcUI.cell(v))+'</td>';
+    }).join('');
+    $('bq_main').innerHTML='<table><tr><th></th>'+cols.map(c=>'<th>'+c[1]+'</th>').join('')+'</tr>'+
+      rows.map(r=>'<tr data-pid="'+r.id+'"><td></td>'+cells(r)+'</tr>').join('')+'</table>';
     status('有BOM的产品: ' + rows.length + ' 个');
+    wanted=null;
     $('bq_main').querySelectorAll('tr[data-pid]').forEach(function(tr,i) {
       tr.onclick = function() {
         if (selected?.tr===tr) return;
-        if (selected) selected.tr.cells[0].textContent='';
+        if (selected) {
+          selected.tr.cells[0].textContent='';
+          selected.tr.removeAttribute('aria-current');
+        }
+        tr.setAttribute('aria-current','true');
         tr.cells[0].textContent='▶';
-        selected={...rows[i],tr};
+        wanted=rows[i].id;
+        selected={id:wanted,tr,cells};
         plan.disabled=true;
+        if (rows[i].bomcost==null) {
+          $('bq_det_title').textContent='BOM明细: '+rows[i].name;
+          $('bq_detail').textContent='材料缺失、与成品相同或用量无效，请核对 BOM';
+          return;
+        }
         loadBQDetail(selected);
       };
+      if (rows[i].id===pid) {
+        tr.click();
+        tr.scrollIntoView({block:'nearest'});
+      }
     });
   }
 
-  async function loadBQDetail(item) {
-    $('bq_detail').innerHTML='';
-    $('bq_det_title').textContent='BOM明细: '+item.name;
-    let rows;
-    try { rows=await api('/api/bom_cost/'+item.id); }
-    catch (e) {
-      if (item===selected && search.isConnected) $('bq_detail').textContent=e.message;
+  async function loadBQDetail(item,qty) {
+    $('bq_detail').replaceChildren();
+    $('bq_det_title').textContent='BOM明细';
+    const path='/api/bom_cost/'+item.id+'?review=1&kw='+encodeURIComponent(search.value.trim());
+    let data;
+    try {
+      data=await api(path+(qty ? '&plan_qty='+encodeURIComponent(qty) : ''));
+      if (data?.product?.id!==item.id || !data.rows?.length || data.product.mats!==data.rows.length ||
+          (qty && !data.plan?.length)) throw new Error('材料清单未确认，请刷新核对');
+    } catch (e) {
+      if (item===selected && search.isConnected) reset(e.message);
       return;
     }
     if (item!==selected || !search.isConnected) return;
-    plan.disabled=!rows.length;
+    const {product,rows}=data;
+    item.code=product.code;
+    item.name=product.name;
+    item.tr.innerHTML='<td>▶</td>'+item.cells(product);
+    if (data.can_plan) {
+      if (!plan.isConnected) reverse.before(plan);
+      plan.disabled=false;
+    } else plan.remove();
     $('bq_det_title').textContent = 'BOM明细: ' + item.name + ' (材料 ' + rows.length + ' 种)';
     let h = '<table><tr><th>产品编号</th><th>品名</th><th>单位</th><th>规格</th><th>颜色</th><th>品牌</th><th>数量</th><th>成本单价</th><th>金额</th></tr>';
-    const ta = jxcAmount.sumText(rows.map(r => r.amount));
     rows.forEach(function(r) {
       h += '<tr><td>' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.unit) + '</td><td>' + esc(r.spec) + '</td><td>' + esc(r.color) + '</td><td>' + esc(r.brand) + '</td>' +
         '<td style="text-align:right">' + jxcUI.num(r.qty) + '</td><td style="text-align:right">' + jxcUI.num(r.costprice) + '</td><td style="text-align:right">' + jxcUI.money(r.amount) + '</td></tr>';
     });
-    h += '</table><div style="text-align:right;padding:6px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
+    h += '</table><div style="text-align:right;padding:6px;font-weight:bold">合计: ' + jxcUI.money(product.bomcost) + '</div>';
     $('bq_detail').innerHTML = h;
+    return data.plan;
   }
 }
 

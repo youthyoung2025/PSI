@@ -142,70 +142,157 @@ async function writeBom(review, row, body) {
   if (result?.ok!==1) throw Object.assign(new Error('未收到有效回执'),{uncertain:true});
 }
 
+// 新版和备用页都保留未提交用量，但不能把草稿自动绑定到其他配方或材料。
+function bomEditor() {
+  return {
+    products:[], pid:null, mid:null, qty:'1', review:null, stamp:'', request:0, loading:false,
+    saving:false, confirming:false, masked:false, notice:'',
+    get rows() { return this.review?.rows || []; },
+    get existing() { return this.rows.find(r=>r.mid===this.mid); },
+    get ready() { return !!this.review?.expected && this.review.pid===this.pid && !this.loading && !this.saving; },
+    async load(mode='refresh') {
+      const resume=mode==='resume';
+      if (resume) {
+        this.masked=true;
+        this.review=null;
+        if (this.confirming) this.confirming=this.saving=false;
+        if (this.saving || this.notice) {
+          this.notice ||= '请刷新后核对材料清单。';
+          return;
+        }
+      }
+      if (this.saving) return;
+      const id=++this.request;
+      this.loading=true;
+      this.review=null;
+      this.notice='';
+      if (mode==='select') {
+        this.mid=null;
+        this.qty='1';
+        this.stamp='';
+      }
+      try {
+        if (resume || mode==='refresh') {
+          const products=await apiGet('/api/products?for_bill=1');
+          if (id!==this.request) return;
+          const options=products.map(p=>({value:p.id,label:p.code+' '+p.name}));
+          if (this.mid) {
+            const before=this.products.find(p=>p.value===this.mid);
+            if (!options.some(p=>p.value===this.mid && p.label===before?.label)) {
+              if (resume) throw new Error('所选材料已变化，请刷新核对');
+              this.mid=null;
+            }
+          }
+          this.products=Object.freeze(options);
+          if (!this.pid && !resume && options.length) this.pid=options[0].value;
+          if (this.pid && !options.some(p=>p.value===this.pid)) {
+            this.pid=this.mid=null;
+            this.masked=false;
+            throw new Error('成品已变化，请重新选择');
+          }
+        }
+        if (this.pid) {
+          const data=await reviewBom(this.pid);
+          if (id!==this.request) return;
+          if (!this.products.some(p=>p.value===data.pid && p.label===data.code+' '+data.name))
+            throw new Error('成品已变化，请刷新核对');
+          if (resume && (this.mid || this.qty!=='1') && this.stamp && this.stamp!==data.expected)
+            throw new Error('材料清单已变化，请刷新核对');
+          // 表格和删除校验必须引用同一条原始记录，避免响应式包装改变行身份。
+          Object.freeze(data.rows);
+          this.review=Object.freeze(data);
+          this.stamp=data.expected;
+        }
+        this.masked=false;
+      } catch(e) {
+        if (id===this.request) {
+          if (this.pid) this.masked=true;
+          this.notice='材料清单未确认：'+e.message;
+        }
+      } finally {
+        if (id===this.request) this.loading=false;
+      }
+    },
+    async change(row, ask) {
+      if (!this.ready || (row && !this.rows.includes(row))) return;
+      if (!row && (!this.mid || this.mid===this.pid || !this.qty.trim())) return;
+      const review=this.review, body=row ? null : {pid:this.pid,mid:this.mid,qty:jxcUI.atLeast(this.qty,0.0000000001)};
+      const existing=row || this.existing;
+      if (existing) {
+        this.confirming=this.saving=true;
+        const accepted=await ask(bomChangeNote(review,existing,body?.qty));
+        if (review!==this.review) return;
+        this.confirming=this.saving=false;
+        if (!accepted) return;
+      }
+      this.saving=true;
+      try {
+        await writeBom(review,row,body);
+        if (!row && review===this.review) { this.mid=null; this.qty='1'; }
+      } catch(e) {
+        this.review=null;
+        if (e.stale) this.masked=true;
+        this.notice=e.uncertain ? '处理结果未确认，请刷新并核对材料清单。' : e.message;
+        return;
+      } finally { this.saving=false; }
+      if (review!==this.review) return;
+      await this.load('saved');
+      return true;
+    }
+  };
+}
+
 async function bomPage(bar, grid) {
   bar.innerHTML = '<b style="color:#2b528c">产品BOM管理</b> <button class="btn" id="bom_refresh">刷新</button>';
-  const products = await apiGet('/api/products?for_bill=1');
-  const prodOpts = products.map(function(r){ return '<option value="' + r.id + '">' + esc(r.code) + ' ' + esc(r.name) + '</option>'; }).join('');
   grid.innerHTML = '<div style="padding:10px">' +
     '<div class="frm" style="max-width:600px;grid-template-columns:90px 1fr 90px 1fr 60px auto">' +
-    '<label>成品</label><select id="bom_pid">' + prodOpts + '</select>' +
-    '<label>材料</label><select id="bom_mid"><option value="">选择材料</option>' + prodOpts + '</select>' +
+    '<label>成品</label><select id="bom_pid"></select>' +
+    '<label>材料</label><select id="bom_mid"></select>' +
     '<label>用量</label><input id="bom_qty" type="number" step="any" value="1">' +
     '<label></label><button class="btn green" id="bom_add">添加材料</button></div>' +
     '<div id="bom_list" style="margin-top:14px"></div></div>';
   const pid=$('bom_pid'), mid=$('bom_mid'), qty=$('bom_qty'), add=$('bom_add'), refresh=$('bom_refresh'), el=$('bom_list');
-  let review=null, seq=0, saving=false;
-  function lock() {
-    pid.disabled=refresh.disabled=saving;
-    mid.disabled=qty.disabled=add.disabled=saving || !review;
-    el.querySelectorAll('button').forEach(b=>b.disabled=add.disabled);
+  const editor=bomEditor();
+  let options;
+  function render() {
+    const data=editor.review;
+    if (options!==editor.products || editor.masked) {
+      options=editor.masked ? null : editor.products;
+      const html=(options || []).map(p=>'<option value="'+p.value+'">'+esc(p.label)+'</option>').join('');
+      pid.innerHTML=html;
+      mid.innerHTML='<option value="">选择材料</option>'+html;
+    }
+    pid.value=editor.pid || '';
+    mid.value=editor.mid || '';
+    qty.value=editor.masked ? '' : editor.qty;
+    pid.disabled=editor.masked || editor.saving || editor.loading;
+    refresh.disabled=editor.saving || editor.loading;
+    mid.disabled=qty.disabled=add.disabled=!editor.ready;
+    el.textContent=editor.notice;
+    if (!data) return;
+    const stock=data.warehouse ? '<th>'+esc(data.warehouse)+'库存</th>' : '';
+    el.innerHTML='<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th>'+stock+'<th>操作</th></tr>'+
+      data.rows.map(r=>'<tr><td>'+esc(r.mcode)+'</td><td>'+esc(r.mname)+'</td><td>'+esc(r.unit)+'</td><td>'+jxcUI.num(r.qty)+'</td>'+
+        (stock ? '<td>'+jxcUI.num(r.stock_qty)+'</td>' : '')+'<td><button class="btn red">删除</button></td></tr>').join('')+'</table>'+
+      (data.rows.length ? '' : '该成品暂无 BOM');
+    el.querySelectorAll('button').forEach((b,i)=>{
+      b.disabled=!editor.ready;
+      b.onclick=()=>update(editor.change(data.rows[i],text=>confirm(text)));
+    });
   }
-  async function load() {
-    if (saving) return;
-    const id=++seq;
-    review=null;
-    el.textContent='';
-    lock();
-    if (!pid.value) return;
-    try {
-      const data=await reviewBom(Number(pid.value));
-      if (id!==seq) return;
-      if (pid.selectedOptions[0].textContent!==data.code+' '+data.name) throw new Error('成品已变化，请重新打开页面');
-      review=data;
-      const stock=data.warehouse ? '<th>'+esc(data.warehouse)+'库存</th>' : '';
-      el.innerHTML='<table><tr><th>材料编码</th><th>材料名称</th><th>单位</th><th>单件用量</th>'+stock+'<th>操作</th></tr>'+
-        data.rows.map(r=>'<tr><td>'+esc(r.mcode)+'</td><td>'+esc(r.mname)+'</td><td>'+esc(r.unit)+'</td><td>'+jxcUI.num(r.qty)+'</td>'+
-          (stock ? '<td>'+jxcUI.num(r.stock_qty)+'</td>' : '')+'<td><button class="btn red">删除</button></td></tr>').join('')+'</table>'+
-        (data.rows.length ? '' : '该成品暂无 BOM');
-      el.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>change(data.rows[i]));
-    } catch(e) {
-      if (id===seq) { review=null; el.textContent=e.message; }
-    } finally { lock(); }
+  async function update(pending) {
+    render();
+    try { await pending; }
+    catch(e) { alert(e.message); }
+    finally { render(); }
   }
-  async function change(row) {
-    if (saving || !review || (row && !review.rows.includes(row))) return;
-    let sent=false;
-    try {
-      if (!row && !mid.value) return alert('请选择材料');
-      const body=row ? null : {pid:Number(pid.value),mid:Number(mid.value),qty:jxcUI.atLeast(qty.value,0.0000000001)};
-      const existing=row || review.rows.find(r=>r.mid===body.mid);
-      if (existing && !confirm(bomChangeNote(review,existing,body?.qty))) return;
-      sent=saving=true;
-      lock();
-      await writeBom(review,row,body);
-      if (!row) { mid.value=''; qty.value='1'; }
-    } catch(e) {
-      if (!sent) return alert(e.message);
-      review=null;
-      el.textContent=e.uncertain ? '结果未确认，请刷新核对 BOM' : e.message;
-      return;
-    } finally { saving=false; lock(); }
-    await load();
-  }
-  add.onclick=()=>change();
-  refresh.onclick=load;
-  pid.onchange=()=>{ mid.value=''; qty.value='1'; load(); };
-  await load();
+  mid.onchange=()=>{ editor.mid=Number(mid.value) || null; };
+  qty.oninput=()=>{ editor.qty=qty.value; };
+  add.onclick=()=>!editor.mid || editor.mid===editor.pid ? alert('请选择不同于成品的材料') : update(editor.change(null,text=>confirm(text)));
+  refresh.onclick=()=>update(editor.load());
+  pid.onchange=()=>{ editor.pid=Number(pid.value); update(editor.load('select')); };
+  document.addEventListener('jxc-pane-show',()=>{ if (refresh.isConnected) update(editor.load('resume')); });
+  await update(editor.load());
 }
 
 /* ================= 生产入库/领料 ================= */
@@ -246,22 +333,33 @@ async function mrpPage(bar, grid) {
     '<span id="mrp_state" role="status"></span>';
   const run=$('mrp_run'), save=$('mrp_save'), state=$('mrp_state'), history=$('mrp_history');
   if (history) history.onclick=()=>entryForms.openQuery('mrp_log');
-  let expected='';
+  let expected='', request=0, saving=false, unconfirmed=false;
   grid.innerHTML=mrpTable([]);
   function message(text, failed=false) {
     state.style.color=failed?'#b63426':'#265d4a';
     state.textContent=text;
     status(text);
   }
+  document.addEventListener('jxc-pane-show',()=>{
+    if (!run.isConnected) return;
+    ++request;
+    expected='';
+    save.disabled=true;
+    run.disabled=saving;
+    grid.innerHTML=mrpTable([]);
+    if (!unconfirmed) message(saving?'正在保存…':'请重新运算');
+  });
   run.onclick=async ()=>{
     if (run.disabled) return;
+    const id=++request;
+    unconfirmed=false;
     run.disabled=save.disabled=true;
     expected='';
     grid.innerHTML=mrpTable([]);
     message('正在运算…');
     try {
       const data=await api('/api/mrp?review=1');
-      if (!run.isConnected) return;
+      if (id!==request || !run.isConnected) return;
       if (!data?.expected || !Array.isArray(data.rows)) throw new Error('未能核对运算结果，请刷新页面');
       const rows=data.rows;
       grid.innerHTML=mrpTable(rows);
@@ -269,24 +367,25 @@ async function mrpPage(bar, grid) {
       if (rows.length) expected=data.expected;
       save.disabled=!expected;
     } catch (e) {
-      if (run.isConnected) message(e.message,true);
-    } finally { run.disabled=false; }
+      if (id===request && run.isConnected) message(e.message,true);
+    } finally { if (id===request) run.disabled=false; }
   };
   save.onclick=async ()=>{
     if (save.disabled || !expected) return;
-    const original=expected;
+    const original=expected, id=++request;
     expected='';
-    run.disabled=save.disabled=true;
+    saving=run.disabled=save.disabled=true;
     message('正在保存…');
     try {
       const result=await api('/api/mrp/run','POST',{pid:0,qty:0,note:'汇总待出库订单'},original);
       if (!result?.num) throw Object.assign(new Error(),{uncertain:true});
-      if (save.isConnected) message('已保存 '+result.num);
+      if (save.isConnected) message(id===request ? '已保存 '+result.num : '已保存，请核对运算记录');
     } catch (e) {
       if (!save.isConnected) return;
       grid.innerHTML=mrpTable([]);
-      message(e.uncertain?'保存结果未确认，请先核对运算记录，避免重复保存。':e.message,true);
-    } finally { run.disabled=false; }
+      unconfirmed=!!e.uncertain;
+      message(unconfirmed?'保存结果未确认，请先核对运算记录，避免重复保存。':id===request?e.message:'保存失败，请重新运算',true);
+    } finally { saving=run.disabled=false; }
   };
 }
 

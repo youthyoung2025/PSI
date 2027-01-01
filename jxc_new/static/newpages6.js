@@ -389,19 +389,27 @@ async function mrpLogPage(bar, grid) {
     '<button class="btn" id="mrp_refresh">'+entryForms.icon('Refresh')+' 刷新</button>' +
     '<span id="mrp_scope"></span><span role="status" id="mrp_notice"></span>';
   const refresh=$('mrp_refresh'), scope=$('mrp_scope'), notice=$('mrp_notice');
-  let loading=false, deleting=false, detailId=0;
+  let loading=false, deleting=false, confirming=false, unconfirmed=false, detailId=0;
   const path=row=>'/api/mrp/runs/'+encodeURIComponent(row.num);
   function message(text, failed=false) {
     notice.textContent=text;
     notice.style.color=failed?'#b63426':'#265d4a';
   }
+  function clear() {
+    if ($('mrp_detail')) {
+      dlgClose();
+      $('dlg').replaceChildren();
+    }
+    grid.innerHTML='';
+    scope.textContent='';
+    status('');
+  }
   async function load() {
     if (deleting || !refresh.isConnected) return;
     const requestId=++detailId;
+    unconfirmed=false;
     loading=refresh.disabled=true;
-    if ($('mrp_detail')) dlgClose();
-    grid.innerHTML='';
-    scope.textContent='';
+    clear();
     message('正在查询…');
     try {
       const data=await api('/api/mrp/runs?review=1');
@@ -445,35 +453,51 @@ async function mrpLogPage(bar, grid) {
         '<label>说明</label><span>'+esc(d.note)+'</span><label>操作员</label><span>'+esc(d.operator)+'</span></div>' +
         mrpTable(d.result,true)+'<div class="dlgbtns"><button class="btn gray" onclick="dlgClose()">关闭</button></div>');
     } catch (e) {
-      if (id===detailId && refresh.isConnected) message(e.message,true);
+      if (id===detailId && refresh.isConnected) {
+        clear();
+        message(e.message,true);
+      }
     }
   }
   async function remove(row) {
     if (!row.expected || loading || deleting) return;
-    ++detailId;
-    deleting=refresh.disabled=true;
+    const id=++detailId;
+    confirming=deleting=refresh.disabled=true;
     try {
       await ElementPlus.ElMessageBox.confirm('删除运算记录 '+row.num+'？该操作不可撤销。','确认删除',
         {type:'warning',confirmButtonText:'确认删除',cancelButtonText:'取消'});
     } catch {
-      deleting=refresh.disabled=false;
+      if (id===detailId) confirming=deleting=refresh.disabled=false;
       return;
     }
-    if (!refresh.isConnected) return;
+    if (id!==detailId || !refresh.isConnected) return;
+    confirming=false;
     grid.querySelectorAll('button').forEach(b=>{ b.disabled=true; });
     message('正在删除…');
     try {
-      await api(path(row),'DELETE',null,row.expected);
+      const result=await api(path(row),'DELETE',null,row.expected);
+      if (result?.ok!==1) throw Object.assign(new Error(),{uncertain:true});
     } catch (e) {
       if (refresh.isConnected) {
-        grid.innerHTML='';
-        message(e.uncertain?'删除结果未确认，请刷新后核对 '+row.num:e.message,true);
+        clear();
+        unconfirmed=true;
+        message(e.uncertain?'删除结果未确认，请刷新后核对运算记录。':e.message,true);
       }
       return;
     } finally { deleting=refresh.disabled=false; }
     await load();
   }
-  grid.refreshQuery=load;
+  document.addEventListener('jxc-pane-show',()=>{
+    if (!refresh.isConnected) return;
+    clear();
+    if (confirming) {
+      ++detailId;
+      confirming=deleting=false;
+      ElementPlus.ElMessageBox.close();
+    }
+    if (!deleting && !unconfirmed) load();
+  });
+  grid.refreshQuery=()=>{ if (!loading && !unconfirmed) return load(); };
   refresh.onclick=load;
   await load();
 }

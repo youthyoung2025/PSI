@@ -354,7 +354,8 @@ async def _token_mw(request, call_next):
                                       '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/',
                                       '/api/finance/', '/api/bank/', '/api/export/', '/api/report/', '/api/report2/',
                                       '/api/porder/', '/api/quote/'))
-        if path.startswith(('/api/mrp', '/api/bom/', '/api/bom_tree/', '/api/batch_moves/',
+        if path.startswith(('/api/mrp', '/api/bom/', '/api/bom_tree/', '/api/bom_version/',
+                            '/api/bom_cost/', '/api/batch_moves/',
                             '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path.startswith('/api/product_img/') or (path == '/api/warehouses' and 'review' in request.query_params):
@@ -380,7 +381,7 @@ async def _token_mw(request, call_next):
                     '/api/users', '/api/matplan', '/api/credit_mode', '/api/price_tiers',
                     '/api/cost_method', '/api/cost/valuation', '/api/cost/layers', '/api/batches',
                     '/api/serials', '/api/serials/summary', '/api/serials/in', '/api/serials/out',
-                    '/api/custprice', '/api/partno') or (
+                    '/api/custprice', '/api/partno', '/api/bom_query', '/api/bom_reverse') or (
                 path == '/api/backup/config' and request.method == 'POST'):
             with_epoch = True
         u = await run_in_threadpool(_token_get, tok, with_epoch=with_epoch)
@@ -2673,6 +2674,9 @@ class BomReq(BaseModel, extra='forbid'):
     qty: Number = 1
 
 
+_BomProductId = Annotated[int, Field(gt=0, le=2**63-1)]
+
+
 def _require_bom(user, *, importing=False):
     if user['is_admin']:
         return
@@ -2724,12 +2728,12 @@ def _check_bom_review(c, user, pid, request):
 
 
 @app.get('/api/bom/{pid}')
-def bom_list(pid: int, token: str = '', review: bool = False):
+def bom_list(pid: _BomProductId, token: str = '', review: bool = False):
     user = auth(token)
-    _require_bom(user)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        return _bom_rows(c, user, pid, review)
+        current = _read_actor(c, user)
+        _require_bom(current)
+        return _bom_rows(c, current, pid, review)
 
 
 def _save_bom(user, req, request, **options):
@@ -2906,7 +2910,7 @@ def _check_web_review(request, expected, subject='运算结果'):
 def mrp_run(token: str = '', pid: int = 0, qty: Number = 0, review: bool = False):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _read_actor(c, user)
         out = _mrp_rows(c, user, pid, qty)
         if review:
             return {'rows': out, 'expected': _mrp_stamp(user, 'save', pid, float(qty), out)}
@@ -2963,7 +2967,7 @@ def _mrp_may_delete(user, row):
 def mrp_runs_list(token: str = '', review: bool = False):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _read_actor(c, user)
         scope, manual_only = _mrp_history_scope(c, user)
         rows = [dict(r) for r in c.execute(f'SELECT {_MRP_HEAD} FROM mrp_runs WHERE {scope} ORDER BY makedate DESC,num DESC')]
         if review:
@@ -2977,7 +2981,7 @@ def mrp_runs_list(token: str = '', review: bool = False):
 def mrp_runs_detail(num: str, token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _read_actor(c, user)
         scope, _ = _mrp_history_scope(c, user)
         row = c.execute(f'SELECT * FROM mrp_runs WHERE num=? AND {scope}', (num,)).fetchone()
         if not row:
@@ -5737,40 +5741,69 @@ def _require_bom_query(user):
         raise HTTPException(403, '没有产品 BOM 查询权限')
 
 
-@app.get('/api/bom_query')
-def bom_query(kw: str = '', token: str = ''):
-    _require_bom_query(auth(token))
+# 保留缺档材料的行数。无效行的金额为 NULL，与有效的零进价区分。
+_BOM_AMOUNT = 'CASE WHEN p.id<>b.pid AND b.qty>0 THEN jxc_mul(b.qty,COALESCE(p.price_in,0)) END'
+
+
+def _bom_products(c, kw, pid=None):
+    where = ' WHERE b.pid=?' if pid is not None else ''
+    args = [pid] if pid is not None else []
     sql = ('SELECT p.id, p.code, p.name, p.pym, p.barcode, p.unit, p.spec, p.color, p.brand,'
            'p.sort, p.supplier, p.lowqty, p.maxqty, p.price_in, p.price_maxin, p.price_min,'
            'p.price_sale, p.price_sale2, p.price_sale3, p.price_sale4, p.memo,'
-           ' bom.mats, COALESCE(bom.bomcost, 0) AS bomcost '
+           ' bom.mats, bom.bomcost '
            ' FROM products p '
-           ' JOIN (SELECT pid, COUNT(*) AS mats, jxc_sum(jxc_mul(b.qty,COALESCE(mp.price_in,0))) AS bomcost '
-           ' FROM boms b JOIN products mp ON b.mid = mp.id GROUP BY pid) bom ON bom.pid = p.id '
+           ' JOIN (SELECT pid, COUNT(*) AS mats, CASE WHEN COUNT(amount)=COUNT(*) THEN jxc_sum(amount) END AS bomcost '
+           f' FROM (SELECT b.pid,{_BOM_AMOUNT} AS amount FROM boms b LEFT JOIN products p ON b.mid=p.id{where}) lines '
+           ' GROUP BY pid) bom ON bom.pid = p.id '
            ' WHERE 1=1')
-    args = []
     if kw:
         sql += ' AND (p.code LIKE ? OR p.name LIKE ? OR p.pym LIKE ? OR p.barcode LIKE ?)'
         args += ['%' + kw + '%'] * 4
+    return [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
+
+
+@app.get('/api/bom_query')
+def bom_query(kw: str = '', token: str = ''):
+    user = auth(token)
     with closing(db()) as c:
-        return [dict(r) for r in c.execute(sql + ' ORDER BY p.code', args)]
+        _require_bom_query(_read_actor(c, user))
+        return _bom_products(c, kw)
+
 
 @app.get('/api/bom_cost/{pid}')
-def bom_cost_detail(pid: int, token: str = ''):
+def bom_cost_detail(pid: _BomProductId, token: str = '', review: bool = False, kw: str = '', plan_qty: Number | None = None):
     user = auth(token)
-    _require_bom_query(user)
-    stock = ('COALESCE((SELECT jxc_sum(s.qty) FROM stock s WHERE s.pid=b.mid),0)'
-             if user['rights'].get('stock', {}).get('read') else 'NULL')
     with closing(db()) as c:
-        return [dict(r) for r in c.execute(
+        current = _read_actor(c, user)
+        _require_bom_query(current)
+        if plan_qty is not None and (not review or plan_qty <= 0):
+            raise HTTPException(400, '齐套需要核对成品和大于零的计划数量')
+        can_plan = bool(current['rights'].get('stock', {}).get('read'))
+        stock = 'COALESCE((SELECT jxc_sum(s.qty) FROM stock s WHERE s.pid=b.mid),0)' if can_plan else 'NULL'
+        rows = [dict(r) for r in c.execute(
             'SELECT b.mid, p.code, p.name, p.unit, p.spec, p.color, p.brand, b.qty,'
-            ' COALESCE(p.price_in,0) AS costprice, jxc_mul(b.qty,COALESCE(p.price_in,0)) AS amount, '
-            f'{stock} AS stock FROM boms b JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (pid,))]
+            f' COALESCE(p.price_in,0) AS costprice, {_BOM_AMOUNT} AS amount, '
+            f'{stock} AS stock FROM boms b LEFT JOIN products p ON b.mid=p.id WHERE b.pid=? ORDER BY p.code', (pid,))]
+        if any(row['amount'] is None for row in rows):
+            raise HTTPException(409, '材料缺失、与成品相同或用量无效，请核对 BOM')
+        if not review:
+            return rows
+        # 成品行、材料和单品齐套使用同一快照，不能把已删空的 BOM 当作成品需求。
+        products = _bom_products(c, kw, pid)
+        if not products or not rows:
+            raise HTTPException(409, '成品或材料清单已变化，请刷新核对')
+        result = {'product': products[0], 'rows': rows, 'can_plan': can_plan}
+        if plan_qty is not None:
+            result['plan'] = _mrp_rows(c, current, pid, plan_qty)
+        return result
+
 
 @app.get('/api/bom_reverse')
 def bom_reverse(kw: str = '', token: str = ''):
-    _require_bom_query(auth(token))
+    user = auth(token)
     with closing(db()) as c:
+        _require_bom_query(_read_actor(c, user))
         return [dict(r) for r in c.execute(
             ' SELECT DISTINCT p.id, p.code, p.name, m.code AS mcode, m.name AS mname, b.qty '
             ' FROM boms b JOIN products p ON b.pid=p.id JOIN products m ON b.mid=m.id '
@@ -7745,12 +7778,12 @@ def bom_tree(pid: int, qty: Number = 1, depth: int = 6, token: str = ''):
         return inventory_reports.bom_tree(c, pid, qty, depth)
 
 @app.get('/api/bom_version/{pid}')
-def bom_version_list(pid: int, token: str = ''):
-    _require_bom(auth(token))
-    c = db()
-    rows = [dict(r) for r in c.execute('SELECT DISTINCT COALESCE(version,"V1") AS version FROM boms WHERE pid=? ORDER BY version', (pid,))]
-    c.close()
-    return rows
+def bom_version_list(pid: _BomProductId, token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        _require_bom(_read_actor(c, user))
+        return [dict(r) for r in c.execute(
+            "SELECT DISTINCT COALESCE(version,'V1') AS version FROM boms WHERE pid=? ORDER BY version", (pid,))]
 
 class BomItemUpd(BomReq):
     version: str = 'V1'
