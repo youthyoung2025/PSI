@@ -47,6 +47,17 @@ def choices(c):
         ORDER BY m.mdate DESC,m.num DESC""")]
 
 
+def _index_plan_items(rows):
+    # 计划按 BOM 每种材料一行，实际领退料单仍允许同一材料分行。
+    items = {}
+    for row in rows:
+        pid = row['pid']
+        if pid in items:
+            raise HTTPException(409, '材料领用计划存在重复材料，请核对原计划')
+        items[pid] = row
+    return items
+
+
 def validate(c, plan, kind, wid, items):
     if not items:
         raise HTTPException(400, '没有明细行')
@@ -72,8 +83,8 @@ def validate(c, plan, kind, wid, items):
     else:
         if wid != plan['wid']:
             raise HTTPException(409, '领料、退料仓库须与计划的领料仓库一致')
-        allowed = {r[0] for r in c.execute('SELECT pid FROM material_plan_items WHERE num=?', (plan['num'],))}
-        if not pids <= allowed:
+        allowed = _index_plan_items(c.execute('SELECT pid FROM material_plan_items WHERE num=?', (plan['num'],)))
+        if not pids <= allowed.keys():
             raise HTTPException(409, '所选材料不属于该计划')
     return products
 
@@ -194,29 +205,24 @@ def _material_amounts(c, num, wid, raw, moves):
     return results
 
 
-def material_balances(c, plan, current=''):
-    """在计划锁内按实际过账顺序复核，不能用后一次领料填上已退完批次的差额。"""
-    docs = defaultdict(list)
-    wid = plan['wid']
-    for r in c.execute("""
-        SELECT num,ptype AS kind,pid,wid,qty,inventory_tracked FROM productions
-        WHERE plan_num=? AND ptype='生产领料' AND audit='已审核' AND stock_applied=1
-        UNION ALL
-        SELECT m.num,m.btype,i.pid,m.wid,i.qty,m.inventory_tracked FROM misc_stock m
-        LEFT JOIN misc_stock_items i ON i.num=m.num WHERE m.plan_num=? AND m.btype='生产退料'
-        AND m.audit='已审核' AND m.stock_applied=1 AND m.num<>?""", (plan['num'], plan['num'], current)):
-        if r['wid'] != wid or r['inventory_tracked'] != 1 or not r['qty'] or r['qty'] < 0:
-            raise HTTPException(409, '计划领退料记录不完整，请核对原单')
-        direction = -1 if r['kind'] == '生产领料' else 1
-        docs[r['num']].append((r['kind'], r['pid'], wid, direction, r['qty']))
+def _material_line(row, wid):
+    qty = row['qty']
+    if row['wid'] != wid or not row['pid'] or not qty or qty < 0 or not math.isfinite(qty):
+        raise HTTPException(409, '计划领退料记录不完整，请核对原单')
+    direction = -1 if row['ptype'] == '生产领料' else 1
+    return row['ptype'], row['pid'], wid, direction, qty
 
+
+def _check_material_postings(c, docs, wid, *, with_cost):
+    """计划汇总和退料共用逐行流水核对，只有核算退料成本时才读取成本快照。"""
     postings = {}
     numbers = sorted(docs)
     for start in range(0, len(numbers), 300):
         group = numbers[start:start + 300]
         marks = ','.join('?' for _ in group)
-        states = dict((r[0], r[1]) for r in c.execute(
-            f'SELECT billnum,state FROM inventory_reversals WHERE billnum IN ({marks})', group))
+        if with_cost:
+            states = dict((r[0], r[1]) for r in c.execute(
+                f'SELECT billnum,state FROM inventory_reversals WHERE billnum IN ({marks})', group))
         history = defaultdict(list)
         first = {}
         for r in c.execute(f'SELECT id,billnum,btype,pid,wid,direction,qty,price FROM stock_moves '
@@ -224,13 +230,33 @@ def material_balances(c, plan, current=''):
             first.setdefault(r['billnum'], r['id'])
             history[r['billnum']].append((r['btype'], r['pid'], r['wid'], r['direction'], r['qty'], r['price']))
         for num in group:
+            if Counter(docs[num]) != Counter(m[:-1] for m in history[num]):
+                raise HTTPException(409, '计划领退料明细与库存流水不符，请核对原单')
+            if not with_cost:
+                continue
             try:
-                if Counter(docs[num]) != Counter(m[:-1] for m in history[num]):
-                    raise ValueError
                 moves = [(pid, d * qty, price) for _, pid, _, d, qty, price in history[num]]
                 postings[first[num]] = _material_amounts(c, num, wid, states[num], moves)
             except (ValueError, TypeError, KeyError, IndexError, OverflowError):
                 raise HTTPException(409, '计划领退料成本或流水不完整，请核对原单') from None
+    return postings
+
+
+def material_balances(c, plan, current=''):
+    """在计划锁内按实际过账顺序复核，不能用后一次领料填上已退完批次的差额。"""
+    docs = defaultdict(list)
+    wid = plan['wid']
+    for r in c.execute("""
+        SELECT num,ptype,pid,wid,qty,inventory_tracked FROM productions
+        WHERE plan_num=? AND ptype='生产领料' AND audit='已审核' AND stock_applied=1
+        UNION ALL
+        SELECT m.num,m.btype,i.pid,m.wid,i.qty,m.inventory_tracked FROM misc_stock m
+        LEFT JOIN misc_stock_items i ON i.num=m.num WHERE m.plan_num=? AND m.btype='生产退料'
+        AND m.audit='已审核' AND m.stock_applied=1 AND m.num<>?""", (plan['num'], plan['num'], current)):
+        if r['inventory_tracked'] != 1:
+            raise HTTPException(409, '计划领退料记录不完整，请核对原单')
+        docs[r['num']].append(_material_line(r, wid))
+    postings = _check_material_postings(c, docs, wid, with_cost=True)
     balances = defaultdict(lambda: (0, 0))
     for key in sorted(postings):
         for pid, (delta, amount) in postings[key].items():
@@ -260,16 +286,17 @@ def return_amounts(c, plan, current, items):
 
 def summary(c, plan):
     num = plan['num']
-    items = {r['pid']: dict(r, issued=0, returned=0, amount=0) for r in c.execute(
+    items = _index_plan_items(dict(r, issued=0, returned=0, amount=0) for r in c.execute(
         'SELECT i.*,p.unit,COALESCE(p.price_in,0) AS price FROM material_plan_items i '
-        'LEFT JOIN products p ON p.id=i.pid WHERE i.num=? ORDER BY i.id', (num,))}
+        'LEFT JOIN products p ON p.id=i.pid WHERE i.num=? ORDER BY i.id', (num,)))
     docs = {}
+    materials = defaultdict(list)
     received = 0
     for row in c.execute("""
-        SELECT num,ptype,audit,pid,qty,price,stock_applied FROM productions WHERE plan_num=?
+        SELECT num,ptype,audit,pid,qty,price,stock_applied,wid FROM productions WHERE plan_num=?
         UNION ALL
-        SELECT m.num,m.btype,m.audit,i.pid,i.qty,i.price,m.stock_applied FROM misc_stock m
-        JOIN misc_stock_items i ON m.num=i.num WHERE m.plan_num=? AND m.btype='生产退料'
+        SELECT m.num,m.btype,m.audit,i.pid,i.qty,i.price,m.stock_applied,m.wid FROM misc_stock m
+        LEFT JOIN misc_stock_items i ON m.num=i.num WHERE m.plan_num=? AND m.btype='生产退料'
         ORDER BY num""", (num, num)):
         kind = row['ptype']
         docs[row['num']] = dict(num=row['num'], kind=kind, audit=row['audit'])
@@ -277,13 +304,17 @@ def summary(c, plan):
             continue
         if kind == '生产入库':
             received = qadd(received, row['qty'])
-        elif kind == '生产领料':
-            item = items[row['pid']]
-            item['issued'] = qadd(item['issued'], row['qty'])
-            item['amount'] = money_sum(item['amount'], line(row['qty'], row['price']))
-        elif kind == '生产退料':
-            item = items[row['pid']]
-            item['returned'] = qadd(item['returned'], row['qty'])
+        elif kind in ('生产领料', '生产退料'):
+            materials[row['num']].append(_material_line(row, plan['wid']))
+            item = items.get(row['pid'])
+            if item is None:
+                raise HTTPException(409, '已审核的领退料与计划明细不符，请核对原计划')
+            if kind == '生产领料':
+                item['issued'] = qadd(item['issued'], row['qty'])
+                item['amount'] = money_sum(item['amount'], line(row['qty'], row['price']))
+            else:
+                item['returned'] = qadd(item['returned'], row['qty'])
+    _check_material_postings(c, materials, plan['wid'], with_cost=False)
     for item in items.values():
         issued = item['issued']
         item['net'] = qadd(issued, -item['returned'])

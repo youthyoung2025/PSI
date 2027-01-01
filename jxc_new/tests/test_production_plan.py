@@ -348,6 +348,90 @@ def test_existing_issue_link_and_mobile_receipt(app):
     assert stocks(server) == {1: 9, 2: 1}
 
 
+@pytest.mark.parametrize('method', ['moving', 'fifo'])
+def test_link_uses_locked_plan_number_through_return_and_receipt(app, method):
+    client, server = app
+    plan = cost_plan(app, method)
+    purchase_material(client, (40, 4))
+    issue = post(client, 'production/out_batch', wid=1, mdate=date.today().isoformat(),
+                 dept='3', receiver='A', items=[dict(pid=1, qty=20), dict(pid=1, qty=11)])['num']
+    audit(client, issue)
+    before = client.get('/api/production/' + issue).json()
+    for invalid in ('%20', plan + 'X'):
+        assert client.post(f'/api/matplan/{invalid}/link', json=dict(issue_num=issue)).status_code == 409
+    assert client.get('/api/production/' + issue).json() == before
+
+    post(client, f'matplan/%20{plan}%20/link', issue_num=f' {issue} ')
+    detail = client.get('/api/production/' + issue).json()
+    assert detail['head']['plan_num'] == detail['logs'][-1]['memo'] == plan
+    url = '/api/matplan/' + plan
+    linked = client.get(url).json()
+    assert linked['head']['status'] == '已领料' and linked['items'][0]['net'] == 31
+    assert client.delete(url).status_code == 409
+    assert client.post('/api/matplan/toling', json=dict(num=plan, mdate=date.today().isoformat())).status_code == 409
+    assert moves(server, issue) == [(1, 1, 20, -1), (1, 1, 11, -1)]
+    assert material_balance(client) == (9, 36)
+
+    ret = post(client, 'misc/scrt', **returned(plan, 1))['num']
+    doc = receipt(client, plan=plan)
+    audit(client, doc)
+    done = client.get(url).json()
+    assert done['head']['status'] == '已入库' and done['items'][0]['net'] == 30
+    assert done['items'][0]['variance'] == 0 and material_balance(client) == (10, 40)
+    assert moves(server, doc) == [(2, 1, 1, 1)]
+    audit(client, doc, '待审核')
+    client.delete('/api/misc/scrt/' + ret).raise_for_status()
+    audit(client, issue, '待审核')
+    assert material_balance(client) == (40, 160) and stocks(server)[2] == 0
+
+
+def test_duplicate_plan_material_cannot_generate_two_issue_lines(app):
+    client, server = app
+    plan = plan_for(client)
+    with closing(server.db()) as c:
+        c.execute('INSERT INTO material_plan_items(num,pid,qty) VALUES(?,1,2)', (plan,))
+        c.commit()
+    body = dict(num=plan, mdate=date.today().isoformat(), request_id='duplicate-plan-item')
+    result = client.post('/api/matplan/toling', json=body)
+    assert result.status_code == 409 and '计划' in result.text
+    assert client.get('/api/matplan/' + plan).status_code == 409
+    assert client.get('/api/matplan').json()[0]['status'] == '待领料'
+    with closing(server.db()) as c:
+        assert not c.execute('SELECT 1 FROM productions').fetchone()
+        assert not c.execute('SELECT 1 FROM issue_requests').fetchone()
+    assert stocks(server) == {1: 10}
+
+
+@pytest.mark.parametrize('damage', ['plan_material', 'return_lines', 'one_return_line', 'issue_move'])
+def test_incomplete_plan_material_blocks_receipt_without_posting(app, damage):
+    client, server = app
+    plan = plan_for(client)
+    issue = convert(client, plan)
+    audit(client, issue)
+    if damage in ('return_lines', 'one_return_line'):
+        ret = post(client, 'misc/scrt', **returned(plan, 1, 1))['num']
+    doc = receipt(client, plan=plan)
+    pending = client.get('/api/production/' + doc).json()
+    before = stocks(server)
+    with closing(server.db()) as c:
+        if damage == 'return_lines':
+            c.execute('DELETE FROM misc_stock_items WHERE num=?', (ret,))
+        elif damage == 'one_return_line':
+            c.execute('DELETE FROM misc_stock_items WHERE id=(SELECT MIN(id) FROM misc_stock_items WHERE num=?)', (ret,))
+        elif damage == 'issue_move':
+            c.execute('UPDATE stock_moves SET qty=1 WHERE billnum=?', (issue,))
+        else:
+            c.execute('DELETE FROM material_plan_items WHERE num=?', (plan,))
+        c.commit()
+    issued = moves(server, issue)
+    result = production_review(client, doc)
+    assert result.status_code == 409 and '计划' in result.text
+    assert client.get('/api/matplan/' + plan).status_code == 409
+    assert client.get('/api/production/' + doc).json() == pending
+    assert stocks(server) == before and not moves(server, doc)
+    assert moves(server, issue) == issued
+
+
 def test_parallel_plan_conversion_and_receipts(app):
     client, server = app
     plan = plan_for(client)

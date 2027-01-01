@@ -3618,10 +3618,10 @@ def link_issue(num: str, req: LinkIssue, token: str = ''):
         if Counter(_receipt_moves(c, issue)) != expected:
             raise HTTPException(409, '该领料单与库存流水不一致，不能关联')
         plans.validate(c, plan, '生产领料', plan['wid'], rows)
-        c.execute('UPDATE productions SET plan_num=? WHERE num=?', (num, issue))
+        c.execute('UPDATE productions SET plan_num=? WHERE num=?', (plan['num'], issue))
         c.execute('INSERT INTO production_audit_logs(num,action,from_status,to_status,username,realname,memo,created_at) '
                   'VALUES(?,?,?,?,?,?,?,?)', (issue, '关联计划', '已审核', '已审核', user['username'],
-                  user.get('realname') or user['username'], num, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+                  user.get('realname') or user['username'], plan['num'], datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
         plans.refresh(c, plan)
         c.commit()
     return {'ok': 1}
