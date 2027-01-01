@@ -256,6 +256,16 @@ const entryForms = (() => {
         r=>r.kind==='check','盘点保存结果未确认，请先核对盘点单和库存流水。',
         (_,r,id)=>countMatches(r,body,id));
     }
+    function postPlan(body) {
+      return postVerified('/api/matplan',body,canQuery,'/api/matplan/receipt?request_id=',
+        r=>r.kind==='matplan',canQuery?'计划生成结果未确认，请先核对计划列表。':'计划生成结果未确认，请联系有查询权限的同事核对。',
+        (number,r,id)=>{
+          if (!/^JH\d{11,}$/.test(number) || !Number.isSafeInteger(r.materials) || r.materials<1) return false;
+          if (Object.keys(r).length===2) return true; // 旧服务直接返回单号和材料种数。
+          return r.kind==='matplan' && r.request_id===id &&
+            ['mdate','wid','pid','qty','memo'].every(key=>r[key]===body[key]);
+        });
+    }
     function postTransfer(body) {
       return postVerified('/api/transfer',body,canQuery,'/api/transfer/receipt?request_id=',
         r=>r.kind==='transfer','调拨结果未确认，请先核对调拨单和两仓流水，避免重复调拨。',
@@ -277,7 +287,7 @@ const entryForms = (() => {
     const saveId = options.saveId || prefix + '_save';
     const withState = !!path;
     bar.innerHTML = `<div class="entry-heading"><b>${esc(title)}</b>
-      ${withState ? `<span class="entry-state" role="status" id="${prefix}_badge">待保存</span>` : ''}
+      ${withState || options.showNumber ? `<span class="entry-state" role="status" id="${prefix}_badge">待保存</span>` : ''}
       ${hint ? `<span class="entry-hint" id="${prefix}_hint">${esc(hint)}</span>` : ''}
       </div><div class="entry-actions">
       ${options.extra || ''}
@@ -319,6 +329,7 @@ const entryForms = (() => {
       if (badge) {
         badge.textContent = uncertain ? '待核对' : periodClosed ? state+' · 已结账' :
           dirty && !stale ? (state==='已审核' ? '已审核，修改未保存' : '未保存修改') : state;
+        if (options.showNumber && num) badge.textContent += ' ' + num;
         badge.classList.toggle('approved',!dirty && ['已审核','已保存','已退货'].includes(state));
       }
       if (reset) reset.disabled = busy;
@@ -342,7 +353,7 @@ const entryForms = (() => {
       try { await fn(); }
       catch (e) {
         if (versioned && e.stale) expire();
-        if (e.uncertain && (options.funds || options.postedMisc || returned || versioned || prefix==='ck' || prefix==='tr')) {
+        if (e.uncertain && (options.funds || options.postedMisc || returned || versioned || ['ck','tr','mp'].includes(prefix))) {
           uncertain = true;
           state = '待核对';
           if (!versioned) save.querySelector('span').textContent = '待核对';
@@ -449,7 +460,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, postCount, postMisc, bindWarehouses,
+    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, postCount, postPlan, postMisc, bindWarehouses,
       get expected() { return expected; }};
   }
 

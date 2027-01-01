@@ -366,7 +366,7 @@ async def _token_mw(request, call_next):
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
         if path in ('/api/check/options', '/api/check/receipt', '/api/mobile/options/check/products',
-                    '/api/stock/adjust', '/api/transfer/receipt',
+                    '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -3662,12 +3662,42 @@ def custprice_get(customer: str, pid: _CustomerItemId, token: str = ''):
     return {'price': row['price'] if row else None}
 
 # ---------- 材料领用计划 ----------
-class MatPlanReq(BaseModel):
+class MatPlanReq(TradeRequest):
     mdate: str
     wid: StockId
     pid: StockId
     qty: Number
     memo: str = ''
+
+
+def _plan_creation(c, num, operator, request_id):
+    # 领料、退料、入库会改变计划状态。仅核对建单时固化的用料，不重算当前 BOM 或库存。
+    head = c.execute('SELECT num,mdate,wid,pid,plan_qty,memo,operator,makedate FROM material_plans '
+                     'WHERE num=? AND operator=?', (num, operator)).fetchone()
+    lines = [dict(r) for r in c.execute('SELECT id,pid,pcode,pname,qty,stock_qty,sort FROM material_plan_items '
+                                        'WHERE num=? ORDER BY id', (num,))]
+    if not head or not lines:
+        raise HTTPException(409, '原材料领用计划已删除或不完整，请核对计划列表')
+    revision = hashlib.sha256(json.dumps([dict(head), lines], sort_keys=True).encode()).hexdigest()
+    result = dict(kind='matplan', request_id=request_id, num=num, materials=len(lines), mdate=head['mdate'],
+                  wid=head['wid'], pid=head['pid'], qty=head['plan_qty'], memo=head['memo'])
+    return result, revision
+
+
+def _plan_receipt(c, user, request_id, digest=None):
+    num, operator, revision = _saved_stock_request(c, user, 'matplan', request_id, digest, '材料领用计划')
+    result, actual = _plan_creation(c, num, operator, request_id)
+    if revision != actual:
+        raise HTTPException(409, '材料领用计划或用料明细已变更，请核对原计划')
+    return dict(result, replayed=True)
+
+
+@app.get('/api/matplan/receipt')
+def matplan_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        return _plan_receipt(c, user, request_id)
+
 
 @app.post('/api/matplan')
 def matplan_add(req: MatPlanReq, token: str = ''):
@@ -3676,9 +3706,13 @@ def matplan_add(req: MatPlanReq, token: str = ''):
     order_flow.validate_date(req.mdate)
     if not math.isfinite(req.qty) or req.qty <= 0:
         raise HTTPException(400, '生产数量必须大于零')
-    with DB_LOCK:
-        c = db()
+    with DB_LOCK, closing(db()) as c:
         try:
+            if req.request_id:
+                payload = req.model_dump(exclude={'request_id'})
+                digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+                if not _claim_stock_request(c, user, 'matplan', req.request_id, digest):
+                    return _plan_receipt(c, user, req.request_id, digest)
             user = _stock_actor(c, user, 'matplan', 'create')
             num = _reserve_number(c, 'JH')
             catalog.warehouses(c, req.wid)
@@ -3699,13 +3733,16 @@ def matplan_add(req: MatPlanReq, token: str = ''):
                       (num, req.mdate, req.wid, req.pid, req.qty, req.memo, user['username']))
             c.executemany('INSERT INTO material_plan_items(num,pid,qty,stock_qty,pcode,pname) VALUES(?,?,?,?,?,?)',
                           items)
+            result = {'num': num, 'materials': len(bom)}
+            if req.request_id:
+                result, revision = _plan_creation(c, num, user['username'], req.request_id)
+                _store_stock_request(c, user, 'matplan', req.request_id, num, digest + ':' + revision)
             c.commit()
         except HTTPException:
-            c.rollback(); c.close(); raise
+            raise
         except Exception as e:
-            c.rollback(); c.close(); raise HTTPException(400, str(e))
-        c.close()
-    return {'num': num, 'materials': len(bom)}
+            raise HTTPException(400, str(e))
+    return result
 
 @app.get('/api/matplan/options')
 def matplan_options(token: str = ''):

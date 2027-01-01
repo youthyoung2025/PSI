@@ -295,6 +295,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--plan-receipt')) {
+      await planReceipts();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--bom-tree')) {
       await bomTreeReview();
       assert.deepEqual(errors,[]);
@@ -1377,6 +1382,102 @@ async function main() {
       assert.doesNotMatch(await hints(failed).textContent(),/库存/);
       console.log('Verified warehouse switch, revocation, hidden stock, blind count, zero and unavailable quantities');
     }
+    async function planReceipts() {
+      const before=await stock(), username='plan-writer';
+      const product=(await api('products',{name:'端子线',code:'FG-009',pym:'DZX',sort:'成品',unit:'套'})).id;
+      await api('bom',{pid:product,mid:pid,qty:2});
+      await api('users',{username,password});
+      const user=(await api('users')).find(u=>u.username===username);
+      await api(`users/${user.id}/perms`,{perms:{'menu:q_plan':false,'menu:stock':false}},'PUT',user.expected);
+      for (const mode of ['mismatch','no-query','legacy','bad-response']) {
+        const limited=mode==='no-query', requests=[], bodyIds=new Set();
+        const page=await login(limited?username:'admin');
+        try {
+          const f=await open('matplan',page), save=f.locator('#mp_save'), badge=f.locator('#mp_badge');
+          const input=async ()=>{
+            await f.locator('#mp_pid').selectOption(String(product));
+            await f.locator('#mp_qty').fill('1.5');
+            await f.locator('#mp_memo').fill('装配');
+          };
+          await input();
+          let saved;
+          await page.route(/\/api\/matplan(?:$|\/receipt\?)/,async route=>{
+            const req=route.request(), response=await route.fetch();
+            assert.equal(response.status(),200);
+            const data=await response.json();
+            requests.push(req.method());
+            if (req.method()==='POST') {
+              const body=req.postDataJSON();
+              assert.match(body.request_id,/^[a-f0-9]{32}$/);
+              assert.ok(!bodyIds.has(body.request_id));
+              bodyIds.add(body.request_id);
+              assert.deepEqual(data,{...body,kind:'matplan',num:data.num,materials:1});
+              saved=data;
+              if (mode==='legacy') return route.fulfill({json:{num:data.num,materials:1}});
+              if (mode==='bad-response') return route.fulfill({json:{...data,num:'SCQ20261231001'}});
+              return route.abort('connectionreset');
+            }
+            assert.equal(new URL(req.url()).searchParams.get('request_id'),saved.request_id);
+            assert.deepEqual(data,{...saved,replayed:true});
+            if (mode==='mismatch') data.qty+=1;
+            await route.fulfill({json:data});
+          });
+          await save.click();
+          if (limited || mode==='mismatch') {
+            await badge.filter({hasText:'待核对'}).waitFor();
+            assert.match(errors.pop(),limited?/联系有查询权限的同事/:/核对计划列表/);
+            if (limited) {
+              assert.equal(await f.locator('#mpl_list,#mp_query').count(),0);
+            } else {
+              await f.locator(`#mpl_list [data-view="${saved.num}"]:enabled`).waitFor();
+              assert.ok(await f.locator('#mp_query').isEnabled());
+            }
+          } else {
+            await badge.filter({hasText:'已保存'}).waitFor();
+            assert.equal(await badge.innerText(),'已保存 '+saved.num);
+          }
+          await f.locator('#mp_reset:enabled').waitFor();
+          assert.ok(await save.isDisabled() && await f.locator('#mp_qty').isDisabled());
+          await save.evaluate(b=>b.click());
+          assert.deepEqual(requests,limited || mode==='legacy'?['POST']:['POST','GET']);
+          assert.equal((await api('matplan')).length,1);
+          assert.equal(await stock(),before);
+          await shot(page,'plan-'+mode);
+          await api('matplan/'+saved.num,null,'DELETE');
+          await f.locator('#mp_reset').click();
+          if (limited || mode==='mismatch') assert.match(errors.pop(),/上次提交结果未确认/);
+          await f.locator('#mp_save:enabled').waitFor();
+          assert.equal(await f.locator('#mp_qty').inputValue(),'1');
+          if (mode==='bad-response') {
+            const old=saved.num;
+            await input();
+            await save.click();
+            await badge.filter({hasText:'已保存'}).waitFor();
+            assert.notEqual(saved.num,old);
+            assert.equal(bodyIds.size,2);
+            assert.deepEqual(requests,['POST','GET','POST','GET']);
+            await f.locator(`[data-to="${saved.num}"]`).click();
+            await f.locator('#mp_dept').selectOption(String(dept.id));
+            await f.locator('#mp_receiver').fill('装配一组');
+            await f.locator('#mp_convert').click();
+            await f.locator('#mpl_list').getByText('领料待审',{exact:true}).waitFor();
+            const plan=await api('matplan/'+saved.num);
+            assert.equal(plan.documents.length,1);
+            const issue=plan.documents[0].num;
+            assert.equal(errors.pop(),`领料单 ${issue} 待审核，审核后扣减原料库存`);
+            assert.equal(await stock(),before);
+            const path='production/'+issue;
+            for (const status of ['已审核','待审核']) {
+              await api(path+'/audit',{status},'POST',(await api(path)).head.expected);
+              assert.equal(await stock(),status==='已审核'?before-3:before);
+            }
+            await api(path,null,'DELETE',(await api(path)).head.expected);
+            await api('matplan/'+saved.num,null,'DELETE');
+          }
+          console.log('Verified plan recovery and reset',mode);
+        } finally { await page.close(); }
+      }
+    }
     async function planReview() {
       const before=await stock(), username='plan-reviewer';
       const product=(await api('products',{name:'线束',code:'FG-008',pym:'XS',sort:'成品',unit:'套'})).id;
@@ -1388,9 +1489,10 @@ async function main() {
       const limitedRights={'menu:stock':false,'menu:q_sc_ret':false,'menu:r2_matplan':false};
       await setPerms(limitedRights);
       const page=await login('admin'), f=frame(page,'matplan'), q=frame(page,'q_plan');
-      const endpoint=url+'/api/matplan', writes=[], go=f.locator('#mp_save');
+      const endpoint=url+'/api/matplan', writes=[], lookups=[], go=f.locator('#mp_save');
       page.on('request',r=>{
         if (r.url().startsWith(endpoint) && r.method()!=='GET') writes.push(r);
+        if (r.url().startsWith(endpoint+'/receipt?')) lookups.push(new URL(r.url()).searchParams.get('request_id'));
       });
       const del=(frame,num)=>frame.locator(`[data-del="${num}"]`);
       const view=(frame,num)=>frame.locator(`[data-view="${num}"]`);
@@ -1406,6 +1508,7 @@ async function main() {
         await f.locator('#b_wid').selectOption('1');
         await f.locator('#mp_qty').fill('0');
         await go.click();
+        await f.locator('.el-message--error').filter({hasText:'请核对日期'}).waitFor();
         assert.ok(await go.isEnabled());
         assert.equal(writes.length,0);
         await f.locator('#mp_qty').fill('2.5');
@@ -1414,13 +1517,20 @@ async function main() {
           await route.abort('connectionreset');
         },{times:1});
         await go.evaluate(b=>{b.click(); b.click();});
-        await f.locator('.el-message').filter({hasText:'计划生成结果未确认'}).waitFor();
+        await f.locator('.el-message').filter({hasText:'已核实原计划'}).waitFor();
         await f.locator('#mpl_list [data-del]').waitFor();
         assert.equal(writes.length,1);
+        assert.match(writes[0].postDataJSON().request_id,/^[a-f0-9]{32}$/);
+        assert.deepEqual(lookups,[writes[0].postDataJSON().request_id]);
         const plans=await api('matplan');
         assert.equal(plans.length,1);
         const {num}=plans[0];
         assert.equal(plans[0].plan_qty,2.5);
+        assert.equal(await f.locator('#mp_badge').innerText(),'已保存 '+num);
+        assert.ok(await go.isDisabled() && await f.locator('#mp_qty').isDisabled());
+        assert.ok(await f.locator(`[data-to="${num}"]`).isEnabled());
+        await f.locator('.el-message--error').waitFor({state:'hidden',timeout:1500});
+        await shot(page,'plan-recovered');
         await del(q,num).waitFor({state:'attached'});
         await view(f,num).click();
         await f.locator('#dlg').getByText('建单库存',{exact:true}).waitFor();
