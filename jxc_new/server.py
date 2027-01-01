@@ -366,6 +366,7 @@ async def _token_mw(request, call_next):
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
         if path in ('/api/check/options', '/api/check/receipt',
+                    '/api/production_pending', '/api/approvals/pending', '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/bank/receipt', '/api/invoices/receipt',
@@ -2710,8 +2711,7 @@ def production_permissions(token: str = ''):
 def production_pending(token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        return access.pending_counts(c, user)
+        return access.pending_counts(c, _receipt_actor(c, user))
 
 
 @app.get('/api/productions')
@@ -7383,24 +7383,33 @@ def _can_review(account, row):
     return assigned == account['username'] if assigned else bool(account['is_admin'])
 
 
+def _pending_reviewer(c, user):
+    _begin_snapshot(c)
+    account = _reviewer(c, user)
+    _check_session(c, user, lock=False)
+    return account
+
+
 @app.get('/api/approvals/pending')
 def approvals_pending(token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        account = _reviewer(c, user)
-        customers, args = partners.customer_filter(account, 'customer')
-        # 兼容旧流程中同时标为待审批的多级记录。
-        rows = c.execute(f"""SELECT a.* FROM bill_approvals a
-            JOIN (SELECT num, '销售单' AS btype FROM sale_orders doc
-                  WHERE audit='审批中' AND {customers} AND NOT {period_read.closed()}
-                  UNION ALL SELECT num, '采购单' FROM purchase_orders doc
-                  WHERE audit='审批中' AND NOT {period_read.closed()}) h
-              ON h.num=a.billnum AND h.btype=a.btype
-            WHERE a.status='待审批' AND a.id=(
-              SELECT b.id FROM bill_approvals b WHERE b.billnum=a.billnum AND b.btype=a.btype
-              AND b.status<>'已审批' ORDER BY b.level,b.id LIMIT 1) ORDER BY a.id""", args)
-        return [dict(r) for r in rows if _bill_readable(account, r['btype']) and _can_review(account, r)]
+        return _pending_approvals(c, _pending_reviewer(c, user))
+
+
+def _pending_approvals(c, account):
+    customers, args = partners.customer_filter(account, 'customer')
+    # 兼容旧流程中同时标为待审批的多级记录。
+    rows = c.execute(f"""SELECT a.* FROM bill_approvals a
+        JOIN (SELECT num, '销售单' AS btype FROM sale_orders doc
+              WHERE audit='审批中' AND {customers} AND NOT {period_read.closed()}
+              UNION ALL SELECT num, '采购单' FROM purchase_orders doc
+              WHERE audit='审批中' AND NOT {period_read.closed()}) h
+          ON h.num=a.billnum AND h.btype=a.btype
+        WHERE a.status='待审批' AND a.id=(
+          SELECT b.id FROM bill_approvals b WHERE b.billnum=a.billnum AND b.btype=a.btype
+          AND b.status<>'已审批' ORDER BY b.level,b.id LIMIT 1) ORDER BY a.id""", args)
+    return [dict(r) for r in rows if _bill_readable(account, r['btype']) and _can_review(account, r)]
 
 @app.get('/api/approvals/{num}')
 def approvals_of_bill(num: str, token: str = ''):
@@ -8454,10 +8463,10 @@ def _web_scope(key=None, verb='read'):
 def web_open_documents(include_created: bool = False):
     """Shared work by document type, separate from personally assigned approval steps."""
     user = _web_scope()
-    rights = user['rights']
     queue = []
     with closing(db()) as c:
-        _begin_snapshot(c)
+        user = _receipt_actor(c, user)
+        rights = user['rights']
         def count(key, table, state='待审核', subtype=None):
             access = rights.get(key, {})
             if not access.get('read') or not access.get('write'):
@@ -8508,20 +8517,18 @@ def web_open_documents(include_created: bool = False):
 @app.get('/api/mobile/workspace')
 def web_workspace():
     user = _web_scope()
-    rights = user['rights']
-    if 'customers' in rights:
-        with closing(db()) as c:
-            if partners.restricted(c, user):
-                rights['customers']['write'] = False
     tasks = []
-    if any(rights.get(k, {}).get('read') for k in ('purchase', 'sale')):
-        for step in approvals_pending():
-            key = 'purchase' if step['btype'] == '采购单' else 'sale'
-            if rights.get(key, {}).get('read'):
-                tasks.append(dict(step, key=key, num=step['billnum']))
     warehouses = {}
-    if any(k in rights for k in mobile_access.LINES):
-        with closing(db()) as c:
+    # 菜单、客户范围、审批任务和仓库必须来自同一个读取快照。
+    with closing(db()) as c:
+        user = _pending_reviewer(c, user)
+        rights = user['rights']
+        if 'customers' in rights and partners.restricted(c, user):
+            rights['customers']['write'] = False
+        if any(rights.get(k, {}).get('read') for k in ('purchase', 'sale')):
+            for step in _pending_approvals(c, user):
+                tasks.append(dict(step, key=_BILL_KEYS[step['btype']], num=step['billnum']))
+        if any(k in rights for k in mobile_access.LINES):
             warehouses = {r[0]: r[1] for r in c.execute('SELECT id,name FROM warehouses')}
     delete_impact = {k: text for k, text in mobile_access.DELETE_IMPACT.items()
                      if rights.get(k, {}).get('read') and
