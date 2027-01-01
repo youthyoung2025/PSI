@@ -13,13 +13,17 @@ function transferMatches(result, body, id) {
 }
 
 const miscReceiptNumbers = {
+  misc_in:/^QTR\d{11,}$/, misc_out:/^QTC\d{11,}$/,
   scrt:/^TL\d{11,}$/, baoyi:/^BY\d{11,}$/, baosun:/^BS\d{11,}$/,
   wailiao:/^WL\d{11,}$/, watui:/^WT\d{11,}$/, wairu:/^WR\d{11,}$/
 };
 
 function miscMatches(result, key, body, id) {
-  if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) ||
-      result.ok !== 1 || result.audit !== '已审核') return false;
+  if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) || result.ok !== 1) return false;
+  if (key === 'misc_in' || key === 'misc_out') {
+    if (result.audit !== '待审核' && !(result.replayed === true && result.audit === '已审核')) return false;
+    if ('expected' in result && (typeof result.expected !== 'string' || !/^[a-f0-9]{64}$/.test(result.expected))) return false;
+  } else if (result.audit !== '已审核') return false;
   // A plan return can carry a different inventory cost. Compare the entered prices only.
   try {
     const totals = body.items.map(row => jxcAmount.line(row.qty, row.price ?? 0));

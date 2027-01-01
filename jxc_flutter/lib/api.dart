@@ -12,6 +12,8 @@ String issueRequestId() {
 }
 
 const _miscPrefixes = {
+  'misc/misc_in': 'QTR',
+  'misc/misc_out': 'QTC',
   'misc/scrt': 'TL',
   'misc/baoyi': 'BY',
   'misc/baosun': 'BS',
@@ -29,8 +31,21 @@ bool _matchesMisc(
   if (number is! String ||
       !RegExp('^$prefix[0-9]{11,}\$').hasMatch(number) ||
       result['ok'] != 1 ||
-      result['audit'] != '已审核' ||
       result['total'] != linesTotal(items)) {
+    return false;
+  }
+  if (key == 'misc_in' || key == 'misc_out') {
+    if (result['audit'] != '待审核' &&
+        !(result['replayed'] == true && result['audit'] == '已审核')) {
+      return false;
+    }
+    final expected = result['expected'];
+    if (result.containsKey('expected') &&
+        (expected is! String ||
+            !RegExp(r'^[a-f0-9]{64}$').hasMatch(expected))) {
+      return false;
+    }
+  } else if (result['audit'] != '已审核') {
     return false;
   }
   if (!result.containsKey('request_id') &&

@@ -2919,7 +2919,8 @@ class MiscReq(BaseModel):
 class MiscCreateReq(MiscReq, TradeRequest):
     pass
 
-PostedMiscType = Literal['scrt', 'baoyi', 'baosun', 'wailiao', 'watui', 'wairu']
+ReviewedMiscType = Literal['misc_in', 'misc_out']
+MiscReceiptType = Literal[ReviewedMiscType, 'scrt', 'baoyi', 'baosun', 'wailiao', 'watui', 'wairu']
 
 @app.get('/api/misc/{btype}')
 def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: bool = False):
@@ -2958,26 +2959,52 @@ def misc_in_items(token: str = '', d1: str = '', d2: str = ''):
     c.close()
     return rows
 
-def _posted_misc(c, btype, num, operator, request_id):
-    kind, direction = MISC_TYPES[btype]
-    head = c.execute('SELECT num,mdate,btype,wid,plan_num,reason,keyman,partner,total,operator,audit,'
-                     'stock_applied,inventory_tracked FROM misc_stock WHERE num=?', (num,)).fetchone()
-    if (not head or head['btype'] != kind or head['operator'] != operator or head['audit'] != '已审核'
-            or head['stock_applied'] != 1 or head['inventory_tracked'] != 1):
-        raise HTTPException(409, f'原{kind}单已删除或变更，请先核对原单及库存流水')
-    lines = [dict(r) for r in c.execute('SELECT id,pid,qty,price,total,memo FROM misc_stock_items '
-                                        'WHERE num=? ORDER BY id', (num,))]
+def _posted_misc_evidence(c, head, lines, direction):
+    num, kind = head['num'], head['btype']
     moves = [dict(r) for r in c.execute('SELECT id,btype,pid,wid,qty,price,direction,operator,mdate FROM stock_moves '
                                         'WHERE billnum=? ORDER BY id', (num,))]
     reversal = c.execute('SELECT state FROM inventory_reversals WHERE billnum=?', (num,)).fetchone()
-    if not reversal or not lines or len(moves) != len(lines) or any(
+    if not reversal or len(moves) != len(lines) or any(
             (m['btype'], m['wid'], m['direction'], m['pid'], m['qty']) !=
             (kind, head['wid'], direction, i['pid'], i['qty']) for m, i in zip(moves, lines)):
         raise HTTPException(409, f'{kind}明细或库存流水不完整，请先核对原单')
     # 只绑定原单和过账凭据，不依赖后续会变化的批次余额和计划进度。回执仅回显录入价。
-    evidence = [dict(head), lines, moves, reversal['state']]
+    return [dict(head), lines, moves, reversal['state']]
+
+
+def _reviewed_misc_evidence(c, head, lines, direction, expected):
+    num = head['num']
+    if head['audit'] == '待审核':
+        _assert_clear(c, num)
+    else:
+        # 回执在只读快照中核对，不能使用审核写入时的行锁。
+        _posted_misc_evidence(c, head, lines, direction)
+    # 审核与反审不改变开单内容。修改会重建明细行，回执仍绑定首次保存的行号和确认值。
+    original = {k: head[k] for k in head.keys() if k not in ('audit', 'stock_applied', 'inventory_tracked')}
+    return [original, lines, expected]
+
+
+def _misc_creation(c, btype, num, operator, request_id, expected=''):
+    kind, direction = MISC_TYPES[btype]
+    reviewed = btype in get_args(ReviewedMiscType)
+    head = c.execute('SELECT num,mdate,btype,wid,plan_num,reason,keyman,partner,total,operator,audit,'
+                     'stock_applied,inventory_tracked FROM misc_stock WHERE num=?', (num,)).fetchone()
+    state = (head['audit'], head['stock_applied'], head['inventory_tracked']) if head else None
+    if (not head or head['btype'] != kind or head['operator'] != operator or
+            not (state == ('已审核', 1, 1) or (reviewed and state == ('待审核', 0, 0)))):
+        raise HTTPException(409, f'原{kind}单已删除或变更，请先核对原单及库存流水')
+    lines = [dict(r) for r in c.execute('SELECT id,pid,qty,price,total,memo FROM misc_stock_items '
+                                        'WHERE num=? ORDER BY id', (num,))]
+    if not lines:
+        raise HTTPException(409, f'{kind}明细缺失，请先核对原单')
+    evidence = (_reviewed_misc_evidence(c, head, lines, direction, expected) if reviewed else
+                _posted_misc_evidence(c, head, lines, direction))
     revision = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     result = {k: head[k] for k in ('num', 'mdate', 'wid', 'plan_num', 'reason', 'keyman', 'partner', 'total', 'audit')}
+    if reviewed:
+        revision += ':' + expected
+        if expected:
+            result['expected'] = expected
     items = [dict(pid=r['pid'], qty=r['qty'], price=r['price'], memo=r['memo']) for r in lines]
     return dict(result, ok=1, kind=btype, request_id=request_id, items=items), revision
 
@@ -2985,14 +3012,14 @@ def _posted_misc(c, btype, num, operator, request_id):
 def _misc_receipt(c, user, btype, request_id, digest=None):
     kind = MISC_TYPES[btype][0]
     num, operator, revision = _saved_stock_request(c, user, btype, request_id, digest, kind)
-    result, actual = _posted_misc(c, btype, num, operator, request_id)
+    result, actual = _misc_creation(c, btype, num, operator, request_id, revision.partition(':')[2])
     if revision != actual:
         raise HTTPException(409, f'{kind}明细或库存流水已变更，请先核对原单')
     return dict(result, replayed=True)
 
 
 @app.get('/api/misc/{btype}/receipt')
-def misc_receipt(btype: PostedMiscType, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
+def misc_receipt(btype: MiscReceiptType, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
                  token: str = ''):
     user = auth(token)
     with closing(db()) as c:
@@ -3080,7 +3107,7 @@ def _check_misc_version(c, user, num, expected):
 
 def _save_misc(c, btype, num, req, user, head=None, expected=''):
     kind, direction = MISC_TYPES[btype]
-    pending = btype in ('misc_in', 'misc_out')
+    pending = btype in get_args(ReviewedMiscType)
     if head:
         _open_periods(c, req.mdate, head['mdate'])
         user = _stock_actor(c, user, btype, 'change')
@@ -3140,7 +3167,7 @@ def misc_add(btype: str, req: MiscCreateReq, token: str = ''):
         raise HTTPException(400, '未知类型')
     _require_stock_document(user, btype, 'create')
     prefixes = {'misc_in': 'QTR', 'misc_out': 'QTC', 'baoyi': 'BY', 'baosun': 'BS', 'scrt': 'TL', **MISC_PREFIX}
-    request_id = req.request_id if btype in get_args(PostedMiscType) else ''
+    request_id = req.request_id if btype in get_args(MiscReceiptType) else ''
     with DB_LOCK, closing(db()) as c:
         if request_id:
             payload = req.model_dump(exclude={'request_id'})
@@ -3153,7 +3180,7 @@ def misc_add(btype: str, req: MiscCreateReq, token: str = ''):
         num = _reserve_number(c, prefixes[btype])
         result = _save_misc(c, btype, num, req, user)
         if request_id:
-            result, revision = _posted_misc(c, btype, num, user['username'], request_id)
+            result, revision = _misc_creation(c, btype, num, user['username'], request_id, result.get('expected', ''))
             _store_stock_request(c, user, btype, request_id, num, digest + ':' + revision)
         c.commit()
         return result

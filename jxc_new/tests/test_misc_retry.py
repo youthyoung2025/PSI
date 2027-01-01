@@ -175,10 +175,9 @@ def test_misc_request_scope_and_legacy_clients(app):
         path = '/api/misc/' + kind
         saved = post(client, 'misc/' + kind, **body, request_id='same-01')
         if kind in ('misc_in', 'misc_out'):
-            assert saved['audit'] == '待审核' and saved['expected'] and 'request_id' not in saved
-            assert client.get(path + LOOKUP, headers=mobile(client)).status_code == 403
-        else:
-            assert client.get(path + LOOKUP).json() == dict(saved, replayed=True)
+            assert saved['audit'] == '待审核' and saved['expected'] and saved['request_id'] == 'same-01'
+            assert client.get(path + LOOKUP, headers=mobile(client)).json() == dict(saved, replayed=True)
+        assert client.get(path + LOOKUP).json() == dict(saved, replayed=True)
     assert stocks(server)[1] == 13
     with closing(server.db()) as c:
-        assert {r[0] for r in c.execute("SELECT kind FROM trade_requests")} == {'scrt', 'baoyi', 'baosun'}
+        assert {r[0] for r in c.execute("SELECT kind FROM trade_requests")} == {'scrt', 'baoyi', 'baosun', 'misc_in', 'misc_out'}

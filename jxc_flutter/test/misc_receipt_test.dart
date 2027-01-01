@@ -8,12 +8,15 @@ import 'package:jxc_mobile/business.dart';
 
 void main() {
   for (final (key, prefix) in [
+    ('misc_in', 'QTR'),
+    ('misc_out', 'QTC'),
     ('scrt', 'TL'),
     ('baoyi', 'BY'),
     ('baosun', 'BS'),
   ]) {
-    test('$key 保存断线只查同一笔，核对已过账的原单和权限', () async {
+    test('$key 保存断线只查同一笔，核对原单、审核状态和权限', () async {
       final path = 'misc/$key';
+      final reviewed = key == 'misc_in' || key == 'misc_out';
       const first = {'pid': 7, 'qty': 0.5, 'price': 10, 'memo': '甲'};
       const second = {'pid': 7, 'qty': 1, 'price': 5, 'memo': '乙'};
       final body = {
@@ -27,7 +30,7 @@ void main() {
       final direct = {
         'ok': 1,
         'num': '${prefix}20261231001',
-        'audit': '已审核',
+        'audit': reviewed ? '待审核' : '已审核',
         'total': 10,
       };
       final requests = <http.Request>[];
@@ -101,13 +104,18 @@ void main() {
       mode = 'invalid';
       await check(success: true);
       mode = 'lost';
+      if (reviewed) {
+        changes = {'audit': '已审核', 'expected': 'a' * 64};
+        await check(success: true);
+      }
       for (final change in <Data>[
-        {'kind': 'misc_in'},
+        {'kind': key == 'misc_in' ? 'misc_out' : 'misc_in'},
         {'request_id': 'other'},
         {'replayed': false},
         {'num': 'DB20261231001'},
         {'ok': 0},
-        {'audit': '待审核'},
+        {'audit': reviewed ? '未知' : '待审核'},
+        if (reviewed) {'expected': 'invalid'},
         {'total': 11},
         {'wid': 2},
         {'mdate': '2026-12-30'},
@@ -149,6 +157,14 @@ void main() {
       changes = {};
       mode = 'direct';
       await check(success: true, lookup: false);
+      if (reviewed) {
+        changes = {'audit': '已审核'};
+        rights['read'] = false;
+        await check(lookup: false);
+        changes = {};
+        await check(success: true, lookup: false);
+        rights['read'] = true;
+      }
       mode = 'legacy';
       await check(success: true, lookup: false);
     });

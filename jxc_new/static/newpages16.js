@@ -141,7 +141,8 @@ async function miscPage(btype, bar, grid) {
         reason: $('be_reason').value, keyman: $('be_keyman').value, partner: $('be_reason').value, items};
       const r = postedMisc && !wasEdit ? await tools.postMisc(btype,body) : await api(saveApi,saveMethod,body,tools.expected);
       if (!tools.active()) return;
-      if (audit && (r?.ok!==1 || !r.num || (wasEdit && r.num!==MISC_STATE.num) || r.audit!=='待审核')) {
+      const approvedReplay = !wasEdit && r?.replayed===true && r.audit==='已审核';
+      if (audit && (r?.ok!==1 || !r.num || (wasEdit && r.num!==MISC_STATE.num) || (r.audit!=='待审核' && !approvedReplay))) {
         throw Object.assign(new Error('保存结果未确认，请先核对出入库单'),{uncertain:true});
       }
       $('be_num').value = r.num || MISC_STATE.num;
