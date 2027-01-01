@@ -53,7 +53,10 @@ void main() {
             if (mode == 'lost') return http.Response('', 502);
             if (mode == 'invalid') return http.Response('{"num":"TL1"}', 200);
             if (mode == 'legacy') {
-              return http.Response.bytes(utf8.encode(jsonEncode(direct)), 200);
+              return http.Response.bytes(
+                utf8.encode(jsonEncode({...direct, ...changes})),
+                200,
+              );
             }
           } else if (mode == 'missing') {
             return http.Response('{}', 404);
@@ -113,9 +116,12 @@ void main() {
         {'request_id': 'other'},
         {'replayed': false},
         {'num': 'DB20261231001'},
+        {'billnum': 'DB20261231001'},
         {'ok': 0},
         {'audit': reviewed ? '未知' : '待审核'},
-        if (reviewed) {'expected': 'invalid'},
+        {'expected': 'invalid'},
+        if (!reviewed) {'stock_applied': 0},
+        if (!reviewed) {'status': '待审核'},
         {'total': 11},
         {'wid': 2},
         {'mdate': '2026-12-30'},
@@ -167,6 +173,16 @@ void main() {
       }
       mode = 'legacy';
       await check(success: true, lookup: false);
+      for (final extra in <Data>[
+        {'wid': 2},
+        {'billnum': 'other'},
+        {
+          'items': [second, first],
+        },
+      ]) {
+        changes = extra;
+        await check();
+      }
     });
   }
 }

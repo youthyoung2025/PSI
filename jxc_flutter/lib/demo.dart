@@ -80,6 +80,8 @@ class DemoApi extends Api {
       'plans': [
         {
           'num': 'JH${stamp}001',
+          'wid': 1,
+          'pid': goods.last['id'],
           'pname': goods.last['name'],
           'warehouse': '原料仓',
           'status': '待领料',

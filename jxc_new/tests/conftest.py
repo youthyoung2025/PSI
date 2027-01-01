@@ -43,7 +43,7 @@ def misc_headers(client, url, headers=None):
     response = client.get(url.removesuffix('/audit'), headers=headers)
     response.raise_for_status()
     head = response.json()['head']
-    if head['btype'] not in ('其它入库', '其它出库', '调拨', '盘点') or head['period_closed']:
+    if head['btype'] not in ('其它入库', '其它出库', '调拨', '盘点', '生产退料', '报溢', '报损') or head['period_closed']:
         return headers or {}
     return {**(headers or {}), 'X-JXC-Expected': head['expected']}
 

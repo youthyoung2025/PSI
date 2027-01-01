@@ -3134,7 +3134,8 @@ class MiscCreateReq(MiscReq, TradeRequest):
     pass
 
 ReviewedMiscType = Literal['misc_in', 'misc_out']
-MiscReceiptType = Literal[ReviewedMiscType, 'scrt', 'baoyi', 'baosun', 'wailiao', 'watui', 'wairu']
+DirectMiscType = Literal['scrt', 'baoyi', 'baosun']
+MiscReceiptType = Literal[ReviewedMiscType, DirectMiscType, 'wailiao', 'watui', 'wairu']
 
 @app.get('/api/misc/{btype}')
 def misc_list(btype: str, token: str = '', d1: str = '', d2: str = '', pending: bool = False):
@@ -3222,21 +3223,31 @@ def _misc_creation(c, btype, num, operator, request_id, expected=''):
     return dict(result, ok=1, kind=btype, request_id=request_id, items=items), revision
 
 
-def _misc_receipt(c, user, btype, request_id, digest=None):
+def _confirm_desktop_posting(c, request, user, result):
+    # 不改变旧回执的过账凭据。在同一快照内另附电脑读回版本，识别内容相同的重新过账。
+    key = result['kind']
+    if (key in get_args(DirectMiscType) and request.headers.get('X-JXC-Client') == 'desktop-web'
+            and not _ctx_web_user.get() and user['rights'][key]['read']
+            and _period_state(c, result['mdate'][:7])['status'] == '未结账'):
+        result['expected'] = _misc_version(c, user, result['num'])
+    return result
+
+
+def _misc_receipt(c, request, user, btype, request_id, digest=None):
     kind = MISC_TYPES[btype][0]
     num, operator, revision = _saved_stock_request(c, user, btype, request_id, digest, kind)
     result, actual = _misc_creation(c, btype, num, operator, request_id, revision.partition(':')[2])
     if revision != actual:
         raise HTTPException(409, f'{kind}明细或库存流水已变更，请先核对原单')
-    return dict(result, replayed=True)
+    return _confirm_desktop_posting(c, request, user, dict(result, replayed=True))
 
 
 @app.get('/api/misc/{btype}/receipt')
-def misc_receipt(btype: MiscReceiptType, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
+def misc_receipt(btype: MiscReceiptType, request: Request, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
                  token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        return _misc_receipt(c, user, btype, request_id)
+        return _misc_receipt(c, request, user, btype, request_id)
 
 
 @app.get('/api/misc/{btype}/{num}')
@@ -3318,6 +3329,21 @@ def _check_misc_version(c, user, num, expected, kind='出入库'):
         raise HTTPException(409, detail, headers={'X-JXC-Conflict': 'misc-version'})
 
 
+def _miscq_expected(request: Request):
+    # 只有完全未传确认头的旧集成可以沿用旧接口，过期网页和显式空值不能绕过核对。
+    values = request.headers.getlist('X-JXC-Expected')
+    if not values and request.headers.get('X-JXC-Client') not in ('desktop-web', 'mobile-web'):
+        return None
+    return values[0] if len(values) == 1 else ''
+
+
+def _check_direct_misc(c, user, head, expected):
+    if head['stock_applied'] != 1 or head['audit'] != '已审核':
+        raise HTTPException(409, '库存状态异常，请核对原单')
+    if expected is not None:
+        _check_misc_version(c, user, head['num'], expected, head['btype'])
+
+
 def _save_misc(c, btype, num, req, user, head=None, expected=''):
     kind, direction = MISC_TYPES[btype]
     pending = btype in get_args(ReviewedMiscType)
@@ -3328,6 +3354,8 @@ def _save_misc(c, btype, num, req, user, head=None, expected=''):
             _check_misc_version(c, user, num, expected)
             if head['audit'] != '待审核':
                 raise HTTPException(400, '已审核单据请先反审后再修改')
+        elif btype in get_args(DirectMiscType):
+            _check_direct_misc(c, user, head, expected)
     plan = None
     if btype == 'scrt':
         old_plan = (head['plan_num'] or '') if head else ''
@@ -3368,13 +3396,14 @@ def _save_misc(c, btype, num, req, user, head=None, expected=''):
         _check_outgoing(c, req.wid, items)
     plans.refresh(c, plan)
     result = {'ok': 1, 'num': num, 'total': total, 'audit': audit}
-    if pending and user['rights'][btype]['read']:
+    if ((pending and user['rights'][btype]['read']) or
+            (head and btype in get_args(DirectMiscType) and expected is not None)):
         result['expected'] = _misc_version(c, user, num)
     return result
 
 
 @app.post('/api/misc/{btype}')
-def misc_add(btype: str, req: MiscCreateReq, token: str = ''):
+def misc_add(btype: str, req: MiscCreateReq, request: Request, token: str = ''):
     user = auth(token)
     if btype not in MISC_TYPES:
         raise HTTPException(400, '未知类型')
@@ -3387,7 +3416,7 @@ def misc_add(btype: str, req: MiscCreateReq, token: str = ''):
             payload['plan_num'] = (req.plan_num or '').strip() if btype == 'scrt' else ''
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
             if not _claim_stock_request(c, user, btype, request_id, digest):
-                return _misc_receipt(c, user, btype, request_id, digest)
+                return _misc_receipt(c, request, user, btype, request_id, digest)
         _open_periods(c, req.mdate)
         user = _stock_actor(c, user, btype, 'create')
         num = _reserve_number(c, prefixes[btype])
@@ -3395,11 +3424,12 @@ def misc_add(btype: str, req: MiscCreateReq, token: str = ''):
         if request_id:
             result, revision = _misc_creation(c, btype, num, user['username'], request_id, result.get('expected', ''))
             _store_stock_request(c, user, btype, request_id, num, digest + ':' + revision)
+            _confirm_desktop_posting(c, request, user, result)
         c.commit()
         return result
 
 @app.put('/api/misc/{btype}/{num}')
-def misc_upd(btype: str, num: str, req: MiscReq, token: str = '', expected: str = _BILL_EXPECTED):
+def misc_upd(btype: str, num: str, req: MiscReq, token: str = '', expected=Depends(_miscq_expected)):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
@@ -3460,7 +3490,7 @@ def misc_audit(btype: str, num: str, req: dict, token: str = '', expected: str =
         return _audit_misc(c, head, req.get('status', '已审核'), user, expected)
 
 @app.delete('/api/misc/{btype}/{num}')
-def misc_del(btype: str, num: str, token: str = '', expected: str = _BILL_EXPECTED):
+def misc_del(btype: str, num: str, token: str = '', expected=Depends(_miscq_expected)):
     user = auth(token)
     info = MISC_TYPES.get(btype)
     if not info: raise HTTPException(400, '未知类型')
@@ -3476,9 +3506,11 @@ def misc_del(btype: str, num: str, token: str = '', expected: str = _BILL_EXPECT
         if btype in ('misc_in', 'misc_out') and (head['audit'] or '已审核') == '已审核':
             c.close(); raise HTTPException(400, '已审核单据请先反审后再删除')
         _open_periods(c, head['mdate'])
-        _stock_actor(c, user, btype, 'change')
+        user = _stock_actor(c, user, btype, 'change')
         if btype in ('misc_in', 'misc_out'):
             _check_misc_version(c, user, num, expected)
+        elif btype in get_args(DirectMiscType):
+            _check_direct_misc(c, user, head, expected)
         plan = plans.lock(c, head['plan_num'])
         cur = c.cursor()
         if btype in ('misc_in', 'misc_out'):
@@ -3492,6 +3524,8 @@ def misc_del(btype: str, num: str, token: str = '', expected: str = _BILL_EXPECT
         cur.execute('DELETE FROM misc_stock WHERE num=?', (num,))
         plans.refresh(c, plan)
         c.commit(); c.close()
+    if btype in get_args(DirectMiscType) and expected is not None:
+        return {'ok': 1, 'num': num}
     return {'ok': 1}
 
 class BankAcctReq(BaseModel):
@@ -6742,13 +6776,22 @@ def _stock_detail(user, num, expected=None):
         public_head = period_read.record(head)
         public_head.pop('transfer_state', None)
         result = {'head': public_head, 'items': items}
+        key = _MISC_KEYS[head['btype']]
+        if key in get_args(DirectMiscType):
+            # 手机只开单和查询；电脑修改或删除会回冲原过账，必须核对所见版本。
+            public_head['actions'] = []
+            if (not _ctx_web_user.get() and not public_head['period_closed'] and user['rights'][key]['write']
+                    and head['audit'] == '已审核' and head['stock_applied'] == 1 and items):
+                public_head['actions'] = ['edit', 'delete']
+                public_head['expected'] = _misc_version(c, user, num)
+            return result
         posted_on_save = head['btype'] in ('调拨', '盘点')
         if posted_on_save or head['btype'] in ('其它入库', '其它出库'):
             result['logs'] = [dict(r) for r in c.execute(
                 'SELECT billnum,btype,action,username,ts FROM approval_logs WHERE billnum=? AND btype=? ORDER BY id',
                 (num, head['btype']))]
             actions = []
-            if not public_head['period_closed'] and user['rights'][_MISC_KEYS[head['btype']]]['write']:
+            if not public_head['period_closed'] and user['rights'][key]['write']:
                 if head['audit'] == '待审核' and head['stock_applied'] == int(posted_on_save):
                     actions = ['audit', 'delete'] if posted_on_save else ['edit', 'audit', 'delete']
                 elif head['audit'] == '已审核' and head['stock_applied'] == 1:
@@ -6761,14 +6804,6 @@ def _stock_detail(user, num, expected=None):
 class MiscqAuditReq(BaseModel):
     status: str
     auditor: str = ''
-
-
-def _miscq_expected(request):
-    # 只有完全未传确认头的旧集成可以沿用旧接口，过期网页和显式空值不能绕过核对。
-    values = request.headers.getlist('X-JXC-Expected')
-    if not values and request.headers.get('X-JXC-Client') not in ('desktop-web', 'mobile-web'):
-        return None
-    return values[0] if len(values) == 1 else ''
 
 
 @app.post('/api/miscq/{num}/audit')

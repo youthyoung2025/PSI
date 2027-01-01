@@ -73,12 +73,15 @@ class Doc {
   bool get funds =>
       const {'bank', 'prepaid', 'invoice', 'expense'}.contains(type);
   bool get reviewedMisc => key == 'misc_in' || key == 'misc_out';
+  bool get directMisc => type == 'misc' && !reviewedMisc;
   bool get postedInventory => key == 'transfer' || key == 'check';
   bool get stockReview => reviewedMisc || postedInventory;
   bool get versionedInventory => type == 'production' || stockReview;
   String get stockType => switch (key) {
     'transfer' => '调拨',
     'check' => '盘点',
+    'baoyi' => '报溢',
+    'baosun' => '报损',
     _ => label,
   };
   String get miscLabel => switch (key) {
@@ -351,10 +354,11 @@ class Draft {
   void refreshOptions(Data next, {required bool showStock, Data? original}) {
     final party = fields['partner'], wid = fields['wid'];
     final production = doc.type == 'production', issue = doc.key == 'prod_out';
+    final usePlan = production || doc.key == 'scrt';
     if (next['warehouses'] is! List ||
         (doc.party.isNotEmpty && next['partners'] is! List) ||
-        (production &&
-            (next['departments'] is! List || next['plans'] is! List)) ||
+        (production && next['departments'] is! List) ||
+        (usePlan && next['plans'] is! List) ||
         (issue && next['staff'] is! List)) {
       throw const Problem('开单资料不完整，请重新加载');
     }
@@ -371,17 +375,25 @@ class Draft {
         !rows(next['warehouses']).any((w) => w['id'] == fields['wid_to'])) {
       throw const Problem('原调入仓库已不可用，草稿已隐藏。');
     }
+    final plan = s(fields['plan_num']);
+    if (usePlan && plan.isNotEmpty) {
+      Data? findPlan(Data source) =>
+          rows(source['plans']).where((p) => p['num'] == plan).firstOrNull;
+      final current = findPlan(next), previous = findPlan(options);
+      if (current == null ||
+          (doc.key == 'scrt' &&
+              (previous?['wid'] != current['wid'] ||
+                  previous?['pid'] != current['pid']))) {
+        throw const Problem('原领用计划已不可用，草稿已隐藏。');
+      }
+    }
     if (production) {
-      final dept = fields['dept'], plan = s(fields['plan_num']);
+      final dept = fields['dept'];
       final name = lookup('departments', 'dept');
       if (dept != null &&
           !rows(next['departments'])
               .any((x) => x['id'] == dept && x['name'] == name)) {
         throw const Problem('原部门已不可用，草稿已隐藏。');
-      }
-      if (plan.isNotEmpty &&
-          !rows(next['plans']).any((p) => p['num'] == plan)) {
-        throw const Problem('原领用计划已不可用，草稿已隐藏。');
       }
       final receiver = s(fields['receiver']);
       final historical =
@@ -560,7 +572,17 @@ class Draft {
       if (d.key == 'prod_in' && options['plans'] == null) {
         throw const Problem('请先将服务端升级至 2.7.0，避免入库重复扣料');
       }
-      body['plan_num'] = s(f['plan_num']);
+      final plan = s(f['plan_num']);
+      if (d.key == 'scrt' && plan.isNotEmpty) {
+        final selected = rows(options['plans'])
+            .where((p) => p['num'] == plan)
+            .firstOrNull;
+        if (selected == null) throw const Problem('原领用计划已不可用，请重新选择');
+        if (selected['wid'] != f['wid']) {
+          throw const Problem('退料仓库须与计划的领料仓库一致');
+        }
+      }
+      body['plan_num'] = plan;
     }
     if (d.type == 'misc') body['reason'] = s(f['memo']);
     if (items.isEmpty) throw const Problem('请添加商品');

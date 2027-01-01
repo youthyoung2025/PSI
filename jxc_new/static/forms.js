@@ -243,7 +243,8 @@ const entryForms = (() => {
     const page = window.__JXC_CUR_PG;
     const returned = query==='q_xs_ret' || query==='q_cg_ret';
     const reviewedMisc = ['q_qt_in','q_qt_out'].includes(query);
-    const versioned = path==='/api/production/' || reviewedMisc;
+    const direct = options.directMisc;
+    const versioned = path==='/api/production/' || reviewedMisc || !!direct;
     const posted = path==='/api/miscq/';
     let canQuery = query && navGuard(query,true) && (!rule || rule.read);
     const canPrint = path && canQuery;
@@ -409,14 +410,14 @@ const entryForms = (() => {
       if (versioned && actions.length && !/^[0-9a-f]{64}$/.test(expected)) return expire('缺少原单版本，请重新查询');
       sync();
     }
-    async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit', version) {
+    async function saved(number, status = audit ? '待审核' : returned ? '已退货' : '已保存', change = 'edit', version, submitted) {
       if (num) documentChanged(path,number,change);
       if (stale) return false;
       setDocument(number,status,undefined,change==='audit',false,version);
-      await refresh(number,false);
+      await refresh(number,false,submitted);
       return !stale && state!=='载入失败';
     }
-    async function refresh(number,fromQuery = true) {
+    async function refresh(number,fromQuery = true,submitted) {
       if (rule?.read || ((versioned || posted) && canQuery) || fromQuery) {
         try {
           const detail = await apiGet(path + encodeURIComponent(number));
@@ -427,13 +428,20 @@ const entryForms = (() => {
             if (!fromQuery && (head.audit!==state || expected && expected!==head.expected)) return expire();
           }
           // A later read may already describe another edit. Never pair it with our old lines.
-          if (versioned) {
+          if (direct) {
+            checkMiscDetail(detail,stockLabels[direct],number);
+            if (!submitted || !miscTotalMatches(head,submitted) || !miscContentMatches({...head,items},direct,submitted) ||
+                expected!==head.expected) return expire();
+            options.onReadback(head,items);
+            const allowed = options.editable ? directStockActions(head) : [];
+            setDocument(number,'已保存',allowed,true,head.period_closed,head.expected);
+          } else if (versioned) {
             if (head.num!==number || head.audit!==state || !Array.isArray(items) || !items.length ||
                 !Array.isArray(head.actions) ||
                 (head.actions?.length && (!expected || expected!==head.expected))) return expire();
             if (expected && expected===head.expected) options.onReadback(head,items);
           }
-          setDocument(number,head.audit,posted?postedStockActions(head):head.actions,true,head.period_closed,head.expected);
+          if (!direct) setDocument(number,head.audit,posted?postedStockActions(head):head.actions,true,head.period_closed,head.expected);
         } catch (e) {
           if (!active() || stale) return;
           setDocument(number,'载入失败',[],true);

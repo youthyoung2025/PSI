@@ -246,6 +246,111 @@ def _seed_stock(client, key):
     return num, ("/api/miscq" if key in ("check", "transfer") else path) + "/" + num
 
 
+@pytest.mark.parametrize("key", ["scrt", "baoyi", "baosun"])
+@pytest.mark.parametrize("action", ["edit", "delete"])
+def test_direct_stock_stale_after_another_operator_reposts(clerk, key, action):
+    client, server, web, _, _ = clerk
+    num, path = _seed_stock(client, key)
+    desktop = {**web, "X-JXC-Client": "desktop-web"}
+    original = client.get(path, headers=desktop).raise_for_status().json()["head"]
+    old = {**desktop, "X-JXC-Expected": original["expected"]}
+    other = dict(BODY, reason="复核后更正", items=[dict(pid=1, qty=3, price=8)])
+    client.put(path, json=other, headers=misc_headers(client, path)).raise_for_status()
+    before = snapshot(server)
+    result = (client.put(path, headers=old, json=BODY) if action == "edit" else
+              client.delete(path, headers=old))
+    assert result.status_code == 409 and result.headers.get("X-JXC-Conflict") == "misc-version", result.text
+    assert snapshot(server) == before
+    head = client.get("/api/miscq/" + num, headers=desktop).json()["head"]
+    assert head["num"] == num and head["reason"] == other["reason"]
+    assert head["expected"] != original["expected"] and head["actions"] == ["edit", "delete"]
+    fresh = misc_headers(client, path, desktop)
+    assert fresh["X-JXC-Expected"] == head["expected"]
+    if action == "edit":
+        edited = client.put(path, headers=fresh, json=BODY).raise_for_status().json()
+        updated = misc_headers(client, path, desktop)
+        assert edited["num"] == num and edited["expected"] == updated["X-JXC-Expected"] != head["expected"]
+        assert client.delete(path, headers=fresh).status_code == 409
+        fresh = updated
+    assert client.delete(path, headers=fresh).raise_for_status().json() == {"ok": 1, "num": num}
+    state = snapshot(server)
+    assert state["stock"][0]["qty"] == 10 and not state["misc_stock"] and not state["misc_stock_items"]
+    assert not state["stock_moves"] and not state["approval_logs"]
+
+
+@pytest.mark.parametrize("key", ["scrt", "baoyi", "baosun"])
+@pytest.mark.parametrize("other", ["edit", "delete"])
+def test_direct_stock_competing_changes_post_once(clerk, key, other):
+    client, server, web, _, _ = clerk
+    num, path = _seed_stock(client, key)
+    first, second = misc_headers(client, path), misc_headers(client, path, web)
+    ready = Barrier(2)
+
+    def change(action, headers, qty):
+        ready.wait(timeout=20)
+        if action == "delete":
+            return client.delete(path, headers=headers)
+        return client.put(path, headers=headers, json=dict(BODY, items=[dict(pid=1, qty=qty, price=7)]))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left = pool.submit(change, "edit", first, 3)
+        right = pool.submit(change, other, second, 4)
+        one, two = left.result(), right.result()
+    assert one.is_success != two.is_success
+    assert (two if one.is_success else one).status_code in (404, 409)
+    qty = 3 if one.is_success else (4 if other == "edit" else 0)
+    state = snapshot(server)
+    assert state["stock"][0]["qty"] == 10 + qty * (-1 if key == "baosun" else 1)
+    assert len(state["stock_moves"]) == len(state["misc_stock"]) == len(state["misc_stock_items"]) == int(bool(qty))
+    if qty:
+        move, = state["stock_moves"]
+        assert move["billnum"] == num and move["qty"] == qty
+        assert state["misc_stock_items"][0]["qty"] == qty
+    assert not state["approval_logs"]
+
+
+@pytest.mark.parametrize("key", ["scrt", "baoyi", "baosun"])
+@pytest.mark.parametrize("case", ["period", "operator", "unchanged_content", "missing", "unposted"])
+def test_direct_stock_checks_account_period_and_original_posting(clerk, key, case):
+    client, server, web, phone, deny = clerk
+    num, path = _seed_stock(client, key)
+    mobile = f"/api/mobile/document/{key}/{num}"
+    desktop = {**web, "X-JXC-Client": "desktop-web"}
+    old = misc_headers(client, path, desktop)
+    assert old["X-JXC-Expected"]
+    head = client.get(mobile, headers=phone).json()["head"]
+    assert not head.get("actions") and "expected" not in head
+    assert client.delete(mobile, headers=phone).status_code == 403
+    assert client.put(mobile, headers=phone, json=BODY).status_code == 403
+    checks = [old]
+    if case == "period":
+        client.post("/api/month_close/" + DAY[:7]).raise_for_status()
+        assert "expected" not in client.get(path, headers=desktop).json()["head"]
+        client.post("/api/period_reopen/" + DAY[:7]).raise_for_status()
+    elif case == "operator":
+        checks = [{**desktop, "X-JXC-Expected": misc_headers(client, path)["X-JXC-Expected"]}]
+    elif case == "unchanged_content":
+        client.put(path, headers=old, json=BODY).raise_for_status()
+    elif case == "missing":
+        checks = [desktop, {**web, "X-JXC-Expected": ""}, {**web, "X-JXC-Expected": "invalid"}]
+    else:
+        with closing(server.db()) as c:
+            c.execute("UPDATE misc_stock SET stock_applied=0 WHERE num=?", (num,))
+            c.commit()
+        assert "expected" not in client.get(path, headers=desktop).json()["head"]
+    before = snapshot(server)
+    for headers in checks:
+        assert client.put(path, headers=headers, json=BODY).status_code == 409
+        assert client.delete(path, headers=headers).status_code == 409
+        assert snapshot(server) == before
+    deny("menu:" + key)
+    current = client.get(path, headers=desktop).json()["head"]
+    assert current["actions"] == [] and "expected" not in current
+    assert client.delete(path, headers=old).status_code == 403
+    if case == "missing":
+        client.delete(path).raise_for_status()  # An older non-web integration omits both headers.
+
+
 @pytest.mark.parametrize("key", ["transfer", "check"])
 @pytest.mark.parametrize("action", ["delete", "audit"])
 def test_posted_stock_stale_mobile_confirmation_after_review_cycle(clerk, key, action):

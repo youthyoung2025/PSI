@@ -20,9 +20,10 @@ const app = createApp({
   computed:{
     view(){return this.route.view},
     postedInventory(){return ['transfer','check'].includes(this.d.key)},
+    directMisc(){return this.d.type==='misc' && !this.reviewedMisc},
     stockReview(){return this.reviewedMisc || this.postedInventory},
     recheckReview(){return this.d.type==='production' || this.d.type==='bill' || this.stockReview},
-    recheckRecords(){return this.d.type==='order' || this.recheckReview},
+    recheckRecords(){return this.d.type==='order' || this.recheckReview || this.directMisc},
     recheckDraft(){return this.view==='form' && this.recheckRecords},
     lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
     lockedDraft(){return this.recheckDraft && this.uncertain},
@@ -72,7 +73,7 @@ const app = createApp({
     receivers(){return (this.opts.staff || []).filter(s=>s.dept_id===this.f.dept)},
     statusList(){
       const states=new Set(this.rows.map(r=>stateOf(this.d,r)).filter(Boolean))
-      if((['order','bill'].includes(this.d.type) || this.stockReview) && this.filters.status)states.add(this.filters.status)
+      if((['order','bill'].includes(this.d.type) || this.stockReview || this.directMisc) && this.filters.status)states.add(this.filters.status)
       return [...states]
     },
     warehouseList(){return [...new Set(this.rows.map(r=>r.warehouse).filter(Boolean))]},
@@ -106,7 +107,7 @@ const app = createApp({
     },
     actions(){
       const {key,type,review} = this.d, r=this.head
-      if (!this.detail || this.view!=='detail') return []
+      if (!this.detail || this.view!=='detail' || this.directMisc) return []
       const out=[]
       if (type==='bill' && this.state==='已审核' && this.can(this.summaryKey)) out.push(['balance','查看往来'])
       if (review && r.period_closed) return out
@@ -147,7 +148,8 @@ const app = createApp({
       const r=this.head, d=this.d, party=partner(r) || (this.reviewedMisc && r.reason)
       const reason=this.reviewedMisc && r.reason===party?'':r.reason
       const auditor=this.stockReview?miscAuditLabel(r,this.detail?.logs):'审核人'
-      return [['日期',dateOf(r) || r.makedate], [d.partnerLabel,party],['名称',r.name],['编码',r.code],
+      return [['日期',dateOf(r) || r.makedate], [d.partnerLabel,this.directMisc && party===reason?'':party],
+        ['业务原因',this.directMisc && reason],['名称',r.name],['编码',r.code],
         ['条码',r.barcode],['规格',r.spec],['单位',r.unit],['联系人',r.person],['电话',r.mobile || r.phone],['地址',r.address],
         ['材料领用计划',r.plan_num],
         ['仓库',d.key!=='transfer' && (r.warehouse || r.wid_name || this.user?.warehouses?.[r.wid] || (r.wid && `仓库 ${r.wid}`))],
@@ -156,7 +158,7 @@ const app = createApp({
         ['发票号码',r.invoicenum],['关联单号',r.billnum],['类别',r.category || r.sort],['经办人',r.keyman],
         ['制单人',r.operator],[auditor,auditor && r.auditor],
         ['运费',r.freight?money(r.freight):''],['杂费',r.misc_fee?money(r.misc_fee):''],
-        ['优惠',r.discount?money(r.discount):''],['随单收付',r.paid?money(r.paid):''],['备注',r.memo || reason || r.memo1]
+        ['优惠',r.discount?money(r.discount):''],['随单收付',r.paid?money(r.paid):''],['备注',r.memo || (!this.directMisc && reason) || r.memo1]
       ].filter(([,val])=>val)
     },
     choices(){
@@ -266,7 +268,7 @@ const app = createApp({
     previous(){
       const last=this.trail[this.trail.length-1]
       // A draft may keep its create permission after losing access to the list.
-      if(this.view==='form' && (this.d.type==='bill' || this.stockReview) && last?.view==='list' &&
+      if(this.view==='form' && (this.d.type==='bill' || this.stockReview || this.directMisc) && last?.view==='list' &&
           last.key===this.d.key && !this.can(last.key))this.trail.pop()
       this.route=this.trail.pop() || {view:'home'}
       this.load()
@@ -298,7 +300,8 @@ const app = createApp({
     },
     checkDraftOptions(opts,head){
       const {key,type}=this.d, f=this.f, issue=key==='prod_out'
-      const required=type==='production'?['departments','plans',...(issue?['staff']:[])]:this.d.party?['partners']:[]
+      const required=type==='production'?['departments','plans',...(issue?['staff']:[])]:
+        key==='scrt'?['plans']:this.d.party?['partners']:[]
       if(!['warehouses',...required].every(k=>Array.isArray(opts?.[k])))
         throw new Error('开单资料不完整，请重试')
       if(this.d.party && f.partner && !opts.partners.some(p=>p?.name===f.partner))
@@ -307,14 +310,18 @@ const app = createApp({
         throw new Error('原仓库已不可用，草稿已隐藏。')
       if(key==='transfer' && f.wid_to && !opts.warehouses.some(w=>w?.id===f.wid_to))
         throw new Error('原调入仓库已不可用，草稿已隐藏。')
+      if((type==='production' || key==='scrt') && f.plan_num){
+        const current=opts.plans.find(p=>p?.num===f.plan_num)
+        const previous=this.opts.plans?.find(p=>p?.num===f.plan_num)
+        if(!current || key==='scrt' && previous && (previous.pid!==current.pid || previous.wid!==current.wid))
+          throw new Error('原领用计划已不可用，草稿已隐藏。')
+      }
       if(type==='production'){
         const department=x=>x?.[issue?'id':'name']===f.dept
         const previous=this.opts.departments?.find(department)
         const current=opts.departments.find(department)
         if(f.dept && (!current || previous && (current.id!==previous.id || current.name!==previous.name)))
           throw new Error('原部门已不可用，草稿已隐藏。')
-        if(f.plan_num && !opts.plans.some(p=>p?.num===f.plan_num))
-          throw new Error('原领用计划已不可用，草稿已隐藏。')
         // Only the original receiver on the original department may be historical.
         if(issue && f.receiver && !(head?.receiver===f.receiver && head.dept===current?.name)){
           const roster=opts.staff.filter(s=>s.dept_id===f.dept)
@@ -429,7 +436,7 @@ const app = createApp({
               !Array.isArray(data.items) || !data.items.length || data.items.some(line=>line?.num!==row.num)))
               throw new Error('原单明细不匹配，请重新查询')
             if(d.type==='production')this.checkProductionDetail(data,row.num,d.label)
-            if(this.stockReview)checkMiscDetail(data,{transfer:'调拨',check:'盘点'}[key] || d.label,row.num,row)
+            if(this.stockReview || this.directMisc)checkMiscDetail(data,stockLabels[key] || d.label,row.num,row)
             if(key==='transfer'){
               for(const side of ['from','to']){
                 const field='wid_'+side, name='wname_'+side, wid=data.head[field]
@@ -702,7 +709,7 @@ const app = createApp({
           }
           message=result.status || (a==='audit'?'已审核':'已恢复待审核')
         }else throw new Error('无效操作')
-        const num=this.stockReview || ['invoice','production','bill'].includes(d.type)?result.num:result.billnum || result.num
+        const num=this.stockReview || this.directMisc || ['invoice','production','bill'].includes(d.type)?result.num:result.billnum || result.num
         if(!reviewing)this.flash(message+(num?' · '+num:''))
         if(a==='save' || a==='convert'){
           if(this.can(dest) && num)this.show(dest,{num},true)

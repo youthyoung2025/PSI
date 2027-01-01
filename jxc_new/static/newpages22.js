@@ -54,19 +54,19 @@ async function miscqPage(bname, bar, grid) {
   $('mq_del').onclick = async function() {
     if (this.disabled || deleting || !current || current.period_closed) return;
     const {num,expected} = current;
-    if (posted && !postedStockActions(current).includes('delete')) return;
+    if (!(posted ? postedStockActions(current) : directStockActions(current)).includes('delete')) return;
     if (!confirm('确定删除单据 ' + num + ' ? 库存将自动回冲')) return;
     const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
     deleting = true;
     controls.select(null);
     try {
       const result = await api(path + encodeURIComponent(num), 'DELETE', null, expected);
-      if (posted && (result?.ok!==1 || result.num!==num)) throw new Error('删除结果未确认，请重新查单');
+      if (result?.ok!==1 || result.num!==num) throw new Error('删除结果未确认，请重新查单');
       entryForms.documentChanged(path,num,'delete');
       current = null;
       if (this.isConnected) entryForms.success('已删除 ' + num);
     } catch (e) {
-      if (posted) entryForms.documentChanged(path,num,'edit');
+      entryForms.documentChanged(path,num,'edit');
       alert(e.message);
     }
     finally {
@@ -77,7 +77,7 @@ async function miscqPage(bname, bar, grid) {
 
   grid.refreshQuery = loadMQ;
   let revision = 0, detailRevision = 0;
-  const canWrite = navGuard(cfg.addPage,true);
+  const canWrite = navGuard(cfg.addPage,true) && (ME?.is_admin || ME?.perms?.products!==false);
   const controls = entryForms.listActions(bar,canWrite && posted ? '/api/miscq/' : null);
   if (!canWrite) {
     bar.querySelector('[data-act="add"]').remove();
@@ -148,13 +148,14 @@ async function miscqPage(bname, bar, grid) {
   async function loadDetail(num) {
     const id = ++detailRevision, body = $('mq_detail');
     controls.select(null);
+    current = {...current,actions:[],expected:undefined};
     $('mq_dethead').textContent='明细: ' + num;
     body.replaceChildren();
     let d;
     try {
       d = await api('/api/miscq/' + encodeURIComponent(num));
       if (d.head?.num !== num || d.head.btype !== bname) throw new Error('单据已变更，请重新查询');
-      if (posted) checkMiscDetail(d,bname,num,current);
+      checkMiscDetail(d,bname,num,current);
     }
     catch (e) {
       if (id === detailRevision && body.isConnected) {
@@ -166,14 +167,12 @@ async function miscqPage(bname, bar, grid) {
     }
     if (id !== detailRevision || current?.num!==num || !body.isConnected) return;
     const head = d.head, items = d.items || [];
-    if (posted) {
-      if (current.audit!==head.audit || current.period_closed!==head.period_closed || current.auditor!==head.auditor) {
-        body.textContent = '单据状态已变更，请重新查询';
-        return;
-      }
-      Object.assign(current,{actions:head.actions,expected:head.expected,stock_applied:head.stock_applied});
+    const fields = ['audit','period_closed','auditor',...(!posted?['mdate','total','reason','operator','keyman']:[])];
+    if (fields.some(k=>current[k]!==head[k])) {
+      body.textContent = '单据状态已变更，请重新查询';
+      return;
     }
-    Object.assign(current,{audit:head.audit,period_closed:head.period_closed});
+    Object.assign(current,{actions:head.actions,expected:head.expected,stock_applied:head.stock_applied});
     $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)' + (head.period_closed?' · 已结账':'');
     const role = posted && miscAuditLabel(head,d.logs);
     if (role) $('mq_dethead').textContent += ' · '+role+'：'+head.auditor;
@@ -187,6 +186,6 @@ async function miscqPage(bname, bar, grid) {
     h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     if (bname==='盘点' && !items.length) body.textContent='无差异明细';
     else body.innerHTML = h;
-    if (!deleting) controls.select(current);
+    if (!deleting && (posted || directStockActions(head).includes('delete'))) controls.select(current);
   }
 }

@@ -212,6 +212,11 @@ function buildBody(d,f,opts) {
     Object.assign(body,{dept:String(f.dept),receiver:f.receiver})
   }
   if (d.key === 'prod_in') body.dept = f.dept
+  if (d.key === 'scrt' && f.plan_num) {
+    const plan = opts.plans?.find(p=>p?.num===f.plan_num)
+    required(plan,'原领用计划已不可用，请重新选择')
+    required(plan.wid===f.wid,'退料仓库须与计划的领料仓库一致')
+  }
   if (opts.plans) body.plan_num = f.plan_num || ''
   if (d.type === 'misc') body.reason = f.memo
   required(f.items.length,'请添加商品')

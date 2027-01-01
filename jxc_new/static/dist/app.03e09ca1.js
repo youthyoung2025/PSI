@@ -4001,13 +4001,13 @@ const BE_MISC_CFG = {
   wairu:     ['委外加工入库单', '委外加工入库', 1]
 };
 
-window.editMisc = function(btype, num){ window.__MISC_EDIT__ = { btype: btype, num: num }; nav(btype); };
+window.editMisc = function(btype, num, expected){ window.__MISC_EDIT__ = { btype, num, expected }; nav(btype); };
 
 async function miscPage(btype, bar, grid) {
   const info = BE_MISC_CFG[btype] || MISC_TYPES[btype];
   if (!WAREHOUSES.length) await loadWarehouses();
   const today = jxcUI.today();
-  const MISC_STATE = { btype: btype, items: [], num: '', editMode: false };
+  const MISC_STATE = { btype: btype, items: [], num: '', editMode: false, partner: '' };
   const planField = btype === 'scrt' ? await materialPlanField('ms_plan') : '';
   window.MISC_ITEMS = MISC_STATE.items;
 
@@ -4015,12 +4015,10 @@ async function miscPage(btype, bar, grid) {
     scrt:'q_sc_ret',wailiao:'q_ww_ling',watui:'q_ww_tui',wairu:'q_ww_in'}[btype];
   const audit = ['misc_in','misc_out'].includes(btype);
   const postedMisc = !!miscReceiptNumbers[btype];
+  const directMisc = ['scrt','baoyi','baosun'].includes(btype) ? btype : null;
   const tools = entryForms.toolbar(bar,grid,{prefix:'ms',title:info[0],query,path:'/api/misc/'+btype+'/',audit,postedMisc,editable:btype==='scrt',
-    onReadback(head,items) {
-      $('ms_operator').value = head.operator || '';
-      MISC_STATE.items = items;
-      msRender();
-    },
+    directMisc,
+    onReadback: restoreItems,
     async onStockChange() {
       await hints.reload();
       if (!tools.active()) return;
@@ -4036,7 +4034,7 @@ async function miscPage(btype, bar, grid) {
     '<div style="display:grid;grid-template-columns:110px 1fr 110px 1fr 110px 1fr;gap:7px 8px;background:#f4f6f9;padding:10px;border-radius:4px;margin-bottom:8px;font-size:13px">' +
     '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '出库仓库' : '入库仓库') + '</label><select id="be_wid"></select>' +
     planField +
-    '<label style="text-align:right;color:#555">' + (info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
+    '<label style="text-align:right;color:#555">' + (directMisc ? '业务原因' : info[2] < 0 ? '发往单位' : '来源单位') + '</label><input id="be_reason" placeholder="' + (directMisc ? '选填' : info[2] < 0 ? '如: 破损/丢失/委外厂' : '如: 盘盈/赠品') + '" style="width:180px">' +
     '<label style="text-align:right;color:#555">经手人 <span style="color:#c0392b">*</span></label><input id="be_keyman" value="' + esc(ME ? ME.realname : '') + '">' +
     '<label style="text-align:right;color:#555">制单</label><input id="ms_operator" readonly value="' + esc(ME ? ME.realname : '') + '">' +
     '</div>' +
@@ -4073,20 +4071,37 @@ async function miscPage(btype, bar, grid) {
       const d = await apiGet('/api/misc/' + btype + '/' + encodeURIComponent(editInfo.num));
       if (!tools.active()) return;
       const h = d.head || d;
+      if (directMisc) {
+        checkMiscDetail(d,info[1],editInfo.num);
+        if (btype!=='scrt' || !directStockActions(h).includes('edit') || h.expected!==editInfo.expected)
+          throw new Error('原单已变更或不可修改，请重新查询');
+      }
       if (audit && (h.num!==editInfo.num || h.btype!==info[1] || !Array.isArray(d.items) ||
           !d.items.length || !Array.isArray(h.actions))) throw new Error('原单不匹配，请重新查询或升级服务');
-      $('ms_operator').value = h.operator || '';
       $('be_num').value = editInfo.num;
       if (h.mdate) $('be_mdate').value = String(h.mdate).slice(0, 10);
       billWarehouses.restore($('be_wid'),h.wid);
       hints.refresh();
-      if (btype === 'scrt') $('ms_plan').value = h.plan_num || '';
+      if (btype === 'scrt') {
+        $('ms_plan').value = h.plan_num || '';
+        if (h.plan_num && $('ms_plan').value!==h.plan_num) throw new Error('原领用计划已不可用，请重新核对');
+      }
       $('be_reason').value = h.reason || '';
       $('be_keyman').value = h.keyman || '';
-      MISC_STATE.items = (d.items || []).map(function(it){ return {pid:it.pid,pcode:it.pcode||'',pname:it.pname||'',unit:it.unit||'',spec:it.spec||'',qty:it.qty,price:it.price||0,memo:it.memo||''}; });
-      msRender();
-      tools.setDocument(editInfo.num,audit ? h.audit || '已审核' : '已保存',audit ? h.actions : ['edit'],false,h.period_closed,h.expected);
+      restoreItems(h,d.items || []);
+      tools.setDocument(editInfo.num,audit ? h.audit || '已审核' : '已保存',audit || directMisc ? h.actions : ['edit'],false,h.period_closed,h.expected);
     });
+  }
+
+  function restoreItems(head, items) {
+    $('ms_operator').value = head.operator || '';
+    // 旧单可能单独填写了往来单位，不能用修改后的业务原因覆盖它。
+    MISC_STATE.partner = directMisc && head.partner!==head.reason ? head.partner : '';
+    MISC_STATE.items = items.map(it=>({
+      pid:it.pid, pcode:it.pcode || '', pname:it.pname || '', unit:it.unit || '',
+      spec:it.spec || hints.byId.get(it.pid)?.spec || '', qty:it.qty, price:it.price || 0, memo:it.memo || ''
+    }));
+    msRender();
   }
 
   function msAddItem(p, qty) {
@@ -4123,17 +4138,22 @@ async function miscPage(btype, bar, grid) {
     tools.run(async () => {
       const body = {mdate: $('be_mdate').value, wid: parseInt($('be_wid').value),
         plan_num: btype === 'scrt' ? $('ms_plan').value : undefined,
-        reason: $('be_reason').value, keyman: $('be_keyman').value, partner: $('be_reason').value, items};
+        reason: $('be_reason').value, keyman: $('be_keyman').value, partner: MISC_STATE.partner || $('be_reason').value, items};
       const r = postedMisc && !wasEdit ? await tools.postMisc(btype,body) : await api(saveApi,saveMethod,body,tools.expected);
       if (!tools.active()) return;
       const approvedReplay = !wasEdit && r?.replayed===true && r.audit==='已审核';
+      if (directMisc && wasEdit && (r?.ok!==1 || r.num!==MISC_STATE.num || !matchesPostedStatus(r) ||
+          'billnum' in r || !miscTotalMatches(r,body) || typeof r.expected!=='string' ||
+          !/^[a-f0-9]{64}$/.test(r.expected) || r.expected===tools.expected)) {
+        throw Object.assign(new Error('修改结果未确认，请核对原单及库存流水'),{uncertain:true});
+      }
       if (audit && (r?.ok!==1 || !r.num || (wasEdit && r.num!==MISC_STATE.num) || (r.audit!=='待审核' && !approvedReplay))) {
         throw Object.assign(new Error('保存结果未确认，请先核对出入库单'),{uncertain:true});
       }
       $('be_num').value = r.num || MISC_STATE.num;
       MISC_STATE.num = r.num || MISC_STATE.num;
       MISC_STATE.editMode = true;
-      if (!await tools.saved(MISC_STATE.num,audit ? r.audit : '已保存','edit',r.expected)) return;
+      if (!await tools.saved(MISC_STATE.num,audit ? r.audit : '已保存','edit',r.expected,body)) return;
       entryForms.success((wasEdit ? '已修改 ' : r.replayed ? '已核实原单 ' : '已保存 ') + MISC_STATE.num);
     });
   }
@@ -5461,19 +5481,19 @@ async function miscqPage(bname, bar, grid) {
   $('mq_del').onclick = async function() {
     if (this.disabled || deleting || !current || current.period_closed) return;
     const {num,expected} = current;
-    if (posted && !postedStockActions(current).includes('delete')) return;
+    if (!(posted ? postedStockActions(current) : directStockActions(current)).includes('delete')) return;
     if (!confirm('确定删除单据 ' + num + ' ? 库存将自动回冲')) return;
     const path = ['报损','报溢'].includes(bname) ? '/api/misc/' + cfg.addPage + '/' : '/api/miscq/';
     deleting = true;
     controls.select(null);
     try {
       const result = await api(path + encodeURIComponent(num), 'DELETE', null, expected);
-      if (posted && (result?.ok!==1 || result.num!==num)) throw new Error('删除结果未确认，请重新查单');
+      if (result?.ok!==1 || result.num!==num) throw new Error('删除结果未确认，请重新查单');
       entryForms.documentChanged(path,num,'delete');
       current = null;
       if (this.isConnected) entryForms.success('已删除 ' + num);
     } catch (e) {
-      if (posted) entryForms.documentChanged(path,num,'edit');
+      entryForms.documentChanged(path,num,'edit');
       alert(e.message);
     }
     finally {
@@ -5484,7 +5504,7 @@ async function miscqPage(bname, bar, grid) {
 
   grid.refreshQuery = loadMQ;
   let revision = 0, detailRevision = 0;
-  const canWrite = navGuard(cfg.addPage,true);
+  const canWrite = navGuard(cfg.addPage,true) && (ME?.is_admin || ME?.perms?.products!==false);
   const controls = entryForms.listActions(bar,canWrite && posted ? '/api/miscq/' : null);
   if (!canWrite) {
     bar.querySelector('[data-act="add"]').remove();
@@ -5555,13 +5575,14 @@ async function miscqPage(bname, bar, grid) {
   async function loadDetail(num) {
     const id = ++detailRevision, body = $('mq_detail');
     controls.select(null);
+    current = {...current,actions:[],expected:undefined};
     $('mq_dethead').textContent='明细: ' + num;
     body.replaceChildren();
     let d;
     try {
       d = await api('/api/miscq/' + encodeURIComponent(num));
       if (d.head?.num !== num || d.head.btype !== bname) throw new Error('单据已变更，请重新查询');
-      if (posted) checkMiscDetail(d,bname,num,current);
+      checkMiscDetail(d,bname,num,current);
     }
     catch (e) {
       if (id === detailRevision && body.isConnected) {
@@ -5573,14 +5594,12 @@ async function miscqPage(bname, bar, grid) {
     }
     if (id !== detailRevision || current?.num!==num || !body.isConnected) return;
     const head = d.head, items = d.items || [];
-    if (posted) {
-      if (current.audit!==head.audit || current.period_closed!==head.period_closed || current.auditor!==head.auditor) {
-        body.textContent = '单据状态已变更，请重新查询';
-        return;
-      }
-      Object.assign(current,{actions:head.actions,expected:head.expected,stock_applied:head.stock_applied});
+    const fields = ['audit','period_closed','auditor',...(!posted?['mdate','total','reason','operator','keyman']:[])];
+    if (fields.some(k=>current[k]!==head[k])) {
+      body.textContent = '单据状态已变更，请重新查询';
+      return;
     }
-    Object.assign(current,{audit:head.audit,period_closed:head.period_closed});
+    Object.assign(current,{actions:head.actions,expected:head.expected,stock_applied:head.stock_applied});
     $('mq_dethead').textContent = '明细: ' + num + ' (' + items.length + ' 项)' + (head.period_closed?' · 已结账':'');
     const role = posted && miscAuditLabel(head,d.logs);
     if (role) $('mq_dethead').textContent += ' · '+role+'：'+head.auditor;
@@ -5594,7 +5613,7 @@ async function miscqPage(bname, bar, grid) {
     h += '</table><div style="text-align:right;padding:4px;font-weight:bold">合计: ' + jxcUI.money(ta) + '</div>';
     if (bname==='盘点' && !items.length) body.textContent='无差异明细';
     else body.innerHTML = h;
-    if (!deleting) controls.select(current);
+    if (!deleting && (posted || directStockActions(head).includes('delete'))) controls.select(current);
   }
 }
 
@@ -7879,6 +7898,7 @@ const __VUE_Q_TPL = `
     </el-table>
   </div>
   <template #footer>
+    <el-button v-if="cfgKey==='q_sc_ret' && inventoryActions.includes('edit')" type="primary" plain :disabled="changing" @click="editRow(curHead)">修改</el-button>
     <el-button v-if="inventoryActions.includes('delete')" type="danger" plain :disabled="changing" @click="changeInventory('delete')">删除单据</el-button>
     <el-button v-if="inventoryActions.includes('audit')" type="success" :disabled="changing" @click="changeInventory('audit')">确认审核</el-button>
     <el-button v-if="inventoryActions.includes('reverse')" type="warning" :disabled="changing" @click="changeInventory('reverse')">确认反审</el-button>
@@ -7918,7 +7938,7 @@ function mountQueryVue(key, bar, grid) {
       production: ['q_prod_out','q_prod_in'].includes(key), view:'list', counts:{}, changing:false, flow, orderWidth:grid.clientWidth, unresolved:new Set(),
       canExport:navGuard('export_all',true), customerQuery:cfg.partnerSrc==='customers',
       canPickPartner:!!cfg.partnerField && (ME?.is_admin || ME?.perms?.[cfg.partnerSrc]!==false),
-      misc: ['q_qt_in','q_qt_out'].includes(key),
+      misc: ['q_qt_in','q_qt_out','q_sc_ret'].includes(key),
       canManageMisc: (ME?.is_admin || ME?.perms?.products!==false) &&
         ((key==='q_qt_in' && navGuard('misc_in',true)) || (key==='q_qt_out' && navGuard('misc_out',true))),
       dlg: false, detailColumns:3, curNum: '', curHead: null, curItems: [], batchMoves: null, curLogs: [], tradeDelete:'' }; },
@@ -7933,6 +7953,8 @@ function mountQueryVue(key, bar, grid) {
     computed: {
       inventoryActions() {
         const h=this.curHead;
+        if (key==='q_sc_ret') return this.dlg && h?.num===this.curNum && this.curItems.length &&
+          navGuard('scrt',true) && (ME?.is_admin || ME?.perms?.products!==false) ? directStockActions(h) : [];
         return (this.production || this.canManageMisc) && this.dlg && h?.num===this.curNum && !h.period_closed && !h.mobile_posted &&
           this.curItems.length && Array.isArray(h.actions) && /^[0-9a-f]{64}$/.test(h.expected) ? h.actions : [];
       },
@@ -8111,7 +8133,7 @@ function mountQueryVue(key, bar, grid) {
         if (cfg.returned && k === 'total') return '退货金额';
         if (this.misc && k==='btype') return '单据类型';
         if (this.misc && k==='auditor') return miscAuditLabel(this.curHead,this.curLogs);
-        if (this.misc && k==='reason') return key==='q_qt_in'?'来源单位':'发往单位';
+        if (this.misc && k==='reason') return key==='q_sc_ret'?'业务原因':key==='q_qt_in'?'来源单位':'发往单位';
         if (this.misc && k==='custom_num') return '自定义单号';
         if (key==='q_cg_in' || key==='q_xs_out') {
           const trade = {paid:key==='q_xs_out'?'已收':'已付',paytype:'结算方式',custom_num:'自定义单号',pay_date:'收付日期',
@@ -8131,7 +8153,7 @@ function mountQueryVue(key, bar, grid) {
         if (!this.curHead) return [];
         if (this.misc) {
           const h=this.curHead;
-          return ['num','mdate','btype','wid','reason','keyman','operator','audit',
+          return ['num','mdate','btype','wid',...(key==='q_sc_ret' && h.plan_num?['plan_num']:[]),'reason','keyman','operator','audit',
             ...(miscAuditLabel(h,this.curLogs)?['auditor']:[]),'total',
             ...(h.partner && h.partner!==h.reason?['partner']:[]),...(h.custom_num?['custom_num']:[])];
         }
@@ -8143,6 +8165,8 @@ function mountQueryVue(key, bar, grid) {
         else if (this.cfgKey === 'q_prod_in') { if ((row.audit || '待审核') !== '已审核') editProdIn(row.num); }
         else if (this.cfgKey === 'q_qt_in') editMisc('misc_in', row.num);
         else if (this.cfgKey === 'q_qt_out') editMisc('misc_out', row.num);
+        else if (this.cfgKey === 'q_sc_ret' && !this.changing && this.inventoryActions.includes('edit'))
+          editMisc('scrt', row.num, row.expected);
       },
       async convertRow(row) {
         if (this.changing || this.unresolved.has(row.num)) return;
@@ -8188,12 +8212,13 @@ function mountQueryVue(key, bar, grid) {
         if (this.changing || !this.inventoryActions.includes(action)) return;
         const {num,expected}=this.curHead, base=__Q_DETAIL_API[key], path=base+encodeURIComponent(num);
         const remove=action==='delete', status=action==='audit'?'已审核':'待审核';
-        if (remove && !confirm('删除'+(this.production?'生产单':this.curHead.btype+'单')+' '+num+'？删除后不可恢复。')) return;
+        if (remove && !confirm('删除'+(this.production?'生产单':this.curHead.btype+'单')+' '+num+'？'+
+            (key==='q_sc_ret'?'退料库存将回冲，':'')+'删除后不可恢复。')) return;
         this.changing=true;
         try {
           const result=remove ? await api(path,'DELETE',null,expected) :
             await api(path+'/audit','POST',{status},expected);
-          if (result?.ok!==1 || ('num' in result && result.num!==num) ||
+          if (result?.ok!==1 || ((key==='q_sc_ret' || 'num' in result) && result.num!==num) ||
               (this.misc && !remove && result.unchanged!==true && !stockAuditMatches(result,num,expected,status,false)))
             throw Object.assign(new Error('操作结果未确认，请重新查单'),{uncertain:true});
           entryForms.documentChanged(base,num,remove?'delete':'audit');
@@ -8237,7 +8262,7 @@ function mountQueryVue(key, bar, grid) {
           if (id !== detailRequest) return;
           if (this.production && (d.head?.num!==row.num || d.head.ptype!==(key==='q_prod_out'?'生产领料':'生产入库') ||
               !Array.isArray(d.items) || !d.items.length)) throw new Error('原单不匹配，请重新查询');
-          if (this.misc) checkMiscDetail(d,key==='q_qt_in'?'其它入库':'其它出库',row.num);
+          if (this.misc) checkMiscDetail(d,key==='q_sc_ret'?'生产退料':key==='q_qt_in'?'其它入库':'其它出库',row.num,row);
           if (key==='q_cg_in' || key==='q_xs_out') {
             if (d.head?.num!==row.num || !Array.isArray(d.items)) throw new Error('原单不匹配，请重新查询');
             if (/^[0-9a-f]{64}$/.test(d.changes?.delete)) this.tradeDelete=d.changes.delete;

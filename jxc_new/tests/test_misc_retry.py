@@ -144,6 +144,31 @@ def test_create_only_cannot_read_back_material_cost(app):
     assert client.get(RETURN + LOOKUP, headers=phone).status_code == 403
     assert client.post(RETURN, headers=web, json=body).status_code == 403
     assert stocks(server)[1] == 11
+    created = client.post(RETURN, headers={**web, 'X-JXC-Client': 'desktop-web'},
+                          json=dict(body, request_id='next')).raise_for_status().json()
+    assert 'expected' not in created
+
+
+@pytest.mark.parametrize('kind', ['scrt', 'baoyi', 'baosun'])
+def test_desktop_posting_receipt_binds_exact_version_only_for_desktop(app, kind):
+    client, server = app
+    _, web, phone = account(client, server, 'clerk')
+    desktop = {**web, 'X-JXC-Client': 'desktop-web'}
+    path = '/api/misc/' + kind
+    body = dict(returned('', 1), request_id='same-01')
+    result = client.post(path, headers=desktop, json=body).raise_for_status().json()
+    url = path + '/' + result['num']
+    version = client.get(url, headers=desktop).json()['head']['expected']
+    assert result.get('expected') == version
+    assert client.get(path + LOOKUP, headers=desktop).json() == dict(result, replayed=True)
+    assert client.post(path, headers=desktop, json=body).json() == dict(result, replayed=True)
+    for headers in (web, phone):
+        reply = client.get(path + LOOKUP, headers=headers).raise_for_status().json()
+        assert 'expected' not in reply and dict(reply, expected=version) == dict(result, replayed=True)
+    same = client.put(url, headers={**desktop, 'X-JXC-Expected': version}, json=body).raise_for_status().json()
+    assert same['expected'] != version and same['total'] == result['total']
+    assert client.get(path + LOOKUP, headers=desktop).status_code == 409
+    assert client.delete(url, headers={**desktop, 'X-JXC-Expected': version}).status_code == 409
 
 
 def test_misc_conflicting_submissions_and_closed_period(app):

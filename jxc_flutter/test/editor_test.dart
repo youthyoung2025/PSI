@@ -34,7 +34,7 @@ class _Fixture {
       {'dept_id': 3, 'name': '领用员'},
     ],
     'plans': [
-      {'num': 'JH001', 'pname': '成品', 'status': '待领料'},
+      {'num': 'JH001', 'wid': 1, 'pid': 8, 'pname': '成品', 'status': '待领料'},
     ],
   };
   Future<http.Response>? options;
@@ -72,6 +72,7 @@ class _Fixture {
             for (final name in partners) {'name': name},
           ],
         if (doc.type == 'production') ...productionOptions,
+        if (doc.key == 'scrt') 'plans': productionOptions['plans'],
       });
     }
     if (doc.type == 'production' &&
@@ -100,7 +101,7 @@ class _Fixture {
     }
     if (req.method == 'GET' &&
         (doc.type == 'bill' ||
-            doc.reviewedMisc ||
+            doc.type == 'misc' ||
             doc.key == 'check' ||
             doc.key == 'transfer') &&
         path == '/api/${doc.query.split('?').first}') {
@@ -290,13 +291,26 @@ void main() {
       expect(app.posts, hasLength(1));
     });
   }
-  for (final key in ['misc_in', 'misc_out']) {
+  for (final (key, prefix) in [
+    ('misc_in', 'QTR'),
+    ('misc_out', 'QTC'),
+    ('scrt', 'TL'),
+    ('baoyi', 'BY'),
+    ('baosun', 'BS'),
+  ]) {
     final doc = docs[key]!;
-    final number = key == 'misc_in' ? 'QTR20270101001' : 'QTC20270101001';
+    final number = '${prefix}20270101001';
     Future<_Fixture> draft(WidgetTester t) async {
       final app = _Fixture(key);
       app.goods.first['available'] = 30;
-      await app.open(t, seed: {'memo': '装配车间', 'keyman': '经手甲'});
+      await app.open(
+        t,
+        seed: {
+          'memo': '装配车间',
+          'keyman': '经手甲',
+          if (key == 'scrt') 'plan_num': 'JH001',
+        },
+      );
       for (var i = 0; i < 2; i++) {
         await pick(t, '添加商品', i == 0 ? '型材' : '支架');
         await enter(t, '数量', '${i + 1}', line: i);
@@ -312,6 +326,7 @@ void main() {
       expect(find.text('一号仓'), findsOneWidget);
       expect(value(t, doc.miscLabel), '装配车间');
       expect(value(t, '经办人'), '经手甲');
+      if (key == 'scrt') expect(find.text('JH001'), findsOneWidget);
       for (var i = 0; i < 2; i++) {
         expect(value(t, '数量', line: i), '${i + 1}');
         expect(value(t, '单价', line: i), i == 0 ? '7' : '9');
@@ -320,7 +335,7 @@ void main() {
       expect(selected(t, '支架'), isTrue);
     }
 
-    testWidgets('${doc.label}草稿切回撤权、停仓、换账号后恢复原单位与两行明细', (t) async {
+    testWidgets('${doc.label}草稿切回撤权、停仓、换账号后恢复单头与两行明细', (t) async {
       final app = await draft(t);
       intact(t);
       await tap(t, '保存单据');
@@ -333,7 +348,17 @@ void main() {
       await tap(t, '重新加载');
       intact(t);
       await tap(t, '添加商品');
-      app.options = Future.value(http.Response('{"warehouses":[]}', 200));
+      app.options = Future.value(
+        http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'warehouses': [],
+              if (key == 'scrt') 'plans': app.productionOptions['plans'],
+            }),
+          ),
+          200,
+        ),
+      );
       await blocked(t, '原仓库已不可用');
       app.options = null;
       app.stock = false;
@@ -342,11 +367,51 @@ void main() {
       expect(find.textContaining('库存 30'), findsNothing);
       expect(app.posts, isEmpty);
     });
+    if (key == 'scrt') {
+      testWidgets('生产退料计划消失、换仓或换成品时不能沿用已有草稿', (t) async {
+        final app = await draft(t);
+        final plans = app.productionOptions['plans'];
+        final plan = rows(plans).single;
+        for (final list in [
+          null,
+          [],
+          [
+            {...plan, 'wid': 2},
+          ],
+          [
+            {...plan, 'pid': 9},
+          ],
+        ]) {
+          await tap(t, '保存单据');
+          app.productionOptions['plans'] = list;
+          await blocked(t, list == null ? '开单资料不完整' : '领用计划');
+          app.productionOptions['plans'] = plans;
+          await tap(t, '重新加载');
+          intact(t);
+        }
+        expect(app.posts, isEmpty);
+      });
+      testWidgets('生产退料不能向计划之外的仓库提交，允许改回原仓再核对', (t) async {
+        final app = _Fixture(key);
+        await app.open(t, seed: {'wid': 2, 'plan_num': 'JH001'});
+        await pick(t, '添加商品', '型材');
+        await tap(t, '保存单据');
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.textContaining('领料仓库'), findsOneWidget);
+        await pick(t, '仓库', '一号仓');
+        await tap(t, '切换');
+        await pick(t, '添加商品', '型材');
+        await tap(t, '保存单据');
+        expect(find.text('确认保存'), findsOneWidget);
+        expect(app.posts, isEmpty);
+      });
+    }
     testWidgets('${doc.label}草稿保存中切回两次，断线后待核对，恢复授权仍不能重提', (t) async {
       final app = await draft(t);
       await tap(t, '保存单据');
       await tap(t, '确认保存');
       expect(app.posts.single['reason'], '装配车间');
+      if (key == 'scrt') expect(app.posts.single['plan_num'], 'JH001');
       expect(app.posts.single['items'].map((r) => r['memo']), ['记录0', '记录1']);
       resume(t);
       resume(t);
@@ -388,7 +453,12 @@ void main() {
       app.response.complete(
         http.Response.bytes(
           utf8.encode(
-            jsonEncode({'ok': 1, 'num': number, 'total': 12, 'audit': '待审核'}),
+            jsonEncode({
+              'ok': 1,
+              'num': number,
+              'total': 12,
+              'audit': doc.reviewedMisc ? '待审核' : '已审核',
+            }),
           ),
           200,
         ),

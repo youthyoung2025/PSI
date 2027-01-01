@@ -59,6 +59,8 @@ const miscReceiptNumbers = {
   wailiao:/^WL\d{11,}$/, watui:/^WT\d{11,}$/, wairu:/^WR\d{11,}$/
 };
 
+const stockLabels = {transfer:'调拨', check:'盘点', scrt:'生产退料', baoyi:'报溢', baosun:'报损'};
+
 function documentTrailMatches(rows, num, btype) {
   return rows == null || Array.isArray(rows) && rows.every(row =>
     row && typeof row === 'object' && !Array.isArray(row) &&
@@ -67,13 +69,19 @@ function documentTrailMatches(rows, num, btype) {
 
 function checkMiscDetail(data, label, num, row) {
   const head = data?.head;
+  const direct = ['生产退料','报溢','报损'].includes(label);
   // Legacy read-only details may omit line numbers. Actionable rows must all match.
   if (typeof num !== 'string' || !num.trim() || head?.num !== num || head.btype !== label ||
       !Array.isArray(data.items) || (!data.items.length && label !== '盘点') || data.items.some(line =>
         !line || typeof line !== 'object' || Array.isArray(line) ||
-        (head.actions != null || head.expected != null || 'num' in line) && line.num !== num))
+        (direct || head.actions != null || head.expected != null || 'num' in line) && line.num !== num))
     throw new Error('原单明细不匹配，请重新查询');
-  if (label === '调拨' || label === '盘点') {
+  if (direct && (!matchesPostedStatus(head) || head.stock_applied !== 1 ||
+      label === '生产退料' && row && 'plan_num' in row && (row.plan_num || '') !== (head.plan_num || '')))
+    throw new Error('原单计划或过账状态不匹配，请重新查询');
+  if (direct && !miscTotalMatches(head, data, true))
+    throw new Error('原单数量或金额不匹配，请重新查询');
+  if (direct || label === '调拨' || label === '盘点') {
     const fields = label === '调拨' ? ['wid', 'wid_from', 'wid_to'] : ['wid'];
     if (fields.some(k => !Number.isSafeInteger(head[k]) || head[k] <= 0 || (row?.[k] != null && row[k] !== head[k])) ||
         (label === '调拨' && (head.wid !== head.wid_from || head.wid_from === head.wid_to)))
@@ -99,6 +107,12 @@ function postedStockActions(head) {
   return allowed.filter(action => head.actions.includes(action));
 }
 
+function directStockActions(head) {
+  if (head.period_closed || head.stock_applied !== 1 || head.audit !== '已审核' || !Array.isArray(head.actions) ||
+      typeof head.expected !== 'string' || !/^[a-f0-9]{64}$/.test(head.expected)) return [];
+  return ['edit','delete'].filter(action=>head.actions.includes(action));
+}
+
 function miscAuditLabel(head, logs) {
   // The same field holds the most recent reviewer or the person who reversed the review.
   if (!head?.auditor) return '';
@@ -106,21 +120,36 @@ function miscAuditLabel(head, logs) {
   return head.audit === '待审核' && logs?.at(-1)?.action === '反审核' ? '反审人' : '';
 }
 
+function matchesPostedStatus(result) {
+  return result.audit === '已审核' && (!('status' in result) || result.status === '已审核') &&
+    (!('stock_applied' in result) || result.stock_applied === 1);
+}
+
 function miscMatches(result, key, body, id) {
-  if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) || result.ok !== 1) return false;
+  if (typeof result?.num !== 'string' || !miscReceiptNumbers[key]?.test(result.num) || result.ok !== 1 || 'billnum' in result) return false;
+  if ('expected' in result && (typeof result.expected !== 'string' || !/^[a-f0-9]{64}$/.test(result.expected))) return false;
   if (key === 'misc_in' || key === 'misc_out') {
     if (result.audit !== '待审核' && !(result.replayed === true && result.audit === '已审核')) return false;
-    if ('expected' in result && (typeof result.expected !== 'string' || !/^[a-f0-9]{64}$/.test(result.expected))) return false;
-  } else if (result.audit !== '已审核') return false;
+  } else if (!matchesPostedStatus(result)) return false;
+  if (!miscTotalMatches(result, body)) return false;
+  if (Object.keys(result).length === 4) return true; // Legacy: ok, num, audit, total only.
+  return result.request_id === id && result.kind === key && miscContentMatches(result, key, body);
+}
+
+function miscTotalMatches(result, body, verifyLines = false) {
   // A plan return can carry a different inventory cost. Compare the entered prices only.
   try {
     const totals = body.items.map(row => jxcAmount.line(row.qty, row.price ?? 0));
-    if (result.total !== jxcAmount.moneySumArray(totals)) return false;
+    return result.total === jxcAmount.moneySumArray(totals) && (!verifyLines || body.items.every((row, i) =>
+      Number.isSafeInteger(row.pid) && row.pid>0 && Number.isFinite(row.qty) && row.qty>0 &&
+      Number.isFinite(row.price) && row.price>=0 && (!('total' in row) || row.total===totals[i])));
   } catch {
     return false;
   }
-  if (!('request_id' in result) && !('kind' in result) && !('replayed' in result)) return true;
-  return result.request_id === id && result.kind === key && result.mdate === body.mdate &&
+}
+
+function miscContentMatches(result, key, body) {
+  return result.mdate === body.mdate &&
     result.wid === body.wid && result.plan_num === (key === 'scrt' ? (body.plan_num || '').trim() : '') &&
     result.reason === (body.reason || '') && result.partner === (body.partner || body.reason || '') &&
     result.keyman === (body.keyman || '') && Array.isArray(result.items) && result.items.length === body.items.length &&

@@ -17,6 +17,9 @@ class _Misc {
         'transfer' => 'DB',
         'check' => 'PD',
         'misc_in' => 'QTR',
+        'scrt' => 'TL',
+        'baoyi' => 'BY',
+        'baosun' => 'BS',
         _ => 'QTC',
       }}20261215001';
   String get path => '/api/${doc.detailPath}/$number';
@@ -38,18 +41,20 @@ class _Misc {
     'wid': 1,
     if (doc.key == 'transfer') ...{'wid_from': 1, 'wid_to': 2},
     'partner': '装配车间',
+    if (!doc.review) 'reason': '装配车间',
+    if (doc.key == 'scrt') 'plan_num': 'JH001',
     'warehouse': '总仓库',
     'mdate': '2026-12-15',
     'total': 25,
     'audit': audited ? '已审核' : '待审核',
     if (logs.isNotEmpty) 'auditor': '库存员',
     'stock_applied': audited || !doc.reviewedMisc ? 1 : 0,
-    'actions': !write
+    'actions': !write || !doc.review
         ? []
         : audited
         ? ['reverse']
         : [if (doc.reviewedMisc) 'edit', 'audit', 'delete'],
-    if (write) 'expected': version,
+    if (write && doc.review) 'expected': version,
   };
   Data get detail => {
     'head': head,
@@ -135,10 +140,18 @@ Future<void> resume(WidgetTester t, {bool settle = true}) async {
 }
 
 void main() {
-  for (final key in ['misc_in', 'misc_out', 'transfer', 'check']) {
+  for (final key in [
+    'misc_in',
+    'misc_out',
+    'transfer',
+    'check',
+    'scrt',
+    'baoyi',
+    'baosun',
+  ]) {
     final d = docs[key]!, label = d.label;
     testWidgets('$label列表撤权、切换账号和迟到的查询不显示旧单，恢复时保留搜索', (t) async {
-      final a = _Misc(d);
+      final a = _Misc(d)..audited = !d.review;
       await a.open(t, list: true);
       await t.enterText(find.byType(TextField), a.number.toLowerCase());
       await t.tap(find.byTooltip('筛选'));
@@ -170,6 +183,90 @@ void main() {
       expect(find.text('共 0 条'), findsOneWidget);
       expect(a.writes, isEmpty);
     });
+    if (!d.review) {
+      testWidgets('$label详情切回核对账号和权限，过账单不显示重复的往来单位或手机操作', (t) async {
+        final a = _Misc(d)..audited = true;
+        await a.open(t);
+        expect(find.text('装配车间'), findsOneWidget);
+        expect(find.text('业务原因'), findsOneWidget);
+        expect(find.text('往来单位'), findsNothing);
+        expect(find.text('确认审核'), findsNothing);
+        expect(find.text('删除单据'), findsNothing);
+        if (key == 'scrt') expect(find.text('JH001'), findsOneWidget);
+        a.read = false;
+        await resume(t);
+        expect(find.text('装配车间'), findsNothing);
+        expect(find.textContaining('没有查询权限'), findsOneWidget);
+        a.read = true;
+        a.username = 'another';
+        await resume(t);
+        expect(find.textContaining('账号已变化'), findsOneWidget);
+        expect(a.reads, 1);
+        a.username = 'checker';
+        await tap(t, '重新加载');
+        final delayed = Completer<http.Response>();
+        a.delayed = delayed.future;
+        await resume(t, settle: false);
+        a.delayed = null;
+        a.visible = false;
+        await resume(t);
+        delayed.complete(a.reply(a.detail));
+        await t.pumpAndSettle();
+        expect(find.text('单据不存在'), findsOneWidget);
+        expect(find.text('装配车间'), findsNothing);
+        expect(a.writes, isEmpty);
+      });
+      test('$label核对单号、仓库、计划与过账状态，拒绝错单和不支持的操作', () async {
+        final a = _Misc(d)..audited = true;
+        addTearDown(a.api.close);
+        await a.api.refresh();
+        final good = await a.api.detail(d, a.head);
+        for (final change in <Data>[
+          {'num': 'other'},
+          {'btype': '其它入库'},
+          {'wid': 2},
+          {'wid': null},
+          {'stock_applied': 0},
+          {'audit': '待审核'},
+          {'total': 26},
+          if (key == 'scrt') {'plan_num': 'JH002'},
+        ]) {
+          a.replacement = {
+            'head': {...a.head, ...change},
+          };
+          await expectLater(a.api.detail(d, a.head), throwsA(isA<Problem>()));
+        }
+        for (final items in [
+          null,
+          [],
+          [{}],
+          [
+            {'num': 'other'},
+          ],
+          [
+            {'num': a.number, 'pid': 1, 'qty': 1, 'price': 25, 'total': 24},
+          ],
+        ]) {
+          a.replacement = {'items': items};
+          await expectLater(a.api.detail(d, a.head), throwsA(isA<Problem>()));
+        }
+        for (final action in ['audit', 'delete', 'reverse', 'edit']) {
+          expect(a.api.canAct(d, a.head, action), isFalse);
+          expect(
+            () => a.api.action(d, good, action),
+            throwsA(
+              isA<Problem>().having(
+                (e) => e.message,
+                'message',
+                contains('只可查看'),
+              ),
+            ),
+          );
+        }
+        expect(a.writes, isEmpty);
+      });
+      continue;
+    }
     testWidgets('$label待办切回时重新读取，已审或已失权的不再保留', (t) async {
       final a = _Misc(d);
       await a.open(t, list: true, pending: true);

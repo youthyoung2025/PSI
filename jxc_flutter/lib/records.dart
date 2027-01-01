@@ -1,7 +1,10 @@
 part of 'main.dart';
 
 bool _recheckRecords(Doc doc) =>
-    doc.type == 'order' || doc.versionedInventory || doc.type == 'bill';
+    doc.type == 'order' ||
+    doc.versionedInventory ||
+    doc.directMisc ||
+    doc.type == 'bill';
 
 String _recordAccount(Api api, String previous) {
   final current = s(api.user['username']);
@@ -123,7 +126,7 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
     await push(context, next);
     if (!mounted) return;
     if (next is Editor &&
-        (d.type == 'bill' || d.stockReview) &&
+        (d.type == 'bill' || d.stockReview || d.directMisc) &&
         !api.can(d.key)) {
       // The editor may still save after list access was revoked.
       final leave =
@@ -602,7 +605,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
 
   bool get missingVersion =>
       d.versionedInventory && inventoryVersion(head) == null;
-  Map<String, String> get actions => missingVersion
+  Map<String, String> get actions => missingVersion || d.directMisc
       ? {}
       : {
           if (d.type == 'production' &&
@@ -817,14 +820,16 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
             const SizedBox(height: 6),
             info('日期', dateOf(r)),
             info('材料领用计划', r['plan_num']),
-            info(
-              d.reviewedMisc
-                  ? d.miscLabel
-                  : d.party.isEmpty
-                  ? '往来单位'
-                  : d.partyLabel,
-              party,
-            ),
+            if (d.directMisc) info(d.miscLabel, r['reason']),
+            if (!d.directMisc || s(r['reason']) != party)
+              info(
+                d.reviewedMisc
+                    ? d.miscLabel
+                    : d.party.isEmpty
+                    ? '往来单位'
+                    : d.partyLabel,
+                party,
+              ),
             info('产品编号', r['code']),
             info('条码', r['barcode']),
             info('规格', r['spec']),
@@ -876,7 +881,9 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
               '备注',
               first([
                 r['memo'],
-                if (!d.reviewedMisc || s(r['reason']) != party) r['reason'],
+                if (!d.directMisc &&
+                    (!d.reviewedMisc || s(r['reason']) != party))
+                  r['reason'],
                 r['memo1'],
               ]),
             ),

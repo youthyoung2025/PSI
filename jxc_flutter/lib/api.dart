@@ -118,6 +118,8 @@ bool _matchesMisc(
   if (number is! String ||
       !RegExp('^$prefix[0-9]{11,}\$').hasMatch(number) ||
       result['ok'] != 1 ||
+      result.containsKey('billnum') ||
+      result.containsKey('expected') && inventoryVersion(result) == null ||
       result['total'] != linesTotal(items)) {
     return false;
   }
@@ -126,20 +128,13 @@ bool _matchesMisc(
         !(result['replayed'] == true && result['audit'] == '已审核')) {
       return false;
     }
-    final expected = result['expected'];
-    if (result.containsKey('expected') &&
-        (expected is! String ||
-            !RegExp(r'^[a-f0-9]{64}$').hasMatch(expected))) {
-      return false;
-    }
-  } else if (result['audit'] != '已审核') {
+  } else if (result['audit'] != '已审核' ||
+      result.containsKey('status') && result['status'] != '已审核' ||
+      result.containsKey('stock_applied') && result['stock_applied'] != 1) {
     return false;
   }
-  if (!result.containsKey('request_id') &&
-      !result.containsKey('kind') &&
-      !result.containsKey('replayed')) {
-    return true; // Direct response from an older server.
-  }
+  // Only the minimal legacy response can omit the request and its lines.
+  if (result.length == 4) return true;
   final saved = result['items'];
   final reason = body['reason'] ?? '';
   if (result['request_id'] != id ||
@@ -166,6 +161,23 @@ bool _matchesMisc(
     }
   }
   return true;
+}
+
+bool _matchesDirectAmounts(Data head, Rows items) {
+  for (final line in items) {
+    final pid = line['pid'], qty = line['qty'], price = line['price'];
+    if (pid is! int ||
+        pid <= 0 ||
+        qty is! num ||
+        qty <= 0 ||
+        price is! num ||
+        price < 0 ||
+        (line['discont'] ?? 100) != 100 ||
+        line.containsKey('total') && line['total'] != subtotal(line)) {
+      return false;
+    }
+  }
+  return head['total'] == linesTotal(items);
 }
 
 bool _matchesCount(Data result, Data body, String id) {
@@ -417,7 +429,9 @@ abstract class Api {
     Object? review,
     Object? changes,
   }) {
-    if (!can(d.key) || (d.review && head['period_closed'] == true)) {
+    if (d.directMisc ||
+        !can(d.key) ||
+        (d.review && head['period_closed'] == true)) {
       return false;
     }
     if (d.stockReview) {
@@ -591,7 +605,10 @@ abstract class Api {
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
       final legacyBill = d.type == 'bill' && !out.containsKey('review');
-      if (d.type == 'order' || d.versionedInventory || d.type == 'bill') {
+      if (d.type == 'order' ||
+          d.versionedInventory ||
+          d.directMisc ||
+          d.type == 'bill') {
         final number = row['num'], head = out['head'];
         // Older servers may supply approval history without any product rows.
         final items = out['items'] ?? (legacyBill ? const [] : null);
@@ -606,7 +623,7 @@ abstract class Api {
             number.trim().isEmpty ||
             head is! Data ||
             head['num'] != number ||
-            (d.stockReview && head['btype'] != d.stockType) ||
+            ((d.stockReview || d.directMisc) && head['btype'] != d.stockType) ||
             (production &&
                 head.containsKey('ptype') &&
                 head['ptype'] != d.label) ||
@@ -620,10 +637,25 @@ abstract class Api {
             )) {
           throw const Problem('原单明细不匹配，请重新查询');
         }
-        if (d.postedInventory && !_matchesWarehouses(d, head, row)) {
+        if ((d.postedInventory || d.directMisc) &&
+            !_matchesWarehouses(d, head, row)) {
           throw const Problem('原单仓库不匹配，请重新查询');
         }
-        if (d.stockReview && !_matchesTrail(out['logs'], number, d.stockType)) {
+        if (d.directMisc &&
+            (head['audit'] != '已审核' ||
+                d.state(head) != '已审核' ||
+                head.containsKey('status') && head['status'] != '已审核' ||
+                head['stock_applied'] != 1 ||
+                (d.key == 'scrt' &&
+                    row.containsKey('plan_num') &&
+                    s(row['plan_num']) != s(head['plan_num'])))) {
+          throw const Problem('原单计划或过账状态不匹配，请重新查询');
+        }
+        if (d.directMisc && !_matchesDirectAmounts(head, rows(items))) {
+          throw const Problem('原单数量或金额不匹配，请重新查询');
+        }
+        if ((d.stockReview || d.directMisc) &&
+            !_matchesTrail(out['logs'], number, d.stockType)) {
           throw const Problem('原单流转记录不匹配，请重新查询');
         }
       }
@@ -800,6 +832,7 @@ abstract class Api {
   }
 
   Future<Data> action(Doc d, Data detail, String action) {
+    if (d.directMisc) throw const Problem('该单据在手机上只可查看');
     if (d.review && detail['head']['period_closed'] == true) {
       throw const Problem('已结账，原单只读');
     }
