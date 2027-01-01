@@ -351,7 +351,7 @@ async def _token_mw(request, call_next):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
-                                      '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
+                                      '/api/mobile/document/sale/', '/api/mobile/document/purchase/', '/api/mobile/options/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
             with_epoch = True
@@ -365,7 +365,7 @@ async def _token_mw(request, call_next):
                 'bom', 'bom_item', 'import', 'products', 'product_img', 'warehouses',
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
-        if path in ('/api/check/options', '/api/check/receipt', '/api/mobile/options/check/products',
+        if path in ('/api/check/options', '/api/check/receipt',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
                     '/api/bank/receipt', '/api/invoices/receipt',
@@ -8531,19 +8531,21 @@ def web_workspace():
                 tasks=tasks, warehouses=warehouses, today=date.today().isoformat(), version=APP_VERSION)
 
 
-def _web_form_user(key):
-    user = _web_scope()
-    if key in access.TYPES and user['production'][key]['edit'] in ('self', 'scope'):
-        return user
-    return _web_scope(key, 'write')
+def _web_form_user(c, user, key):
+    # 选项、部门及库存可见范围必须使用读取时同一快照中的权限。
+    current = _receipt_actor(c, user)
+    if not mobile_access.can_fill_form(current['rights'], key, current['production']):
+        raise HTTPException(403, '当前账号没有此操作权限')
+    return current
 
 
 @app.get('/api/mobile/options/{key}')
 def web_options(key: str):
     """Only the fields needed by the current form, never bank or partner balances."""
-    user = _web_form_user(key)
+    user = _web_scope()
     result = {}
     with closing(db()) as c:
+        user = _web_form_user(c, user, key)
         def choices(sql):
             return [dict(r) for r in c.execute(sql)]
         if key in mobile_access.LINES:
@@ -8570,7 +8572,7 @@ def web_options(key: str):
 
 @app.get('/api/mobile/options/{key}/products')
 def web_products(key: str, kw: str = '', wid: int = 0):
-    user = _web_form_user(key)
+    user = _web_scope()
     if key not in mobile_access.LINES:
         raise HTTPException(400, '该单据无商品明细')
     if key == 'check':
@@ -8578,16 +8580,17 @@ def web_products(key: str, kw: str = '', wid: int = 0):
     price = 'p.price_sale' if key in mobile_access.CUSTOMER else 'p.price_in'
     if key == 'transfer':
         price = '0'
-    fields = 'COALESCE(s.qty,0)' if user['rights'].get('stock', {}).get('read') else 'NULL'
-    sql = f'''SELECT p.id,p.name,p.code,p.spec,p.unit,p.barcode,{price} AS price,{fields} AS available
-              FROM products p LEFT JOIN stock s ON p.id=s.pid AND s.wid=?
-              WHERE COALESCE(p.stop,0)=0'''
-    args = [wid]
-    if kw:
-        sql += ' AND (' + ' OR '.join('LOWER(p.' + col + ') LIKE LOWER(?)'
-                                      for col in ('name', 'code', 'pym', 'spec', 'barcode')) + ')'
-        args += ['%' + kw + '%'] * 5
     with closing(db()) as c:
+        user = _web_form_user(c, user, key)
+        fields = 'COALESCE(s.qty,0)' if user['rights'].get('stock', {}).get('read') else 'NULL'
+        sql = f'''SELECT p.id,p.name,p.code,p.spec,p.unit,p.barcode,{price} AS price,{fields} AS available
+                  FROM products p LEFT JOIN stock s ON p.id=s.pid AND s.wid=?
+                  WHERE COALESCE(p.stop,0)=0'''
+        args = [wid]
+        if kw:
+            sql += ' AND (' + ' OR '.join('LOWER(p.' + col + ') LIKE LOWER(?)'
+                                          for col in ('name', 'code', 'pym', 'spec', 'barcode')) + ')'
+            args += ['%' + kw + '%'] * 5
         return [dict(r) for r in c.execute(sql + ' ORDER BY CASE WHEN p.barcode=? OR p.code=? THEN 0 ELSE 1 END,p.id LIMIT 80',
                                            args + [kw, kw])]
 

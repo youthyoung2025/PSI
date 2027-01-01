@@ -1317,9 +1317,9 @@ async function main() {
       const username='count-clerk', before=await stock();
       const spare=(await api('products',{name:'空仓物料',code:'RM-002',pym:'KCWL',sort:'原料',unit:'米'})).id;
       await api('users',{username,password,realname:'盘点员'});
-      async function limit() {
+      async function stockAccess(visible) {
         const u=(await api('users')).find(r=>r.username===username);
-        await api(`users/${u.id}/perms`,{perms:{'menu:stock':false}},'PUT',u.expected);
+        await api(`users/${u.id}/perms`,{perms:{'menu:stock':visible}},'PUT',u.expected);
       }
       const page=await login(username);
       const hints=f=>f.locator('#be_prod_dl option').filter({hasText:'RM-001'});
@@ -1332,7 +1332,7 @@ async function main() {
         assert.equal(await qty.textContent(),'不足 · 0');
         await f.locator('#be_wid').selectOption('1');
         assert.equal(await qty.textContent(),String(before));
-        await limit();
+        await stockAccess(false);
         await btn(f,'保存').click();
         await state(f,'待审核','保存');
         await qty.waitFor({state:'detached'});
@@ -1382,6 +1382,33 @@ async function main() {
         assert.equal(await stock(),before);
         assert.deepEqual(reads,[]);
       } finally { await limited.close(); }
+      const phone=await mobileLogin(username);
+      try {
+        await phone.locator('.group').getByRole('button',{name:'生产领料',exact:true}).click();
+        await phone.getByRole('button',{name:'新建'}).click();
+        await phone.locator('.doc-fields select').first().selectOption('1');
+        await phone.getByRole('button',{name:'添加商品'}).click();
+        const choice=phone.locator('.choices button').filter({hasText:'RM-001'});
+        assert.doesNotMatch(await choice.innerText(),/库存/);
+        for (const [visible,kw] of [[true,'RM-001'],[false,'JYTG']]) {
+          await stockAccess(visible);
+          const response=phone.waitForResponse(r=>{
+            const u=new URL(r.url());
+            return u.pathname==='/api/mobile/options/prod_out/products' && u.searchParams.get('kw')===kw;
+          });
+          await phone.getByLabel('检索').fill(kw);
+          const rows=await (await response).json();
+          assert.deepEqual(rows.map(r=>[r.id,r.available]),[[pid,visible?before:null]]);
+          if (visible) await choice.getByText('库存 '+before,{exact:true}).waitFor();
+          else assert.doesNotMatch(await choice.innerText(),/库存/);
+        }
+        await shot(phone,'stock-mobile-hidden-picker');
+        await choice.click();
+        const added=phone.locator('.item-name').filter({hasText:'RM-001'});
+        assert.doesNotMatch(await added.innerText(),/库存/);
+        await shot(phone,'stock-mobile-hidden-line');
+        assert.equal(await stock(),before);
+      } finally { await phone.close(); }
       const issue=await open('prod_out');
       await add(issue);
       assert.equal(await issue.locator('.line-stock').textContent(),String(before));

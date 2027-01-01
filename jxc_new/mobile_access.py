@@ -110,6 +110,15 @@ def order_allowed(pages, method, path):
     return method == 'POST' and suffix == action and pages.get(target, {}).get('write', False)
 
 
+def _editable(pages, key, production):
+    return bool(production and key in production and pages.get(key, {}).get('read')
+                and production[key]['edit'] in ('self', 'scope'))
+
+
+def can_fill_form(pages, key, production):
+    return pages.get(key, {}).get('write', False) or _editable(pages, key, production)
+
+
 def allowed(pages, method, path, query, body, production=None):
     def can(key, verb='read'):
         return pages.get(key, {}).get(verb, False)
@@ -119,11 +128,8 @@ def allowed(pages, method, path, query, body, production=None):
     if path.startswith(('/api/quote', '/api/porder/')):
         return method in ('GET', 'POST') and order_allowed(pages, method, path)
     route = path[5:]
-    def editable(key):
-        return bool(production and key in production and can(key)
-                    and production[key]['edit'] in ('self', 'scope'))
     if method == 'PUT' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
-        return editable(route.split('/')[2])
+        return _editable(pages, route.split('/')[2], production)
     if method == 'DELETE' and re.fullmatch('mobile/document/[a-z_]+/[^/]+', route):
         key = route.split('/')[2]
         if production and key in production:
@@ -157,7 +163,7 @@ def allowed(pages, method, path, query, body, production=None):
             return can(key) and can(key, 'write')
         if route.startswith('mobile/options/'):
             key = route[15:].split('/')[0]
-            return can(key, 'write') or editable(key)
+            return can_fill_form(pages, key, production)
         trade = trade_query_key(path, query)
         if trade is not None:
             return can(trade)
