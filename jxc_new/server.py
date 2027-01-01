@@ -350,7 +350,7 @@ async def _token_mw(request, call_next):
     if path.startswith('/api/') and path not in ('/api/login', '/api/health', '/api/metrics', '/api/engine', '/api/version'):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
-                                      '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/',
+                                      '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
                                       '/api/mobile/document/sale/', '/api/mobile/document/purchase/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/mobile/document/prod_in/', '/api/mobile/document/prod_out/',
                             '/api/misc/', '/api/miscq/', '/api/mobile/document/misc_in/', '/api/mobile/document/misc_out/')):
@@ -368,6 +368,7 @@ async def _token_mw(request, call_next):
         if path in ('/api/check/options', '/api/check/receipt', '/api/mobile/options/check/products',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
+                    '/api/bank/receipt', '/api/invoices/receipt',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -1092,8 +1093,7 @@ def trade_receipt(kind: Literal['sale', 'purchase', 'sale_return', 'purchase_ret
                   request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        result = _posting.receipt(c, user, kind, request_id)
+        result = _posting.receipt(c, _receipt_actor(c, user), kind, request_id)
     return dict(result, request_id=request_id)
 
 class SaleItem(BaseModel):
@@ -3466,8 +3466,7 @@ def _post_funds(req, user, kind, prefixes, *, partner_only=False):
 def bank_receipt(btype: str, request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        return funds.receipt(c, _trade_actor(c, user), btype, request_id)
+        return funds.receipt(c, _receipt_actor(c, user), btype, request_id)
 
 
 @app.get('/api/bank/bills')
@@ -3982,8 +3981,7 @@ def invoice_list(itype: str = '', partner: str = '', token: str = ''):
 def invoice_receipt(itype: str, request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
     user = auth(token)
     with closing(db()) as c:
-        _begin_snapshot(c)
-        return invoicing.receipt(c, _trade_actor(c, user), itype, request_id)
+        return invoicing.receipt(c, _receipt_actor(c, user), itype, request_id)
 
 
 @app.post('/api/invoices')

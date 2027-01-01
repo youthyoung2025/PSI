@@ -1,4 +1,4 @@
-"""A queued posting must still belong to the same login, account and books."""
+"""A queued posting or receipt lookup must still belong to the same login, account and books."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -17,6 +17,10 @@ from test_return_retry import request as return_body
 from test_stock_access import _before_write
 from test_trade_edit_integrity import snapshot
 from test_workflows import DAY, identity, line, order, post, review, scalar, trade
+
+
+RECEIPT_ACTIONS = ("bank/bill", "invoices", "sale", "purchase", "sale_return", "purchase_return")
+SESSION_CHANGES = [("logout", 401), ("expire", 401), ("restore", 409)]
 
 
 def books(server):
@@ -40,6 +44,102 @@ def interrupt(server, monkeypatch, headers, case):
         assert changed.rowcount == 1
 
     _before_write(server, monkeypatch, change)
+
+
+def posted_receipt(client, server, action, headers):
+    opening(server, 100, 20)
+    if action in ("bank/bill", "invoices"):
+        source = post(client, "sale", **order("sale", line(2)))["num"]
+        if action == "bank/bill":
+            body = bank_body()
+            route, params = "/api/bank/receipt", {"btype": body["btype"]}
+        else:
+            body = invoice(billnum=source)
+            route, params = "/api/invoices/receipt", {"itype": body["itype"]}
+    else:
+        body = (return_body(action) if action.endswith("_return") else
+                order(action, line(2), request_id="one", paid=5, pay_account="现金账户"))
+        route, params = "/api/trade-receipt/" + action, {}
+    saved = client.post("/api/" + action, json=body, headers=headers)
+    saved.raise_for_status()
+    params["request_id"] = body["request_id"]
+    return body, route, params, saved.json()["num"]
+
+
+@pytest.mark.parametrize("action", RECEIPT_ACTIONS)
+@pytest.mark.parametrize("case,code", SESSION_CHANGES)
+def test_receipt_rechecks_login_and_books_after_authentication(trade, monkeypatch, action, case, code):
+    client, server = trade
+    _, web, phone = account(client, server, "maker")
+    body, route, params, num = posted_receipt(client, server, action, web)
+    interrupted, other = (web, phone) if case == "expire" else (phone, web)
+    before = books(server)
+    original = client.get(route, params=params, headers=interrupted).json()
+    assert original["num"] == num and original["replayed"] is True
+    interrupt(server, monkeypatch, interrupted, case)
+    result = client.get(route, params=params, headers=interrupted)
+    assert books(server) == before
+    assert result.status_code == code, result.text
+    assert set(result.json()) == {"detail"} and num not in result.text
+    if case != "restore":
+        # Removing one login must not revoke a second login of the same operator.
+        assert client.get(route, params=params, headers=other).json() == original
+        replay = client.post("/api/" + action, json=body, headers=other).json()
+        assert replay["num"] == num and replay["replayed"] is True
+        assert books(server) == before
+
+
+@pytest.mark.parametrize("action", RECEIPT_ACTIONS)
+@pytest.mark.parametrize("case,code", SESSION_CHANGES)
+def test_interrupted_replay_cannot_return_a_posted_receipt(trade, monkeypatch, action, case, code):
+    client, server = trade
+    _, web, phone = account(client, server, "maker")
+    body, _, _, num = posted_receipt(client, server, action, web)
+    before = books(server)
+    interrupt(server, monkeypatch, phone, case)
+    result = client.post("/api/" + action, json=body, headers=phone)
+    assert result.status_code == code and num not in result.text, result.text
+    assert books(server) == before
+
+
+@pytest.mark.parametrize("action", ["bank/bill", "invoices", "sale", "sale_return"])
+def test_receipt_drops_admin_bypass_when_customer_access_is_restricted(trade, monkeypatch, action):
+    client, server = trade
+    uid, web, phone = account(client, server, "maker")
+    post(client, "customers", name="D")
+    _, route, params, num = posted_receipt(client, server, action, web)
+    with closing(server.db()) as c:
+        c.execute("UPDATE users SET is_admin=1 WHERE id=?", (uid,))
+        c.execute("INSERT INTO customer_auth(username,customer) VALUES('maker','D')")
+        c.commit()
+    before = books(server)
+    assert client.get(route, params=params, headers=phone).json()["num"] == num
+    _before_write(server, monkeypatch, lambda c: c.execute("UPDATE users SET is_admin=0 WHERE id=?", (uid,)))
+    result = client.get(route, params=params, headers=phone)
+    assert result.status_code == 403 and num not in result.text, result.text
+    assert books(server) == before
+
+
+@pytest.mark.parametrize("action,menu", [
+    ("bank/bill", "q_c_rec"), ("invoices", "q_xs_out"),
+    ("sale", "q_xs_out"), ("purchase", "q_cg_in"),
+    ("sale", "shoukuan"), ("purchase", "fukuan"),
+    ("sale_return", "q_xs_ret"), ("purchase_return", "q_cg_ret"),
+])
+def test_receipt_rechecks_revoked_menu_before_reading(trade, monkeypatch, action, menu):
+    client, server = trade
+    uid, web, phone = account(client, server, "maker")
+    _, route, params, num = posted_receipt(client, server, action, phone)
+    before = books(server)
+    assert client.get(route, params=params, headers=web).json()["num"] == num
+
+    def revoke(c):
+        c.execute("UPDATE users SET perms=? WHERE id=?", (json.dumps({"menu:" + menu: False}), uid))
+
+    _before_write(server, monkeypatch, revoke)
+    result = client.get(route, params=params, headers=web)
+    assert books(server) == before
+    assert result.status_code == 403 and num not in result.text, result.text
 
 
 @pytest.mark.parametrize("case,code", [("logout", 401), ("restore", 409)])
