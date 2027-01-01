@@ -103,7 +103,9 @@ def test_reports_off_keeps_stock_entry_but_hides_documents_and_receipts(clerk, k
     deny("reports")
     uses_miscq = key in ("check", "transfer")
     path = "/api/" + (key if uses_miscq else "misc/" + key)
-    data = count_body(client, BODY, web) if key == "check" else dict(BODY, request_id="maker-01")
+    data = dict(BODY, request_id="maker-01")
+    if key == "check":
+        data = count_body(client, data, web)
     if key == "transfer":
         data.update(wid_from=1, wid_to=2)
     client.get(f"/api/mobile/options/{key}", headers=phone).raise_for_status()
@@ -118,11 +120,10 @@ def test_reports_off_keeps_stock_entry_but_hides_documents_and_receipts(clerk, k
     reads.extend(client.get(url, headers=phone) for url in (listing if uses_miscq else path, detail))
     if not uses_miscq:
         reads.extend(client.get(url, headers=web) for url in (path, path + "/" + num))
-    if key != "check":
-        receipt = path + "/receipt?request_id=maker-01"
-        for headers in (web, phone):
-            reads.append(client.get(receipt, headers=headers))
-            reads.append(client.post(path, json=data, headers=headers))
+    receipt = path + "/receipt?request_id=maker-01"
+    for headers in (web, phone):
+        reads.append(client.get(receipt, headers=headers))
+        reads.append(client.post(path, json=data, headers=headers))
     assert all(r.status_code == 403 and num not in r.text for r in reads), [r.status_code for r in reads]
     workspace = client.get("/api/mobile/workspace", headers=phone).json()
     assert workspace["stock_report_scope_applied"] is True
@@ -136,8 +137,7 @@ def test_reports_off_keeps_stock_entry_but_hides_documents_and_receipts(clerk, k
     assert restored["rights"][key] == dict(read=True, write=True)
     assert client.get(detail, headers=phone).json()["head"]["num"] == num
     assert client.get(common, headers=web).json()["head"]["num"] == num
-    if key != "check":
-        assert client.get(receipt, headers=phone).json() == dict(saved.json(), replayed=True)
+    assert client.get(receipt, headers=phone).json() == dict(saved.json(), replayed=True)
     assert snapshot(server) == before
 
 

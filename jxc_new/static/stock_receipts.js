@@ -1,3 +1,13 @@
+function countMatches(result, body, id) {
+  if (typeof result?.num !== 'string' || !/^PD\d{11,}$/.test(result.num)) return false;
+  if (Object.keys(result).length === 1) return true; // Legacy direct response only.
+  return result.request_id === id && result.kind === 'check' &&
+    result.mdate === body.mdate && result.wid === body.wid && result.memo === (body.memo || '') &&
+    (result.audit === '待审核' || (result.replayed === true && result.audit === '已审核')) &&
+    Array.isArray(result.items) && result.items.length === body.items.length &&
+    result.items.every((row,i) => row?.pid === body.items[i].pid && row.qty === body.items[i].qty);
+}
+
 // Older servers only return a number. Never accept this as a lookup result.
 function transferMatches(result, body, id) {
   if (typeof result?.num !== 'string' || !/^DB\d{11,}$/.test(result.num)) return false;

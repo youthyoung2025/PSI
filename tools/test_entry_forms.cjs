@@ -279,6 +279,12 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--count-receipt')) {
+      await cycle('check');
+      await countReceipts();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--stock-read')) {
       await stockRead();
       assert.deepEqual(errors,[]);
@@ -573,20 +579,99 @@ async function main() {
         await count.locator('#load_check').click();
         assert.equal(await input.inputValue(),String(before-3));
         await input.fill(String(before));
+        let saved;
         await pc.route(url+'/api/check',async route=>{
-          assert.equal((await route.fetch()).status(),200);
+          saved=await (await route.fetch()).json();
           await route.abort('connectionreset');
         },{times:1});
-        await save.evaluate(b=>{b.click();b.click();});
-        await count.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
-        assert.match(errors.pop(),/未确认保存结果/);
+        const [lookup]=await Promise.all([
+          pc.waitForResponse(r=>new URL(r.url()).pathname==='/api/check/receipt'),
+          save.evaluate(b=>{b.click();b.click();})
+        ]);
+        await state(count,'待审核','审核');
+        assert.deepEqual(await lookup.json(),{...saved,replayed:true});
+        assert.equal(await count.locator('#ck_num').inputValue(),saved.num);
+        assert.equal(saved.request_id,posts[2].request_id);
+        assert.deepEqual(saved.items,[{pid,qty:before}]);
         assert.ok(await save.isDisabled());
         assert.equal(await stock(),before);
         assert.equal(posts.length,3);
         assert.notEqual(posts[0].items[0].count_version,posts[2].items[0].count_version);
-        await shot(pc,'count-desktop-uncertain');
+        await shot(pc,'count-desktop-recovered');
       } finally { await phone.close(); }
       console.log('Verified stale desktop and phone counts, original inputs, refreshed quantities and lost save reply');
+    }
+    async function countReceipts() {
+      const username='count-writer';
+      await api('users',{username,password,realname:'盘点制单员'});
+      const user=(await api('users')).find(u=>u.username===username);
+      await api(`users/${user.id}/perms`,{perms:{reports:false,'menu:stock':false}},'PUT',user.expected);
+      for (const mobile of [false,true]) for (const mode of ['recover','mismatch','no-query']) {
+        const limited=mode==='no-query', name=limited?username:'admin', before=await stock();
+        const page=mobile?await mobileLogin(name):await login(name);
+        const requests=[];
+        let saved,submit,form,save;
+        try {
+          if (mobile) {
+            await page.locator('.group').getByRole('button',{name:'库存盘点',exact:true}).click();
+            if (!limited) await page.getByRole('button',{name:'新建'}).click();
+            await page.locator('.doc-fields select').first().selectOption('1');
+            await page.getByRole('button',{name:'添加商品'}).click();
+            await page.locator('.choices button').filter({hasText:'RM-001'}).click();
+            await page.getByLabel('实盘数量').fill(String(before));
+            save=page.getByRole('button',{name:'确认保存'});
+            await save.click();
+            submit=page.getByRole('dialog').getByRole('button',{name:'确认',exact:true});
+          } else {
+            form=await open('check',page);
+            await form.locator('#load_check').click();
+            await form.locator(`#bill_items input[data-pid="${pid}"]`).fill(String(before));
+            submit=save=form.locator('#save_check');
+          }
+          await page.route(/\/api\/check(?:$|\/receipt\?)/,async route=>{
+            const req=route.request(), response=await route.fetch();
+            requests.push(req.method());
+            const data=await response.json();
+            if (req.method()==='POST') {
+              saved=data;
+              assert.match(saved.request_id,/^[a-f0-9]{32}$/);
+              assert.equal(saved.request_id,req.postDataJSON().request_id);
+              assert.deepEqual(saved.items,[{pid,qty:before}]);
+              return route.abort('connectionreset');
+            }
+            assert.equal(new URL(req.url()).searchParams.get('request_id'),saved.request_id);
+            assert.deepEqual(data,{...saved,replayed:true});
+            if (mode==='mismatch') data.items[0].qty+=1;
+            await route.fulfill({json:data});
+          });
+          await submit.click();
+          if (mode==='recover') {
+            if (mobile) {
+              await page.locator('header [role=status]').filter({hasText:'已核实原单'}).waitFor();
+              await page.locator('main .panel b').filter({hasText:saved.num}).first().waitFor();
+            } else {
+              await state(form,'待审核','审核');
+              assert.equal(await form.locator('#ck_num').inputValue(),saved.num);
+              assert.ok(await save.isDisabled());
+            }
+          } else {
+            if (mobile) await page.locator('.warning').filter({hasText:'提交结果未知'}).waitFor();
+            else {
+              await form.locator('.entry-state').filter({hasText:'待核对'}).waitFor();
+              assert.match(errors.pop(),/盘点保存结果未确认/);
+              if (!limited) assert.ok(await btn(form,'审核').isDisabled());
+            }
+            assert.ok(await save.isDisabled());
+          }
+          assert.deepEqual(requests,limited?['POST']:['POST','GET']);
+          assert.deepEqual((await api('miscq/'+saved.num)).items,[]);
+          assert.equal(await stock(),before);
+          await shot(page,`count-${mobile?'mobile':'desktop'}-${mode}`);
+          await api('miscq/'+saved.num,null,'DELETE');
+          assert.equal(await stock(),before);
+          console.log('Verified zero-difference count',mobile?'mobile':'desktop',mode);
+        } finally { await page.close(); }
+      }
     }
     async function catalogCsv() {
       const csv=text=>({name:'data.csv',mimeType:'text/csv',buffer:Buffer.from(text)});

@@ -81,6 +81,36 @@ bool _matchesMisc(
   return true;
 }
 
+bool _matchesCount(Data result, Data body, String id) {
+  final number = result['num'];
+  if (number is! String || !RegExp(r'^PD\d{11,}$').hasMatch(number)) {
+    return false;
+  }
+  if (result.length == 1) return true; // Legacy direct response only.
+  final saved = result['items'];
+  final items = rows(body['items']);
+  if (result['request_id'] != id ||
+      result['kind'] != 'check' ||
+      result['mdate'] != body['mdate'] ||
+      result['wid'] != body['wid'] ||
+      result['memo'] != (body['memo'] ?? '') ||
+      (result['audit'] != '待审核' &&
+          !(result['replayed'] == true && result['audit'] == '已审核')) ||
+      saved is! List ||
+      saved.length != items.length) {
+    return false;
+  }
+  for (final (i, input) in items.indexed) {
+    final row = saved[i];
+    if (row is! Data ||
+        row['pid'] != input['pid'] ||
+        row['qty'] != input['qty']) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool _matchesTransfer(Data result, Data body, String id) {
   final number = result['num'];
   if (number is! String || !RegExp(r'^DB\d{11,}$').hasMatch(number)) {
@@ -720,15 +750,11 @@ class ServerApi extends Api {
         !returned &&
         !incoming &&
         miscPrefix == null &&
+        path != 'check' &&
         path != 'transfer' &&
         path != 'purchase' &&
         path != 'sale') {
-      final result = await _send('POST', path, {}, body);
-      if (path == 'check' &&
-          !RegExp(r'^PD\d{11,}$').hasMatch(s(result['num']))) {
-        throw const Problem('盘点保存结果待核对，请先查单。', uncertain: true);
-      }
-      return result;
+      return await _send('POST', path, {}, body);
     }
     final kindField = switch (path) {
       'income_expense' => 'ietype',
@@ -759,6 +785,7 @@ class ServerApi extends Api {
     bool validResult(Data result) => switch (path) {
       'production/in_batch' => _matchesProductionIn(result, body, id, can(key)),
       'transfer' => _matchesTransfer(result, body, id),
+      'check' => _matchesCount(result, body, id),
       _ when miscPrefix != null => _matchesMisc(
         result,
         body,
@@ -783,7 +810,7 @@ class ServerApi extends Api {
       try {
         final lookup = switch (path) {
           'production/in_batch' => 'production/in-receipt',
-          'transfer' => 'transfer/receipt',
+          'transfer' || 'check' => '$path/receipt',
           'invoices' => 'invoices/receipt',
           _ when miscPrefix != null => '$path/receipt',
           _ => funds ? 'bank/receipt' : 'trade-receipt/$path',

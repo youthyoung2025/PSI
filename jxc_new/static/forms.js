@@ -251,6 +251,11 @@ const entryForms = (() => {
         r=>r.kind===key,title+'保存结果未确认，请先核对原单和库存流水，避免重复过账。',
         (_,r,id)=>miscMatches(r,key,body,id));
     }
+    function postCount(body) {
+      return postVerified('/api/check',body,canQuery,'/api/check/receipt?request_id=',
+        r=>r.kind==='check','盘点保存结果未确认，请先核对盘点单和库存流水。',
+        (_,r,id)=>countMatches(r,body,id));
+    }
     function postTransfer(body) {
       return postVerified('/api/transfer',body,canQuery,'/api/transfer/receipt?request_id=',
         r=>r.kind==='transfer','调拨结果未确认，请先核对调拨单和两仓流水，避免重复调拨。',
@@ -444,7 +449,7 @@ const entryForms = (() => {
       };
     }
     sync();
-    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, postMisc, bindWarehouses,
+    return {run, saved, setDocument, active, postReturn, postProductionIn, postTransfer, postCount, postMisc, bindWarehouses,
       get expected() { return expected; }};
   }
 

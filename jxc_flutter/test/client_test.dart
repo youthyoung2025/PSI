@@ -172,6 +172,124 @@ void main() {
     }
     expect((await api.post('check', {}))['num'], 'PD20261230001');
   });
+  test('盘点断线只核对本人整单实盘数，无权或回执不符不重发', () async {
+    const first = {'pid': 5, 'qty': 0};
+    const second = {'pid': 7, 'qty': 1.5};
+    final body = {
+      'wid': 1,
+      'mdate': '2026-12-31',
+      'memo': '复盘',
+      'items': [
+        {...first, 'count_version': 'a' * 64},
+        {...second, 'count_version': 'b' * 64},
+      ],
+    };
+    final rights = {'read': true, 'write': true};
+    final calls = <String>[];
+    final ids = <String>{};
+    late String id;
+    Data changes = {};
+    var status = 502;
+    final api = ServerApi(
+      'https://example.org',
+      () {},
+      client: MockClient((req) async {
+        calls.add('${req.method} ${req.url.path}');
+        if (req.method == 'POST') {
+          final sent = jsonDecode(utf8.decode(req.bodyBytes));
+          id = sent['request_id'];
+          expect(id, matches(RegExp(r'^[A-Za-z0-9_-]{22}$')));
+          expect(ids.add(id), isTrue);
+          expect(sent, {...body, 'request_id': id});
+          if (status != 200) return http.Response('{}', status);
+        } else {
+          expect(req.url.queryParameters, {'request_id': id});
+        }
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              ...body,
+              'num': 'PD20261231001',
+              'kind': 'check',
+              'request_id': id,
+              'audit': '待审核',
+              'items': [first, second],
+              if (req.method == 'GET') 'replayed': true,
+              ...changes,
+            }),
+          ),
+          200,
+        );
+      }),
+    );
+    addTearDown(api.close);
+    api.user = {
+      'rights': {'check': rights},
+    };
+    Future<void> submit({bool ok = false, bool lookup = true}) async {
+      calls.clear();
+      if (ok) {
+        expect((await api.post('check', body))['num'], 'PD20261231001');
+      } else {
+        await expectLater(
+          api.post('check', body),
+          throwsA(
+            isA<Problem>().having(
+              (e) => e.uncertain,
+              'uncertain',
+              status != 409,
+            ),
+          ),
+        );
+      }
+      expect(calls, ['POST /api/check', if (lookup) 'GET /api/check/receipt']);
+    }
+
+    await submit(ok: true);
+    changes = {'audit': '已审核'};
+    await submit(ok: true);
+    for (final bad in <Data>[
+      {'request_id': 'other'},
+      {'kind': 'transfer'},
+      {'num': 'DB20261231001'},
+      {'audit': '未知'},
+      {'replayed': false},
+      {'wid': 2},
+      {'mdate': '2026-12-30'},
+      {'memo': '其他'},
+      {
+        'items': [second],
+      },
+      {
+        'items': [second, first],
+      },
+      {
+        'items': [
+          {...first, 'qty': 1},
+          second,
+        ],
+      },
+      {
+        'items': [
+          first,
+          {...second, 'pid': 6},
+        ],
+      },
+    ]) {
+      changes = bad;
+      await submit();
+    }
+    changes = {};
+    for (final key in rights.keys) {
+      rights[key] = false;
+      await submit(lookup: false);
+      rights[key] = true;
+    }
+    status = 409;
+    await submit(lookup: false);
+    status = 200;
+    await submit(ok: true, lookup: false);
+  });
   test('盘点使用选品时的确认信息，兼容隐藏库存与实盘为零', () async {
     final api = DemoApi(), doc = docs['check']!;
     final f = Draft(doc, await api.options(doc), api.user);
@@ -474,7 +592,7 @@ void main() {
     await screenshot(t, 'production');
     await tap(t, '我的');
     expect(find.text('操作员'), findsOneWidget);
-    expect(find.text('0.3.18'), findsOneWidget);
+    expect(find.text('0.3.19'), findsOneWidget);
     expect(find.text('共享 2 笔'), findsOneWidget);
     await screenshot(t, 'profile');
     await tap(t, '菜单显示');

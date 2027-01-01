@@ -159,10 +159,13 @@ class Inventory:
             self.materials.append([pid, delta, unit, amount])
         return unit, amount, batch
 
-    def save(self):
+    def save(self, *, counted=None):
         rows = [[pid, self.before[pid], _stock(self.c, pid, self.wid), self.opening[pid]]
                 for pid in sorted(self.changed)]
         state = dict(rows=rows, signature=_signature(self.c, self.num, rows, self.method))
+        if counted is not None:
+            # 差异明细不含账实相符的行。回执保留原实盘输入，不把它们当作回冲行。
+            state['counted'] = counted
         if self.materials:
             # 批次余量会被后续单据改变。另存每行原始结转额，退料不依赖当前余量或截断后的均价。
             state['materials'] = self.materials

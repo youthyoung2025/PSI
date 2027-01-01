@@ -365,7 +365,8 @@ async def _token_mw(request, call_next):
                 'bom', 'bom_item', 'import', 'products', 'product_img', 'warehouses',
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
-        if path in ('/api/check/options', '/api/mobile/options/check/products', '/api/stock/adjust', '/api/transfer/receipt',
+        if path in ('/api/check/options', '/api/check/receipt', '/api/mobile/options/check/products',
+                    '/api/stock/adjust', '/api/transfer/receipt',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -1595,7 +1596,7 @@ class CheckItem(BaseModel):
     count_version: str = ''
 
 
-class CheckReq(BaseModel):
+class CheckReq(TradeRequest):
     mdate: str; wid: StockId; memo: str = ''; items: list[CheckItem]
 
 
@@ -1661,6 +1662,48 @@ def _inventory(c, num, wid, day, user, pids):
                      stock_add, cost_in, cost_out, batch_in, batch_out)
 
 
+def _count_creation(c, num, operator, request_id, revision=None):
+    head = c.execute(
+        'SELECT m.num,m.mdate,m.wid,m.reason,m.keyman,m.total,m.operator,m.stock_applied,m.audit,'
+        'p.total AS purchase_total,p.paid,p.paytype,r.state FROM misc_stock m '
+        'JOIN purchase_orders p ON p.num=m.num AND p.wid=m.wid AND p.mdate=m.mdate '
+        'AND p.memo=m.reason AND p.operator=m.operator AND p.keyman=m.keyman '
+        'JOIN inventory_reversals r ON r.billnum=m.num '
+        "WHERE m.num=? AND m.operator=? AND m.btype='盘点' AND p.supplier='库存盘点'", (num, operator)).fetchone()
+    if not head or head['stock_applied'] != 1 or head['audit'] not in ('待审核', '已审核'):
+        raise HTTPException(409, '原盘点单已删除或变更，请先核对原单及库存流水')
+    # 只绑定本单的原始记录，不绑定审核状态和后续会变化的库存、批次余额。
+    fields = dict(head)
+    audit = fields.pop('audit')
+    evidence = [fields]
+    for sql in (
+        'SELECT id,pid,qty,price,total,memo FROM misc_stock_items WHERE num=? ORDER BY id',
+        'SELECT id,pid,qty,price,total,memo,batchno,cost_amount FROM purchase_items WHERE num=? ORDER BY id',
+        'SELECT id,btype,pid,wid,qty,price,direction,operator,mdate FROM stock_moves WHERE billnum=? ORDER BY id',
+    ):
+        evidence.append([dict(r) for r in c.execute(sql, (num,))])
+    actual = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    if revision is not None and actual != revision:
+        raise HTTPException(409, '盘点明细或库存流水已变更，请先核对原单')
+    # 盲盘也只返回本人填写的实盘数，不回显账面数、差异、成本或盘点确认值。
+    items = [dict(pid=pid, qty=qty) for pid, qty in json.loads(head['state'])['counted']]
+    return dict(kind='check', request_id=request_id, num=num, audit=audit, mdate=head['mdate'],
+                wid=head['wid'], memo=head['reason'], items=items), actual
+
+
+def _count_receipt(c, user, request_id, digest=None):
+    num, operator, revision = _saved_stock_request(c, user, 'check', request_id, digest, '盘点')
+    result, _ = _count_creation(c, num, operator, request_id, revision)
+    return dict(result, replayed=True)
+
+
+@app.get('/api/check/receipt')
+def check_receipt(request_id: str = Query(pattern=_TRADE_REQUEST_ID), token: str = ''):
+    user = auth(token)
+    with closing(db()) as c:
+        return _count_receipt(c, user, request_id)
+
+
 @app.post('/api/check')
 def check_add(req: CheckReq, token: str = ''):
     user = auth(token)
@@ -1672,6 +1715,11 @@ def check_add(req: CheckReq, token: str = ''):
             not math.isfinite(i.qty) or i.qty < 0 for i in req.items):
         raise HTTPException(400, '盘点物料不能重复，实盘数量不能为负数')
     with DB_LOCK, closing(db()) as c:
+        if req.request_id:
+            payload = req.model_dump(exclude={'request_id'})
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            if not _claim_stock_request(c, user, 'check', req.request_id, digest):
+                return _count_receipt(c, user, req.request_id, digest)
         _open_periods(c, req.mdate)
         user = _stock_actor(c, user, 'check', 'create')
         if any(not it.count_version for it in req.items):
@@ -1696,9 +1744,13 @@ def check_add(req: CheckReq, token: str = ''):
                   (num, req.mdate, '盘点', req.wid, req.memo or '', user['realname'], 0, user['username'], '待审核'))
         c.execute("INSERT INTO misc_stock_items(num,pid,pcode,pname,qty,price,total,memo) "
                   "SELECT num,pid,pcode,pname,qty,price,total,memo FROM purchase_items WHERE num=?", (num,))
-        book.save()
+        book.save(counted=[[it.pid, it.qty] for it in req.items] if req.request_id else None)
+        result = {'num': num}
+        if req.request_id:
+            result, revision = _count_creation(c, num, user['username'], req.request_id)
+            _store_stock_request(c, user, 'check', req.request_id, num, digest + ':' + revision)
         c.commit()
-    return {'num': num}
+    return result
 
 def _claim_stock_request(c, user, kind, request_id, digest):
     inserted = c.execute('INSERT INTO trade_requests(user_id,kind,request_id,payload_hash) VALUES(?,?,?,?) '

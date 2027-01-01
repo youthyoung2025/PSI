@@ -474,6 +474,7 @@ const app = createApp({
       const invoice=d.type==='invoice', incoming=d.key==='prod_in', transfer=d.key==='transfer'
       const valid=r=>{
         if(incoming)return productionInMatches(r,body,body.request_id,this.can(d.key))
+        if(d.key==='check')return countMatches(r,body,body.request_id)
         if(transfer)return transferMatches(r,body,body.request_id)
         if(d.type==='misc')return miscMatches(r,d.key,body,body.request_id)
         return typeof r?.num==='string' && r.num.trim() &&
@@ -486,7 +487,7 @@ const app = createApp({
         throw new Error('保存结果待核对，请先查询原单。')
       }catch(e){
         if(!this.uncertain || !this.can(d.key) || !this.can(d.key,'write'))throw e
-        const path=incoming?'production/in-receipt?':transfer?'transfer/receipt?':
+        const path=incoming?'production/in-receipt?':transfer || d.key==='check'?`${d.key}/receipt?`:
           d.type==='misc'?`${d.path}/receipt?`:
           invoice?`invoices/receipt?itype=${encodeURIComponent(d.kind)}&`:
           d.funds?`bank/receipt?btype=${encodeURIComponent(d.kind)}&`:`trade-receipt/${d.key}?`
@@ -525,10 +526,6 @@ const app = createApp({
             return
           }
           result=d.receipt?await this.createBill(d,m.body):await this.api(d.path,'POST',m.body)
-          if(d.key==='check' && !/^PD\d{11,}$/.test(result?.num)){
-            this.uncertain=true
-            throw new Error('盘点保存结果待核对，请先查单。')
-          }
           message=result.replayed?(d.receipt?'已核实原单':'沿用已保存的领料单'):'已保存'
         }else if(a==='delete'){
           if(d.type==='bill' && (!m.expected || m.expected!==this.billDelete))throw new Error('请刷新原单后重新核对')

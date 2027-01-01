@@ -56,7 +56,7 @@ for (const [group, color, pages] of groups) {
     const priced = lines && !['transfer','check'].includes(type)
     const funds = ['bank','prepaid','expense','invoice'].includes(type)
     const review = ['bill','prepaid','expense','transfer','check','production'].includes(type) || ['misc_in','misc_out'].includes(key)
-    const receipt = type === 'bill' || type === 'return' || funds || key === 'prod_in' || key === 'transfer' ||
+    const receipt = type === 'bill' || type === 'return' || funds || key === 'prod_in' || key === 'transfer' || key === 'check' ||
       !!miscReceiptNumbers[key]
     docs[key] = {key, label, icon, color, group, path, party, type, kind, lines, priced, funds, review, receipt,
       query:query || path, partnerLabel:key==='misc_in'?'来源单位':key==='misc_out'?'发往单位':
