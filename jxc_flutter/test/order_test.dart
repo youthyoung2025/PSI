@@ -232,5 +232,74 @@ void main() {
       );
       expect(attempts, isEmpty);
     });
+
+    test('${d.label}转单直返带回执时核对来源、请求号、类型和日期，错配只回查一次', () async {
+      final calls = <String>[];
+      final valid = <String, dynamic>{
+        'order_num': source,
+        'kind': kind,
+        'billnum': number,
+        'total': 0.125,
+        'mdate': day,
+        'replayed': true,
+      };
+      final different = '${number}9';
+      Data change = {};
+      bool recover = false;
+      final api = ServerApi(
+        'https://example.org',
+        () {},
+        client: MockClient((req) async {
+          calls.add(req.method);
+          if (req.method == 'POST') {
+            final body = jsonDecode(utf8.decode(req.bodyBytes));
+            valid['request_id'] = body['request_id'];
+            return http.Response(jsonEncode({...valid, ...change}), 200);
+          }
+          expect(req.url.path, '/api/order-receipt/$kind');
+          expect(req.url.queryParameters, {'request_id': valid['request_id']});
+          return http.Response(
+            jsonEncode(recover ? valid : {...valid, ...change}),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      final target = {'read': true, 'write': true};
+      api.user = {
+        'today': day,
+        'rights': {
+          key: {'read': true, 'write': true},
+          d.target: target,
+        },
+      };
+      Future<Data> submit() => api.action(d, detail, 'convert');
+      expect(await submit(), valid);
+      expect(calls, ['POST']);
+      final uncertain = throwsA(
+        isA<Problem>().having((p) => p.uncertain, '待核对', true),
+      );
+      for (final bad in <Data>[
+        {'order_num': 'other'},
+        {'request_id': 'other'},
+        {'kind': 'other'},
+        {'mdate': '2026-12-30'},
+        {'replayed': false},
+        {'num': source},
+      ]) {
+        calls.clear();
+        change = {...bad, 'billnum': different};
+        await expectLater(submit(), uncertain);
+        expect(calls, ['POST', 'GET']);
+      }
+      calls.clear();
+      recover = true;
+      expect((await submit())['billnum'], number);
+      expect(calls, ['POST', 'GET']);
+      calls.clear();
+      target['read'] = false;
+      await expectLater(submit(), uncertain);
+      expect(calls, ['POST']);
+    });
   }
 }

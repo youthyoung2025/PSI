@@ -547,6 +547,18 @@ abstract class Api {
     final id = Uri.encodeComponent(s(row['num']));
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
+      if (d.type == 'order') {
+        final number = row['num'], head = out['head'], items = out['items'];
+        if (number is! String ||
+            number.trim().isEmpty ||
+            head is! Data ||
+            head['num'] != number ||
+            items is! List ||
+            items.isEmpty ||
+            items.any((line) => line is! Data || line['num'] != number)) {
+          throw const Problem('原单明细不匹配，请重新查询');
+        }
+      }
       if (d.versionedInventory &&
           (out['head']?['num'] != row['num'] ||
               (d.reviewedMisc && out['head']?['btype'] != d.label) ||
@@ -605,17 +617,31 @@ abstract class Api {
     }
     final kind = d.key == 'quote' ? 'quote' : d.target;
     final source = head['num'], day = user['today'], expected = head['total'];
-    if (expected is! num || s(source).isEmpty || s(day).isEmpty) {
+    if (expected is! num ||
+        !expected.isFinite ||
+        s(source).isEmpty ||
+        s(day).isEmpty) {
       throw const Problem('来源单据不完整，请刷新后核对');
     }
     final id = issueRequestId().replaceAll('=', '');
     final pattern = d.target == 'sale'
         ? RegExp(r'^XS\d{11,}$')
         : RegExp(r'^CG\d{11,}$');
-    bool valid(Data row) =>
-        row['billnum'] is String &&
-        pattern.hasMatch(row['billnum']) &&
-        row['total'] == expected;
+    bool valid(Data row, {bool lookup = false}) {
+      if (row['billnum'] is! String ||
+          !pattern.hasMatch(row['billnum']) ||
+          row.containsKey('num') ||
+          row['total'] != expected) {
+        return false;
+      }
+      if (row.length == 2) return !lookup;
+      return row['replayed'] == true &&
+          row['request_id'] == id &&
+          row['kind'] == kind &&
+          row['order_num'] == source &&
+          row['mdate'] == day;
+    }
+
     const unknown = Problem('转单结果未确认，请核对来源单及出入库记录。', uncertain: true);
     try {
       final result = await post(
@@ -632,15 +658,7 @@ abstract class Api {
         can(d.key, 'write')) {
       try {
         final row = await get('order-receipt/$kind', {'request_id': id});
-        if (row is Data &&
-            valid(row) &&
-            row['replayed'] == true &&
-            row['request_id'] == id &&
-            row['kind'] == kind &&
-            row['order_num'] == source &&
-            row['mdate'] == day) {
-          return row;
-        }
+        if (row is Data && valid(row, lookup: true)) return row;
       } on InvalidSession {
         rethrow;
       } on Problem {

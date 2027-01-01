@@ -16,7 +16,7 @@ class Editor extends StatefulWidget {
   State<Editor> createState() => _EditorState();
 }
 
-class _EditorState extends State<Editor> {
+class _EditorState extends State<Editor> with WidgetsBindingObserver {
   Api get api => widget.api;
   Doc get d => widget.doc;
   late Draft form;
@@ -24,29 +24,62 @@ class _EditorState extends State<Editor> {
   Data get f => form.fields;
   String error = '';
   String? savedNum;
+  String? orderOwner;
+  int loadId = 0;
   bool loading = true,
       busy = false,
       dirty = false,
       uncertain = false,
       stale = false;
+  bool get locked =>
+      loading ||
+      error.isNotEmpty ||
+      busy ||
+      uncertain ||
+      stale ||
+      savedNum != null;
   final addKey = GlobalKey();
   @override
   void initState() {
     super.initState();
+    if (d.type == 'order') WidgetsBinding.instance.addObserver(this);
+    load();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || savedNum != null) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    // Only dismiss this editor's pickers and confirmations, never a detail page.
+    if (!route.isCurrent) {
+      Navigator.of(context).popUntil((r) => r == route || r is! PopupRoute);
+      if (!route.isCurrent) return;
+    }
+    FocusScope.of(context).unfocus();
     load();
   }
 
   Future<void> load() async {
+    final id = ++loadId;
+    bool current() => mounted && id == loadId && savedNum == null;
     setState(() {
       loading = true;
-      currentLine = null;
       error = '';
     });
     try {
       await api.refresh();
+      if (!current()) return;
       Data? existing;
       if (widget.editNum != null) {
         existing = await api.detail(d, {'num': widget.editNum});
+        if (!current()) return;
         final head = existing['head'];
         if (d.type != 'production' ||
             inventoryVersion(head) == null ||
@@ -57,17 +90,28 @@ class _EditorState extends State<Editor> {
       } else if (!api.can(d.key, 'write')) {
         throw const Problem('当前账号没有新建权限');
       }
+      final owner = s(api.user['username']);
+      if (orderOwner != null && orderOwner != owner) {
+        throw const Problem('登录账号已变化，请返回后重新开单');
+      }
       final opts = await api.options(d);
+      if (!current()) return;
+      if (orderOwner != null) {
+        form.refreshOrder(opts, showStock: api.can('stock'));
+        return;
+      }
       form = Draft(d, opts, api.user, widget.seed);
+      if (d.type == 'order') orderOwner = owner;
       if (existing != null) form.loadProduction(existing);
     } catch (e) {
-      error = errorText(e);
+      if (current()) error = errorText(e);
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (current()) setState(() => loading = false);
     }
   }
 
   void change(VoidCallback fn) {
+    if (locked) return;
     setState(() {
       dirty = true;
       fn();
@@ -75,11 +119,11 @@ class _EditorState extends State<Editor> {
   }
 
   void selectLine(Data x) {
-    if (currentLine != x) setState(() => currentLine = x);
+    if (!locked && currentLine != x) setState(() => currentLine = x);
   }
 
   Future<void> save() async {
-    if (busy || uncertain || stale) return;
+    if (locked) return;
     FocusScope.of(context).unfocus();
     late final Data body;
     try {
@@ -104,6 +148,7 @@ class _EditorState extends State<Editor> {
       if (d.priced) money(form.value),
       if (d.funds) money(f['amount']),
     ]);
+    final opened = loadId;
     setState(() => busy = true);
     if (!await confirm(
           context,
@@ -112,7 +157,8 @@ class _EditorState extends State<Editor> {
           action: '确认保存',
           demo: api.demo,
         ) ||
-        !mounted) {
+        !mounted ||
+        opened != loadId) {
       if (mounted) setState(() => busy = false);
       return;
     }
@@ -183,7 +229,9 @@ class _EditorState extends State<Editor> {
 
   Future<Data?> pick(String title, Rows list, {bool products = false}) async {
     FocusScope.of(context).unfocus();
-    return showModalBottomSheet<Data>(
+    final opened = loadId;
+    final wid = f['wid'];
+    final result = await showModalBottomSheet<Data>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
@@ -191,18 +239,20 @@ class _EditorState extends State<Editor> {
       builder: (c) => Picker(
         title,
         list,
-        products ? (kw) => api.products(d, f['wid'], kw) : null,
+        products ? (kw) => api.products(d, wid, kw) : null,
       ),
     );
+    return opened == loadId && !locked ? result : null;
   }
 
   Future<void> add() async {
+    if (locked) return;
     if (f['wid'] == null) {
       flash(context, '请先选择仓库');
       return;
     }
     final x = await pick('选择商品', [], products: true);
-    if (x == null || !mounted) return;
+    if (x == null || !mounted || locked) return;
     try {
       form.add(x);
       change(() {});
@@ -227,11 +277,29 @@ class _EditorState extends State<Editor> {
     Rows choices, {
     bool id = false,
   }) async {
+    if (locked) return;
     final x = await pick('选择$title', choices);
-    if (x == null || !mounted) return;
+    if (x == null || !mounted || locked) return;
     final value = x[id ? 'id' : 'name'];
     if (f[key] == value) return;
-    if (key == 'wid' && form.items.isNotEmpty) {
+    final opened = loadId;
+    final resetOrder =
+        key == 'partner' &&
+        d.type == 'order' &&
+        s(f[key]).isNotEmpty &&
+        (form.items.isNotEmpty || s(f['memo']).isNotEmpty);
+    if (resetOrder) {
+      if (!await confirm(
+            context,
+            '更换$title',
+            '从「${f[key]}」更换为「$value」会清空当前明细和备注。',
+            action: '确认更换',
+            destructive: true,
+          ) ||
+          !mounted) {
+        return;
+      }
+    } else if (key == 'wid' && form.items.isNotEmpty) {
       if (!await confirm(
             context,
             '切换仓库',
@@ -242,13 +310,15 @@ class _EditorState extends State<Editor> {
         return;
       }
     }
+    if (opened != loadId) return;
     change(() {
       f[key] = value;
-      if (key == 'wid') {
+      if (key == 'wid' || resetOrder) {
         form.items.clear();
         currentLine = null;
-        f.remove('wid_to');
       }
+      if (resetOrder) f['memo'] = '';
+      if (key == 'wid') f.remove('wid_to');
       if (key == 'dept') f.remove('receiver');
       if (key == 'account') f.remove('account_to');
     });
@@ -265,8 +335,14 @@ class _EditorState extends State<Editor> {
     String? suffix,
   }) {
     final source = item ?? f;
+    // TextFormField retains its controller when only initialValue changes.
+    final scope = switch (key) {
+      'receiver' => f['dept'],
+      'memo' when d.type == 'order' => f['partner'],
+      _ => null,
+    };
     return TextFormField(
-      key: ValueKey((source, key, key == 'receiver' ? f['dept'] : null)),
+      key: ValueKey((source, key, scope)),
       initialValue: s(source[key]),
       onTap: item == null ? null : () => selectLine(item),
       enabled: enabled,
@@ -366,8 +442,11 @@ class _EditorState extends State<Editor> {
       ],
     ] else ...[
       choice('业务日期', s(f['mdate']), () async {
+        final opened = loadId;
         final day = await chooseDate(context, s(f['mdate']));
-        if (day != null && mounted) change(() => f['mdate'] = day);
+        if (day != null && mounted && opened == loadId) {
+          change(() => f['mdate'] = day);
+        }
       }, icon: Icons.calendar_today_outlined),
       if (d.party.isNotEmpty) option('partner', d.partyLabel, 'partners'),
       if (d.lines) ...[
@@ -551,7 +630,7 @@ class _EditorState extends State<Editor> {
       ),
   ]);
   Widget content() => AbsorbPointer(
-    absorbing: busy || uncertain || stale,
+    absorbing: locked,
     child: SingleChildScrollView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       child: Column(
@@ -623,7 +702,10 @@ class _EditorState extends State<Editor> {
             body: loading
                 ? spinner()
                 : error.isNotEmpty
-                ? empty(error, retry: load)
+                ? empty(
+                    uncertain ? '提交结果未确认，请先返回查单。\n$error' : error,
+                    retry: load,
+                  )
                 : content(),
             bottomNavigationBar: loading || error.isNotEmpty
                 ? null
@@ -776,10 +858,14 @@ class _PickerState extends State<Picker> {
               Expanded(
                 child: loading
                     ? spinner()
-                    : error.isNotEmpty
-                    ? empty(error, retry: load)
-                    : result.isEmpty
-                    ? empty('没有可选记录')
+                    : error.isNotEmpty || result.isEmpty
+                    ? Center(
+                        child: SingleChildScrollView(
+                          child: error.isNotEmpty
+                              ? empty(error, retry: load)
+                              : empty('没有可选记录'),
+                        ),
+                      )
                     : ListView.separated(
                         itemCount: result.length,
                         keyboardDismissBehavior:
@@ -805,7 +891,7 @@ class _PickerState extends State<Picker> {
                         },
                       ),
               ),
-              if (products && result.length >= 80)
+              if (products && !loading && error.isEmpty && result.length >= 80)
                 const Text('仅显示前 80 项，请缩小搜索范围', style: small),
             ],
           ),

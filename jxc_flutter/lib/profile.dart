@@ -206,7 +206,7 @@ extension _Profile on _HomeState {
               first([api.user['version'], '未知']),
             ),
             inset,
-            row(Icons.phone_android, '客户端版本', '0.3.20'),
+            row(Icons.phone_android, '客户端版本', '0.3.21'),
           ],
         ),
       ),

@@ -269,7 +269,8 @@ const app = createApp({
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
       if(view==='form')this.note=''
       this.currentLines={}
-      this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={};this.f={};this.modal=null;this.uncertain=false
+      this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={};this.f={};this.modal=null
+      this.uncertain=view==='detail' && d.type==='order' && route.checkConversion===true
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
       window.scrollTo(0,0)
       try{
@@ -325,6 +326,9 @@ const app = createApp({
           if(d.lines){
             const path=d.type==='return'?'purchase':['bill','order'].includes(d.type)?d.path:'mobile/document/'+key
             data=await this.api(`${path}/${id}`)
+            if(d.type==='order' && (typeof row.num!=='string' || !row.num.trim() || data?.head?.num!==row.num ||
+              !Array.isArray(data.items) || !data.items.length || data.items.some(line=>line?.num!==row.num)))
+              throw new Error('原单明细不匹配，请重新查询')
             if((d.type==='production' || ['misc_in','misc_out'].includes(key)) &&
               (data.head?.num!==row.num || !Array.isArray(data.items) || !data.items.length ||
                (d.type==='misc' && data.head.btype!==d.label)))throw new Error('原单不匹配，请重新查询')
@@ -471,8 +475,7 @@ const app = createApp({
     async convertOrder(d,head,target){
       const quote=d.key==='quote',kind=quote?'quote':target
       const body={num:head.num,mdate:this.user.today,request_id:requestId()}
-      const pattern=target==='sale'?/^XS\d{11,}$/:/^CG\d{11,}$/
-      const valid=r=>typeof r?.billnum==='string' && pattern.test(r.billnum) && r.total===head.total
+      const valid=r=>conversionMatches(r,kind,body,head.total,body.request_id)
       try{
         const result=await this.api(d.path+(quote?'/tosale':'/tobill'),'POST',body)
         if(valid(result))return result
@@ -482,8 +485,7 @@ const app = createApp({
       }
       if(this.can(d.key) && this.can(d.key,'write') && this.can(target) && this.can(target,'write')){
         const r=await this.api(`order-receipt/${kind}?request_id=${body.request_id}`).catch(()=>null)
-        if(valid(r) && r.replayed===true && r.request_id===body.request_id && r.kind===kind &&
-           r.order_num===body.num && r.mdate===body.mdate){
+        if(valid(r) && r.replayed===true){
           this.uncertain=false
           return r
         }
@@ -592,6 +594,7 @@ const app = createApp({
           return
         }
         this.close()
+        if(a==='convert' && this.uncertain)this.route.checkConversion=true
         if(this.route.edit && e.stale){
           this.f.expected=''
           this.reviewNotice=e.message
@@ -614,7 +617,9 @@ const app = createApp({
       }
     })
     document.addEventListener('visibilitychange',()=>{
-      if(!document.hidden && this.token && ['tasks','home','detail'].includes(this.view) && !this.modal && !this.busy)this.load()
+      if(document.hidden || !this.token || this.busy)return
+      if(this.view==='detail' && this.modal?.action==='convert')this.close()
+      if(['tasks','home','detail'].includes(this.view) && !this.modal)this.load()
     })
   }
 })

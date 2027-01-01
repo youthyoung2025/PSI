@@ -458,7 +458,7 @@ class Detail extends StatefulWidget {
   State<Detail> createState() => _DetailState();
 }
 
-class _DetailState extends State<Detail> {
+class _DetailState extends State<Detail> with WidgetsBindingObserver {
   Api get api => widget.api;
   Doc get d => widget.doc;
   Data data = {};
@@ -468,13 +468,34 @@ class _DetailState extends State<Detail> {
   String get state => d.state(head);
   String error = '';
   bool loading = true, busy = false, uncertain = false;
+  bool confirmingConversion = false;
+  int loadId = 0;
   @override
   void initState() {
     super.initState();
+    if (d.type == 'order') WidgetsBinding.instance.addObserver(this);
     load();
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || (busy && !confirmingConversion)) {
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    if (confirmingConversion && !route.isCurrent) Navigator.pop(context);
+    if (route.isCurrent) load();
+  }
+
   Future<void> load() async {
+    final id = ++loadId;
     setState(() {
       loading = true;
       currentLines.clear();
@@ -482,13 +503,14 @@ class _DetailState extends State<Detail> {
     });
     try {
       await api.refresh();
+      if (!mounted || id != loadId) return;
       if (!api.can(d.key)) throw const Problem('当前账号没有查询权限');
       final result = await api.detail(d, widget.row);
-      if (mounted) data = result;
+      if (mounted && id == loadId) data = result;
     } catch (e) {
-      if (mounted) error = errorText(e);
+      if (mounted && id == loadId) error = errorText(e);
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (mounted && id == loadId) setState(() => loading = false);
     }
   }
 
@@ -569,25 +591,28 @@ class _DetailState extends State<Detail> {
         _ => d.type == 'bill' ? '按现有审批流程处理，不重复记账。' : '请确认已核对单据。',
       },
     };
+    final openedId = loadId;
+    confirmingConversion = key == 'convert';
     setState(() => busy = true);
-    if (!await confirm(
-          context,
-          key == 'delete' ? '删除${d.label}单据？' : title,
-          join([
-            join([
-              head['num'],
-              head['plan_num'],
-              partner(head),
-              head['dept'],
-              head['receiver'],
-            ]),
-            message,
-          ], '\n\n'),
-          demo: api.demo,
-          action: key == 'delete' ? '确认删除' : '确认',
-          destructive: key == 'delete',
-        ) ||
-        !mounted) {
+    final proceed = await confirm(
+      context,
+      key == 'delete' ? '删除${d.label}单据？' : title,
+      join([
+        join([
+          head['num'],
+          head['plan_num'],
+          partner(head),
+          head['dept'],
+          head['receiver'],
+        ]),
+        message,
+      ], '\n\n'),
+      demo: api.demo,
+      action: key == 'delete' ? '确认删除' : '确认',
+      destructive: key == 'delete',
+    );
+    confirmingConversion = false;
+    if (!proceed || !mounted || openedId != loadId) {
       if (mounted) setState(() => busy = false);
       return;
     }

@@ -349,6 +349,11 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    if (process.argv.includes('--mobile-order-details')) {
+      await mobileOrderDetails();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--quote-pricing')) {
       await quotePricing();
       assert.deepEqual(errors,[]);
@@ -361,6 +366,14 @@ async function main() {
     }
     if (process.argv.includes('--order-conversion')) {
       await orderConversions();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--order-conversion-context')) {
+      for (const mobile of [true,false]) {
+        await checkConversion('sale',mobile,'wrong-source');
+        await checkConversion('purchase',mobile,'recover-source');
+      }
       assert.deepEqual(errors,[]);
       return;
     }
@@ -5388,7 +5401,7 @@ async function main() {
       assert.deepEqual(await api(pathFor('采购单')),[{level:1,approver:'admin'}]);
       console.log('Verified late approval configuration response, guarded save and cancelled removal');
     }
-    async function loseReply(page,key,save,kind) {
+    async function loseReply(page,key,save,kind,wrongSource=false) {
       const target = `${url}/api/${key}`;
       const conversion = key.endsWith('/tobill') || key.endsWith('/tosale');
       const field = conversion?'billnum':'num';
@@ -5406,7 +5419,10 @@ async function main() {
         if (route.request().method()!=='POST') return route.continue();
         const response = await route.fetch();
         const body = route.request().postDataJSON();
-        attempts.push({id:body.request_id, num:(await response.json())[field], amount:body.amount});
+        const data=await response.json();
+        attempts.push({id:body.request_id, num:data[field], amount:body.amount});
+        if (wrongSource) return route.fulfill({json:{...data,billnum:data.billnum+'9',kind,order_num:'other',
+          request_id:body.request_id,mdate:body.mdate,replayed:true}});
         await route.abort('connectionreset');
       };
       page.on('request',observe);
@@ -5721,6 +5737,61 @@ async function main() {
       assert.deepEqual(await api('stock'),before);
       console.log('Verified mobile quote, sale and purchase order draft partner changes, same partner, cancellation, confirmation and memo-only drafts');
     }
+    async function mobileOrderDetails() {
+      const before=await stock();
+      for (const kind of ['quote','sale','purchase']) {
+        const quote=kind==='quote', purchase=kind==='purchase';
+        const path=quote?'quote':'porder/'+kind;
+        const label=quote?'销售报价':purchase?'采购订单':'销售订单';
+        const body={wid:1,mdate:'2026-12-29',[quote?'customer':'partner']:purchase?'试用供应商':'试用客户',
+          items:[{pid,qty:4,price:6.25}]};
+        const {num}=await api(path,body), other=await api(path,body);
+        const detail=await api(path+'/'+num), different=await api(path+'/'+other.num);
+        assert.equal(detail.items[0].num,num);
+        const replies=[different,{...detail,items:[...detail.items,...different.items]},
+          {...detail,items:[null]},{...detail,items:[]},detail];
+        const page=await mobileLogin(), writes=[];
+        try {
+          const target=`${url}/api/${path}/${num}`;
+          await page.route(target,r=>r.fulfill({json:replies.shift()}));
+          page.on('request',r=>{if (r.method()!=='GET') writes.push(r.method());});
+          await page.locator('.group').getByRole('button',{name:label,exact:true}).tap();
+          const convert=page.getByRole('button',{name:purchase?'转采购入库':'转销售出库'});
+          for (let i=0;i<5;i++) {
+            const trigger=i?page.getByRole('button',{name:'重试'}):page.locator('.rows .record').filter({hasText:num});
+            await Promise.all([page.waitForResponse(target),trigger.tap()]);
+            await page.locator('main .panel, main [role=alert]').first().waitFor();
+            if (i===4) break;
+            assert.equal(await convert.count(),0,`${label}: unexpected conversion for response ${i}`);
+            assert.equal(await page.locator('main .panel').count(),0);
+            assert.equal(await page.getByRole('alert').innerText(),'原单明细不匹配，请重新查询');
+            if (i===0) await shot(page,'mobile-detail-blocked-'+kind);
+          }
+          await convert.waitFor();
+          await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
+          assert.deepEqual(replies,[]);
+          await shot(page,'mobile-detail-verified-'+kind);
+          await page.unroute(target);
+          await convert.tap();
+          const dialog=page.getByRole('dialog');
+          await dialog.waitFor();
+          await page.route(`${url}/api/mobile/workspace`,async route=>{
+            const response=await route.fetch(), workspace=await response.json();
+            workspace.rights[quote?'quote':kind+'_order'].write=false;
+            await route.fulfill({json:workspace});
+          },{times:1});
+          await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+          await dialog.waitFor({state:'hidden'});
+          await page.locator('main .panel b').filter({hasText:num}).first().waitFor();
+          assert.equal(await convert.count(),0);
+          await page.getByRole('button',{name:'刷新'}).tap();
+          await convert.waitFor();
+          assert.deepEqual(writes,[]);
+        } finally { await page.close(); }
+      }
+      assert.equal(await stock(),before);
+      console.log('Verified mobile order detail numbers, mixed, null and empty rows, read-only retry and conversion rights on resume');
+    }
     async function orderReceipts() {
       const username='order-writer', ids=new Set();
       await api('users',{username,password,realname:'订单制单员'});
@@ -5856,10 +5927,11 @@ async function main() {
     async function orderConversions() {
       for (const kind of ['purchase','sale','quote']) await checkConversion(kind);
       await checkConversion('quote',true);
-      await checkConversion('sale',false,true);
-      await checkConversion('quote',true,true);
+      await checkConversion('sale',false,'wrong-lookup');
+      await checkConversion('quote',true,'wrong-lookup');
     }
-    async function checkConversion(kind,mobile=false,mismatch=false) {
+    async function checkConversion(kind,mobile=false,mode='lost') {
+      const mismatch=mode.startsWith('wrong-');
       const purchase=kind==='purchase', quote=kind==='quote';
       const key=quote?'quote':kind+'_order', path=quote?'quote':'porder/'+kind;
       const query=queries[key], route=path+(quote?'/tosale':'/tobill');
@@ -5916,15 +5988,17 @@ async function main() {
         if (mismatch) {
           const calls=[];
           let body;
+          const wrong=()=>({kind,order_num:'other',request_id:body.request_id,billnum:'XS20261201001',
+            total:10,mdate:body.mdate,replayed:true});
           await page.route(`${url}/api/${route}`,async r=>{
             body=r.request().postDataJSON();
             calls.push(r.request().method());
+            if (mode==='wrong-source') return r.fulfill({json:wrong()});
             return r.abort('connectionreset');
           });
           await page.route(`${url}/api/order-receipt/${kind}?*`,r=>{
             calls.push(r.request().method());
-            return r.fulfill({json:{kind,order_num:'other',request_id:body.request_id,billnum:'XS20261201001',
-              total:10,mdate:body.mdate,replayed:true}});
+            return r.fulfill({json:wrong()});
           });
           await submit.click();
           const locked=mobile?page.getByRole('button',{name:label}):row.getByRole('button',{name:'待核对'});
@@ -5932,6 +6006,10 @@ async function main() {
           if (mobile) {
             await page.getByRole('alert').filter({hasText:'转单结果未确认'}).waitFor();
             assert.equal(await page.locator('.toast').count(),0);
+            const detail=page.waitForResponse(`${url}/api/${path}/${num}`);
+            await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+            await (await detail).finished();
+            await page.getByRole('alert').filter({hasText:'转单结果未确认'}).waitFor();
           }
           assert.ok(await locked.isDisabled());
           await locked.evaluate(b=>b.click());
@@ -5939,7 +6017,7 @@ async function main() {
           assert.equal(await stock(),before);
           await shot(page,'order-mismatch-'+(mobile?'mobile':'desktop'));
         } else {
-          const dest=await loseReply(page,route,submit,kind);
+          const dest=await loseReply(page,route,submit,kind,mode==='recover-source');
           assert.match(dest,purchase?/^CG\d{11,}$/:/^XS\d{11,}$/);
           const {head}=await api((purchase?'purchase/':'sale/')+dest);
           if (mobile) {
@@ -5954,7 +6032,7 @@ async function main() {
           assert.equal(await stock(),before+(purchase?2:-2));
           await shot(page,'order-recovered-'+(mobile?'mobile-':'desktop-')+kind);
         }
-        console.log('Verified conversion',kind,mobile?'mobile':'desktop',mismatch?'mismatched receipt':'lost reply');
+        console.log('Verified conversion',kind,mobile?'mobile':'desktop',mode);
       } catch (e) {
         await shot(page,'order-check-failure');
         throw e;

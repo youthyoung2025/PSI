@@ -337,8 +337,30 @@ class Draft {
     }
   }
   final Doc doc;
-  final Data options, fields = {};
+  Data options;
+  final Data fields = {};
   final Rows items = [];
+
+  void refreshOrder(Data next, {required bool showStock}) {
+    final party = fields['partner'], wid = fields['wid'];
+    if (next['partners'] is! List || next['warehouses'] is! List) {
+      throw const Problem('开单资料不完整，请重新加载');
+    }
+    if (s(party).isNotEmpty &&
+        !rows(next['partners']).any((p) => p['name'] == party)) {
+      throw Problem('原${doc.partyLabel}已不可用，草稿已隐藏。');
+    }
+    if (wid != null && !rows(next['warehouses']).any((w) => w['id'] == wid)) {
+      throw const Problem('原仓库已不可用，草稿已隐藏。');
+    }
+    options = next;
+    if (!showStock) {
+      for (final item in items) {
+        item.remove('available');
+      }
+    }
+  }
+
   void loadProduction(Data detail) {
     final Data head = detail['head'];
     final dept = rows(options['departments'])

@@ -1,5 +1,15 @@
 const orderReceiptNumbers = {purchase_order:/^CGD\d{11,}$/,sale_order:/^XSD\d{11,}$/,quote:/^BJ\d{11,}$/};
 
+function conversionMatches(result, kind, body, total, id) {
+  const number = kind === 'purchase' ? /^CG\d{11,}$/ : /^XS\d{11,}$/;
+  if (typeof result?.billnum !== 'string' || !number.test(result.billnum) || 'num' in result ||
+      !Number.isFinite(total) || result.total !== total) return false;
+  // A new conversion returns just the bill number and amount. A replay also identifies its source.
+  if (Object.keys(result).length === 2) return true;
+  return result.replayed === true && result.request_id === id && result.kind === kind &&
+    result.order_num === body.num && result.mdate === body.mdate;
+}
+
 function orderMatches(result, key, body, id) {
   if (typeof result?.num !== 'string' || !orderReceiptNumbers[key]?.test(result.num) || 'billnum' in result) return false;
   try {
