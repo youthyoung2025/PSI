@@ -224,6 +224,8 @@ async function main() {
       console.log('Verified account switch, personal settings, single save, SMS and explicit reset selection');
     }
     const stock = async ()=>(await api('stock')).find(r=>r.pid===pid && r.wid===1)?.qty;
+    const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
+    const cashEntries = async ()=>api('bankflow?account='+encodeURIComponent('备用金账户'));
     if (process.argv.includes('--line-selection')) {
       await lineSelection();
       assert.deepEqual(errors,[]);
@@ -421,6 +423,18 @@ async function main() {
     }
     if (process.argv.includes('--sales-scope')) {
       await salesScope();
+      assert.deepEqual(errors,[]);
+      return;
+    }
+    if (process.argv.includes('--finance-read')) {
+      await financePicker();
+      await mobileBankReply('客户收款','bank/bill','收款单',1);
+      await mobileBankReply('供应商预付','fundbill','预付款',-1);
+      await mobileBankReply('收入单','income_expense','收入',1);
+      await invoiceDesktop();
+      await invoiceMobile('sale');
+      await invoiceMobile('purchase');
+      await mobileInvoiceSummary();
       assert.deepEqual(errors,[]);
       return;
     }
@@ -2452,7 +2466,6 @@ async function main() {
         await api(path,null,'DELETE',(await read()).expected);
       }
     }
-    const cash = async ()=>(await api('bank/accounts')).find(a=>a.name==='备用金账户').balance;
     async function download(f,table,filters,page=pc) {
       const [doc,res] = await Promise.all([
         page.waitForEvent('download',{timeout:15000}),
@@ -4577,7 +4590,52 @@ async function main() {
         await page.close();
       }
     }
-    const cashEntries = async ()=>api('bankflow?account='+encodeURIComponent('备用金账户'));
+    async function financePicker() {
+      const username='account-picker';
+      await api('users',{username,password,realname:'收款员'});
+      const page=await login(username);
+      const permissions=async visible=>{
+        const actor=(await api('users')).find(r=>r.username===username);
+        await api(`users/${actor.id}/perms`,{perms:{'menu:bank_accounts':visible}},'PUT',actor.expected);
+      };
+      try {
+        const before=await cash(), account='备用金账户';
+        const f=await open('shoukuan',page);
+        await f.locator('#b_account').selectOption(account);
+        const selected=f.locator('#b_account option:checked');
+        const label=`${account} (余额${before.toFixed(2)})`;
+        assert.equal(await selected.innerText(),label);
+        await f.locator('#b_partner').selectOption('试用客户');
+        await f.locator('#b_amount').fill('2.50');
+        await permissions(false);
+        const [save,choices]=await Promise.all([
+          page.waitForResponse(r=>r.url()===url+'/api/bank/bill' && r.request().method()==='POST'),
+          page.waitForResponse(r=>r.url()===url+'/api/bank/accounts'),
+          btn(f,'保存').click()
+        ]);
+        const {num}=await save.json();
+        assert.ok(num);
+        const remove=f.locator(`#bblist button[data-del="${num}"]`);
+        await remove.waitFor();
+        const rows=await choices.json();
+        assert.ok(rows.length && rows.every(r=>Object.keys(r).sort().join(',')==='name,stop'));
+        assert.equal(await f.locator('#b_account').inputValue(),account);
+        assert.equal(await selected.innerText(),account);
+        assert.equal(await cash(),before+2.5);
+        await shot(page,'receipt-picker-restricted');
+        await permissions(true);
+        reverseNum=num;
+        await remove.click();
+        await remove.waitFor({state:'detached'});
+        assert.equal(await selected.innerText(),label);
+        assert.equal(await cash(),before);
+        assert.ok(!(await cashEntries()).some(r=>r.num===num));
+        console.log('Verified live bank account picker redaction, collection and reversal');
+      } finally {
+        reverseNum='';
+        await page.close();
+      }
+    }
     async function bankLostReply(key,kind,sign) {
       const f = await open(key);
       const before = await cash(), count = (await cashEntries()).length;
@@ -5344,6 +5402,7 @@ async function main() {
       await invoiceMobile('purchase');
       await wrongMobileInvoice();
       await mobileInvoiceSummary();
+      await financePicker();
       await orderConversions();
       await salesScope();
       await periodEditor();

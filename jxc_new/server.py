@@ -13,7 +13,7 @@ import secrets
 import math
 from collections import Counter, defaultdict
 from copy import deepcopy
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, date, timedelta
 from decimal import Decimal
 from functools import wraps
@@ -351,7 +351,8 @@ async def _token_mw(request, call_next):
         tok = _ctx_token.get()
         with_epoch = path.startswith(('/api/jobs', '/api/month_close/', '/api/period_reopen/', '/api/periods/', '/api/init_data',
                                       '/api/sale/', '/api/purchase/', '/api/approve/', '/api/order-receipt/', '/api/trade-receipt/',
-                                      '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/'))
+                                      '/api/approvals/', '/api/approval/logs/', '/api/mobile/document/', '/api/mobile/options/',
+                                      '/api/finance/', '/api/bank/', '/api/export/'))
         if path.startswith(('/api/mrp', '/api/bom/', '/api/production/', '/api/misc/', '/api/miscq/')):
             with_epoch = True
         if path in ('/api/products', '/api/warehouses') and 'review' in request.query_params:
@@ -364,13 +365,14 @@ async def _token_mw(request, call_next):
                 'bom', 'bom_item', 'import', 'products', 'product_img', 'warehouses',
                 'customers', 'suppliers', 'custprice', 'partno'):
             with_epoch = True
-        if path in ('/api/check/options', '/api/check/receipt', '/api/miscq', '/api/export/miscq',
+        if path in ('/api/check/options', '/api/check/receipt', '/api/miscq',
                     '/api/production_permissions', '/api/productions', '/api/production_pending',
-                    '/api/sale', '/api/purchase', '/api/export/sale', '/api/export/purchase',
+                    '/api/sale', '/api/purchase',
                     '/api/mobile/queue', '/api/mobile/workspace',
                     '/api/stock/adjust', '/api/transfer/receipt', '/api/matplan/receipt',
                     '/api/porder/purchase/receipt', '/api/porder/sale/receipt', '/api/quote/receipt',
-                    '/api/bank/receipt', '/api/invoices/receipt',
+                    '/api/bankflow', '/api/invoices', '/api/invoices/receipt', '/api/fundbill',
+                    '/api/income_expense', '/api/income_expense_q',
                     '/api/users', '/api/matplan', '/api/cost/valuation', '/api/credit_mode', '/api/cost_method',
                     '/api/serials', '/api/serials/in', '/api/serials/out', '/api/price_tiers',
                     '/api/custprice', '/api/partno') or (
@@ -390,6 +392,8 @@ async def _token_mw(request, call_next):
         client = request.headers.get('X-JXC-Client')
         u['registered_partners'] = client in ('desktop-web', 'mobile-web')
         u['confirm_sale_price'] = client in ('desktop-web', 'mobile-web')
+        if request.method == 'GET' and path.startswith('/api/export/'):
+            u['file_export'] = True
         _ctx_user.set(u)
         is_admin = u.get('is_admin')
         perms = u.get('perms') or {}
@@ -3425,12 +3429,28 @@ class BankAcctReq(BaseModel):
     name: str; balance: Number = 0; stop: int = 0
     person: str = ''; bankname: str = ''; accountno: str = ''; isdefault: int = 0
 
+
+@contextmanager
+def _finance_read(token):
+    # 直接下载、后台汇总和 CSV 都可能复用普通列表，导出标记只由服务端传入。
+    user = auth(token)
+    with closing(db()) as c:
+        current = _receipt_actor(c, user)
+        if not current['is_admin'] and current['perms'].get('bank') is False:
+            raise HTTPException(403, '没有该模块权限: bank')
+        if user.get('csv_export') or user.get('file_export'):
+            _check_export(current, '')
+            current['file_export'] = True
+        yield c, current
+
+
 @app.get('/api/bank/accounts')
 def bank_accounts(token: str = ''):
-    user = auth(token)
-    # 单据下拉框仍可选账户，不向没有账户设置权限的人返回账号等资料。
-    columns = '*' if user['is_admin'] or user['perms'].get('menu:bank_accounts') is not False else 'name,stop'
-    with closing(db()) as c:
+    with _finance_read(token) as (c, user):
+        if user.get('file_export'):
+            funds.require_menu(user, 'bank_accounts')
+        # 单据下拉框仍可选账户，不向没有账户设置权限的人返回账号等资料。
+        columns = '*' if user['is_admin'] or user['perms'].get('menu:bank_accounts') is not False else 'name,stop'
         return [dict(r) for r in c.execute('SELECT ' + columns + ' FROM bank_accounts ORDER BY id')]
 
 @app.post('/api/bank/accounts')
@@ -3522,20 +3542,18 @@ def bank_receipt(btype: str, request_id: str = Query(pattern=_TRADE_REQUEST_ID),
 
 @app.get('/api/bank/bills')
 def bank_bills(btype: str = '', token: str = ''):
-    user = auth(token)
-    if btype in BANK_PREFIX:
-        funds.require(user, btype)
-    else:
-        funds.require_menu(user, 'bank_flow')
-        if btype in PREPAID_PREFIX:
+    with _finance_read(token) as (c, user):
+        if btype in BANK_PREFIX:
             funds.require(user, btype)
-    with closing(db()) as c:
+        else:
+            funds.require_menu(user, 'bank_flow')
+            if btype in PREPAID_PREFIX:
+                funds.require(user, btype)
         if btype:
             scope, args = funds.document_filter(user, btype)
             sql = f'SELECT * FROM bank_bills WHERE btype=? AND {scope} ORDER BY makedate DESC,num DESC'
             return [dict(r) for r in c.execute(sql, (btype, *args))]
         # 旧版全表还包含未入账户的原单，不能删行后冒充完整银行流水。
-        _begin_snapshot(c)
         if partners.restricted(c, user):
             raise HTTPException(403, '已限定可接洽客户，请分单据类型查询或使用银行流水账')
         return [dict(r) for r in c.execute('SELECT * FROM bank_bills ORDER BY makedate DESC,num DESC')]
@@ -3994,15 +4012,14 @@ def _ensure_batch3():
 # ---------- 往来账务(单据流水+滚动余额) ----------
 @app.get('/api/finance/flow')
 def finance_flow(kind: str, partner: str = '', token: str = '', d1: str = '', d2: str = ''):
-    funds.require_report(auth(token), kind, 'flow')
-    with closing(db()) as c:
+    with _finance_read(token) as (c, user):
+        funds.require_report(user, kind, 'flow')
         return trade_ledger.flow(c, kind, partner, d1, d2)
 
 @app.get('/api/finance/summary')
 def finance_summary(kind: str, token: str = '', d1: str = '', d2: str = ''):
-    funds.require_report(auth(token), kind, 'summary')
-    with closing(db()) as c:
-        _begin_snapshot(c)
+    with _finance_read(token) as (c, user):
+        funds.require_report(user, kind, 'summary')
         return [dict(partner=x['partner'], total_bills=x['payable'], paid=x['paid'], balance=x['owed'])
                 for x in trade_ledger.summary(c, kind, d1, d2, include_empty=True)]
 
@@ -4014,17 +4031,16 @@ class InvoiceReq(TradeRequest):
 
 @app.get('/api/invoices')
 def invoice_list(itype: str = '', partner: str = '', token: str = ''):
-    user = auth(token)
-    for kind in ([itype] if itype else invoicing.PREFIX):
-        invoicing.require(user, kind, 'read')
-    scope, values = partners.customer_filter(user, 'partner')
-    sql = f"SELECT * FROM invoices WHERE (itype='供应商发票' OR (itype='客户发票' AND {scope}))"
-    args = list(values)
-    if itype:
-        sql += ' AND itype=?'; args.append(itype)
-    if partner:
-        sql += ' AND partner=?'; args.append(partner)
-    with closing(db()) as c:
+    with _finance_read(token) as (c, user):
+        for kind in ([itype] if itype else invoicing.PREFIX):
+            invoicing.require(user, kind, 'read')
+        scope, values = partners.customer_filter(user, 'partner')
+        sql = f"SELECT * FROM invoices WHERE (itype='供应商发票' OR (itype='客户发票' AND {scope}))"
+        args = list(values)
+        if itype:
+            sql += ' AND itype=?'; args.append(itype)
+        if partner:
+            sql += ' AND partner=?'; args.append(partner)
         return [dict(r) for r in c.execute(sql + ' ORDER BY makedate DESC,num DESC', args)]
 
 
@@ -4108,8 +4124,6 @@ def _locked_fund(c, user, num, *, prepaid, mobile_key=None):
 
 @app.get('/api/income_expense')
 def ie_list(ietype: str = '', token: str = '', pending: bool = False):
-    user = auth(token)
-    _ie_read(user, ietype)
     sql = f'SELECT doc.*, {period_read.column()} FROM income_expense doc WHERE 1=1'
     args = []
     if ietype:
@@ -4117,7 +4131,8 @@ def ie_list(ietype: str = '', token: str = '', pending: bool = False):
         args.append(ietype)
     if pending:
         sql += ' AND ' + period_read.pending()
-    with closing(db()) as c:
+    with _finance_read(token) as (c, user):
+        _ie_read(user, ietype)
         return [period_read.record(r) for r in c.execute(sql + ' ORDER BY makedate DESC', args)]
 
 @app.post('/api/income_expense')
@@ -6710,15 +6725,13 @@ def _delete_miscq(user, num, mobile_key=None):
 # ==================== 财务往来账务(单据流水主从) ====================
 @app.get('/api/finance/bills')
 def finance_bills(kind: str = 'supplier', partner: str = '', token: str = '', d1: str = '', d2: str = ''):
-    funds.require_report(auth(token), kind, 'flow')
-    with closing(db()) as c:
+    with _finance_read(token) as (c, user):
+        funds.require_report(user, kind, 'flow')
         return trade_ledger.window(c, kind, partner, d1, d2)[0][::-1]
 
 @app.get('/api/finance/bill/{num}')
 def finance_bill_detail(num: str, token: str = ''):
-    user = auth(token)
-    with closing(db()) as c:
-        _begin_snapshot(c)
+    with _finance_read(token) as (c, user):
         row = c.execute("SELECT 'customer' FROM trade_sales WHERE num=? UNION ALL "
                         "SELECT 'supplier' FROM trade_purchases WHERE num=?", (num, num)).fetchone()
         if not row:
@@ -6731,9 +6744,8 @@ def finance_bill_detail(num: str, token: str = ''):
 # ==================== 应付/应收 汇总(易特列: 应付/实付/优惠/欠款/已开票/未开票) ====================
 @app.get('/api/finance/summary2')
 def finance_summary2(kind: str = 'supplier', token: str = '', d1: str = '', d2: str = ''):
-    funds.require_report(auth(token), kind, 'summary')
-    with closing(db()) as c:
-        _begin_snapshot(c)
+    with _finance_read(token) as (c, user):
+        funds.require_report(user, kind, 'summary')
         return trade_ledger.summary(c, kind, d1, d2)
 
 
@@ -6741,9 +6753,11 @@ def finance_summary2(kind: str = 'supplier', token: str = '', d1: str = '', d2: 
 # ==================== 对账单 ====================
 @app.get('/api/finance/statement')
 def finance_statement(kind: str = 'supplier', partner: str = '', token: str = '', d1: str = '', d2: str = ''):
-    funds.require_report(auth(token), kind, 'statement')
-    with closing(db()) as c:
-        _begin_snapshot(c)
+    with _finance_read(token) as (c, user):
+        funds.require_report(user, kind, 'statement')
+        # 手机从往来汇总进入对账详情，电脑的对账菜单独立授权。
+        if _ctx_web_user.get():
+            funds.require_report(user, kind, 'summary')
         return trade_ledger.statement(c, kind, partner, d1, d2)
 
 
@@ -6762,8 +6776,6 @@ def _ensure_iecols():
 
 @app.get('/api/income_expense_q')
 def ie_list_q(ietype: str = '', token: str = '', d1: str = '', d2: str = '', category: str = '', audit: str = ''):
-    _ie_read(auth(token), ietype)
-    c = db()
     conds, args = [], []
     if ietype: conds.append('ietype=?'); args.append(ietype)
     if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
@@ -6771,10 +6783,10 @@ def ie_list_q(ietype: str = '', token: str = '', d1: str = '', d2: str = '', cat
     if category: conds.append('category=?'); args.append(category)
     if audit: conds.append("COALESCE(audit,'待审核')=?"); args.append(audit)
     w = (' WHERE ' + ' AND '.join(conds)) if conds else ''
-    rows = [period_read.record(r) for r in c.execute(
-        f'SELECT doc.*, {period_read.column()} FROM income_expense doc' + w + ' ORDER BY mdate DESC, num DESC', args)]
-    c.close()
-    return rows
+    with _finance_read(token) as (c, user):
+        _ie_read(user, ietype)
+        return [period_read.record(r) for r in c.execute(
+            f'SELECT doc.*, {period_read.column()} FROM income_expense doc' + w + ' ORDER BY mdate DESC, num DESC', args)]
 
 def _audit_fund(user, num, status, *, prepaid, mobile_key=None):
     if status not in ('待审核', '已审核'):
@@ -6805,9 +6817,8 @@ def ie_audit(num: str, req: AuditReq, token: str = ''):
 
 @app.get('/api/bankflow')
 def bankflow_list(token: str = '', account: str = '', d1: str = '', d2: str = ''):
-    funds.require_menu(auth(token), 'bank_flow')
-    with closing(db()) as c:
-        _begin_snapshot(c)
+    with _finance_read(token) as (c, user):
+        funds.require_menu(user, 'bank_flow')
         return funds.flow(c, account, d1, d2)
 
 
@@ -6829,19 +6840,18 @@ def fundbill_list(btype: str, token: str = '', partner: str = '', d1: str = '', 
                   pending: bool = False):
     if btype not in PREPAID_PREFIX:
         raise HTTPException(400, '未知预收付类型')
-    user = auth(token)
-    funds.require(user, btype)
-    if pending and not user['rights'][funds.FUNDS[btype]]['write']:
-        return []
-    scope, values = funds.document_filter(user, btype)
-    conds, args = ['btype=?', scope], [btype, *values]
-    if pending: conds.append(period_read.pending())
-    if partner: conds.append('partner=?'); args.append(partner)
-    if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
-    if d2: conds.append('substr(mdate,1,10)<=?'); args.append(d2)
-    if audit: conds.append("COALESCE(audit,'待审核')=?"); args.append(audit)
-    sql = f'SELECT doc.*, {period_read.column()} FROM bank_bills doc WHERE ' + ' AND '.join(conds) + ' ORDER BY mdate DESC, num DESC'
-    with closing(db()) as c:
+    with _finance_read(token) as (c, user):
+        funds.require(user, btype)
+        if pending and not user['rights'][funds.FUNDS[btype]]['write']:
+            return []
+        scope, values = funds.document_filter(user, btype)
+        conds, args = ['btype=?', scope], [btype, *values]
+        if pending: conds.append(period_read.pending())
+        if partner: conds.append('partner=?'); args.append(partner)
+        if d1: conds.append('substr(mdate,1,10)>=?'); args.append(d1)
+        if d2: conds.append('substr(mdate,1,10)<=?'); args.append(d2)
+        if audit: conds.append("COALESCE(audit,'待审核')=?"); args.append(audit)
+        sql = f'SELECT doc.*, {period_read.column()} FROM bank_bills doc WHERE ' + ' AND '.join(conds) + ' ORDER BY mdate DESC, num DESC'
         return [period_read.record(r) for r in c.execute(sql, args)]
 
 class FundBillReq(TradeRequest):
@@ -8264,12 +8274,27 @@ def _check_export(user, kind):
 _EXPORT_KINDS = {'customers_credit', 'finance_summary', *('report2:' + name for name in _REPORT_TYPES)}
 
 
-def _contact_scope(user):
+def _job_reader(user):
+    # 等队列返回后再建立快照，列表中的任务共用同一份账号和客户范围。
+    with closing(db()) as c:
+        current = _receipt_actor(c, user)
+        current['job_epoch'] = user['job_epoch']
+        current['job_contacts'] = _read_contacts(c, current)
+        return current
+
+
+def _read_contacts(c, user):
     if user['is_admin']:
         return None
+    return [r[0] for r in c.execute('SELECT customer FROM customer_auth WHERE username=? ORDER BY customer',
+                                   (user['username'],))]
+
+
+def _contact_scope(user):
+    if 'job_contacts' in user:
+        return user['job_contacts']
     with closing(db()) as c:
-        return [r[0] for r in c.execute('SELECT customer FROM customer_auth WHERE username=? ORDER BY customer',
-                                       (user['username'],))]
+        return _read_contacts(c, user)
 
 
 def _export_scope(user, kind, ftype='supplier'):
@@ -8335,9 +8360,18 @@ def _job_lookup(user, job_id):
             raise HTTPException(404, '任务不存在或已过期') from None
         except Exception:
             raise HTTPException(503, '任务队列暂时不可用') from None
-        _check_job_access(user, job)
+        if not _job_visible(user, job):
+            raise HTTPException(404, '任务不存在或已过期')
         return job
     raise HTTPException(404, '任务不存在或已过期')
+
+
+def _job_result(user, job):
+    # Job.fetch 已取得状态，但结果可能还要等 Redis，返回前再按当前权限核对。
+    status = job.get_status(refresh=False)
+    result = job.result if status == 'finished' else None
+    _check_job_access(_job_reader(user), job)
+    return status, result
 
 
 def _local_export(user, job_id):
@@ -8359,7 +8393,7 @@ def _local_export(user, job_id):
 
 @app.post('/api/jobs/export')
 def job_export(req: JobExportReq, token: str = ''):
-    user = auth(token)
+    user = _job_reader(auth(token))
     scope = _export_scope(user, req.kind, req.ftype)
     if req.d1 and req.d2 and req.d1 > req.d2:
         raise HTTPException(400, '开始日期不能晚于结束日期')
@@ -8400,7 +8434,7 @@ def job_month_close(req: JobMonthReq, request: Request, token: str = ''):
 
 
 def _local_ready(user, job_id):
-    path = _local_export(user, job_id)
+    path = _local_export(_job_reader(user), job_id)
     if os.path.isfile(path) and not os.path.islink(path) and _time_mod.time() - os.path.getmtime(path) < 86400:
         return path
     raise HTTPException(404, '任务不存在或已过期')
@@ -8413,9 +8447,9 @@ def job_status(job_id: str, token: str = ''):
         _local_ready(user, job_id)
         return {'job_id': job_id, 'status': 'finished', 'result': {}, 'error': None}
     job = _job_lookup(user, job_id)
-    return {'job_id': job_id, 'status': job.get_status(refresh=True),
-            'result': _export_meta(job.result) if job.is_finished else None,
-            'error': '任务执行失败，请联系管理员核对日志' if job.is_failed else None}
+    status, result = _job_result(user, job)
+    return {'job_id': job_id, 'status': status, 'result': _export_meta(result),
+            'error': '任务执行失败，请联系管理员核对日志' if status == 'failed' else None}
 
 
 @app.get('/api/jobs/{job_id}/download')
@@ -8425,9 +8459,9 @@ def job_download(job_id: str, token: str = ''):
         fn = _local_ready(user, job_id)
     else:
         job = _job_lookup(user, job_id)
-        if job.func_name != 'tasks.export_excel' or not job.is_finished:
+        status, res = _job_result(user, job)
+        if job.func_name != 'tasks.export_excel' or status != 'finished':
             raise HTTPException(404, '文件不存在')
-        res = job.result or {}
         fn = res.get('file') if isinstance(res, dict) else None
         if (not fn or os.path.basename(fn) != job.id + '.xlsx' or os.path.islink(fn)
                 or os.path.realpath(os.path.dirname(fn)) != os.path.realpath(_backup_tasks.EXPORT_DIR)
@@ -8444,19 +8478,25 @@ def job_list(token: str = ''):
         return []
     from rq.exceptions import NoSuchJobError
     from rq.job import Job
-    out = []
+    jobs = []
     try:
         ids = q.get_job_ids(offset=0, length=50)
+        for jid in ids:
+            try:
+                jobs.append(Job.fetch(jid, connection=q.connection))
+            except NoSuchJobError:
+                continue
     except Exception:
         raise HTTPException(503, '任务队列暂时不可用') from None
-    for jid in ids:
+    user = _job_reader(user)
+    out = []
+    for j in jobs:
         try:
-            j = Job.fetch(jid, connection=q.connection)
             _check_job_access(user, j)
-            desc = j.meta.get('export_kind') or '月结 ' + j.args[0]
-            out.append({'job_id': jid, 'status': j.get_status(refresh=False), 'desc': desc, 'enqueued': str(j.enqueued_at)})
-        except (NoSuchJobError, HTTPException):
+        except HTTPException:
             continue
+        desc = j.meta.get('export_kind') or '月结 ' + j.args[0]
+        out.append({'job_id': j.id, 'status': j.get_status(refresh=False), 'desc': desc, 'enqueued': str(j.enqueued_at)})
     return out
 
 
