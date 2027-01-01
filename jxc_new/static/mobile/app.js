@@ -19,6 +19,7 @@ const app = createApp({
   }),
   computed:{
     view(){return this.route.view},
+    recheckRecords(){return ['order','production'].includes(this.d.type)},
     lockedInvoice(){return this.d?.type==='invoice' && this.uncertain},
     lockedOrder(){return this.view==='form' && this.d.type==='order' && this.uncertain},
     detailNotice(){
@@ -201,12 +202,12 @@ const app = createApp({
         data=await res.json()
       } catch {
         if (method!=='GET' && !['login','logout','changepassword'].includes(path)) this.uncertain=true
-        throw new Error(this.uncertain?'未收到提交结果，请先查询原单或流水，避免重复提交。':'连接失败，请检查网络后重试')
+        throw new Error(method!=='GET' && this.uncertain?'未收到提交结果，请先查询原单或流水，避免重复提交。':'连接失败，请检查网络后重试')
       } finally {clearTimeout(timeout)}
       if (res.status===401) {this.clear(); this.error='登录已过期，请重新登录'; throw new Error(this.error)}
       if (!res.ok) {
         if((res.status>=500 || res.status===408) && method!=='GET' && !['login','logout','changepassword'].includes(path))this.uncertain=true
-        const error=new Error(this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
+        const error=new Error(method!=='GET' && this.uncertain?'请先查询原单或流水，避免重复提交。':typeof data.detail==='string'?data.detail:'提交内容有误，请核对后重试')
         if(expected && [403,404,409].includes(res.status))error.stale=true
         if(res.status===409)error.duplicate=res.headers.get('X-JXC-Duplicate')
         throw error
@@ -268,10 +269,18 @@ const app = createApp({
       }else this.go({view:'detail',key,row},replace)
     },
     refresh(){
-      if(this.d.type==='order' && this.view==='list' && !this.loading && !this.error){
+      if(this.recheckRecords && this.view==='list' && !this.loading && !this.error){
         Object.assign(this.route,{filters:{...this.filters},limit:this.limit,scroll:window.scrollY})
       }
       return this.load()
+    },
+    checkProductionDetail(doc,num,label){
+      const head=doc?.head
+      // Production lines normally omit the document number. Reject any explicit mismatch.
+      if(typeof num!=='string' || !num.trim() || head?.num!==num || ('ptype' in head && head.ptype!==label) ||
+        !Array.isArray(doc.items) || !doc.items.length || doc.items.some(line=>
+          !line || typeof line!=='object' || Array.isArray(line) || ('num' in line && line.num!==num)))
+        throw new Error('原单明细不匹配，请重新查询')
     },
     checkOrderOptions(opts){
       if(!Array.isArray(opts?.partners) || !Array.isArray(opts.warehouses))
@@ -287,14 +296,15 @@ const app = createApp({
       this.reviewNotice=typeof notice==='string'?notice:''
       const seq=++this.tick, route=this.route, {view,key,row={},seed={}}=route,d=docs[key]
       const orderForm=view==='form' && d.type==='order'
-      const keepDraft=orderForm && route.orderOwner!=null
+      const keepDraft=orderForm && route.recordOwner!=null
       if(keepDraft && !this.loading && !this.error)route.scroll=window.scrollY
       if(view==='form')this.note=''
       this.close()
       // A resumed draft keeps its line identities and any unresolved save, even across failed reads.
       if(!keepDraft){
         this.currentLines={};this.f={}
-        this.uncertain=view==='detail' && d.type==='order' && route.checkConversion===true
+        this.uncertain=view==='detail' && (d.type==='order' && route.checkConversion===true ||
+          d.type==='production' && route.checkProduction===true)
       }
       this.error='';this.loading=true;this.detail=null;this.rows=[];this.opts={}
       this.limit=route.limit || 40;this.filters={q:'',from:'',to:'',wh:'',status:'',...route.filters}
@@ -302,11 +312,11 @@ const app = createApp({
       try{
         const user=await this.api('mobile/workspace')
         if(seq!==this.tick)return
-        if(d?.type==='order'){
-          const owner=route.orderOwner ?? this.user?.username
+        if(this.recheckRecords){
+          const owner=route.recordOwner ?? this.user?.username
           if(typeof user?.username!=='string' || !user.username.trim() || (owner && owner!==user.username))
             throw new Error('登录账号已变化，请返回后重新进入')
-          if(!orderForm)route.orderOwner=user.username
+          if(!orderForm)route.recordOwner=user.username
         }
         this.user=user
         if(view==='tasks'){
@@ -348,7 +358,7 @@ const app = createApp({
             way:'转账',amount:'',account:'',account_to:'',category:'',invoicenum:'',billnum:'',...seed
           }
           if(orderForm){
-            route.orderOwner=user.username
+            route.recordOwner=user.username
             this.checkOrderOptions(opts)
           }
           if (d.funds && this.f.amount !== '') this.f.amount=jxcAmount.fmt(jxcAmount.check(this.f.amount))
@@ -357,9 +367,10 @@ const app = createApp({
           if(route.edit){
             const doc=await this.api(`mobile/document/${key}/${encodeURIComponent(route.edit)}`)
             if(seq!==this.tick)return
+            this.checkProductionDetail(doc,route.edit,d.label)
             const h=doc.head
-            if(h.num!==route.edit || !/^[0-9a-f]{64}$/.test(h.expected) || h.period_closed || !h.unposted ||
-              !h.actions?.includes('edit'))throw new Error('该单据已不可修改，请返回详情核对')
+            if(!/^[0-9a-f]{64}$/.test(h.expected) || h.period_closed || !h.unposted ||
+              !Array.isArray(h.actions) || !h.actions.includes('edit'))throw new Error('该单据已不可修改，请返回详情核对')
             const dept=opts.departments.find(x=>x.name===h.dept)
             Object.assign(this.f,{mdate:h.mdate,wid:h.wid,keyman:h.keyman||'',memo:h.memo||'',receiver:h.receiver||'',
               plan_num:h.plan_num,dept:(key==='prod_out'?dept?.id:dept?.name)??'',revision:h.revision,expected:h.expected,
@@ -374,9 +385,9 @@ const app = createApp({
             if(d.type==='order' && (typeof row.num!=='string' || !row.num.trim() || data?.head?.num!==row.num ||
               !Array.isArray(data.items) || !data.items.length || data.items.some(line=>line?.num!==row.num)))
               throw new Error('原单明细不匹配，请重新查询')
-            if((d.type==='production' || ['misc_in','misc_out'].includes(key)) &&
-              (data.head?.num!==row.num || !Array.isArray(data.items) || !data.items.length ||
-               (d.type==='misc' && data.head.btype!==d.label)))throw new Error('原单不匹配，请重新查询')
+            if(d.type==='production')this.checkProductionDetail(data,row.num,d.label)
+            if(['misc_in','misc_out'].includes(key) && (data.head?.num!==row.num || !Array.isArray(data.items) ||
+              !data.items.length || data.head.btype!==d.label))throw new Error('原单不匹配，请重新查询')
             if(key==='transfer') Object.assign(data.head,{wname_from:row.wname_from || user.warehouses?.[data.head.wid_from],
               wname_to:row.wname_to || user.warehouses?.[data.head.wid_to]})
             if(d.type==='bill'){
@@ -395,7 +406,9 @@ const app = createApp({
           }
           if(seq===this.tick)this.detail=data
         }
-      }catch(e){if(seq===this.tick)this.error=e.message}
+      }catch(e){
+        if(seq===this.tick)this.error=route.checkProduction?`提交结果未知，请返回列表核对原单及库存流水。${e.message}`:e.message
+      }
       finally{
         if(seq===this.tick){
           this.loading=false
@@ -645,7 +658,11 @@ const app = createApp({
           this.reviewNotice=e.message
         }
         if(reviewing && this.token){
-          if(!this.uncertain)this.load(e.message)
+          if(this.uncertain && d.type==='production'){
+            // Reading the current state cannot prove who committed the last change.
+            this.route.checkProduction=true
+            this.load()
+          }else if(!this.uncertain)this.load(e.message)
           return
         }
         if(this.route.refreshAfterSave && !this.uncertain)this.route.saveFailure=e.message
@@ -678,8 +695,8 @@ const app = createApp({
         }
         return
       }
-      if(this.d.type==='order' && ['form','list'].includes(this.view))return this.refresh()
-      if(this.view==='detail' && this.modal?.action==='convert')this.close()
+      if((this.recheckRecords && this.view==='list') || (this.d.type==='order' && this.view==='form'))return this.refresh()
+      if(this.view==='detail' && (this.modal?.action==='convert' || this.d.type==='production'))this.close()
       if(['tasks','home','detail'].includes(this.view) && !this.modal)this.load()
     })
   }

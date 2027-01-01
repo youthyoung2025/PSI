@@ -415,12 +415,14 @@ abstract class Api {
           review['expected'] is String &&
           RegExp(r'^[0-9a-f]{64}$').hasMatch(review['expected']);
     }
-    if (d.type == 'production' &&
-        (user.containsKey('production') || head.containsKey('actions'))) {
-      final actions = head['actions'];
-      return actions is List &&
-          actions.contains(action) &&
-          head['mobile_posted'] != true;
+    if (d.type == 'production') {
+      if (head.containsKey('ptype') && head['ptype'] != d.label) return false;
+      if (user.containsKey('production') || head.containsKey('actions')) {
+        final actions = head['actions'];
+        return actions is List &&
+            actions.contains(action) &&
+            head['mobile_posted'] != true;
+      }
     }
     return action != 'reverse' && action != 'edit' && can(d.key, 'write');
   }
@@ -547,21 +549,30 @@ abstract class Api {
     final id = Uri.encodeComponent(s(row['num']));
     if (d.lines) {
       final Data out = await get('${d.detailPath}/$id');
-      if (d.type == 'order') {
+      if (d.type == 'order' || d.type == 'production') {
         final number = row['num'], head = out['head'], items = out['items'];
+        final production = d.type == 'production';
         if (number is! String ||
             number.trim().isEmpty ||
             head is! Data ||
             head['num'] != number ||
+            (production &&
+                head.containsKey('ptype') &&
+                head['ptype'] != d.label) ||
             items is! List ||
             items.isEmpty ||
-            items.any((line) => line is! Data || line['num'] != number)) {
+            items.any(
+              (line) =>
+                  line is! Data ||
+                  ((!production || line.containsKey('num')) &&
+                      line['num'] != number),
+            )) {
           throw const Problem('原单明细不匹配，请重新查询');
         }
       }
-      if (d.versionedInventory &&
+      if (d.reviewedMisc &&
           (out['head']?['num'] != row['num'] ||
-              (d.reviewedMisc && out['head']?['btype'] != d.label) ||
+              out['head']?['btype'] != d.label ||
               rows(out['items']).isEmpty)) {
         throw const Problem('原单明细不匹配，请重新查询');
       }

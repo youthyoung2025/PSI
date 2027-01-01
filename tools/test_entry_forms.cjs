@@ -450,6 +450,12 @@ async function main() {
       assert.deepEqual(errors,[]);
       return;
     }
+    const productionCheck=process.argv.find(a=>/^--production-(resume|lists|uncertain|identity|handoff)$/.test(a));
+    if (productionCheck) {
+      await productionResume(productionCheck);
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if (process.argv.includes('--production-version')) {
       await productionVersion();
       assert.deepEqual(errors,[]);
@@ -4604,6 +4610,325 @@ async function main() {
       } finally {
         await page.close();
       }
+    }
+    async function productionResume(mode) {
+      const username='phone-production';
+      await api('users',{username,password,realname:'生产值班员'});
+      for (const key of ['prod_out','prod_in']) {
+        const issue=key==='prod_out', label=issue?'生产领料':'生产入库', sign=issue?-1:1;
+        const before=await stock(), writes=[], lists=[];
+        const rule={scope:'all',create:true,audit:true,reverse:true,edit:'scope',delete:'scope'};
+        const grant=async (changes={},extra={})=>{
+          const user=(await api('users')).find(r=>r.username===username);
+          await api(`users/${user.id}/perms`,{perms:{production:{[key]:{...rule,...changes}},...extra}},'PUT',user.expected);
+        };
+        await grant();
+        const body=qty=>({mdate:'2025-12-16',wid:1,dept:issue?String(dept.id):dept.name,keyman:'经办人',
+          receiver:issue?'领用员'+qty:'',memo:'复核数量 '+qty,items:[{pid,qty,price:10}]});
+        const {num}=await api(`production/${issue?'out':'in'}_batch`,body(1));
+        const path='production/'+num, mobile=`${url}/api/mobile/document/${key}/${num}`;
+        const review=async status=>api(path+'/audit',{status},'POST',(await api(path)).head.expected);
+        const page=await mobileLogin(username);
+        const trigger=()=>page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+        const button=name=>page.getByRole('button',{name,exact:true});
+        const row=page.locator('button.record').filter({hasText:num});
+        const modal=page.getByRole('dialog'), alert=page.getByRole('alert');
+        const action=name=>page.locator('.actionbar').getByRole('button',{name,exact:true});
+        const resume=async()=>{
+          await trigger();
+          assert.equal(await modal.count(),0,'Previous confirmation still open: '+key);
+        };
+        try {
+          await page.setViewportSize({width:320,height:740});
+          await page.locator('.group').getByRole('button',{name:label,exact:true}).waitFor();
+          page.on('request',r=>{
+            if (r.method()!=='GET') writes.push([r.method(),r.headers()['x-jxc-expected']]);
+            if (r.url().startsWith(url+'/api/productions?')) lists.push(new URL(r.url()).searchParams);
+          });
+          await page.locator('.group').getByRole('button',{name:label,exact:true}).tap();
+          await row.waitFor();
+          if (mode==='--production-identity') {
+            await row.tap();
+            await action('确认审核').waitFor();
+            const invalid=[
+              data=>({...data,head:{...data.head,ptype:issue?'生产入库':'生产领料'}}),
+              data=>({...data,items:[...data.items,{...data.items[0],num:num+'0'}]}),
+              data=>({...data,items:[null]}),
+            ];
+            const respond=change=>page.route(mobile,async route=>{
+              const original=await (await route.fetch()).json();
+              assert.equal(original.head.ptype,label);
+              assert.equal(original.items[0].num,undefined);
+              await route.fulfill({json:change(original)});
+            },{times:1});
+            for (const change of invalid) {
+              await respond(change);
+              await trigger();
+              await page.locator('main .panel,main [role=alert]').first().waitFor();
+              assert.equal(await page.locator('.actionbar').count(),0,'Unexpected actions for mismatched '+label);
+              assert.equal(await page.locator('main .panel').count(),0);
+              assert.match(await alert.innerText(),/原单.*不匹配/);
+            }
+            await shot(page,'production-mismatch-'+key);
+            await respond(data=>{delete data.head.ptype;return data;});
+            await button('重试').tap();
+            await action('确认审核').waitFor();
+            await respond(invalid[0]);
+            await action('修改').tap();
+            await alert.filter({hasText:'原单明细不匹配'}).waitFor();
+            assert.equal(await page.locator('form.document').count(),0);
+            await button('重试').tap();
+            await button('确认保存').waitFor();
+            assert.deepEqual(writes,[]);
+            assert.equal(await stock(),before);
+            await api(path,undefined,'DELETE',(await api(path)).head.expected);
+            continue;
+          } else if (mode==='--production-lists') {
+            const search=page.getByLabel('搜索',{exact:true}), state=page.getByLabel('状态',{exact:true});
+            await row.tap();
+            await action('确认审核').waitFor();
+            await button('返回').tap();
+            await row.waitFor();
+            await page.locator('.filters summary').tap();
+            await page.getByLabel('开始日期').fill('2026-01-01');
+            await button('筛选').tap();
+            await page.getByText('暂无记录').waitFor();
+            await search.fill(num.toLowerCase());
+            await row.waitFor();
+            await grant({create:false});
+            await trigger();
+            await button('新建').waitFor({state:'hidden'});
+            await row.waitFor();
+            assert.equal(await row.getAttribute('aria-current'),'true');
+            assert.equal(await search.inputValue(),num.toLowerCase());
+            assert.equal(lists.at(-1).get('num'),num);
+            assert.ok(!lists.at(-1).has('d1'));
+            await row.tap();
+            await action('确认审核').waitFor();
+            await button('返回').tap();
+            await row.waitFor();
+            await search.fill('');
+            await page.getByText('暂无记录').waitFor();
+            assert.equal(await page.getByLabel('开始日期').inputValue(),'2026-01-01');
+            await state.selectOption('待审核');
+            await row.waitFor();
+            await review('已审核');
+            await trigger();
+            await page.getByText('暂无记录').waitFor();
+            assert.equal(await state.inputValue(),'待审核');
+            assert.equal(lists.at(-1).get('awaiting'),'1');
+            await review('待审核');
+            await trigger();
+            await row.waitFor();
+            await shot(page,'production-list-'+key);
+            const n=lists.length;
+            await grant({}, {['menu:'+queries[key]]:false});
+            await trigger();
+            await alert.filter({hasText:'权限'}).waitFor();
+            assert.equal(lists.length,n);
+            assert.equal(await row.count()+await button('新建').count(),0);
+            await grant();
+            await button('重试').tap();
+            await row.waitFor();
+            await button('新建').waitFor();
+            assert.equal(await state.inputValue(),'待审核');
+            await button('返回').tap();
+            await button('待办').tap();
+            await page.locator('.panel').filter({hasText:'待我审核'}).locator('button').filter({hasText:label}).tap();
+            await row.waitFor();
+            await grant({audit:false});
+            await trigger();
+            await page.getByText('暂无记录').waitFor();
+            assert.equal(lists.at(-1).get('pending'),'1');
+            assert.deepEqual(writes,[]);
+            const owner=await mobileLogin();
+            try {
+              await owner.getByRole('button',{name:'我的待办'}).tap();
+              await owner.locator('.panel').filter({hasText:'我制单的待审单据'}).locator('button').filter({hasText:label}).tap();
+              const mine=owner.locator('button.record').filter({hasText:num});
+              await mine.waitFor();
+              await review('已审核');
+              await owner.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+              await owner.getByText('暂无记录').waitFor();
+              assert.equal(await mine.count(),0);
+              await review('待审核');
+              await owner.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+              await mine.waitFor();
+              await owner.getByText('我制单的待审单据 · 不限日期').waitFor();
+              await shot(owner,'production-mine-'+key);
+            } finally {await owner.close();}
+          } else if (mode==='--production-handoff') {
+            const peer=await mobileLogin(), peerWrites=[];
+            const peerAction=name=>peer.locator('.actionbar').getByRole('button',{name,exact:true});
+            const confirm=peer.getByRole('dialog').getByRole('button',{name:'确认',exact:true});
+            // Hold the first read after it has captured the old document, not before it reaches the server.
+            const delayRead=async (prior,change,latest)=>{
+              let release;
+              const hold=new Promise(resolve=>release=resolve);
+              const read=page.waitForRequest(mobile);
+              const captured=new Promise((resolve,reject)=>{
+                page.route(mobile,async route=>{
+                  try {
+                    const response=await route.fetch();
+                    resolve((await response.json()).head.audit);
+                    await hold;
+                    await route.fulfill({response});
+                  } catch (error) {reject(error);}
+                },{times:1}).then(trigger).catch(reject);
+              });
+              try {
+                const first=await read;
+                assert.equal(await captured,prior);
+                await change();
+                await trigger();
+                await latest.waitFor();
+                release();
+                await (await first.response()).finished();
+                await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+                assert.ok(await latest.isVisible(),'Old production read replaced a newer response');
+              } finally {release();}
+            };
+            try {
+              await row.tap();
+              await action('确认审核').waitFor();
+              await peer.locator('.group').getByRole('button',{name:label,exact:true}).tap();
+              await peer.locator('button.record').filter({hasText:num}).tap();
+              peer.on('request',r=>{if (r.method()!=='GET') peerWrites.push(r.method());});
+              await peerAction('确认审核').tap();
+              await delayRead('待审核',async()=>{
+                await confirm.tap();
+                await peerAction('反审核').waitFor();
+                assert.equal(await stock(),before+sign);
+              },action('反审核'));
+              await shot(page,'production-peer-'+key);
+              await peerAction('反审核').tap();
+              await delayRead('已审核',async()=>{
+                await confirm.tap();
+                await peerAction('确认审核').waitFor();
+                await grant({scope:'self'});
+              },alert.filter({hasText:'无权查看'}));
+              assert.equal(await page.locator('main .panel,.actionbar').count(),0);
+              assert.deepEqual(peerWrites,['POST','POST']);
+              assert.deepEqual(writes,[]);
+            } finally {await peer.close();}
+          } else if (mode==='--production-resume') {
+            await row.tap();
+            await action('确认审核').tap();
+            await modal.waitFor();
+            await api(path,body(3),'PUT',(await api(path)).head.expected);
+            await resume();
+            await page.getByText('复核数量 3').first().waitFor();
+            assert.equal(await stock(),before);
+            await shot(page,'production-quantity-'+key);
+            await action('删除单据').tap();
+            await modal.waitFor();
+            await review('已审核');
+            await resume();
+            await action('反审核').tap();
+            await modal.waitFor();
+            assert.equal(await stock(),before+sign*3);
+            await review('待审核');
+            await resume();
+            await action('确认审核').tap();
+            await modal.waitFor();
+            await grant({audit:false,edit:'none',delete:'none'});
+            await resume();
+            await page.getByText('复核数量 3').first().waitFor();
+            assert.equal(await page.locator('.actionbar').count()+await alert.count(),0);
+            await grant({scope:'self'});
+            await trigger();
+            await alert.filter({hasText:'无权查看'}).waitFor();
+            assert.equal(await page.locator('main .panel').count(),0);
+            await shot(page,'production-scope-'+key);
+            await grant();
+            await button('重试').tap();
+            await action('删除单据').tap();
+            await modal.waitFor();
+            await page.route(url+'/api/mobile/workspace',async route=>{
+              const data=await (await route.fetch()).json();
+              await route.fulfill({json:{...data,username:'other-user'}});
+            },{times:1});
+            await resume();
+            await alert.filter({hasText:'账号已变化'}).waitFor();
+            assert.equal(await page.locator('main .panel').count(),0);
+            await button('重试').tap();
+            await action('修改').tap();
+            const qty=page.locator('.doc-items article input').first();
+            await qty.fill('7');
+            await trigger();
+            assert.equal(await qty.inputValue(),'7');
+            assert.equal((await api(path)).items[0].qty,3);
+            assert.deepEqual(writes,[]);
+          } else {
+            await row.tap();
+            await action('确认审核').tap();
+            await modal.waitFor();
+            await page.route(mobile+'/audit',async route=>{
+              assert.equal((await route.fetch()).status(),200);
+              await route.abort('connectionreset');
+            },{times:1});
+            await modal.getByRole('button',{name:'确认',exact:true}).tap();
+            await alert.filter({hasText:'结果未知'}).waitFor();
+            assert.equal(await stock(),before+sign);
+            await trigger();
+            await page.locator('main .panel .status').filter({hasText:'已审核'}).waitFor();
+            assert.equal(await alert.count(),1,'Unconfirmed review was unlocked on resume');
+            assert.equal(await page.locator('.actionbar button:enabled').count(),0);
+            await button('刷新').tap();
+            await alert.filter({hasText:'结果未知'}).waitFor();
+            assert.equal(await page.locator('.actionbar button:enabled').count(),0);
+            await shot(page,'production-unknown-'+key);
+            await button('返回').tap();
+            await row.tap();
+            await action('反审核').tap();
+            await modal.waitFor();
+            let release,received;
+            const hold=new Promise(resolve=>release=resolve), sent=new Promise(resolve=>received=resolve);
+            await page.route(mobile+'/audit',async route=>{
+              const response=await route.fetch();
+              received(response.status());
+              await hold;
+              await route.fulfill({response});
+            },{times:1});
+            try {
+              await modal.getByRole('button',{name:'确认',exact:true}).tap();
+              assert.equal(await sent,200);
+              await trigger();
+              assert.equal(await modal.locator('button:enabled').count(),0);
+            } finally {release();}
+            await action('确认审核').waitFor();
+            assert.deepEqual(writes.map(w=>w[0]),['POST','POST']);
+            assert.ok(writes.every(([,expected])=>/^[a-f0-9]{64}$/.test(expected)));
+            assert.notEqual(writes[0][1],writes[1][1]);
+          }
+          assert.equal(await stock(),before);
+          const result=await api(path);
+          const cycle=['审核','反审'];
+          assert.deepEqual(result.logs.filter(r=>cycle.includes(r.action)).map(r=>r.action),
+            mode==='--production-lists'?[...cycle,...cycle]:cycle);
+          if (mode==='--production-uncertain') {
+            await action('删除单据').tap();
+            await page.route(mobile,async route=>{
+              assert.equal(route.request().method(),'DELETE');
+              assert.equal((await route.fetch()).status(),200);
+              await route.abort('connectionreset');
+            },{times:1});
+            await modal.getByRole('button',{name:'确认删除'}).tap();
+            await button('重试').waitFor();
+            assert.match(await alert.innerText(),/结果未知/);
+            await trigger();
+            await button('重试').waitFor();
+            assert.match(await alert.innerText(),/结果未知/);
+            assert.equal(await page.locator('.actionbar').count(),0);
+            assert.deepEqual(writes.map(w=>w[0]),['POST','POST','DELETE']);
+            assert.equal(await stock(),before);
+            await shot(page,'production-delete-unknown-'+key);
+            await button('返回').tap();
+            await page.getByText('暂无记录').waitFor();
+          } else await api(path,undefined,'DELETE',result.head.expected);
+        } finally {await page.close();}
+      }
+      console.log('Verified mobile production',mode);
     }
     async function productionVersion() {
       const username='production-reviewer';

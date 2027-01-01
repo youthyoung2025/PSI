@@ -1,6 +1,9 @@
 part of 'main.dart';
 
-String _orderAccount(Api api, String previous) {
+bool _recheckRecords(Doc doc) =>
+    doc.type == 'order' || doc.type == 'production';
+
+String _recordAccount(Api api, String previous) {
   final current = s(api.user['username']);
   if (current.isEmpty || (previous.isNotEmpty && previous != current)) {
     throw const Problem('登录账号已变化，请返回后重新查询');
@@ -39,7 +42,8 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
   Object? currentRecord;
   bool loading = true;
   bool filtering = false;
-  String orderOwner = '';
+  bool searchingNumber = false;
+  String recordOwner = '';
   int seq = 0;
   Timer? debounce;
   bool get production => d.type == 'production';
@@ -50,9 +54,9 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    if (d.type == 'order') {
+    if (_recheckRecords(d)) {
       WidgetsBinding.instance.addObserver(this);
-      orderOwner = s(api.user['username']);
+      recordOwner = s(api.user['username']);
     }
     load();
   }
@@ -80,18 +84,19 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> load() async {
+  Future<void> load({bool numberSearch = false}) async {
     final id = ++seq;
     setState(() {
       loading = true;
+      searchingNumber = numberSearch;
       error = '';
-      if (d.type == 'order') all = [];
+      if (_recheckRecords(d)) all = [];
     });
     try {
-      if (d.type == 'order') {
+      if (_recheckRecords(d)) {
         await api.refresh();
         if (!mounted || id != seq) return;
-        orderOwner = _orderAccount(api, orderOwner);
+        recordOwner = _recordAccount(api, recordOwner);
         if (!api.can(d.key)) throw const Problem('当前账号没有查询权限');
       }
       final out = await api.list(
@@ -107,7 +112,9 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted && id == seq) error = errorText(e);
     } finally {
-      if (mounted && id == seq) setState(() => loading = false);
+      if (mounted && id == seq) {
+        setState(() => loading = searchingNumber = false);
+      }
     }
   }
 
@@ -247,7 +254,7 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
       ),
     );
     filtering = false;
-    if (apply == true && mounted && (d.type != 'order' || opened == seq)) {
+    if (apply == true && mounted && (!_recheckRecords(d) || opened == seq)) {
       from = a;
       to = b;
       state = widget.pending ? widget.state : c;
@@ -367,7 +374,8 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (d.type == 'order' && (loading || error.isNotEmpty)) {
+    if (_recheckRecords(d) &&
+        ((loading && !searchingNumber) || error.isNotEmpty)) {
       return Scaffold(
         appBar: AppBar(title: Text(d.label)),
         body: loading ? spinner() : empty(error, retry: load),
@@ -386,7 +394,7 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
       appBar: AppBar(
         title: Text(d.label),
         actions: [
-          if (!worklist && api.can(d.key, 'write'))
+          if (!worklist && !searchingNumber && api.can(d.key, 'write'))
             TextButton.icon(
               onPressed: () => open(Editor(api, d)),
               icon: const Icon(Icons.add),
@@ -410,7 +418,7 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
                         setState(() => keyword = v.trim());
                         if (production &&
                             oldNumber != productionNumber(keyword)) {
-                          load();
+                          load(numberSearch: true);
                         } else if (d.key == 'moves') {
                           debounce?.cancel();
                           debounce = Timer(
@@ -424,7 +432,7 @@ class _RecordsState extends State<Records> with WidgetsBindingObserver {
                   ),
                   IconButton(
                     tooltip: '筛选',
-                    onPressed: filters,
+                    onPressed: searchingNumber ? null : filters,
                     icon: Icon(
                       Icons.tune,
                       color: filter.isEmpty ? muted : teal,
@@ -514,15 +522,15 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
   String get state => d.state(head);
   String error = '';
   bool loading = true, busy = false, uncertain = false;
-  bool confirmingConversion = false;
-  String orderOwner = '';
+  bool confirming = false;
+  String recordOwner = '';
   int loadId = 0;
   @override
   void initState() {
     super.initState();
-    if (d.type == 'order') {
+    if (_recheckRecords(d)) {
       WidgetsBinding.instance.addObserver(this);
-      orderOwner = s(api.user['username']);
+      recordOwner = s(api.user['username']);
     }
     load();
   }
@@ -535,12 +543,12 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed || (busy && !confirmingConversion)) {
+    if (state != AppLifecycleState.resumed || (busy && !confirming)) {
       return;
     }
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
-    if (confirmingConversion && !route.isCurrent) Navigator.pop(context);
+    if (confirming && !route.isCurrent) Navigator.pop(context);
     if (route.isCurrent) load();
   }
 
@@ -554,7 +562,9 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     try {
       await api.refresh();
       if (!mounted || id != loadId) return;
-      if (d.type == 'order') orderOwner = _orderAccount(api, orderOwner);
+      if (_recheckRecords(d)) {
+        recordOwner = _recordAccount(api, recordOwner);
+      }
       if (!api.can(d.key)) throw const Problem('当前账号没有查询权限');
       final result = await api.detail(d, widget.row);
       if (mounted && id == loadId) data = result;
@@ -643,7 +653,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
       },
     };
     final openedId = loadId;
-    confirmingConversion = key == 'convert';
+    confirming = true;
     setState(() => busy = true);
     final proceed = await confirm(
       context,
@@ -662,7 +672,7 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
       action: key == 'delete' ? '确认删除' : '确认',
       destructive: key == 'delete',
     );
-    confirmingConversion = false;
+    confirming = false;
     if (!proceed || !mounted || openedId != loadId) {
       if (mounted) setState(() => busy = false);
       return;
@@ -709,7 +719,8 @@ class _DetailState extends State<Detail> with WidgetsBindingObserver {
     } finally {
       if (mounted && !deleted) {
         setState(() => busy = false);
-        if (!uncertain) await load();
+        // A fresh production read updates the status but cannot confirm our write.
+        if (!uncertain || d.type == 'production') await load();
       }
     }
   }
